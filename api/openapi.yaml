@@ -2340,10 +2340,14 @@ paths:
         Returns the profile's progress of the file, which is not-found while
         none was saved. It is lifecycle-conflict until metadata is available.
       tags: [Progress]
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
       responses:
         '200':
           description: The progress.
           headers:
+            ETag:
+              $ref: '#/components/headers/ProgressETag'
             Cache-Control:
               $ref: '#/components/headers/CacheControl'
           content:
@@ -2367,6 +2371,8 @@ paths:
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
                       content: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content
+        '304':
+          $ref: '#/components/responses/NotModified'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -2380,7 +2386,9 @@ paths:
       summary: Save a file's progress
       description: >-
         Replaces the profile's progress of the file. Players save it as they
-        play, so the last write wins and no precondition is needed. A position
+        play. Without a precondition the last write wins. If-Match compares
+        against the current progress before replacing it. If-None-Match: *
+        creates progress only when the file has none. A position
         at or past 90% of the duration marks the file viewed and resets the
         position to 0, which the response shows, as docs/lifecycle.md
         describes. Progress needs no engine and is stored before this returns.
@@ -2389,6 +2397,9 @@ paths:
         lifecycle-conflict until metadata is available, and always in the
         device profile, whose progress only the application infers.
       tags: [Progress]
+      parameters:
+        - $ref: '#/components/parameters/ProgressIfMatch'
+        - $ref: '#/components/parameters/ProgressIfNoneMatch'
       requestBody:
         description: >-
           The position, duration, and viewed mark, in a JSON body of at most
@@ -2470,6 +2481,8 @@ paths:
           $ref: '#/components/responses/RequestTimeout'
         '409':
           $ref: '#/components/responses/LifecycleConflict'
+        '412':
+          $ref: '#/components/responses/ProgressPreconditionFailed'
         '413':
           $ref: '#/components/responses/ContentTooLarge'
         '415':
@@ -4046,6 +4059,24 @@ components:
       schema:
         type: string
       example: '"set-2"'
+    ProgressIfMatch:
+      name: If-Match
+      in: header
+      description: >-
+        A strong ETag returned by reading file progress, a list of those tags,
+        or * to require existing progress. A failed condition receives 412.
+      schema:
+        type: string
+      example: '"progress-5f1c0a9e2b7d4c3a8e6f1b2d"'
+    ProgressIfNoneMatch:
+      name: If-None-Match
+      in: header
+      description: >-
+        An ETag, a list of ETags, or * to require absent progress. A match
+        receives 412. If both headers are present, If-Match is evaluated first.
+      schema:
+        type: string
+      example: '*'
     IfNoneMatch:
       name: If-None-Match
       in: header
@@ -4132,6 +4163,13 @@ components:
         type: string
         pattern: '^"pst-[0-9a-f]{24}"$'
       example: '"pst-5f1c0a9e2b7d4c3a8e6f1b2d"'
+    ProgressETag:
+      description: A strong validator for the file's current progress.
+      required: true
+      schema:
+        type: string
+        pattern: '^"progress-[0-9a-f]{24}"$'
+      example: '"progress-5f1c0a9e2b7d4c3a8e6f1b2d"'
     MetainfoETag:
       description: >-
         A strong validator that identifies the torrent file's bytes, which
@@ -4502,6 +4540,20 @@ components:
                 title: Lifecycle conflict
                 status: 409
                 detail: The device profile's name is fixed.
+    ProgressPreconditionFailed:
+      description: The progress does not satisfy the write precondition.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            stale:
+              summary: A stale ETag
+              value:
+                type: tag:skunkie.github.io,2026:torrplay/problems/precondition-failed
+                title: Precondition failed
+                status: 412
+                detail: The file's progress does not satisfy the write precondition.
     ProfilePreconditionFailed:
       description: If-Match does not match the profile's current ETag.
       content:

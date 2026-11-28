@@ -30,12 +30,12 @@ use torrplay_store::{StoreError, StoredProgress, StoredTemporaryProgress};
 use crate::app::{App, store_failed};
 use crate::body::{JSON_MAX_BYTES, read_limited};
 use crate::files::with_metadata;
-use crate::headers::{MediaType, negotiate};
+use crate::headers::{EntityTags, MediaType, negotiate};
 use crate::problem::{InvalidValue, Problem, ProblemType};
 use crate::profiles as profile_routes;
 use crate::query::{Paging, Query, page_error, reject};
 use crate::representation::{self, JSON, NO_CACHE, json, progress_path};
-use crate::torrents::{self, object, parse_json, unknown_member};
+use crate::torrents::{self, not_modified, object, parse_json, unknown_member, with_etag};
 
 /// Maps a store failure, where an unknown profile or torrent was deleted
 /// meanwhile.
@@ -172,14 +172,59 @@ pub(crate) async fn get<E: Engine>(
         .get(&file)
         .copied()
         .ok_or_else(no_progress)?;
-    let mut response = json(
-        StatusCode::OK,
-        &representation::progress(&resolved.profile.id, &resolved.torrent, &file, &progress),
-    )?;
+    let body = representation::progress(&resolved.profile.id, &resolved.torrent, &file, &progress);
+    let etag = representation::body_etag("progress", &body)?;
+    let mut response = match not_modified(&headers, &etag) {
+        Some(response) => response,
+        None => with_etag(json(StatusCode::OK, &body)?, &etag)?,
+    };
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, NO_CACHE);
     Ok(response)
+}
+
+fn require_write_preconditions(
+    request: &HeaderMap,
+    resolved: &Resolved,
+    file: &FileId,
+    previous: Option<&Progress>,
+) -> Result<(), Problem> {
+    if !request.contains_key(header::IF_MATCH) && !request.contains_key(header::IF_NONE_MATCH) {
+        return Ok(());
+    }
+    let current = previous
+        .map(|progress| {
+            let body =
+                representation::progress(&resolved.profile.id, &resolved.torrent, file, progress);
+            representation::body_etag("progress", &body)
+        })
+        .transpose()?;
+    for (name, strong) in [(header::IF_MATCH, true), (header::IF_NONE_MATCH, false)] {
+        let Some(tags) = EntityTags::parse(request, &name) else {
+            continue;
+        };
+        let tags = tags.map_err(|()| {
+            Problem::new(
+                ProblemType::MalformedRequest,
+                format!("The {name} header is not a valid entity-tag condition."),
+            )
+        })?;
+        let matches = current.as_ref().is_some_and(|current| {
+            if strong {
+                tags.matches_strongly(current.opaque())
+            } else {
+                tags.matches_weakly(current.opaque())
+            }
+        });
+        if matches != strong {
+            return Err(Problem::new(
+                ProblemType::PreconditionFailed,
+                "The file's progress does not satisfy the write precondition.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Converts seconds to whole milliseconds, if they are a number within
@@ -268,10 +313,9 @@ pub(crate) async fn set<E: Engine>(
     body: Body,
 ) -> Result<Response, Problem> {
     negotiate(&headers, JSON)?;
-    let resolved = resolve(&app, &profile, &torrent).await?;
+    let mut resolved = resolve(&app, &profile, &torrent).await?;
     let file = file(&resolved.metadata, &file_id)?;
-    let (profile, torrent) = (&resolved.profile, &resolved.torrent);
-    if profile.kind == ProfileKind::Device {
+    if resolved.profile.kind == ProfileKind::Device {
         return Err(profile_routes::device_conflict());
     }
     if MediaType::of_request(&headers).is_none_or(|media| media.essence != JSON) {
@@ -293,9 +337,21 @@ pub(crate) async fn set<E: Engine>(
     app.require_running()?;
     let (progress, created) = {
         let _lane = app.write_lane().await;
+        // The torrent can be removed or promoted while the body is arriving.
+        // Use the same progress identity for the check and the update.
+        let record = app
+            .registry()?
+            .get(resolved.torrent.as_str())
+            .ok_or_else(torrents::not_found)?;
+        resolved.temporary = app
+            .temporaries()
+            .contains(&record.id)
+            .then_some(record.info_hash);
         let viewing = app.viewing()?;
         let previous = resolved.saved(&app)?.get(&file).copied();
+        require_write_preconditions(&headers, &resolved, &file, previous.as_ref())?;
         let progress = profiles::apply_update(previous.as_ref(), update, app.now());
+        let (profile, torrent) = (&resolved.profile, &resolved.torrent);
         match resolved.temporary {
             Some(info_hash) => {
                 app.store()
@@ -324,7 +380,7 @@ pub(crate) async fn set<E: Engine>(
         }
         (progress, previous.is_none())
     };
-    let body = representation::progress(&profile.id, torrent, &file, &progress);
+    let body = representation::progress(&resolved.profile.id, &resolved.torrent, &file, &progress);
     if !created {
         return json(StatusCode::OK, &body);
     }
