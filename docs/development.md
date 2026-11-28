@@ -711,6 +711,45 @@ sudo -u torrplay torrplay backup create --data-dir /var/lib/torrplay \
 sudo systemctl start torrplay
 ```
 
+## Building the Fedora service and client RPMs
+
+[ADR 16](adr/0016-rpm-packaging.md) uses Fedora 45 build environments on
+x86_64 and aarch64. The `torrplay-service` RPM runs without a desktop.
+`torrplay-client` requires the matching service RPM, WebKitGTK 4.1, and
+`xdg-utils`. It recommends `gstreamer1-plugins-good`,
+`gstreamer1-plugins-bad-free`, and `gstreamer1-plugin-libav` for playback.
+
+On Fedora 45, use the repository's pinned Rust and Node.js toolchains,
+pnpm, cargo-about 0.9.2, and Pandoc 3.12.1. Install the build dependencies
+and run the following from the checkout root:
+
+```sh
+sudo dnf install gcc make pkgconf-pkg-config python3 desktop-file-utils groff-base \
+    libxdo-devel librsvg2-devel webkit2gtk4.1-devel rpm-build \
+    redhat-rpm-config systemd-rpm-macros
+(cd client && corepack enable pnpm && pnpm install --frozen-lockfile && pnpm build)
+cargo build --release --locked -p torrplay
+(cd desktop && cargo build --release --locked --no-default-features --features client --target-dir target/client)
+cargo install cargo-about --version 0.9.2 --locked --features cli
+python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt
+python3 scripts/build-fedora-rpms.py stage-references
+python3 scripts/build-fedora-rpms.py package target/fedora
+```
+
+The package command verifies both binaries and the staged references before
+invoking rpmbuild. To reuse the `fedora-references` CI artifact, extract it
+to `target/reference/fedora` in place of `stage-references`. CI checks the
+RPM metadata and uploads the unsigned test packages and their SHA-256 checksums.
+
+The service RPM initializes `/etc/torrplay/torrplay.env` from its template
+when absent and applies the systemd preset. Run
+`sudo systemctl enable --now torrplay` to start the service now and at boot.
+The service RPM includes a firewalld profile for the default ports. Use the
+`torrplay(1)` man page to enable it in the appropriate zone.
+The client includes its man page and opens
+`/usr/share/doc/torrplay-client/help/index.html` through the title-bar
+**Help** button or the **TorrPlay Client Help** applications-menu entry.
+
 ## Generating offline help
 
 [ADR 14](adr/0014-offline-help.md) uses the same Markdown assembler for
@@ -723,16 +762,14 @@ python3 scripts/build-reference.py html --platform macos --edition application t
 python3 scripts/build-reference.py html --platform windows --edition application target/reference/nsis
 python3 scripts/build-reference.py html --platform windows --edition service target/reference/msi
 python3 scripts/build-debian-client.py stage-help
-python3 scripts/build-reference.py html --platform linux --edition client --distribution fedora target/reference/fedora
-python3 scripts/build-reference.py man --distribution fedora target/reference/fedora/man
+python3 scripts/build-fedora-rpms.py stage-references
 ```
 
-The Fedora references describe the proposed packaging in
-[ADR 16](adr/0016-rpm-packaging.md). Each HTML command writes
-`help/index.html` under its output directory. The Debian command uses
-`target/reference/debian` and includes the Debian package revision. Open the
-HTML file directly in a browser to check navigation, browser find, and copying
-examples offline.
+Each HTML command writes `help/index.html` under its output directory. The
+Debian and Fedora commands use `target/reference/debian` and
+`target/reference/fedora` and include the package release. Open the HTML
+file in a browser to check navigation, browser find, and copying examples
+offline.
 The theme icon follows the system by default. Click it to cycle through
 **System**, **Light**, and **Dark**, or use the arrow keys when the control
 has keyboard focus. Check that the contents are accessible from the sidebar
