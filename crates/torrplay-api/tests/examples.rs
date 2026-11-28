@@ -73,6 +73,7 @@ fn through(schema: &str, example: &Value) -> Option<Result<Value, String>> {
         "Progress" => round_trip::<api::Progress>(example),
         "ProgressPage" => round_trip::<api::ProgressPage>(example),
         "ProgressUpdate" => round_trip::<api::ProgressUpdate>(example),
+        "ProgressWritePermit" => round_trip::<api::ProgressWritePermit>(example),
         "Settings" => round_trip::<api::Settings>(example),
         "SettingsPatch" => round_trip::<api::SettingsPatch>(example),
         "Statistics" => round_trip::<api::Statistics>(example),

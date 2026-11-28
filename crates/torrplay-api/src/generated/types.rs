@@ -1386,6 +1386,15 @@ pub struct SettingsLinks {
     #[serde(rename = "self")]
     pub self_field: String,
 }
+///A single-use progress write permit and a snapshot for recovering a prior save.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProgressWritePermit {
+    ///Constraint: pattern=`^[0-9a-f]{32}$`
+    pub permit: String,
+    pub progress: Option<Progress>,
+    ///Constraint: pattern=`^[0-9a-f]{32}$`
+    pub revision: String,
+}
 ///A page of a torrent's progress for a profile.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProgressPage {

@@ -2400,6 +2400,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ProgressIfMatch'
         - $ref: '#/components/parameters/ProgressIfNoneMatch'
+        - $ref: '#/components/parameters/ProgressWritePermit'
       requestBody:
         description: >-
           The position, duration, and viewed mark, in a JSON body of at most
@@ -2501,6 +2502,52 @@ paths:
       responses:
         '204':
           description: The progress was removed.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/LifecycleConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
+
+  /api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/write-permit:
+    parameters:
+      - $ref: '#/components/parameters/ProfileId'
+      - $ref: '#/components/parameters/TorrentId'
+      - $ref: '#/components/parameters/FileId'
+    post:
+      operationId: issueProgressWritePermit
+      summary: Issue a single-use permit for a file progress save
+      description: >-
+        Invalidates the previous permit and returns current progress and its revision in one
+        operation. A save made with a permit consumes the permit and sets the revision to that
+        permit's ID. Other progress changes invalidate the permit and assign a new revision.
+        Recovery after an uncertain response issues a new permit and compares the revision to
+        the old permit ID and to the revision seen when that permit was issued. An equal old
+        permit ID confirms the save. An equal original revision means the save did not commit
+        and the client may retry with the new permit. A different revision supersedes the save.
+        Permit state belongs to the profile, info hash, and file ID across temporary re-adds
+        and promotion. Temporary state follows progress retention. Only person profiles can
+        issue permits.
+      tags: [Progress]
+      responses:
+        '200':
+          description: The single-use permit and the current progress snapshot.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProgressWritePermit'
+              examples:
+                no_progress:
+                  summary: A file with no saved progress
+                  value:
+                    permit: 90c04bfe73814e9f87dccd528cd1bbdd
+                    revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
+                    progress: null
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -4059,6 +4106,17 @@ components:
       schema:
         type: string
       example: '"set-2"'
+    ProgressWritePermit:
+      name: Progress-Write-Permit
+      in: header
+      description: >-
+        A single-use ID from issueProgressWritePermit. A used, superseded, expired,
+        or differently scoped permit receives 412. Omitting this header saves
+        progress normally and invalidates any outstanding permit for the file.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}$'
+      example: 90c04bfe73814e9f87dccd528cd1bbdd
     ProgressIfMatch:
       name: If-Match
       in: header
@@ -7869,6 +7927,25 @@ components:
               description: The file's content, to resume streaming.
               examples: [/api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content]
 
+    ProgressWritePermit:
+      type: object
+      description: A single-use progress write permit and a snapshot for recovering a prior save.
+      additionalProperties: false
+      required: [permit, revision, progress]
+      properties:
+        permit:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          examples: [90c04bfe73814e9f87dccd528cd1bbdd]
+        revision:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          examples: [3fd20cfbe76a49c0a2a5ade27fe9f69c]
+        progress:
+          examples: [null]
+          oneOf:
+            - $ref: '#/components/schemas/Progress'
+            - type: 'null'
     ProgressUpdate:
       type: object
       description: >-

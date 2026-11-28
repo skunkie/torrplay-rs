@@ -6879,6 +6879,139 @@ mod scenario {
         server.stop().await;
     }
 
+    pub async fn progress_write_recovery() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let media = catalog::media_names();
+        let (path, _, item) = add_temporary(&server, &media, &profile).await;
+        let before_removal = server
+            .send(empty(Method::POST, &format!("{item}/write-permit")))
+            .await
+            .json();
+        assert_eq!(
+            server.send(empty(Method::DELETE, &path)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let (path, _, item) = add_temporary(&server, &media, &profile).await;
+        let endpoint = format!("{item}/write-permit");
+        let issue = || empty(Method::POST, &endpoint);
+        let save = |permit: &Value, position| {
+            let mut request = put_progress(&item, position, 100.0, false);
+            request.headers_mut().insert(
+                "progress-write-permit",
+                permit.as_str().unwrap().parse().unwrap(),
+            );
+            request
+        };
+
+        let initial = server.send(issue()).await;
+        assert_eq!(initial.status, StatusCode::OK);
+        assert_eq!(initial.header(header::CACHE_CONTROL), Some("no-store"));
+        let initial = initial.json();
+        assert!(initial["progress"].is_null());
+        assert_eq!(initial["revision"], before_removal["revision"]);
+        let configuration = format!("{path}/configuration");
+        let tag = server
+            .get(&configuration)
+            .await
+            .header(header::ETAG)
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            server
+                .send(merge_patch(
+                    &configuration,
+                    &tag,
+                    &json!({ "retention": "persisted" })
+                ))
+                .await
+                .status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            server.send(save(&initial["permit"], 92.0)).await.status,
+            StatusCode::CREATED
+        );
+        let server = server.restart().await;
+
+        let recovered = server.send(issue()).await.json();
+        assert_eq!(recovered["revision"], initial["permit"]);
+        assert_eq!(recovered["progress"]["position_seconds"], 0.0);
+        assert_eq!(recovered["progress"]["viewed"], true);
+        assert_problem(
+            &server.send(save(&initial["permit"], 50.0)).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+
+        let fenced = server.send(issue()).await.json();
+        assert_eq!(fenced["revision"], recovered["revision"]);
+        assert_problem(
+            &server.send(save(&recovered["permit"], 20.0)).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        assert_eq!(
+            server.send(save(&fenced["permit"], 42.0)).await.status,
+            StatusCode::OK
+        );
+        assert_problem(
+            &server.send_unchecked(save(&json!("invalid"), 20.0)).await,
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+        );
+
+        let pending = server.send(issue()).await.json();
+        assert_eq!(
+            server
+                .send(put_progress(&item, 10.0, 100.0, false))
+                .await
+                .status,
+            StatusCode::OK
+        );
+        assert_problem(
+            &server.send(save(&pending["permit"], 20.0)).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        let pending = server.send(issue()).await.json();
+        assert_eq!(
+            server.send(empty(Method::DELETE, &item)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let replaced = server.send(issue()).await.json();
+        assert_ne!(replaced["revision"], pending["revision"]);
+        assert_ne!(replaced["revision"], pending["permit"]);
+        assert!(replaced["progress"].is_null());
+
+        let unknown = format!("{profile}/torrents/unknown/progress/unknown/write-permit");
+        assert_problem(
+            &server.send(empty(Method::POST, &unknown)).await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
+        let device = device_profile(&server).await;
+        let device_endpoint = endpoint.replacen(&profile, &device, 1);
+        assert_problem(
+            &server.send(empty(Method::POST, &device_endpoint)).await,
+            StatusCode::CONFLICT,
+            "lifecycle-conflict",
+        );
+        server.app.store().fail_writes(true);
+        assert_eq!(
+            server.send(issue()).await.status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        server.app.store().fail_writes(false);
+        server.app.begin_shutdown();
+        assert_problem(
+            &server.send(issue()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine-unavailable",
+        );
+        server.stop().await;
+    }
+
     /// PRG-06: failed writes change no profile, progress, or dismissal.
     pub async fn profiles_store_failures() {
         let server = TestServer::start().await;
@@ -8316,6 +8449,7 @@ scenarios!(
     facets,
     profiles,
     progress,
+    progress_write_recovery,
     up_next,
     device_profile_name_taken,
     profiles_restart,
