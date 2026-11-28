@@ -143,32 +143,49 @@ export function explicitPlayback(
   invoke?: InvokeChoice,
 ): boolean {
   if (!playerChoice.supported) return false;
-  if (playerChoice.changingIdentity) return true;
-  const current = playerChoice.options;
-  const selected = player ?? current?.player ?? "built_in";
-  if (selected === "built_in" && !current?.external && !playerChoice.pending) return false;
-  if (playerChoice.pending) return true;
+  if (playerChoice.pending || playerChoice.changingIdentity) return true;
   const target = match(pagePath(path));
   const { torrent_id, file_id } = target?.params ?? {};
   const profile_id = profiles.current?.id;
   if (!torrent_id || !file_id || !profile_id) return false;
-  const stopped_installed =
-    current?.installed_active === true && confirm(t().playerChoice.stopInstalled);
-  if (current?.installed_active && !stopped_installed) return true;
+  const credential = session.token;
+  const sameIdentity = () =>
+    !playerChoice.changingIdentity &&
+    profiles.current?.id === profile_id &&
+    session.token === credential;
+  const current = playerChoice.options;
+  if (!current) {
+    // A title can render before the first native options response. Preserve
+    // the click's activation while reading the saved default and handoff.
+    const authorized = invoke ?? window.__TORRPLAY_PLAYER_CHOICE__?.playbackAction();
+    playerChoice.pending = true;
+    void updateChoice({ action: "options" })
+      .finally(() => (playerChoice.pending = false))
+      .then(() => {
+        if (!sameIdentity()) return;
+        if (!playerChoice.options) throw new Error("Player options are unavailable");
+        if (!explicitPlayback(path, player, start_at, release, authorized)) navigate(path);
+      })
+      .catch(() => {
+        if (!sameIdentity()) return;
+        playerChoice.failed = true;
+        navigate(path);
+      });
+    return true;
+  }
+  const selected = player ?? current.player;
+  if (selected === "built_in" && !current.external) return false;
+  const stopped_installed = current.installed_active && confirm(t().playerChoice.stopInstalled);
+  if (current.installed_active && !stopped_installed) return true;
   playerChoice.failed = false;
   playerChoice.pending = true;
-  const previous = session.token;
   let timer: ReturnType<typeof setTimeout>;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error("Playback handoff timed out")), HANDOFF_TIMEOUT_MS);
   });
   const ready = Promise.race([Promise.all([builtInSaves, release]), deadline])
     .then(() => {
-      if (
-        playerChoice.changingIdentity ||
-        profiles.current?.id !== profile_id ||
-        session.token !== previous
-      ) {
+      if (!sameIdentity()) {
         throw new Error("Playback identity changed");
       }
     })
@@ -178,22 +195,16 @@ export function explicitPlayback(
       action: "launch",
       player: selected,
       stopped_installed,
-      target: { profile_id, torrent_id, file_id, credential: previous, start_at },
+      target: { profile_id, torrent_id, file_id, credential, start_at },
     },
     ready,
     invoke,
   )
     .then(() => {
-      if (
-        selected === "built_in" &&
-        profiles.current?.id === profile_id &&
-        session.token === previous
-      ) {
-        navigate(path);
-      }
+      if (selected === "built_in" && sameIdentity()) navigate(path);
     })
     .catch(() => {
-      if (profiles.current?.id !== profile_id || session.token !== previous) return;
+      if (!sameIdentity()) return;
       playerChoice.failed = true;
       navigate(path);
     })

@@ -126,3 +126,36 @@ it("retains a temporary torrent when a deferred Play action dispatches externall
   expect(open).not.toHaveBeenCalled();
   expect(dispatched).toEqual(["retain torrent", "launch"]);
 });
+
+it("honors the first Play click while the saved default is still loading", async () => {
+  const status = {
+    player: "torrplay" as const,
+    torrplay: true,
+    installed: null,
+    external: false,
+    installed_active: false,
+    unconfirmed: false,
+  };
+  const options = gate();
+  const launch = vi.fn(async () => status);
+  const bridge = vi.fn(async () => {
+    await options.pending;
+    return status;
+  });
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(bridge, { playbackAction: () => launch });
+  playerChoice.supported = true;
+  const path = "/watch/torrent/file";
+
+  expect(explicitPlayback(path)).toBe(true);
+  expect(explicitPlayback(path)).toBe(true);
+  expect(playerChoice.pending).toBe(true);
+  expect(bridge).toHaveBeenCalledExactlyOnceWith({ action: "options" }, undefined);
+  expect(launch).not.toHaveBeenCalled();
+
+  options.open();
+  await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
+  expect(launch).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ action: "launch", player: "torrplay" }),
+    expect.any(Promise),
+  );
+});

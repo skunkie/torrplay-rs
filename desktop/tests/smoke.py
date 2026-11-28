@@ -628,16 +628,13 @@ class PlayerTests(unittest.TestCase):
         self.focus_requested = os.path.join(self.environment.root, "focus-requested")
         with open(player, "w", encoding="utf-8") as output:
             output.write(
-                "#!/usr/bin/python3\n"
-                "import sys\n"
-                "from pathlib import Path\n"
-                "sys.stdin.buffer.readline()\n"
-                "print('{\"event\":\"position\",\"position\":1,\"duration\":100}', flush=True)\n"
-                "print('{\"event\":\"completed\",\"position\":100,\"duration\":100}', flush=True)\n"
-                "while command := sys.stdin.buffer.read(1):\n"
-                "    if command == b'f':\n"
-                f"        Path({self.focus_requested!r}).touch()\n"
-                "print('{\"event\":\"closed\",\"position\":1,\"duration\":100}', flush=True)\n"
+                "#!/bin/sh\n"
+                "IFS= read -r url\n"
+                "printf '%s\\n' '{\"event\":\"position\",\"position\":1,\"duration\":100}'\n"
+                "printf '%s\\n' '{\"event\":\"completed\",\"position\":100,\"duration\":100}'\n"
+                f'if [ "$(head -c 1)" = f ]; then : > "{self.focus_requested}"; fi\n'
+                "cat >/dev/null\n"
+                "printf '%s\\n' '{\"event\":\"closed\",\"position\":1,\"duration\":100}'\n"
             )
         os.chmod(player, stat.S_IRWXU)
         self.environment.variables["TORRPLAY_GPUI_PLAYER"] = player

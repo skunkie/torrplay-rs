@@ -152,7 +152,9 @@ SPDX-License-Identifier: MIT
 
 <TitleView
   {torrent}
-  items={files ? playables(files, progress) : undefined}
+  items={files && (!playerChoice.supported || profiles.people !== undefined || profiles.failed)
+    ? playables(files, progress)
+    : undefined}
   {missing}
   {error}
   canResume={playerChoice.options?.player !== "installed"}
