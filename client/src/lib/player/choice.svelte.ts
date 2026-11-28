@@ -60,6 +60,7 @@ export const playerChoice = $state({
   supported: !demo && typeof window.__TORRPLAY_PLAYER_CHOICE__ === "function",
   options: undefined as Options | undefined,
   pending: false,
+  changingIdentity: false,
   failed: false,
   unconfirmed: false,
 });
@@ -80,9 +81,20 @@ const HANDOFF_TIMEOUT_MS = 15_000;
 export function saveBuiltIn(torrent_id: string, file_id: string, sample: Sample): void {
   const profile_id = profiles.current?.id;
   const credential = session.token;
-  if (!profile_id || playerChoice.pending || playerChoice.options?.external) return;
+  if (
+    !profile_id ||
+    playerChoice.changingIdentity ||
+    playerChoice.pending ||
+    playerChoice.options?.external
+  )
+    return;
   builtInSaves = builtInSaves.then(async () => {
-    if (profiles.current?.id !== profile_id || session.token !== credential) return;
+    if (
+      playerChoice.changingIdentity ||
+      profiles.current?.id !== profile_id ||
+      session.token !== credential
+    )
+      return;
     try {
       await updateChoice({
         action: "save_built_in",
@@ -130,6 +142,7 @@ export function explicitPlayback(
   invoke?: InvokeChoice,
 ): boolean {
   if (!playerChoice.supported) return false;
+  if (playerChoice.changingIdentity) return true;
   const current = playerChoice.options;
   const selected = player ?? current?.player ?? "built_in";
   if (selected === "built_in" && !current?.external && !playerChoice.pending) return false;
@@ -150,7 +163,11 @@ export function explicitPlayback(
   });
   const ready = Promise.race([Promise.all([builtInSaves, release]), deadline])
     .then(() => {
-      if (profiles.current?.id !== profile_id || session.token !== previous) {
+      if (
+        playerChoice.changingIdentity ||
+        profiles.current?.id !== profile_id ||
+        session.token !== previous
+      ) {
         throw new Error("Playback identity changed");
       }
     })
@@ -181,6 +198,18 @@ export function explicitPlayback(
     })
     .finally(() => (playerChoice.pending = false));
   return true;
+}
+
+/** Stop playback under the old identity before mutating credentials. */
+export async function changePlaybackIdentity<T>(change: () => Promise<T>): Promise<T> {
+  if (!playerChoice.supported) return change();
+  playerChoice.changingIdentity = true;
+  try {
+    await updateChoice({ action: "invalidate" });
+    return await change();
+  } finally {
+    playerChoice.changingIdentity = false;
+  }
 }
 
 /** Keeps the user's Play action while the Add page is waiting for file metadata. */

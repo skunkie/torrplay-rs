@@ -69,7 +69,10 @@ SPDX-License-Identifier: MIT
   const profileId = $derived(profiles.current?.id);
   const blocked = $derived(
     playerChoice.supported &&
-      (!playerChoice.options || playerChoice.pending || playerChoice.options.external),
+      (!playerChoice.options ||
+        playerChoice.changingIdentity ||
+        playerChoice.pending ||
+        playerChoice.options.external),
   );
   let held = $state(false);
 

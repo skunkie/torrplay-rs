@@ -226,6 +226,10 @@ impl NativePlayers {
     async fn launch_installed(&self, target: PlayTarget) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
         let mut active = self.session.lock().await;
+        ensure!(
+            self.generation.load(Ordering::Acquire) == generation,
+            "playback identity changed"
+        );
         if let Some(previous) = active.take() {
             let _ = previous.action.send(SessionAction::Finish);
             previous.task.await?;
@@ -286,8 +290,13 @@ impl NativePlayers {
     }
 
     async fn launch(&self, target: PlayTarget) -> Result<()> {
+        let generation = self.generation.load(Ordering::Acquire);
         let mut ready = {
             let mut active = self.session.lock().await;
+            ensure!(
+                self.generation.load(Ordering::Acquire) == generation,
+                "playback identity changed"
+            );
             if let Some(session) = active.as_ref() {
                 ensure!(
                     session.task.is_finished()
@@ -310,12 +319,15 @@ impl NativePlayers {
                     let _ = previous.action.send(SessionAction::Finish);
                     previous.task.await?;
                 }
+                ensure!(
+                    self.generation.load(Ordering::Acquire) == generation,
+                    "playback identity changed"
+                );
                 let path = configured_player().context("TorrPlay Player is unavailable")?;
                 let (action, mut stop) = watch::channel(SessionAction::Play);
                 let (send, ready) = watch::channel(None);
                 let origin = self.origin.clone();
                 let current = self.generation.clone();
-                let generation = current.load(Ordering::Acquire);
                 let unconfirmed = self.unconfirmed.clone();
                 let recovery = self.recovery.clone();
                 let requested = target.clone();

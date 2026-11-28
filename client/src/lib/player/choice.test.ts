@@ -4,7 +4,12 @@
 
 import { afterEach, expect, it, vi } from "vitest";
 
-import { explicitPlayback, playerChoice, saveBuiltIn } from "./choice.svelte";
+import {
+  changePlaybackIdentity,
+  explicitPlayback,
+  playerChoice,
+  saveBuiltIn,
+} from "./choice.svelte";
 
 vi.mock("../profile.svelte", () => ({ profiles: { current: { id: "profile" } } }));
 vi.mock("../session.svelte", () => ({ session: { token: undefined } }));
@@ -22,6 +27,38 @@ function gate() {
   });
   return { open, pending };
 }
+
+it("closes the old player before a credential mutation and blocks a new launch meanwhile", async () => {
+  const closed = gate();
+  const observed: string[] = [];
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      observed.push(choice.action);
+      await closed.pending;
+      return {
+        player: "torrplay" as const,
+        torrplay: true,
+        installed: null,
+        external: false,
+        installed_active: false,
+        unconfirmed: false,
+      };
+    },
+    { playbackAction: () => undefined },
+  );
+  playerChoice.supported = true;
+
+  const changed = changePlaybackIdentity(async () => {
+    observed.push("replace credentials");
+  });
+  expect(explicitPlayback("/watch/torrent/file", "torrplay")).toBe(true);
+  saveBuiltIn("torrent", "file", { position: 30, duration: 100 });
+  expect(observed).toEqual(["invalidate"]);
+  closed.open();
+  await changed;
+  expect(observed).toEqual(["invalidate", "replace credentials"]);
+  expect(playerChoice.changingIdentity).toBe(false);
+});
 
 it("dispatches the external player after both the outgoing save and preload release settle", async () => {
   const status = {

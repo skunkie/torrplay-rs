@@ -93,6 +93,7 @@ SPDX-License-Identifier: MIT
         const profile_id = profiles.current?.id;
         if (
           profile_id &&
+          !playerChoice.changingIdentity &&
           !playerChoice.pending &&
           !playerChoice.options?.external &&
           (playerChoice.unconfirmed || playerChoice.options?.unconfirmed)

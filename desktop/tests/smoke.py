@@ -637,7 +637,7 @@ class PlayerTests(unittest.TestCase):
         os.chmod(player, stat.S_IRWXU)
         self.environment.variables["TORRPLAY_GPUI_PLAYER"] = player
 
-    def upload_video(self):
+    def upload_video(self, credential=None):
         def ready():
             try:
                 with urllib.request.urlopen(ORIGIN + "/readyz", timeout=5) as response:
@@ -656,13 +656,155 @@ class PlayerTests(unittest.TestCase):
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"metainfo\"; "
             "filename=\"sample.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
         ).encode() + metainfo + f"\r\n--{boundary}--\r\n".encode()
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        if credential:
+            headers["Authorization"] = f"Bearer {credential}"
         request = urllib.request.Request(
             ORIGIN + "/api/v1/torrents",
             data=form,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            headers=headers,
         )
         with urllib.request.urlopen(request, timeout=10) as response:
             return json.load(response)
+
+    def test_sign_out_reaps_a_player_that_has_not_reported_ready(self):
+        self.assert_player_closes_on_identity_change("sign-out")
+
+    def test_profile_change_reaps_an_active_player(self):
+        self.assert_player_closes_on_identity_change("profile")
+
+    def test_credential_rotation_reaps_an_active_player(self):
+        self.assert_player_closes_on_identity_change("rotate")
+
+    def assert_player_closes_on_identity_change(self, change):
+        environment = self.environment
+        started = os.path.join(environment.root, "player-started")
+        player = environment.variables["TORRPLAY_GPUI_PLAYER"]
+        position = "printf '%s\\n' '{\"event\":\"position\",\"position\":1,\"duration\":100}'\n"
+        with open(player, "w", encoding="utf-8") as output:
+            output.write(
+                "#!/bin/sh\n"
+                "IFS= read -r url\n"
+                f'printf "%s" "$$" > "{started}"\n'
+                + ("" if change == "sign-out" else position)
+                + "cat >/dev/null\n"
+                + (position if change == "sign-out" else "")
+                + "printf '%s\\n' '{\"event\":\"completed\",\"position\":100,\"duration\":100}'\n"
+            )
+        password = "a synthetic test password"
+
+        def send(path, payload=None, method="GET", credential=None):
+            headers = {"Content-Type": "application/json"}
+            if credential is not None:
+                headers["Authorization"] = f"Bearer {credential}"
+            request = urllib.request.Request(
+                ORIGIN + path,
+                data=json.dumps(payload).encode() if payload is not None else None,
+                method=method,
+                headers=headers,
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return json.load(response)
+
+        driver = Driver(environment)
+        try:
+            send("/api/v1/password", {"password": password, "revoke_access_tokens": True}, "PUT")
+            token = send(
+                "/api/v1/access-tokens",
+                {"password": password, "name": "player test", "scope": "api"},
+                "POST",
+            )
+            driver.go("/sign-in")
+            wait_until(
+                lambda: driver.script("return !!document.querySelector('input[type=password]')"),
+                20,
+                "the sign-in form",
+            )
+            driver.script(
+                "const input = document.querySelector('input[type=password]');"
+                "input.value = arguments[0];"
+                "input.dispatchEvent(new Event('input', {bubbles: true}));",
+                password,
+            )
+            driver.click("//button[normalize-space()='Sign in']")
+            wait_until(
+                lambda: driver.script("return location.pathname !== '/sign-in'"),
+                20,
+                "the signed-in desktop",
+            )
+            torrent = self.upload_video(token["secret"])
+            profile = next(
+                profile for profile in send("/api/v1/profiles", credential=token["secret"])["items"]
+                if profile["kind"] == "person"
+            )
+            if change == "profile":
+                send("/api/v1/profiles", {"name": "Other viewer"}, "POST", token["secret"])
+            driver.go(f"/titles/{torrent['id']}")
+            driver.click("(//button[normalize-space()='Choose player'])[1]")
+            driver.click("//button[normalize-space()='TorrPlay Player']")
+            wait_until(lambda: os.path.exists(started), 10, "the starting companion")
+            with open(started, encoding="utf-8") as source:
+                pid = int(source.read())
+            if change != "sign-out":
+                wait_until(
+                    lambda: driver.script("return !document.body.innerText.includes('Opening player…')"),
+                    7,
+                    "the companion to report ready",
+                )
+            if change == "rotate":
+                rotated = "a replacement test password"
+                old_id = driver.script("return localStorage.getItem('torrplay.access-token-id')")
+                driver.go("/settings/security")
+                driver.click("//button[normalize-space()='Change password']")
+                driver.script(
+                    "const fields = document.querySelectorAll('form input[type=password]');"
+                    "for (const [index, field] of fields.entries()) {"
+                    "  field.value = arguments[index === 0 ? 0 : 1];"
+                    "  field.dispatchEvent(new Event('input', {bubbles: true}));"
+                    "}",
+                    password,
+                    rotated,
+                )
+                driver.click("//label[contains(., 'Sign out every device')]/input")
+                driver.click("//button[@type='submit' and normalize-space()='Change password']")
+                wait_until(
+                    lambda: driver.script(
+                        "const current = localStorage.getItem('torrplay.access-token-id');"
+                        "return current && current !== arguments[0]",
+                        old_id,
+                    ),
+                    15,
+                    "the replacement sign-in",
+                )
+                token = send("/api/v1/access-tokens",
+                             {"password": rotated, "name": "player observer", "scope": "api"}, "POST")
+            else:
+                driver.click("//button[@popovertarget='app-menu']")
+                if change == "sign-out":
+                    driver.click("//button[normalize-space()='Sign out']")
+                    wait_until(
+                        lambda: driver.script("return location.pathname === '/sign-in'"),
+                        10,
+                        "the signed-out desktop",
+                    )
+                else:
+                    driver.click("//div[@id='app-menu']//option[normalize-space()='Other viewer']")
+                    wait_until(
+                        lambda: driver.script(
+                            "return document.querySelector('[popovertarget=app-menu]')"
+                            "?.getAttribute('aria-label')?.includes('Other viewer')"
+                        ),
+                        10,
+                        "the new profile",
+                    )
+            wait_until(lambda: not os.path.exists(f"/proc/{pid}"), 10, "the companion to be reaped")
+            progress = send(
+                f"/api/v1/profiles/{profile['id']}/torrents/{torrent['id']}/progress",
+                credential=token["secret"],
+            )
+            self.assertEqual(progress["items"], [], "the old session cannot start a progress save")
+        finally:
+            driver.stop()
 
     def test_player_choice_is_local_and_updates_progress(self):
         driver = Driver(self.environment)

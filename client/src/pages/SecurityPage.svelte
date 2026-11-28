@@ -8,6 +8,7 @@ SPDX-License-Identifier: MIT
   import type { AccessToken, Password } from "../lib/backend";
   import { useBackend } from "../lib/context";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { changePlaybackIdentity } from "../lib/player/choice.svelte";
   import { resetProfiles } from "../lib/profile.svelte";
   import { session, signIn, signOut } from "../lib/session.svelte";
   import SecurityView, { type SecurityFailure } from "./SecurityView.svelte";
@@ -49,34 +50,46 @@ SPDX-License-Identifier: MIT
   onretry={load}
   onsetpassword={(entry) =>
     actions.run("password", async () => {
-      await backend.setPassword({
-        password: entry.password,
-        revoke_access_tokens: entry.revoke,
-        ...(entry.current === undefined ? {} : { current_password: entry.current }),
-      });
+      const setPassword = () =>
+        backend.setPassword({
+          password: entry.password,
+          revoke_access_tokens: entry.revoke,
+          ...(entry.current === undefined ? {} : { current_password: entry.current }),
+        });
       // This device now needs a token, or lost the one it had, and already
       // knows the password, so asking for it again would help no one.
       if (entry.current === undefined || entry.revoke) {
-        try {
-          signIn(await backend.signIn(entry.password, t().signIn.tokenName));
-          resetProfiles();
-        } catch {
-          // The password is saved all the same, so this is no failure of the
-          // form: reading the page again is refused, which asks for it.
-        }
+        await changePlaybackIdentity(async () => {
+          await setPassword();
+          try {
+            signIn(await backend.signIn(entry.password, t().signIn.tokenName));
+            resetProfiles();
+          } catch {
+            // The password is saved all the same, so reading the page again
+            // will ask the viewer to sign in.
+          }
+        });
+      } else {
+        await setPassword();
       }
     })}
   onremovepassword={() =>
-    void actions.run("password", async () => {
-      await backend.deletePassword();
-      // The token is revoked, and avatars need no playback token now.
-      signOut();
-      resetProfiles();
-    })}
+    void actions.run("password", () =>
+      changePlaybackIdentity(async () => {
+        await backend.deletePassword();
+        // The token is revoked, and avatars need no playback token now.
+        signOut();
+        resetProfiles();
+      }),
+    )}
   oncreate={(creation) =>
     actions.run("token", async () => {
       secret = (await backend.createAccessToken(creation)).secret;
     })}
-  onrevoke={(token) => void actions.run("token", () => backend.deleteAccessToken(token.id))}
+  onrevoke={(token) =>
+    void actions.run("token", () => {
+      const revoke = () => backend.deleteAccessToken(token.id);
+      return token.id === session.tokenId ? changePlaybackIdentity(revoke) : revoke();
+    })}
   ondismiss={() => (secret = undefined)}
 />
