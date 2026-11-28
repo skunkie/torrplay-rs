@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 
 # 17. Choose a default player for this device
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-11-28
 
 ## Context
