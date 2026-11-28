@@ -40,7 +40,7 @@ unreachable or the Windows MSI was installed without its client.
 
 Keep the Linux man pages and concise CLI help. Generate a standalone HTML
 reference from the same Markdown sources for the macOS and Windows packages
-and the Linux service client's Debian and planned RPM packages.
+and the Linux service client's Debian and Fedora RPM packages.
 Open the local file with the system's HTML handler, normally a browser.
 Help works independently of the TorrPlay server and its WebView. Start
 with a table of contents, section anchors, and browser find.
@@ -50,7 +50,7 @@ with a table of contents, section anchors, and browser find.
 | macOS application | **TorrPlay Help**, with macOS startup settings and CLI examples | **Help → TorrPlay Help** opens the app bundle resource |
 | Windows NSIS application | **TorrPlay Help**, with Windows desktop startup settings and CLI examples | **F1** in the application and **TorrPlay Help** in the user's Start menu |
 | Windows service MSI | **TorrPlay Service Help**, with service administration, startup settings, and optional client usage | **F1** in the optional client and an all-users **TorrPlay Service Help** shortcut in Start, including service-only installs |
-| Linux service client Debian and planned RPM packages | **TorrPlay Client Help**, with client commands, connection settings, and troubleshooting | **Help** in the client title bar and **TorrPlay Client Help** in the applications menu |
+| Linux service client Debian and Fedora RPM packages | **TorrPlay Client Help**, with client commands, connection settings, and troubleshooting | **Help** in the client title bar and **TorrPlay Client Help** in the applications menu |
 
 On Windows, the console executable `torrplay.exe --help` in both installers
 prints the absolute reference path when the file exists. Resolve it relative
@@ -134,7 +134,7 @@ report it. The menu and recovery route use the same bundled file.
 4. Document the generation command, prerequisites, installed locations,
    and manual checks in the development guide.
 
-The [Linux RPM packaging proposal](0016-rpm-packaging.md) covers support
+The [Linux RPM packaging ADR](0016-rpm-packaging.md) covers support
 targets, dependencies, and service installation and removal.
 
 ## Verification and rollout

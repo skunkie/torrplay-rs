@@ -221,9 +221,18 @@ def check_names_with_digits():
 def check_man_header(roff, name, version):
     command, section = name.rsplit(".", 1)
     title = command.upper().replace("-", r"\-")
-    version = version.replace("-", r"\-")
+    version = version.replace("-", r"\-").replace("~", r"\(ti")
     header = f'.TH "{title}" "{section}" "" "TorrPlay {version}" "TorrPlay Manual"'
-    assert header in roff.splitlines(), f"{name}: expected man header {header}"
+    if header not in roff.splitlines():
+        raise ValueError(f"{name}: expected man header {header}")
+
+
+def check_fedora_man_content(service, settings):
+    if ("sudo systemctl enable --now torrplay" not in service
+            or "--add-service=torrplay" not in service
+            or "reinstall reads the same file." not in settings
+            or "ufw" in service or "purged" in settings):
+        raise ValueError("the man pages must describe Fedora service settings and firewall behavior")
 
 
 def check_man(directory, distribution, version, cli, client):
@@ -249,8 +258,7 @@ def check_man(directory, distribution, version, cli, client):
     if distribution == "debian":
         assert "sudo ufw allow torrplay" in service and "file when it is purged" in settings
     else:
-        assert "systemctl enable --now torrplay" in service and "reinstall reads the same file." in settings
-        assert "ufw" not in service and "purged" not in settings
+        check_fedora_man_content(service, settings)
 
 
 def check_html_file(path, title, label, version, sections):
@@ -308,6 +316,18 @@ def check_debian_client_preflight(directory, version):
         assert result.returncode == 1 and "CSS resource references" in result.stderr, css
 
 
+def check_fedora_references(directory, version):
+    check_html_file(directory / "help/index.html", CLIENT_TITLE, "Linux (Fedora)", version, CLIENT_SECTIONS)
+    pages = {}
+    for name in ("torrplay.1", "torrplay.env.5", "torrplay-client.1"):
+        with gzip.open(directory / "man" / f"{name}.gz", "rt", encoding="utf-8") as page:
+            roff = page.read()
+        check_man_header(roff, name, version)
+        pages[name] = " ".join(man_text(roff).split())
+    check_fedora_man_content(pages["torrplay.1"], pages["torrplay.env.5"])
+    print(f"Verified Linux (Fedora) references {version} at {directory}.")
+
+
 def check_windows_unicode_path(directory, installer, version):
     generated = directory / "first/help/index.html"
     installed = directory / "TorrPlay Média 雪/index.html"
@@ -326,14 +346,20 @@ def main():
     parser.add_argument("--client", type=Path, help="built torrplay-client executable")
     packaged_help = parser.add_mutually_exclusive_group()
     packaged_help.add_argument("--debian-client-help", type=Path, help="check staged or installed Debian client HTML")
+    packaged_help.add_argument("--fedora-references", type=Path, help="check staged Fedora man pages and HTML")
     packaged_help.add_argument("--macos-help", type=Path, help="check staged or bundled macOS application HTML")
     packaged_help.add_argument("--nsis-help", type=Path, help="check staged or installed NSIS application HTML")
     packaged_help.add_argument("--msi-help", type=Path, help="check staged or installed MSI service HTML")
-    parser.add_argument("--version", help="expected package version (required for Debian, including its revision)")
+    parser.add_argument("--version", help="expected package version (including its release for Linux)")
     args = parser.parse_args()
-    if path := args.debian_client_help or args.macos_help or args.nsis_help or args.msi_help:
+    if path := args.debian_client_help or args.fedora_references or args.macos_help or args.nsis_help or args.msi_help:
         if args.torrplay or args.client:
             parser.error("packaged help checks do not take executable paths")
+        if args.fedora_references:
+            if not args.version:
+                parser.error("--fedora-references requires --version")
+            check_fedora_references(path, args.version)
+            return
         if args.debian_client_help:
             if not args.version:
                 parser.error("--debian-client-help requires --version")
@@ -352,7 +378,7 @@ def main():
         print(f"Verified {label} help {version} at {path}.")
         return
     if args.version:
-        parser.error("--version requires --debian-client-help, --macos-help, --nsis-help, or --msi-help")
+        parser.error("--version requires a packaged reference to check")
     if bool(args.torrplay) != bool(args.client):
         parser.error("supply both executables to check CLI coverage")
     check_names_with_digits()

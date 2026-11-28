@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 
 # 16. RPM packages for the Linux service edition
 
-- Status: proposed
+- Status: accepted on 2026-11-28
 - Date: 2026-11-26
 
 ## Context
@@ -17,7 +17,7 @@ service and its optional desktop client. The client's default mode opens
 the local service, so the two packages must work together. The service
 can run by itself on a headless computer.
 
-## Proposed decision
+## Decision
 
 Build separate `torrplay-service` and `torrplay-client` RPMs. The service
 package includes the service binary, systemd unit, startup settings

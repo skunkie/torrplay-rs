@@ -65,17 +65,18 @@ The Linux versions are the first with systemd 254, which the unit's
 restart backoff needs, and WebKitGTK 4.1, which Tauri 2 needs. Windows and
 macOS are the versions their vendors still release security updates for,
 at this writing; support follows theirs, so a version leaves when its
-updates end. Other distributions and architectures may build from source;
-they are not tested or packaged. 32-bit systems and Linux packages other
-than `.deb` wait for someone to ask.
+updates end. [ADR 16](0016-rpm-packaging.md) adds Fedora 45 service and client
+RPM builds on x86_64 and aarch64. Installation and playback verification are
+part of that rollout. Other distributions and architectures may build from
+source and lack package coverage.
 
 Packages for each architecture build on GitHub's runners of that
-architecture. Linux packages build on Ubuntu 24.04, the oldest supported
-system, since a binary needs the C library and WebKitGTK it was linked
-against or newer, which Debian 13 also has; the rest of CI keeps its newer
-runners. Windows packages build on `windows-latest`, Windows Server, for
-x86_64, and on `windows-11-arm` for arm64. Automated tests run on those
-same images. Interactive validation of the installer and OS prompts on
+architecture. The `.deb` and AppImage packages build on Ubuntu 24.04, the
+oldest supported system, since a binary needs the C library and WebKitGTK it
+was linked against or newer, which Debian 13 also has. The rest of CI keeps
+its newer runners. Windows packages build on `windows-latest`, Windows
+Server, for x86_64, and on `windows-11-arm` for arm64. Automated tests run
+on those same images. Interactive validation of the installer and OS prompts on
 Windows 11 is still pending.
 macOS gets one universal `.app`, for both architectures, in one `.dmg` and
 one updater archive, so neither the download page nor the updater's
