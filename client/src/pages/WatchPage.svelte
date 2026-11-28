@@ -32,7 +32,7 @@ SPDX-License-Identifier: MIT
   import { subtitleFiles } from "../lib/player/subtitle-files";
   import { subtitleLabel, Subtitles } from "../lib/player/subtitles.svelte";
   import { profiles } from "../lib/profile.svelte";
-  import { titlePath, watchPath } from "../lib/routes";
+  import { addPath, titlePath, watchPath } from "../lib/routes";
   import WatchView from "./WatchView.svelte";
 
   interface Props {
@@ -53,6 +53,7 @@ SPDX-License-Identifier: MIT
    * load the file playing again. */
   let grant = $state.raw<PlaybackGrant | undefined | null>(null);
   let error = $state<string>();
+  let missingTorrent = $state(false);
   let adding = $state(false);
   let added = $state(false);
   let libraryError = $state<string>();
@@ -116,9 +117,13 @@ SPDX-License-Identifier: MIT
 
   async function load(): Promise<void> {
     error = undefined;
+    missingTorrent = false;
     try {
       const [read, listed, held, current] = await Promise.all([
-        backend.getTorrent(torrentId),
+        backend.getTorrent(torrentId).catch((failure: unknown) => {
+          missingTorrent = failure instanceof ApiError && failure.status === 404;
+          throw failure;
+        }),
         backend.listFiles(torrentId),
         profileId ? backend.listProgress(profileId, torrentId) : [],
         grants.current(),
@@ -335,6 +340,7 @@ SPDX-License-Identifier: MIT
   {subtitle}
   {startAt}
   backHref={titlePath(torrentId)}
+  addHref={playerChoice.supported && missingTorrent ? addPath : undefined}
   {next}
   {playerControls}
   waitingForPlayer={held}

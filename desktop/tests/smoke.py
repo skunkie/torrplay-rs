@@ -681,6 +681,15 @@ class PlayerTests(unittest.TestCase):
     def test_credential_rotation_reaps_an_active_player(self):
         self.assert_player_closes_on_identity_change("rotate")
 
+    def test_missing_watch_target_offers_add(self):
+        driver = Driver(self.environment)
+        try:
+            driver.go(f"/watch/trr_{'a' * 26}/fil_{'a' * 26}")
+            driver.click("//a[normalize-space()='Add a torrent']")
+            self.assertEqual(driver.script("return location.pathname"), "/add")
+        finally:
+            driver.stop()
+
     def assert_player_closes_on_identity_change(self, change):
         environment = self.environment
         started = os.path.join(environment.root, "player-started")

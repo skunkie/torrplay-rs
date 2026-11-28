@@ -32,6 +32,7 @@ SPDX-License-Identifier: MIT
     /** The position to start from, in seconds. */
     startAt: number;
     backHref: string;
+    addHref?: string | undefined;
     /** The title's poster, shown while a preload runs. */
     poster: string | undefined;
     /** The preload playback waits for, if any, with `targetBytes` 0 until
@@ -82,6 +83,7 @@ SPDX-License-Identifier: MIT
     subtitle,
     startAt,
     backHref,
+    addHref,
     poster,
     preloading,
     onskippreload,
@@ -346,7 +348,12 @@ SPDX-License-Identifier: MIT
 >
   {#if error}
     {@render topBar()}
-    <p role="alert" class="m-auto p-4">{error}</p>
+    <div class="m-auto flex flex-col items-center gap-4 p-4">
+      <p role="alert">{error}</p>
+      {#if addHref}
+        <a href={addHref} class="btn btn-hero">{t().add.heading}</a>
+      {/if}
+    </div>
   {:else if url}
     <media-i18n class="block size-full">
       <video-player class="block size-full">
@@ -605,6 +612,7 @@ SPDX-License-Identifier: MIT
             >
               <media-dialog-title class="text-lg font-bold"></media-dialog-title>
               <media-dialog-description class="text-text-muted"></media-dialog-description>
+              {@render playerControls?.()}
               <media-dialog-close class="btn self-end btn-secondary"></media-dialog-close>
             </media-dialog-popup>
           </media-error-dialog>
