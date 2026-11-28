@@ -34,13 +34,15 @@ SPDX-License-Identifier: MIT
     recent: Torrent[] | undefined;
     temporary: TorrentPage | undefined;
     error: string | undefined;
+    canResume: boolean;
     /** The URL of a torrent's poster, or `undefined` without one. */
     poster: (torrent: Torrent) => string | undefined;
     ondismiss: (entry: UpNextEntry) => void;
     onretry: () => void;
   }
 
-  let { entries, recent, temporary, error, poster, ondismiss, onretry }: Props = $props();
+  let { entries, recent, temporary, error, canResume, poster, ondismiss, onretry }: Props =
+    $props();
 
   const lead = $derived(entries?.[0]);
   const rest = $derived(entries?.slice(1) ?? []);
@@ -105,7 +107,7 @@ SPDX-License-Identifier: MIT
           class="btn btn-hero max-md:px-3 max-md:@max-[18rem]:h-auto max-md:@max-[18rem]:min-h-12 max-md:@max-[18rem]:w-full max-md:@max-[18rem]:wrap-anywhere"
         >
           <Icon name="play" class="size-4" />
-          {lead.reason === "next_episode" ? t().common.play : t().progress.resume}
+          {canResume && lead.reason !== "next_episode" ? t().progress.resume : t().common.play}
         </a>
         <PlayerChooser path={watchPath(lead.torrent.id, lead.file.id)} />
         <!-- On phones, keep this link in the same column as Dismiss. -->

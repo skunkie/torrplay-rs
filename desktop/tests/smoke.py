@@ -625,14 +625,19 @@ class PlayerTests(unittest.TestCase):
         self.environment = Environment()
         self.addCleanup(self.environment.remove)
         player = os.path.join(self.environment.root, "test-player")
+        self.focus_requested = os.path.join(self.environment.root, "focus-requested")
         with open(player, "w", encoding="utf-8") as output:
             output.write(
-                "#!/bin/sh\n"
-                "IFS= read -r url\n"
-                "printf '%s\\n' '{\"event\":\"position\",\"position\":1,\"duration\":100}'\n"
-                "printf '%s\\n' '{\"event\":\"completed\",\"position\":100,\"duration\":100}'\n"
-                "cat >/dev/null\n"
-                "printf '%s\\n' '{\"event\":\"closed\",\"position\":1,\"duration\":100}'\n"
+                "#!/usr/bin/python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "sys.stdin.buffer.readline()\n"
+                "print('{\"event\":\"position\",\"position\":1,\"duration\":100}', flush=True)\n"
+                "print('{\"event\":\"completed\",\"position\":100,\"duration\":100}', flush=True)\n"
+                "while command := sys.stdin.buffer.read(1):\n"
+                "    if command == b'f':\n"
+                f"        Path({self.focus_requested!r}).touch()\n"
+                "print('{\"event\":\"closed\",\"position\":1,\"duration\":100}', flush=True)\n"
             )
         os.chmod(player, stat.S_IRWXU)
         self.environment.variables["TORRPLAY_GPUI_PLAYER"] = player
@@ -745,7 +750,14 @@ class PlayerTests(unittest.TestCase):
             wait_until(lambda: os.path.exists(started), 10, "the starting companion")
             with open(started, encoding="utf-8") as source:
                 pid = int(source.read())
-            if change != "sign-out":
+            if change == "sign-out":
+                driver.go(f"/titles/{torrent['id']}")
+                self.assertTrue(driver.script(
+                    "return window.__TORRPLAY_PLAYER_CHOICE__({action:'stop', stopped_installed:false})"
+                    ".then(() => false, () => true);"
+                ), "a reloaded page cannot switch players while the launch is starting")
+                self.assertTrue(os.path.exists(f"/proc/{pid}"))
+            else:
                 wait_until(
                     lambda: driver.script("return !document.body.innerText.includes('Opening player…')"),
                     7,
@@ -861,6 +873,17 @@ class PlayerTests(unittest.TestCase):
             saved = wait_until(saved_progress, 20, "the companion's completion save")
             self.assertTrue(saved["viewed"])
             self.assertEqual(saved["position_seconds"], 0)
+            wait_until(
+                lambda: driver.script("return !document.body.innerText.includes('Opening player…')"),
+                10,
+                "the first launch to settle",
+            )
+            driver.click(play)
+            wait_until(
+                lambda: os.path.exists(self.focus_requested),
+                10,
+                "the repeated playback action to focus the existing companion",
+            )
             driver.go(watch)
             button = "//button[normalize-space()='Play in built-in player']"
             wait_until(lambda: driver._find(button), 15, "the explicit switch back to built-in")

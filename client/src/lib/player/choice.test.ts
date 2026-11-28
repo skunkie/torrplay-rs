@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   changePlaybackIdentity,
   explicitPlayback,
+  playbackAction,
   playerChoice,
   saveBuiltIn,
 } from "./choice.svelte";
@@ -53,7 +54,7 @@ it("closes the old player before a credential mutation and blocks a new launch m
   });
   expect(explicitPlayback("/watch/torrent/file", "torrplay")).toBe(true);
   saveBuiltIn("torrent", "file", { position: 30, duration: 100 });
-  expect(observed).toEqual(["invalidate"]);
+  await vi.waitFor(() => expect(observed).toEqual(["invalidate"]));
   closed.open();
   await changed;
   expect(observed).toEqual(["invalidate", "replace credentials"]);
@@ -97,4 +98,31 @@ it("dispatches the external player after both the outgoing save and preload rele
   release.open();
   await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
   expect(dispatched).toEqual(["save_built_in", "launch"]);
+});
+
+it("retains a temporary torrent when a deferred Play action dispatches externally", async () => {
+  const status = {
+    player: "torrplay" as const,
+    torrplay: true,
+    installed: null,
+    external: false,
+    installed_active: false,
+    unconfirmed: false,
+  };
+  const dispatched: string[] = [];
+  const bridge = vi.fn(async () => {
+    dispatched.push("launch");
+    return status;
+  });
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(bridge, { playbackAction: () => bridge });
+  playerChoice.supported = true;
+  playerChoice.options = status;
+  const open = vi.fn();
+  const play = playbackAction(open, () => dispatched.push("retain torrent"));
+
+  play("/watch/torrent/file");
+
+  await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
+  expect(open).not.toHaveBeenCalled();
+  expect(dispatched).toEqual(["retain torrent", "launch"]);
 });

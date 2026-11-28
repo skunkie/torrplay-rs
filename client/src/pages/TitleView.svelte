@@ -37,6 +37,7 @@ SPDX-License-Identifier: MIT
     /** Whether the torrent does not exist. */
     missing: boolean;
     error: string | undefined;
+    canResume: boolean;
     /** Why the last change failed. */
     actionError: string | undefined;
     poster: string | undefined;
@@ -65,6 +66,7 @@ SPDX-License-Identifier: MIT
     items,
     missing,
     error,
+    canResume,
     actionError,
     poster,
     statistics,
@@ -228,7 +230,7 @@ SPDX-License-Identifier: MIT
             class="btn btn-hero"
           >
             <Icon name="play" class="size-4" />
-            {started ? t().progress.resume : t().common.play}
+            {started && canResume ? t().progress.resume : t().common.play}
             {#if torrent.kind === "series" && episode}
               {t().episodes.short(episode.season, episode.number)}
             {/if}

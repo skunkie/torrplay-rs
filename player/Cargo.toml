@@ -19,7 +19,6 @@ unsafe_code = "forbid"
 [dependencies]
 anyhow = "1"
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "x11"] }
-image = { version = "0.25.10", default-features = false }
 # GPUI 0.2.2 pulls in xattr 0.2, which still uses Linux libc::ENOATTR.
 libc = "=0.2.189"
 serde = { version = "1", features = ["derive"] }

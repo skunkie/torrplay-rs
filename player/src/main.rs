@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::io::{self, BufRead, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -15,12 +15,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use gpui::{
-    App, Application, Bounds, Context, Div, FocusHandle, FontWeight, MouseButton, PathBuilder,
-    Pixels, Point, RenderImage, ScrollHandle, Subscription, Task, Timer, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, canvas, div, img, linear_color_stop, linear_gradient, point,
-    prelude::*, px, rgb, rgba, size,
+    App, Application, Bounds, Context, FocusHandle, MouseButton, PathBuilder, Pixels, Point,
+    ScrollHandle, Subscription, Task, Timer, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    canvas, div, point, prelude::*, px, rgb, size,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 use x11rb::connection::Connection;
@@ -30,17 +28,14 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 mod playback_state;
-mod surface_frames;
 mod track_menu;
 
 use playback_state::{PROPERTIES, PlaybackEvents, PlaybackState, Track, TrackKind};
-use surface_frames::SurfaceFrames;
 
 use track_menu::{MENU_RIGHT, MENU_WIDTH, TrackMenu};
 
 const CONTROLS_HEIGHT: f32 = 86.0;
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
-const OVERLAY_CONTROLS_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_URL_BYTES: u64 = 16 * 1024;
 
 fn main() -> ExitCode {
@@ -67,20 +62,19 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let managed = mode.as_deref() == Some(std::ffi::OsStr::new("--desktop-session"));
-    let probe = match mode.as_deref().and_then(|argument| argument.to_str()) {
+    let reporter = match mode.as_deref().and_then(|argument| argument.to_str()) {
         None if mode.is_none() => None,
-        Some("--progress-probe" | "--desktop-session") => {
+        Some("--desktop-session") => {
             let start = args
                 .next()
                 .and_then(|argument| argument.to_str()?.parse::<f64>().ok())
                 .filter(|start| start.is_finite() && *start >= 0.0)
                 .context("expected a finite, nonnegative start position in seconds")?;
             if args.next().is_some() {
-                bail!("expected only a start position after --progress-probe");
+                bail!("expected only a start position after --desktop-session");
             }
-            Some(Rc::new(ProgressProbe::new(start)))
+            Some(Rc::new(ProgressReporter::new(start)))
         }
-        Some("--episode-probe") if args.next().is_none() => None,
         _ => bail!("unrecognized player argument"),
     };
     if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
@@ -101,49 +95,14 @@ fn run() -> Result<()> {
     if input.len() as u64 > MAX_URL_BYTES {
         bail!("the playback URL is too long");
     }
-    let episodes = if mode.as_deref() == Some(std::ffi::OsStr::new("--episode-probe")) {
-        Some(Rc::new(RefCell::new(EpisodeProbe::parse(&input)?)))
-    } else {
-        None
-    };
-    let (url, initial_probe) = match &episodes {
-        Some(episodes) => {
-            let episodes = episodes.borrow();
-            (
-                episodes.current().url.clone(),
-                Some(episodes.progress.clone()),
-            )
-        }
-        None => (
-            playback_url(input.trim_end_matches(['\r', '\n']))?,
-            probe.clone(),
-        ),
-    };
-    let renderer = std::env::var_os("TORRPLAY_MPV_SURFACE_HELPER").map(PathBuf::from);
+    let url = playback_url(input.trim_end_matches(['\r', '\n']))?;
     let russian = sys_locale::get_locale().is_some_and(|locale| locale.starts_with("ru"));
     let failed = Rc::new(Cell::new(false));
     let failed_in_app = failed.clone();
-    let episodes_in_app = episodes.clone();
-    let owner_closed = managed.then(|| {
-        let closed = Arc::new(AtomicBool::new(false));
-        let signal = closed.clone();
-        std::thread::spawn(move || {
-            let _ = io::stdin().read(&mut [0]);
-            signal.store(true, Ordering::Release);
-        });
-        closed
-    });
+    let playback_reporter = reporter.clone();
+    let owner = managed.then(PlaybackOwner::listen);
 
     Application::new().run(move |cx: &mut App| {
-        if let Some(closed) = owner_closed {
-            cx.spawn(async move |cx| {
-                while !closed.load(Ordering::Acquire) {
-                    Timer::after(POLL_INTERVAL).await;
-                }
-                let _ = cx.update(|cx| cx.quit());
-            })
-            .detach();
-        }
         cx.on_window_closed(|cx| {
             // GPUI's X11 close callback still holds the platform state borrow.
             cx.spawn(async |cx| {
@@ -163,34 +122,61 @@ fn run() -> Result<()> {
         };
         let playback_failed = failed_in_app.clone();
         let result = cx.open_window(options, move |window, cx| {
-            let player = VideoTarget::new(renderer, window)
-                .and_then(|target| Playback::start(target, &url, initial_probe));
-            cx.new(|cx| {
-                Player::new(
-                    player,
-                    window,
-                    cx,
-                    russian,
-                    playback_failed,
-                    episodes_in_app,
-                )
-            })
+            let playback = VideoSurface::attach(window)
+                .and_then(|surface| Playback::start(surface, &url, playback_reporter));
+            cx.new(|cx| Player::new(playback, window, cx, russian, playback_failed))
         });
-        if let Err(error) = result {
-            eprintln!("could not open the GPUI window: {error:#}");
-            failed_in_app.set(true);
-            cx.quit();
+        match result {
+            Ok(handle) => {
+                if let Some(owner) = owner {
+                    cx.spawn(async move |cx| {
+                        while !owner.closed.load(Ordering::Acquire) {
+                            if owner.focus.swap(false, Ordering::AcqRel) {
+                                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                            }
+                            Timer::after(POLL_INTERVAL).await;
+                        }
+                        let _ = cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
+            }
+            Err(error) => {
+                eprintln!("could not open the GPUI window: {error:#}");
+                failed_in_app.set(true);
+                cx.quit();
+            }
         }
     });
     if failed.get() {
         bail!("the GPUI player encountered a playback error");
     }
-    if let Some(episodes) = episodes {
-        episodes.borrow().progress.finish()?;
-    } else if let Some(probe) = probe {
-        probe.finish()?;
+    if let Some(reporter) = reporter {
+        reporter.finish()?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct PlaybackOwner {
+    focus: AtomicBool,
+    closed: AtomicBool,
+}
+
+impl PlaybackOwner {
+    fn listen() -> Arc<Self> {
+        let owner = Arc::new(Self::default());
+        let signals = owner.clone();
+        std::thread::spawn(move || {
+            for command in io::stdin().lock().bytes().map_while(Result::ok) {
+                if command == b'f' {
+                    signals.focus.store(true, Ordering::Release);
+                }
+            }
+            signals.closed.store(true, Ordering::Release);
+        });
+        owner
+    }
 }
 
 fn playback_url(input: &str) -> Result<Url> {
@@ -204,154 +190,17 @@ fn playback_url(input: &str) -> Result<Url> {
     Ok(url)
 }
 
-#[derive(Clone, Copy)]
-enum EpisodeDirection {
-    Previous,
-    Next,
-}
-
-struct EpisodeFixture {
-    id: String,
-    url: Url,
+struct ProgressReporter {
     start: f64,
-    label: EpisodeLabel,
-}
-
-#[derive(Deserialize)]
-struct EpisodeLabel {
-    season: u32,
-    number: u32,
-    name: Option<String>,
-}
-
-impl EpisodeLabel {
-    fn display(&self, russian: bool) -> String {
-        let (season, episode) = if russian { ('С', 'Е') } else { ('S', 'E') };
-        let mut label = format!("{season}{} {episode}{}", self.season, self.number);
-        if let Some(name) = self
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            label.push_str(" - ");
-            label.push_str(name);
-        }
-        label
-    }
-}
-
-impl EpisodeFixture {
-    fn progress(&self) -> Rc<ProgressProbe> {
-        let mut progress = ProgressProbe::new(self.start);
-        progress.episode = Some(self.id.clone());
-        Rc::new(progress)
-    }
-}
-
-// This opt-in harness stands in for TorrPlay's episode resolver and progress owner.
-#[derive(Deserialize)]
-struct ProbeManifest {
-    title: String,
-    index: usize,
-    episodes: Vec<ProbeEpisode>,
-}
-
-#[derive(Deserialize)]
-struct ProbeEpisode {
-    id: String,
-    url: String,
-    start: f64,
-    label: EpisodeLabel,
-}
-
-struct EpisodeProbe {
-    title: String,
-    episodes: Vec<EpisodeFixture>,
-    index: usize,
-    progress: Rc<ProgressProbe>,
-}
-
-impl EpisodeProbe {
-    fn parse(input: &str) -> Result<Self> {
-        let ProbeManifest {
-            title,
-            index,
-            episodes,
-        } = serde_json::from_str(input)?;
-        let episodes = episodes
-            .into_iter()
-            .map(
-                |ProbeEpisode {
-                     id,
-                     url,
-                     start,
-                     label,
-                 }| {
-                    if start < 0.0 || !start.is_finite() {
-                        bail!("invalid episode start position");
-                    }
-                    Ok(EpisodeFixture {
-                        id,
-                        url: playback_url(&url)?,
-                        start,
-                        label,
-                    })
-                },
-            )
-            .collect::<Result<Vec<_>>>()?;
-        let progress = episodes
-            .get(index)
-            .context("episode index out of range")?
-            .progress();
-        Ok(Self {
-            title,
-            episodes,
-            index,
-            progress,
-        })
-    }
-
-    fn current(&self) -> &EpisodeFixture {
-        &self.episodes[self.index]
-    }
-
-    fn neighbor(&self, direction: EpisodeDirection) -> Option<usize> {
-        match direction {
-            EpisodeDirection::Previous => self.index.checked_sub(1),
-            EpisodeDirection::Next => {
-                (self.index + 1 < self.episodes.len()).then_some(self.index + 1)
-            }
-        }
-    }
-
-    fn select(&mut self, index: usize) -> Result<()> {
-        let last = self
-            .progress
-            .last
-            .get()
-            .context("no outgoing episode position")?;
-        self.progress.report("leaving", last)?;
-        self.episodes[self.index].start = last.position;
-        self.index = index;
-        self.progress = self.current().progress();
-        Ok(())
-    }
-}
-
-struct ProgressProbe {
-    start: f64,
-    episode: Option<String>,
     last: Cell<Option<PlaybackState>>,
     completed: Cell<bool>,
     next_report: Cell<Instant>,
 }
 
-impl ProgressProbe {
+impl ProgressReporter {
     fn new(start: f64) -> Self {
         Self {
             start,
-            episode: None,
             last: Cell::new(None),
             completed: Cell::new(false),
             next_report: Cell::new(Instant::now()),
@@ -410,10 +259,8 @@ impl ProgressProbe {
             "{}",
             json!({
                 "event": event,
-                "episode": self.episode,
                 "position": state.position,
                 "duration": state.duration,
-                "paused": state.paused,
             })
         )?;
         output.flush()
@@ -433,6 +280,11 @@ struct VideoSurface {
 }
 
 impl VideoSurface {
+    fn attach(window: &Window) -> Result<Self> {
+        let (connection, screen) = x11rb::connect(None).context("connect to the X11 display")?;
+        Self::new(connection, screen, window)
+    }
+
     fn new(connection: RustConnection, screen: usize, window: &Window) -> Result<Self> {
         let screen = &connection.setup().roots[screen];
         let parent = gpui_window(&connection, screen.root)?;
@@ -528,95 +380,54 @@ fn video_size(window: &Window) -> (u16, u16) {
     )
 }
 
-#[derive(Clone)]
-enum VideoTarget {
-    X11(Rc<VideoSurface>),
-    Gpui(PathBuf),
-}
-
-impl VideoTarget {
-    fn new(helper: Option<PathBuf>, window: &Window) -> Result<Self> {
-        if let Some(helper) = helper {
-            return Ok(Self::Gpui(helper));
-        }
-        let (connection, screen) = x11rb::connect(None).context("connect to the X11 display")?;
-        VideoSurface::new(connection, screen, window).map(|surface| Self::X11(Rc::new(surface)))
-    }
-
-    fn layout(&self, window: &Window, menu_open: bool) -> Result<()> {
-        if let Self::X11(surface) = self {
-            surface.layout(window, menu_open)?;
-        }
-        Ok(())
-    }
-}
-
 struct Playback {
     child: Child,
     ipc: UnixStream,
     events: PlaybackEvents,
-    target: VideoTarget,
-    frames: Option<SurfaceFrames>,
-    pending_load: Option<(Url, Instant)>,
-    probe: Option<Rc<ProgressProbe>>,
+    surface: VideoSurface,
+    reporter: Option<Rc<ProgressReporter>>,
 }
 
 impl Playback {
-    fn start(target: VideoTarget, url: &Url, probe: Option<Rc<ProgressProbe>>) -> Result<Self> {
+    fn start(
+        surface: VideoSurface,
+        url: &Url,
+        reporter: Option<Rc<ProgressReporter>>,
+    ) -> Result<Self> {
         let (ipc, child_ipc) = UnixStream::pair()?;
         ipc.set_nonblocking(true)?;
-        let mut command = match &target {
-            VideoTarget::X11(surface) => {
-                let mut command = Command::new(mpv_path(std::env::current_exe().ok().as_deref()));
-                command
-                    .args([
-                        "--no-config",
-                        "--no-terminal",
-                        "--no-ytdl",
-                        "--no-osc",
-                        "--vo=gpu",
-                        "--gpu-context=x11egl",
-                        "--gpu-sw",
-                        "--title=TorrPlay playback",
-                        "--input-ipc-client=fd://0",
-                        "--idle=once",
-                        "--keep-open=yes",
-                        "--volume-max=100",
-                    ])
-                    .arg(format!("--wid={}", surface.window))
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if let Some(probe) = &probe {
-                    command.arg(format!("--start={}", probe.start));
-                }
-                command
-            }
-            VideoTarget::Gpui(helper) => {
-                let mut command = Command::new(helper);
-                command.stdout(Stdio::piped());
-                if let Some(probe) = &probe {
-                    command.arg(probe.start.to_string());
-                }
-                command
-            }
-        };
+        let mut command = Command::new(mpv_path(std::env::current_exe().ok().as_deref()));
+        command
+            .args([
+                "--no-config",
+                "--no-terminal",
+                "--no-ytdl",
+                "--no-osc",
+                "--vo=gpu",
+                "--gpu-context=x11egl",
+                "--gpu-sw",
+                "--title=TorrPlay playback",
+                "--input-ipc-client=fd://0",
+                "--idle=once",
+                "--keep-open=yes",
+                "--volume-max=100",
+            ])
+            .arg(format!("--wid={}", surface.window))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(reporter) = &reporter {
+            command.arg(format!("--start={}", reporter.start));
+        }
         command.stdin(Stdio::from(OwnedFd::from(child_ipc)));
         let child = command.spawn().context("start mpv")?;
         let mut playback = Self {
             child,
             ipc,
             events: PlaybackEvents::default(),
-            target,
-            frames: None,
-            pending_load: None,
-            probe,
+            surface,
+            reporter,
         };
-        if let Some(pipe) = playback.child.stdout.take() {
-            playback.frames = Some(SurfaceFrames::start(pipe).context("read the mpv surface")?);
-            playback.pending_load = Some((url.clone(), Instant::now() + Duration::from_secs(8)));
-        } else {
-            playback.load(url)?;
-        }
+        playback.load(url)?;
         Ok(playback)
     }
 
@@ -634,18 +445,6 @@ impl Playback {
     }
 
     fn poll(&mut self) -> io::Result<Option<bool>> {
-        if let Some((url, deadline)) = self.pending_load.take() {
-            if self.frames.as_ref().is_some_and(SurfaceFrames::is_ready) {
-                self.load(&url)?;
-            } else if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "mpv surface did not become ready",
-                ));
-            } else {
-                self.pending_load = Some((url, deadline));
-            }
-        }
         let mut buffer = [0; 8192];
         for _ in 0..4 {
             match self.ipc.read(&mut buffer) {
@@ -655,8 +454,8 @@ impl Playback {
                 Err(error) => return Err(error),
             }
         }
-        if let Some(probe) = &self.probe {
-            probe.sample(self.events.state)?;
+        if let Some(reporter) = &self.reporter {
+            reporter.sample(self.events.state)?;
         }
         self.child
             .try_wait()
@@ -690,10 +489,6 @@ impl Slider {
 
 struct Player {
     playback: Option<Playback>,
-    episodes: Option<Rc<RefCell<EpisodeProbe>>>,
-    surface_mode: bool,
-    frame: Option<Arc<RenderImage>>,
-    overlay_controls_until: Option<Instant>,
     state: PlaybackState,
     focus: FocusHandle,
     track_buttons: [FocusHandle; 2],
@@ -716,7 +511,6 @@ impl Player {
         cx: &mut Context<Self>,
         russian: bool,
         failed: Rc<Cell<bool>>,
-        episodes: Option<Rc<RefCell<EpisodeProbe>>>,
     ) -> Self {
         let playback = playback
             .inspect_err(|error| {
@@ -729,21 +523,13 @@ impl Player {
         } else {
             "Could not start playback"
         });
-        let surface_mode = playback
-            .as_ref()
-            .is_some_and(|playback| playback.frames.is_some());
-        let poll_interval = if surface_mode {
-            Duration::from_millis(16)
-        } else {
-            POLL_INTERVAL
-        };
         let resize = cx.observe_window_bounds(window, |player, window, cx| {
             player.layout_video(window, cx);
         });
         let player = cx.entity().downgrade();
         let poll = window.spawn(cx, async move |cx| {
             loop {
-                Timer::after(poll_interval).await;
+                Timer::after(POLL_INTERVAL).await;
                 let active =
                     cx.update(|window, cx| player.update(cx, |player, cx| player.poll(window, cx)));
                 if !matches!(active, Ok(Ok(true))) {
@@ -755,10 +541,6 @@ impl Player {
         focus.focus(window);
         Self {
             playback,
-            episodes,
-            surface_mode,
-            frame: None,
-            overlay_controls_until: None,
             state: PlaybackState::default(),
             focus,
             track_buttons: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
@@ -783,29 +565,9 @@ impl Player {
             Ok(None) => {
                 let state = playback.events.state;
                 let tracks = playback.events.tracks.clone();
-                if let Some(frame) = playback.frames.as_ref().and_then(SurfaceFrames::take) {
-                    if let Some(old) = self.frame.replace(frame) {
-                        let _ = window.drop_image(old);
-                    } else {
-                        self.show_overlay_controls(cx);
-                    }
-                    cx.notify();
-                }
                 if state != self.state {
-                    if (self.state.paused || self.state.ended) && !state.paused && !state.ended {
-                        self.show_overlay_controls(cx);
-                    }
                     self.state = state;
                     cx.notify();
-                }
-                if self
-                    .overlay_controls_until
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                {
-                    self.overlay_controls_until = None;
-                    if !self.overlay_controls_held() {
-                        cx.notify();
-                    }
                 }
                 if !Rc::ptr_eq(&tracks, &self.tracks) {
                     self.tracks = tracks;
@@ -848,131 +610,6 @@ impl Player {
 }
 
 impl Player {
-    fn overlay_controls_held(&self) -> bool {
-        self.state.paused || self.state.ended || self.drag.is_some() || self.track_menu.is_some()
-    }
-
-    fn show_overlay_controls(&mut self, cx: &mut Context<Self>) {
-        if self.surface_mode {
-            let deadline = Instant::now() + OVERLAY_CONTROLS_TIMEOUT;
-            if self.overlay_controls_until.replace(deadline).is_none() {
-                cx.notify();
-            }
-        }
-    }
-
-    fn title_overlay(&self) -> Option<Div> {
-        let episodes = self.episodes.as_ref()?.borrow();
-        Some(
-            div()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .w_full()
-                .p_4()
-                .pb_7()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(rgba(0x0b1018ed), 0.40),
-                    linear_color_stop(rgba(0x0b101800), 1.0),
-                ))
-                .child(
-                    div()
-                        .truncate()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xf3f4f6))
-                        .child(episodes.title.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_sm()
-                        .text_color(rgb(0xe2e8f0))
-                        .child(episodes.current().label.display(self.russian)),
-                ),
-        )
-    }
-
-    fn episode_available(&self, direction: EpisodeDirection) -> bool {
-        self.episodes.as_ref().is_some_and(|episodes| {
-            let episodes = episodes.borrow();
-            episodes.progress.last.get().is_some() && episodes.neighbor(direction).is_some()
-        })
-    }
-
-    fn switch_episode(
-        &mut self,
-        direction: EpisodeDirection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.episode_available(direction) {
-            return;
-        }
-        let (Some(episodes), Some(playback)) = (&self.episodes, &self.playback) else {
-            return;
-        };
-        let target = playback.target.clone();
-        let (url, progress) = {
-            let mut episodes = episodes.borrow_mut();
-            let Some(index) = episodes.neighbor(direction) else {
-                return;
-            };
-            if let Err(error) = episodes.select(index) {
-                eprintln!("could not record the outgoing episode: {error:#}");
-                return;
-            }
-            (episodes.current().url.clone(), episodes.progress.clone())
-        };
-        self.close_track_menu(window, cx);
-        self.drag = None;
-        self.tracks = Rc::default();
-        self.state = PlaybackState::default();
-        if let Some(old) = self.frame.take() {
-            let _ = window.drop_image(old);
-        }
-        // Reap the previous decoder before reusing its video surface.
-        self.playback = None;
-        match Playback::start(target, &url, Some(progress)) {
-            Ok(playback) => self.playback = Some(playback),
-            Err(error) => {
-                eprintln!("could not open the selected episode: {error:#}");
-                self.finish(false, cx);
-            }
-        }
-        cx.notify();
-    }
-
-    fn episode_button(
-        &self,
-        direction: EpisodeDirection,
-        overlay: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (label, icon) = match direction {
-            EpisodeDirection::Previous => (
-                self.text("Previous episode", "Предыдущая серия"),
-                ControlIcon::Previous,
-            ),
-            EpisodeDirection::Next => (
-                self.text("Next episode", "Следующая серия"),
-                ControlIcon::Next,
-            ),
-        };
-        control_button(
-            label,
-            icon,
-            self.episode_available(direction),
-            overlay,
-            move |player, window, cx| player.switch_episode(direction, window, cx),
-            cx,
-        )
-    }
-
     fn send(&mut self, command: Value, cx: &mut Context<Self>) {
         if let Some(playback) = &mut self.playback
             && let Err(error) = playback.send(command)
@@ -1016,7 +653,6 @@ impl Player {
 
     fn finish_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if let Some((slider, _)) = self.drag.take() {
-            self.show_overlay_controls(cx);
             self.set_slider(slider, self.slider_fraction(slider, position), cx);
             cx.notify();
         }
@@ -1096,10 +732,8 @@ impl Player {
 
 #[derive(Clone, Copy)]
 enum ControlIcon {
-    Previous,
     Play,
     Pause,
-    Next,
     Volume { muted: bool },
     Fullscreen { active: bool },
     Audio,
@@ -1109,8 +743,6 @@ enum ControlIcon {
 fn control_button(
     label: &'static str,
     icon: ControlIcon,
-    enabled: bool,
-    overlay: bool,
     action: impl Fn(&mut Player, &mut Window, &mut Context<Player>) + 'static,
     cx: &Context<Player>,
 ) -> impl IntoElement {
@@ -1122,35 +754,19 @@ fn control_button(
         .size(px(32.0))
         .flex_shrink_0()
         .rounded_md()
-        .when(overlay, |button| {
-            button.size(px(52.0)).rounded_full().bg(rgba(0x101722e0))
-        })
         .tooltip(move |_, cx| cx.new(|_| ControlTooltip(label)).into())
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x344153)))
-                .on_click(cx.listener(move |player, _, window, cx| action(player, window, cx)))
-        })
-        .child(control_icon(icon, enabled))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0x344153)))
+        .on_click(cx.listener(move |player, _, window, cx| action(player, window, cx)))
+        .child(control_icon(icon))
 }
 
-fn control_icon(icon: ControlIcon, enabled: bool) -> impl IntoElement {
+fn control_icon(icon: ControlIcon) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            let at = |x, y| {
-                let x = if matches!(icon, ControlIcon::Previous) {
-                    24.0 - x
-                } else {
-                    x
-                };
-                bounds.origin + point(px(x), px(y))
-            };
-            let filled = matches!(
-                icon,
-                ControlIcon::Previous | ControlIcon::Next | ControlIcon::Play | ControlIcon::Pause
-            );
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let filled = matches!(icon, ControlIcon::Play | ControlIcon::Pause);
             let mut shape = if filled {
                 PathBuilder::fill()
             } else {
@@ -1169,13 +785,6 @@ fn control_icon(icon: ControlIcon, enabled: bool) -> impl IntoElement {
                 }
             };
             match icon {
-                ControlIcon::Previous | ControlIcon::Next => {
-                    path(&[(5.0, 5.0), (16.0, 12.0), (5.0, 19.0)], true);
-                    path(
-                        &[(17.0, 5.0), (19.0, 5.0), (19.0, 19.0), (17.0, 19.0)],
-                        true,
-                    );
-                }
                 ControlIcon::Play => path(&[(7.0, 4.0), (20.0, 12.0), (7.0, 20.0)], true),
                 ControlIcon::Pause => {
                     path(&[(6.0, 5.0), (10.0, 5.0), (10.0, 19.0), (6.0, 19.0)], true);
@@ -1258,7 +867,7 @@ fn control_icon(icon: ControlIcon, enabled: bool) -> impl IntoElement {
                 }
             }
             if let Ok(path) = shape.build() {
-                window.paint_path(path, rgb(if enabled { 0xf3f4f6 } else { 0x8491a3 }));
+                window.paint_path(path, rgb(0xf3f4f6));
             }
         },
     )
@@ -1321,17 +930,6 @@ impl Render for Player {
             .h(px(CONTROLS_HEIGHT))
             .flex_shrink_0()
             .bg(rgb(0x171b24))
-            .when(self.surface_mode, |bar| {
-                bar.absolute()
-                    .left(px(0.0))
-                    .bottom(px(0.0))
-                    .w_full()
-                    .bg(linear_gradient(
-                        0.0,
-                        linear_color_stop(rgba(0x0b1018ed), 0.40),
-                        linear_color_stop(rgba(0x0b101800), 1.0),
-                    ))
-            })
             .text_color(rgb(0xf3f4f6))
             .text_sm();
         if let Some(status) = self.status {
@@ -1378,25 +976,15 @@ impl Render for Player {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .when(!self.surface_mode && self.episodes.is_some(), |row| {
-                        row.child(self.episode_button(EpisodeDirection::Previous, false, cx))
-                            .child(self.episode_button(EpisodeDirection::Next, false, cx))
-                    })
-                    .when(!self.surface_mode, |row| {
-                        row.child(control_button(
-                            play_label,
-                            play_icon,
-                            true,
-                            false,
-                            |player, _, cx| player.toggle_play(cx),
-                            cx,
-                        ))
-                    })
+                    .child(control_button(
+                        play_label,
+                        play_icon,
+                        |player, _, cx| player.toggle_play(cx),
+                        cx,
+                    ))
                     .child(control_button(
                         mute_label,
                         ControlIcon::Volume { muted: state.muted },
-                        true,
-                        false,
                         |player, _, cx| player.send(json!(["cycle", "mute"]), cx),
                         cx,
                     ))
@@ -1417,8 +1005,6 @@ impl Render for Player {
                     .child(control_button(
                         fullscreen_label,
                         ControlIcon::Fullscreen { active: fullscreen },
-                        true,
-                        false,
                         |_, window, cx| {
                             window.toggle_fullscreen();
                             cx.notify();
@@ -1427,38 +1013,7 @@ impl Render for Player {
                     )),
             );
         }
-        let mut video = div().relative().flex_1().min_h_0();
-        if let Some(frame) = &self.frame {
-            video = video.child(img(frame.clone()).absolute().inset_0().size_full());
-        }
-        let overlay_visible = self.surface_mode
-            && (self.overlay_controls_until.is_some() || self.overlay_controls_held());
-        if overlay_visible && self.status.is_none() {
-            video = video.children(self.title_overlay());
-            video = video.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .when(self.episodes.is_some(), |row| {
-                        row.child(self.episode_button(EpisodeDirection::Previous, true, cx))
-                    })
-                    .child(control_button(
-                        play_label,
-                        play_icon,
-                        true,
-                        true,
-                        |player, _, cx| player.toggle_play(cx),
-                        cx,
-                    ))
-                    .when(self.episodes.is_some(), |row| {
-                        row.child(self.episode_button(EpisodeDirection::Next, true, cx))
-                    }),
-            );
-        }
+        let video = div().relative().flex_1().min_h_0();
         let menu_panel = self
             .track_menu
             .map(|menu| self.track_panel(menu, window, cx));
@@ -1471,7 +1026,6 @@ impl Render for Player {
             .flex_col()
             .bg(rgb(0x000000))
             .on_mouse_move(cx.listener(|player, event: &gpui::MouseMoveEvent, _, cx| {
-                player.show_overlay_controls(cx);
                 if let Some((slider, _)) = player.drag {
                     player.drag = event
                         .dragging()
@@ -1516,12 +1070,6 @@ impl Render for Player {
                     }
                     match key {
                         "space" if !event.is_held => player.toggle_play(cx),
-                        "p" if !event.is_held && player.episodes.is_some() => {
-                            player.switch_episode(EpisodeDirection::Previous, window, cx);
-                        }
-                        "n" if !event.is_held && player.episodes.is_some() => {
-                            player.switch_episode(EpisodeDirection::Next, window, cx);
-                        }
                         "left" if player.state.seekable => {
                             player.send(json!(["seek", -5, "relative"]), cx)
                         }
@@ -1554,10 +1102,7 @@ impl Render for Player {
                     }),
                 )
             }))
-            .when(
-                !self.surface_mode || overlay_visible || self.status.is_some(),
-                |player| player.child(bar),
-            )
+            .child(bar)
             .children(menu_panel)
     }
 }

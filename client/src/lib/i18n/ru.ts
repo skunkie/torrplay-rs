@@ -52,6 +52,7 @@ export const ru: Messages = {
     torrplay: "TorrPlay Player",
     installed: "Установленный плеер",
     separateWindow: "Откроется в отдельном окне",
+    installedPlayback: "Откроет файл с начала. В TorrPlay останется прежняя позиция.",
     chooseApplication: "Выбрать приложение",
     settingsFailed: "Не удалось обновить настройки плеера.",
     playBuiltIn: "Смотреть во встроенном плеере",

@@ -24,6 +24,7 @@ SPDX-License-Identifier: MIT
   import { returnAfterDelete } from "../lib/navigation.svelte";
   import { namePage } from "../lib/page-title.svelte";
   import { posterUrl } from "../lib/playback";
+  import { playerChoice } from "../lib/player/choice.svelte";
   import { poll } from "../lib/poll";
   import { loadProfiles, profiles } from "../lib/profile.svelte";
   import TitleView from "./TitleView.svelte";
@@ -154,6 +155,7 @@ SPDX-License-Identifier: MIT
   items={files ? playables(files, progress) : undefined}
   {missing}
   {error}
+  canResume={playerChoice.options?.player !== "installed"}
   poster={torrent && posterUrl(torrent, imageGrant.current)}
   {actionError}
   {statistics}

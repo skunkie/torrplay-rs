@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+import { ApiError } from "../api/http";
 import type { Backend, Preload } from "../backend";
 import { poll } from "../poll";
 
@@ -63,7 +64,11 @@ export class PlaybackPreload {
 
   #cancel(): Promise<void> {
     if (!this.current) return Promise.resolve();
-    this.#cancelled ??= this.#backend.deletePreload(this.#torrentId, this.#fileId, this.current.id);
+    this.#cancelled ??= this.#backend
+      .deletePreload(this.#torrentId, this.#fileId, this.current.id)
+      .catch((error: unknown) => {
+        if (!(error instanceof ApiError && error.status === 404)) throw error;
+      });
     return this.#cancelled;
   }
 

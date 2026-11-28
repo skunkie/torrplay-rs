@@ -85,8 +85,10 @@ SPDX-License-Identifier: MIT
   });
 
   async function playBuiltIn() {
+    if (playerChoice.pending || playerChoice.changingIdentity) return;
     const installed = playerChoice.options?.installed_active === true;
     if (installed && !confirm(t().playerChoice.stopInstalled)) return;
+    playerChoice.pending = true;
     try {
       await updateChoice({ action: "stop", stopped_installed: installed });
       playerChoice.failed = false;
@@ -94,6 +96,8 @@ SPDX-License-Identifier: MIT
       held = false;
     } catch {
       playerChoice.failed = true;
+    } finally {
+      playerChoice.pending = false;
     }
   }
 

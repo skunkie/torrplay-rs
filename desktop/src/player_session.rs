@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use torrplay_api::ProgressUpdate;
 
@@ -125,6 +125,7 @@ impl Companion {
         recovery: &mut ProgressRecovery,
         playback: &FilePlayback,
         mut action: watch::Receiver<SessionAction>,
+        mut focus: mpsc::Receiver<()>,
         ready: oneshot::Sender<Result<()>>,
         unconfirmed: Arc<AtomicBool>,
     ) -> Result<()> {
@@ -156,6 +157,12 @@ impl Companion {
                 let event = tokio::select! {
                     biased;
                     _ = action.changed() => break,
+                    Some(()) = focus.recv() => {
+                        if let Some(input) = &mut self.input {
+                            let _ = timeout(CLOSE_TIMEOUT, input.write_all(b"f")).await;
+                        }
+                        continue;
+                    }
                     event = self.next() => event?,
                 };
                 let Some(event) = event else {

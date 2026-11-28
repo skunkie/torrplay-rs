@@ -5540,7 +5540,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui",
- "image",
  "libc",
  "serde",
  "serde_json",

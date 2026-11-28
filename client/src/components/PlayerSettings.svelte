@@ -50,6 +50,8 @@ SPDX-License-Identifier: MIT
     </select>
     {#if options.player === "torrplay"}
       <p class="text-meta text-text-muted">{t().playerChoice.separateWindow}</p>
+    {:else if options.player === "installed"}
+      <p class="text-meta text-text-muted">{t().playerChoice.installedPlayback}</p>
     {/if}
     <div class="flex flex-wrap items-center gap-2">
       <button

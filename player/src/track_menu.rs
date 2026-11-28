@@ -48,7 +48,7 @@ impl Player {
 
     pub(crate) fn layout_video(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(playback) = &self.playback
-            && let Err(error) = playback.target.layout(window, self.track_menu.is_some())
+            && let Err(error) = playback.surface.layout(window, self.track_menu.is_some())
         {
             eprintln!("could not lay out the video: {error:#}");
             self.finish(false, cx);
@@ -69,7 +69,6 @@ impl Player {
 
     pub(crate) fn close_track_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = self.track_menu.take() {
-            self.show_overlay_controls(cx);
             if self.track_count(menu.kind) == 0 {
                 self.focus.focus(window);
             } else {
@@ -187,7 +186,7 @@ impl Player {
             .hover(|style| style.bg(rgb(0x344153)))
             .focus(|style| style.border_1().border_color(rgb(0x58bff7)))
             .tooltip(move |_, cx| cx.new(|_| ControlTooltip(label)).into())
-            .child(control_icon(icon, true))
+            .child(control_icon(icon))
             .on_click(cx.listener(move |player, event: &ClickEvent, window, cx| {
                 // Keyboard activation is handled on key-down, since Enter can
                 // close the menu and restore the trigger's focus before key-up.

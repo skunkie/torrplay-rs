@@ -154,9 +154,12 @@ SPDX-License-Identifier: MIT
         preview = contents;
         stopWaiting?.();
         stopWaiting = undefined;
-        if (!playWhenKnown) return;
+        const play = playWhenKnown;
+        if (!play) return;
+        waiting = false;
+        playWhenKnown = undefined;
         const file = firstVideo(contents.files);
-        if (file) playWhenKnown(watchPath(torrentId, file.id));
+        if (file) play(watchPath(torrentId, file.id));
         else fail(t().common.noVideos);
       } catch (failure) {
         if (mine !== generation) return;
@@ -300,7 +303,9 @@ SPDX-License-Identifier: MIT
   }}
   onstorage={(mode) => (storage = mode)}
   onplay={async (fileId) => {
-    const play = playbackAction(open);
+    const play = playbackAction(open, () => {
+      if (temporary) temporary.owned = false;
+    });
     if (temporary) {
       if (fileId) {
         play(watchPath(temporary.id, fileId));

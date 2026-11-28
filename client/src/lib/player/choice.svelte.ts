@@ -76,6 +76,7 @@ export async function updateChoice(
 }
 
 let builtInSaves = Promise.resolve();
+let identityChanges = Promise.resolve();
 const HANDOFF_TIMEOUT_MS = 15_000;
 
 export function saveBuiltIn(torrent_id: string, file_id: string, sample: Sample): void {
@@ -204,22 +205,39 @@ export function explicitPlayback(
 export async function changePlaybackIdentity<T>(change: () => Promise<T>): Promise<T> {
   if (!playerChoice.supported) return change();
   playerChoice.changingIdentity = true;
-  try {
+  const next = identityChanges.then(async () => {
     await updateChoice({ action: "invalidate" });
-    return await change();
+    return change();
+  });
+  const settled = next.then(
+    () => {},
+    () => {},
+  );
+  identityChanges = settled;
+  try {
+    return await next;
   } finally {
-    playerChoice.changingIdentity = false;
+    if (identityChanges === settled) playerChoice.changingIdentity = false;
   }
 }
 
 /** Keeps the user's Play action while the Add page is waiting for file metadata. */
-export function playbackAction(open: (path: string) => void): (path: string) => void {
+export function playbackAction(
+  open: (path: string) => void,
+  retainTorrent: () => void,
+): (path: string) => void {
   const invoke = window.__TORRPLAY_PLAYER_CHOICE__?.playbackAction();
   const profile = profiles.current?.id;
   const credential = session.token;
   const player = playerChoice.options?.player;
+  const launch: InvokeChoice | undefined =
+    invoke &&
+    ((choice, before) => {
+      retainTorrent();
+      return invoke(choice, before);
+    });
   return (path) => {
     if (invoke && (profiles.current?.id !== profile || session.token !== credential)) return;
-    if (!explicitPlayback(path, player, undefined, undefined, invoke)) open(path);
+    if (!explicitPlayback(path, player, undefined, undefined, launch)) open(path);
   };
 }

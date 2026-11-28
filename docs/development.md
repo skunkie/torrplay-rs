@@ -420,20 +420,19 @@ scripts/test-application-appimage.sh target/appimage/torrplay.AppImage target/ap
 (cd desktop && dbus-run-session -- python3 tests/smoke.py ../target/appimage/unpacked/run)
 ```
 
-`scripts/test-application-deb.sh` installs the package and checks its name, its
-conflict, its files and versions, and its desktop entry; with `--keep` it leaves
-the package installed, and without it, removes it. It changes the system, so CI
-runs it, and the smoke test on the installed application in between, on a
-disposable Ubuntu 24.04 runner, in the application packages job.
+`scripts/test-application-deb.sh` installs the package and checks its name,
+conflict, files, versions, desktop entry, and the companion's access to the
+distribution's mpv. The `--keep` flag leaves the package installed for the
+desktop smoke test. Without the flag, the script removes it. CI runs these
+checks on disposable x86_64 and arm64 Ubuntu 24.04 runners.
 `scripts/test-application-appimage.sh` checks that the AppImage's runtime starts
-this version, unpacks it, and checks its files, versions, and desktop entry,
-that it leaves out the excluded plugins, and that its own GStreamer, with its
-own libraries, loads the demuxers and decoders each container TorrPlay serves
-needs, but WMV's, which is in GStreamer's ugly set, which neither package brings
-nor recommends. It writes `run` beside the unpacked AppImage, which starts it as
-the AppImage's runtime would, setting `APPDIR`, and the smoke test runs that,
-since runners have no FUSE. Nothing plays media yet, so a plugin that loads but
-cannot play its format would pass.
+this version. It unpacks the image and checks its files, versions, desktop
+entry, bundled mpv, and matching source archive. Its GStreamer check verifies
+that the bundled demuxers and decoders load. WMV requires GStreamer's ugly
+plugin set, which the packages exclude. The script writes a `run` wrapper
+beside the unpacked image so CI can run the desktop smoke tests without FUSE.
+These tests use a synthetic companion to exercise the chooser and progress
+handoff. Real media decoding needs a separate playback test.
 
 On Windows, the same overlay makes the application's NSIS installer, which
 installs for the current user without administrator rights. It defaults to

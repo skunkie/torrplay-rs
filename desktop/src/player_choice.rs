@@ -15,7 +15,7 @@ use gtk::{gio, prelude::*};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Url, WebviewWindow};
-use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use torrplay_api::{PlaybackToken, PlaybackTokenCreation, ProgressUpdate, Torrent};
 
 use crate::player_session::{Companion, FilePlayback, SessionAction};
@@ -74,7 +74,7 @@ pub(crate) enum Choice {
     },
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct PlayTarget {
     profile_id: String,
     torrent_id: String,
@@ -83,11 +83,33 @@ pub(crate) struct PlayTarget {
     start_at: Option<f64>,
 }
 
+impl PlayTarget {
+    fn same_file(&self, other: &Self) -> bool {
+        self.profile_id == other.profile_id
+            && self.torrent_id == other.torrent_id
+            && self.file_id == other.file_id
+            && self.credential == other.credential
+    }
+}
+
 struct LiveSession {
     target: PlayTarget,
     action: watch::Sender<SessionAction>,
+    focus: mpsc::Sender<()>,
     ready: watch::Receiver<Option<bool>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+impl LiveSession {
+    fn starting(&self) -> bool {
+        !self.task.is_finished() && self.ready.borrow().is_none()
+    }
+
+    async fn stop(self, action: SessionAction) -> Result<()> {
+        let _ = self.action.send(action);
+        self.task.await?;
+        Ok(())
+    }
 }
 
 pub(crate) struct NativePlayers {
@@ -193,6 +215,17 @@ impl NativePlayers {
     }
 
     fn options(&self, preferences: &Preferences) -> Options {
+        let (installed_active, external) = {
+            let session = self.session.try_lock();
+            let installed_active = self.installed_active.load(Ordering::Acquire);
+            let external = installed_active
+                || session.map_or(true, |session| {
+                    session
+                        .as_ref()
+                        .is_some_and(|session| !session.task.is_finished())
+                });
+            (installed_active, external)
+        };
         Options {
             player: preferences.player,
             torrplay: configured_player().is_some(),
@@ -201,17 +234,14 @@ impl NativePlayers {
                 .as_deref()
                 .and_then(installed_player)
                 .map(|app| app.display_name().to_string()),
-            installed_active: self.installed_active.load(Ordering::Acquire),
+            installed_active,
             unconfirmed: self.unconfirmed.load(Ordering::Acquire),
-            external: self.installed_active.load(Ordering::Acquire)
-                || self.session.try_lock().map_or(true, |session| {
-                    session
-                        .as_ref()
-                        .is_some_and(|session| !session.task.is_finished())
-                }),
+            external,
         }
     }
 
+    /// Called with the session lock held so the launch result cannot change
+    /// between checking for an outstanding handoff and starting playback.
     fn confirm_handoff(&self, stopped: bool) -> Result<()> {
         ensure!(
             stopped || !self.installed_active.load(Ordering::Acquire),
@@ -223,16 +253,23 @@ impl NativePlayers {
         Ok(())
     }
 
-    async fn launch_installed(&self, target: PlayTarget) -> Result<()> {
+    async fn launch_installed(&self, target: PlayTarget, stopped_installed: bool) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
-        let mut active = self.session.lock().await;
+        let mut active = self
+            .session
+            .try_lock()
+            .context("another player is starting")?;
+        ensure!(
+            !active.as_ref().is_some_and(LiveSession::starting),
+            "another player is starting"
+        );
         ensure!(
             self.generation.load(Ordering::Acquire) == generation,
             "playback identity changed"
         );
+        self.confirm_handoff(stopped_installed)?;
         if let Some(previous) = active.take() {
-            let _ = previous.action.send(SessionAction::Finish);
-            previous.task.await?;
+            previous.stop(SessionAction::Finish).await?;
         }
         let id = self
             .preferences
@@ -283,41 +320,55 @@ impl NativePlayers {
         self.generation.fetch_add(1, Ordering::AcqRel);
         let mut active = self.session.lock().await;
         if let Some(session) = active.take() {
-            let _ = session.action.send(action);
-            session.task.await?;
+            session.stop(action).await?;
         }
         Ok(())
     }
 
-    async fn launch(&self, target: PlayTarget) -> Result<()> {
+    async fn switch_to_built_in(&self, stopped_installed: bool) -> Result<()> {
+        let mut active = self
+            .session
+            .try_lock()
+            .context("another player is starting")?;
+        ensure!(
+            !active.as_ref().is_some_and(LiveSession::starting),
+            "another player is starting"
+        );
+        self.confirm_handoff(stopped_installed)?;
+        if let Some(session) = active.take() {
+            session.stop(SessionAction::Finish).await?;
+        }
+        Ok(())
+    }
+
+    async fn launch(&self, target: PlayTarget, stopped_installed: bool) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
         let mut ready = {
-            let mut active = self.session.lock().await;
+            let mut active = self
+                .session
+                .try_lock()
+                .context("another player is starting")?;
             ensure!(
                 self.generation.load(Ordering::Acquire) == generation,
                 "playback identity changed"
             );
             if let Some(session) = active.as_ref() {
                 ensure!(
-                    session.task.is_finished()
-                        || session.target == target
-                        || session.ready.borrow().is_some(),
+                    !session.starting() || session.target.same_file(&target),
                     "another player is starting"
                 );
             }
-            if active
+            self.confirm_handoff(stopped_installed)?;
+            if let Some(session) = active
                 .as_ref()
-                .is_some_and(|session| !session.task.is_finished() && session.target == target)
+                .filter(|session| !session.task.is_finished() && session.target.same_file(&target))
             {
-                active
-                    .as_ref()
-                    .context("finding the current player")?
-                    .ready
-                    .clone()
+                // Coalesce repeated requests while the player is busy.
+                let _ = session.focus.try_send(());
+                session.ready.clone()
             } else {
                 if let Some(previous) = active.take() {
-                    let _ = previous.action.send(SessionAction::Finish);
-                    previous.task.await?;
+                    previous.stop(SessionAction::Finish).await?;
                 }
                 ensure!(
                     self.generation.load(Ordering::Acquire) == generation,
@@ -325,6 +376,7 @@ impl NativePlayers {
                 );
                 let path = configured_player().context("TorrPlay Player is unavailable")?;
                 let (action, mut stop) = watch::channel(SessionAction::Play);
+                let (focus, focus_requests) = mpsc::channel(1);
                 let (send, ready) = watch::channel(None);
                 let origin = self.origin.clone();
                 let current = self.generation.clone();
@@ -332,7 +384,11 @@ impl NativePlayers {
                 let recovery = self.recovery.clone();
                 let requested = target.clone();
                 let task = tokio::spawn(async move {
-                    let mut recovery = recovery.lock().await;
+                    let mut recovery = tokio::select! {
+                        biased;
+                        _ = stop.changed() => return,
+                        recovery = recovery.lock() => recovery,
+                    };
                     let prepared = tokio::select! {
                         biased;
                         _ = stop.changed() => return,
@@ -346,11 +402,16 @@ impl NativePlayers {
                         }
                     };
                     let credential = playback.credential.as_deref();
-                    let recovered = tokio::select! {
-                        biased;
-                        _ = stop.changed() => return,
-                        progress = recovery.recover(&playback.key, &playback.torrent_id, credential) => progress,
-                    };
+                    if *stop.borrow() != SessionAction::Play
+                        || current.load(Ordering::Acquire) != generation
+                    {
+                        return;
+                    }
+                    // Recovery may be writing the journal on a blocking worker.
+                    // Keep its lock until that operation has settled.
+                    let recovered = recovery
+                        .recover(&playback.key, &playback.torrent_id, credential)
+                        .await;
                     unconfirmed.store(recovered.is_err(), Ordering::Release);
                     let start_at = playback
                         .start_at
@@ -376,7 +437,14 @@ impl NativePlayers {
                         let _ = send.send(Some(receive.await.is_ok_and(|result| result.is_ok())));
                     };
                     let (result, ()) = tokio::join!(
-                        companion.run(&mut recovery, &playback, stop, report, unconfirmed),
+                        companion.run(
+                            &mut recovery,
+                            &playback,
+                            stop,
+                            focus_requests,
+                            report,
+                            unconfirmed
+                        ),
                         events,
                     );
                     if result.is_err() {
@@ -388,6 +456,7 @@ impl NativePlayers {
                 *active = Some(LiveSession {
                     target,
                     action,
+                    focus,
                     ready: ready.clone(),
                     task,
                 });
@@ -559,8 +628,7 @@ pub(crate) async fn player_choice(
         let picked = match choice {
             Choice::PickApplication => pick_application(&window).await?,
             Choice::Stop { stopped_installed } => {
-                state.confirm_handoff(stopped_installed)?;
-                state.stop(SessionAction::Finish).await?;
+                state.switch_to_built_in(stopped_installed).await?;
                 None
             }
             Choice::Invalidate => {
@@ -624,11 +692,14 @@ pub(crate) async fn player_choice(
                 ref target,
                 stopped_installed,
             } => {
-                state.confirm_handoff(stopped_installed)?;
                 match player {
-                    Player::Torrplay => state.launch(target.clone()).await?,
-                    Player::Installed => state.launch_installed(target.clone()).await?,
-                    Player::BuiltIn => state.stop(SessionAction::Finish).await?,
+                    Player::Torrplay => state.launch(target.clone(), stopped_installed).await?,
+                    Player::Installed => {
+                        state
+                            .launch_installed(target.clone(), stopped_installed)
+                            .await?
+                    }
+                    Player::BuiltIn => state.switch_to_built_in(stopped_installed).await?,
                 }
                 None
             }
