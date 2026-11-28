@@ -22,6 +22,7 @@ SPDX-License-Identifier: MIT
   import { failureMessage, t } from "../lib/i18n/index.svelte";
   import { type Magnet, parseMagnet } from "../lib/magnet";
   import { navigate } from "../lib/navigation.svelte";
+  import { playbackAction } from "../lib/player/choice.svelte";
   import { poll } from "../lib/poll";
   import { titlePath, watchPath } from "../lib/routes";
   import AddView from "./AddView.svelte";
@@ -48,7 +49,7 @@ SPDX-License-Identifier: MIT
    * this page created it, and so may delete it if it goes unused. */
   let temporary: { id: string; owned: boolean } | undefined;
   /** Whether Play waits for the files to open the first video. */
-  let playWhenKnown = false;
+  let playWhenKnown: ((path: string) => void) | undefined;
 
   /** Whether the server could not read what it was given, for which its
    * own message speaks of the request rather than the torrent. */
@@ -155,7 +156,7 @@ SPDX-License-Identifier: MIT
         stopWaiting = undefined;
         if (!playWhenKnown) return;
         const file = firstVideo(contents.files);
-        if (file) open(watchPath(torrentId, file.id));
+        if (file) playWhenKnown(watchPath(torrentId, file.id));
         else fail(t().common.noVideos);
       } catch (failure) {
         if (mine !== generation) return;
@@ -214,7 +215,7 @@ SPDX-License-Identifier: MIT
       stopWaiting?.();
       stopWaiting = undefined;
       abandon();
-      playWhenKnown = false;
+      playWhenKnown = undefined;
       preview = undefined;
       existing = undefined;
       busy = false;
@@ -299,15 +300,17 @@ SPDX-License-Identifier: MIT
   }}
   onstorage={(mode) => (storage = mode)}
   onplay={async (fileId) => {
+    const play = playbackAction(open);
     if (temporary) {
       if (fileId) {
-        open(watchPath(temporary.id, fileId));
+        play(watchPath(temporary.id, fileId));
         return;
       }
       const first = preview ? firstVideo(preview.files) : undefined;
-      if (first) open(watchPath(temporary.id, first.id));
-      else {
-        playWhenKnown = true;
+      if (first) {
+        play(watchPath(temporary.id, first.id));
+      } else {
+        playWhenKnown = play;
         waiting = true;
       }
       return;
@@ -315,11 +318,11 @@ SPDX-License-Identifier: MIT
     const id = await create({ retention: "temporary" });
     if (!id) return;
     if (fileId) {
-      navigate(watchPath(id, fileId));
+      play(watchPath(id, fileId));
     } else {
       // Starting the magnet URI failed when it was pasted; this tried again.
       temporary = { id, owned: false };
-      playWhenKnown = true;
+      playWhenKnown = play;
       waiting = true;
       watchForFiles(id, generation);
     }

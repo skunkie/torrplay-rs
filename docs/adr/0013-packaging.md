@@ -266,6 +266,10 @@ manifest chooses between two.
   It records the distribution package and source version for the native
   libraries copied into the image, including GStreamer and its plugins, and
   points to the included copyright and license files.
+- [ADR 17](0017-player-choice.md#linux-packages) adds TorrPlay Player to the
+  Linux application packages. The Debian package declares its mpv dependency.
+  The AppImage includes mpv and its notices and ships with a matching mpv
+  source archive.
 
 ### Signing
 

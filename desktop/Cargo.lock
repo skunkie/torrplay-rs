@@ -5880,7 +5880,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "getrandom 0.3.4",
  "gtk",
+ "reqwest",
+ "serde",
  "serde_json",
  "sys-locale",
  "tauri",
@@ -5892,6 +5895,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "torrplay",
+ "torrplay-api",
  "torrplay-engine",
  "torrplay-settings-file",
  "tracing",

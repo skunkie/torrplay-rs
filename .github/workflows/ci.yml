@@ -340,15 +340,18 @@ jobs:
           cache-workspaces: |
             .
             desktop
+            player -> ../target/gpui-player
       # Ubuntu 24.04 names WebKit's WebDriver webkit2gtk-driver, as Debian does;
       # later releases call it webkitgtk-webdriver.
       - name: Install WebKitGTK and what the smoke test drives it with
         run: |
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev \
             desktop-file-utils webkit2gtk-driver xvfb dbus-daemon python3-gi \
             gir1.2-gtk-3.0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-            gstreamer1.0-libav patchelf gir1.2-gstreamer-1.0
+            gstreamer1.0-libav patchelf gir1.2-gstreamer-1.0 mpv \
+            libfontconfig1-dev libfreetype-dev libxcb1-dev libxkbcommon-x11-dev
       - name: Enable pnpm
         working-directory: client
         run: corepack enable pnpm
@@ -368,6 +371,8 @@ jobs:
       # SHA-256.
       - name: Build the packages
         run: scripts/build-application-linux.sh target/debian/torrplay.deb target/appimage/torrplay.AppImage
+      - name: Test the GPUI player
+        run: cargo test --release --locked --manifest-path player/Cargo.toml --target-dir target/gpui-player
       # The runner is disposable, so the test installs the package on it.
       - name: Install and check the package
         run: scripts/test-application-deb.sh --keep target/debian/torrplay.deb
@@ -390,6 +395,7 @@ jobs:
           path: |
             target/debian/torrplay.deb
             target/appimage/torrplay.AppImage
+            target/appimage/torrplay.mpv-source.tar
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

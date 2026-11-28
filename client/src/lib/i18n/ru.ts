@@ -45,6 +45,21 @@ export const ru: Messages = {
     signOut: "Выйти",
   },
   themes: { system: "Как в системе", light: "Светлая", dark: "Тёмная" },
+  playerChoice: {
+    defaultPlayer: "Плеер по умолчанию",
+    choose: "Выбрать плеер",
+    builtIn: "Встроенный плеер",
+    torrplay: "TorrPlay Player",
+    installed: "Установленный плеер",
+    separateWindow: "Откроется в отдельном окне",
+    chooseApplication: "Выбрать приложение",
+    settingsFailed: "Не удалось обновить настройки плеера.",
+    playBuiltIn: "Смотреть во встроенном плеере",
+    launchFailed: "Не удалось открыть выбранный плеер.",
+    launching: "Открываем плеер…",
+    stopInstalled: "Вы остановили воспроизведение в установленном плеере?",
+    progressUnconfirmed: "Не удалось подтвердить сохранение прогресса просмотра.",
+  },
   settings: {
     title: "Настройки",
     sections: {

@@ -59,7 +59,10 @@ def native_packages(appdir):
         if path.is_symlink() or not path.is_file():
             continue
         name = path.relative_to(appdir).as_posix()
-        if name in {"AppRun", "AppRun.wrapped", "usr/bin/torrplay", "usr/bin/torrplay-desktop"}:
+        if name in {
+            "AppRun", "AppRun.wrapped", "usr/bin/torrplay", "usr/bin/torrplay-desktop",
+            "usr/bin/torrplay-gpui-player",
+        }:
             continue
         identity = binary_identity(path)
         if identity is None:
@@ -102,6 +105,7 @@ def main():
         "File paths are relative to the AppImage filesystem.",
         "",
         "AppRun and AppImage runtime: usr/share/doc/torrplay/APPIMAGE-RUNTIME-NOTICES.txt",
+        "The matching mpv source archive is distributed beside the AppImage.",
         "",
     ]
     sources = [line.split("\t") for line in metadata.splitlines()]

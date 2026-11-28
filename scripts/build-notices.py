@@ -18,6 +18,7 @@ give the same file. Run it from the repository root:
     python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt
 """
 
+import argparse
 import hashlib
 import json
 import shutil
@@ -64,19 +65,25 @@ def normalized(text):
     return " ".join(text.split())
 
 
-def crates():
+def crates(gpui_target):
     """Each license text of the crates, with the crates under it, but TorrPlay's
     own, which its license covers."""
     groups = {}
     with tempfile.TemporaryDirectory() as directory:
-        for manifest, features in MANIFESTS:
+        manifests = [(manifest, features, []) for manifest, features in MANIFESTS]
+        if gpui_target:
+            manifests.append(("player/Cargo.toml", [], ["--target", gpui_target]))
+        for manifest, features, targets in manifests:
             output = Path(directory) / "about.json"
             # cargo-about reads the crates offline, from where cargo puts them.
-            subprocess.run([command("cargo"), "fetch", "--locked", "--manifest-path", manifest], check=True)
+            subprocess.run(
+                [command("cargo"), "fetch", "--locked", "--manifest-path", manifest],
+                check=True,
+            )
             subprocess.run(
                 [command("cargo"), "about", "generate", "--format", "json", "--locked",
                  "--offline", "--fail", "-c", "about.toml", "-m", manifest,
-                 "-o", str(output), *features],
+                 "-o", str(output), *features, *targets],
                 check=True,
             )
             for license in json.loads(output.read_text(encoding="utf-8"))["licenses"]:
@@ -202,8 +209,10 @@ def scalar_notice():
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} OUT")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--gpui-target", help="include the Linux GPUI player for this Rust target")
+    args = parser.parse_args()
     config = tomllib.loads(Path("packaging/notices.toml").read_text(encoding="utf-8"))
     web_groups, versions = web_client(config["npm"])
     lines = [
@@ -215,14 +224,14 @@ def main():
     ]
     lines += ffmpeg_notices(config["ffmpeg"], versions)
     lines += section("The web client's packages", web_groups)
-    lines += section("Rust crates", crates())
+    lines += section("Rust crates", crates(args.gpui_target))
     lines += scalar_notice()
     # Some packages' license files are the license's short notice alone, as
     # Video.js's, which refers to the whole text the license asks to give.
     apache = Path("LICENSES/Apache-2.0.txt").read_text(encoding="utf-8").strip("\n")
     lines += [RULE, "Apache License, version 2.0", RULE, "", apache, ""]
 
-    out = Path(sys.argv[1])
+    out = args.out
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(lines), encoding="utf-8", newline="\n")
     print(out)

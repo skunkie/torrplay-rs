@@ -618,6 +618,161 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(self.run_it("--invented").returncode, 2)
 
 
+class PlayerTests(unittest.TestCase):
+    """The standalone player chooser through the application's real IPC."""
+
+    def setUp(self):
+        self.environment = Environment()
+        self.addCleanup(self.environment.remove)
+        player = os.path.join(self.environment.root, "test-player")
+        with open(player, "w", encoding="utf-8") as output:
+            output.write(
+                "#!/bin/sh\n"
+                "IFS= read -r url\n"
+                "printf '%s\\n' '{\"event\":\"position\",\"position\":1,\"duration\":100}'\n"
+                "printf '%s\\n' '{\"event\":\"completed\",\"position\":100,\"duration\":100}'\n"
+                "cat >/dev/null\n"
+                "printf '%s\\n' '{\"event\":\"closed\",\"position\":1,\"duration\":100}'\n"
+            )
+        os.chmod(player, stat.S_IRWXU)
+        self.environment.variables["TORRPLAY_GPUI_PLAYER"] = player
+
+    def upload_video(self):
+        def ready():
+            try:
+                with urllib.request.urlopen(ORIGIN + "/readyz", timeout=5) as response:
+                    return response.status == 200
+            except urllib.error.HTTPError as error:
+                if error.code != 503:
+                    raise
+                return False
+
+        wait_until(ready, READY_SECONDS, "the standalone server to be ready")
+        path = write_torrent(self.environment.root, "Invented Player.mkv")
+        with open(path, "rb") as source:
+            metainfo = source.read()
+        boundary = "torrplay-player-test"
+        form = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"metainfo\"; "
+            "filename=\"sample.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
+        ).encode() + metainfo + f"\r\n--{boundary}--\r\n".encode()
+        request = urllib.request.Request(
+            ORIGIN + "/api/v1/torrents",
+            data=form,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.load(response)
+
+    def test_player_choice_is_local_and_updates_progress(self):
+        driver = Driver(self.environment)
+        try:
+            driver.go("/settings/playback")
+            driver.click("//select[@id='default-player']/option[@value='torrplay']")
+            wait_until(
+                lambda: driver.script(
+                    "return document.querySelector('#default-player')?.value === 'torrplay'"
+                ),
+                15,
+                "the saved player choice",
+            )
+            driver.go("/demo/settings/playback")
+            wait_until(
+                lambda: driver.script("return document.querySelector('#settings-form') !== null"),
+                15,
+                "the browser demo settings",
+            )
+            self.assertFalse(
+                driver.script("return document.querySelector('#default-player') !== null")
+            )
+            driver.go("/settings/playback")
+            wait_until(
+                lambda: driver.script(
+                    "return document.querySelector('#default-player')?.value === 'torrplay'"
+                ),
+                15,
+                "the saved choice after reloading",
+            )
+            torrent = self.upload_video()
+            driver.go("/titles/" + torrent["id"])
+            play = "//a[@data-playback and @data-focus-start]"
+            watch = wait_until(
+                lambda: driver.script(
+                    "return document.querySelector('a[data-playback][data-focus-start]')?.pathname"
+                ),
+                20,
+                "the primary playback action",
+            )
+            driver.click(play)
+            with urllib.request.urlopen(ORIGIN + "/api/v1/profiles", timeout=10) as response:
+                profile = next(
+                    profile for profile in json.load(response)["items"]
+                    if profile["kind"] == "person"
+                )
+            progress_url = (
+                f"{ORIGIN}/api/v1/profiles/{profile['id']}/torrents/{torrent['id']}/progress"
+            )
+            def saved_progress():
+                with urllib.request.urlopen(progress_url, timeout=10) as response:
+                    return next(iter(json.load(response)["items"]), None)
+
+            saved = wait_until(saved_progress, 20, "the companion's completion save")
+            self.assertTrue(saved["viewed"])
+            self.assertEqual(saved["position_seconds"], 0)
+            driver.go(watch)
+            button = "//button[normalize-space()='Play in built-in player']"
+            wait_until(lambda: driver._find(button), 15, "the explicit switch back to built-in")
+            self.assertFalse(driver.script("return !!document.querySelector('video')"))
+            driver.click(button)
+            wait_until(lambda: not driver._find(button), 15, "the companion to finish")
+            self.assertEqual(saved_progress()["position_seconds"], 0)
+        finally:
+            driver.stop()
+
+    def test_a_one_launch_choice_uses_the_saved_installed_app(self):
+        environment = self.environment
+        application_id = "org.torrplay.TestPlayer.desktop"
+        applications = os.path.join(environment.variables["XDG_DATA_HOME"], "applications")
+        os.makedirs(applications)
+        capture_path = os.path.join(environment.root, "received-uri")
+        helper = os.path.join(environment.root, "capture-player-uri")
+        with open(helper, "w", encoding="utf-8") as output:
+            output.write(f'#!/bin/sh\nprintf "%s" "$1" > "{capture_path}"\n')
+        os.chmod(helper, stat.S_IRWXU)
+        with open(os.path.join(applications, application_id), "w", encoding="utf-8") as entry:
+            entry.write(
+                "[Desktop Entry]\nType=Application\nName=Sample Media App\n"
+                f'Exec="{helper}" %u\nMimeType=video/mp4;\n'
+            )
+        config = os.path.join(environment.variables["XDG_CONFIG_HOME"], "org.torrplay.desktop")
+        os.makedirs(config)
+        with open(os.path.join(config, "player.json"), "w", encoding="utf-8") as settings:
+            json.dump({"player": "built_in", "application_id": application_id}, settings)
+
+        driver = Driver(environment)
+        try:
+            torrent = self.upload_video()
+            driver.go("/titles/" + torrent["id"])
+            driver.click("(//button[normalize-space()='Choose player'])[1]")
+            driver.click("//button[normalize-space()='Sample Media App']")
+            wait_until(lambda: os.path.getsize(capture_path) if os.path.exists(capture_path) else
+                       0, 15, "the installed app to receive the media URI")
+            with open(capture_path, encoding="utf-8") as received:
+                url = received.read()
+            self.assertTrue(url.startswith(f"{ORIGIN}/api/v1/torrents/{torrent['id']}/files/"))
+            self.assertTrue(url.endswith("/content"))
+            driver.go("/settings/playback")
+            wait_until(
+                lambda: driver.script(
+                    "return document.querySelector('#default-player')?.value === 'built_in'"
+                ),
+                15,
+                "the saved default after the one-launch choice",
+            )
+        finally:
+            driver.stop()
+
+
 class LifecycleTests(unittest.TestCase):
     """Starting and stopping, each with a fresh application and no WebDriver."""
 

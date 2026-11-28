@@ -10,6 +10,7 @@ SPDX-License-Identifier: MIT
   import DownloadPanel from "../components/DownloadPanel.svelte";
   import Hero from "../components/Hero.svelte";
   import Icon from "../components/Icon.svelte";
+  import PlayerChooser from "../components/PlayerChooser.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
   import WatchedBar from "../components/WatchedBar.svelte";
   import type { Torrent, TorrentStatistics } from "../lib/backend";
@@ -127,10 +128,11 @@ SPDX-License-Identifier: MIT
 {#snippet row(item: Playable, label: string, detail: string | undefined, badge?: number)}
   {@const status = progressLabel(item.progress)}
   {@const current = item === resume}
-  <li>
+  <li class="flex items-center gap-2">
     <a
       href={torrent ? watchPath(torrent.id, item.file.id) : undefined}
-      class="flex min-h-16 items-center gap-3.5 rounded-2xl border-2 bg-tile px-4 py-2 {current
+      data-playback
+      class="flex min-h-16 min-w-0 grow items-center gap-3.5 rounded-2xl border-2 bg-tile px-4 py-2 {current
         ? 'border-accent'
         : 'border-transparent'}"
     >
@@ -164,6 +166,9 @@ SPDX-License-Identifier: MIT
         <span class="shrink-0 text-right text-xs text-text-muted">{status}</span>
       {/if}
     </a>
+    {#if torrent}
+      <PlayerChooser path={watchPath(torrent.id, item.file.id)} />
+    {/if}
   </li>
 {/snippet}
 
@@ -216,13 +221,19 @@ SPDX-License-Identifier: MIT
       <div class="mt-1 flex flex-wrap gap-2.5 empty:hidden">
         {#if resume}
           {@const episode = resume.file.episode}
-          <a href={watchPath(torrent.id, resume.file.id)} data-focus-start class="btn btn-hero">
+          <a
+            href={watchPath(torrent.id, resume.file.id)}
+            data-playback
+            data-focus-start
+            class="btn btn-hero"
+          >
             <Icon name="play" class="size-4" />
             {started ? t().progress.resume : t().common.play}
             {#if torrent.kind === "series" && episode}
               {t().episodes.short(episode.season, episode.number)}
             {/if}
           </a>
+          <PlayerChooser path={watchPath(torrent.id, resume.file.id)} />
         {/if}
         {#if torrent.retention !== "temporary"}
           <a href={editPath(torrent.id)} class="btn h-12 rounded-button btn-glass px-5">

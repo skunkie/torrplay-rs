@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: 2026 TorrPlay
+//
+// SPDX-License-Identifier: MIT
+
+import { afterEach, expect, it, vi } from "vitest";
+
+import { explicitPlayback, playerChoice, saveBuiltIn } from "./choice.svelte";
+
+vi.mock("../profile.svelte", () => ({ profiles: { current: { id: "profile" } } }));
+vi.mock("../session.svelte", () => ({ session: { token: undefined } }));
+
+afterEach(() => {
+  delete window.__TORRPLAY_PLAYER_CHOICE__;
+  playerChoice.supported = false;
+  playerChoice.options = undefined;
+});
+
+function gate() {
+  let open = () => {};
+  const pending = new Promise<void>((resolve) => {
+    open = () => resolve();
+  });
+  return { open, pending };
+}
+
+it("dispatches the external player after both the outgoing save and preload release settle", async () => {
+  const status = {
+    player: "torrplay" as const,
+    torrplay: true,
+    installed: null,
+    external: false,
+    installed_active: false,
+    unconfirmed: false,
+  };
+  const save = gate();
+  const release = gate();
+  const dispatched: string[] = [];
+  const bridge: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
+    async (
+      choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0],
+      before?: Promise<void>,
+    ) => {
+      await before;
+      dispatched.push(choice.action);
+      if (choice.action === "save_built_in") await save.pending;
+      return status;
+    },
+    { playbackAction: () => undefined },
+  );
+  window.__TORRPLAY_PLAYER_CHOICE__ = bridge;
+  playerChoice.supported = true;
+  playerChoice.options = status;
+
+  saveBuiltIn("torrent", "file", { position: 30, duration: 100 });
+  expect(explicitPlayback("/watch/torrent/file", "torrplay", 30, release.pending)).toBe(true);
+  await vi.waitFor(() => expect(dispatched).toEqual(["save_built_in"]));
+  save.open();
+  await Promise.resolve();
+  expect(dispatched).toEqual(["save_built_in"]);
+  release.open();
+  await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
+  expect(dispatched).toEqual(["save_built_in", "launch"]);
+});

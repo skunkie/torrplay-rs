@@ -380,6 +380,21 @@ or parser, so a plugin wrongly on it costs only size, never playback. The bundle
 after the product, `torr-play`, with no setting for it, so
 `scripts/build-application-linux.sh` renames it.
 
+The standalone Linux application also packages TorrPlay Player as specified
+in [ADR 17](adr/0017-player-choice.md#linux-packages). Install the distribution's
+mpv 0.37 or newer and enable its APT source index before building. The Debian
+package installs the companion and depends on mpv. The AppImage carries the
+companion and mpv. Distribute the generated `torrplay.mpv-source.tar` beside
+the AppImage.
+
+For a local development run, build the companion with
+`cargo build --locked --manifest-path player/Cargo.toml` and set
+`TORRPLAY_GPUI_PLAYER` to the absolute path of the resulting executable
+before starting the standalone app. The companion uses X11 or XWayland and
+requires the Vulkan loader and the X11 keyboard libraries. On Debian and
+Ubuntu, install the development packages `libfontconfig1-dev`,
+`libfreetype-dev`, `libxcb1-dev`, and `libxkbcommon-x11-dev` to build it.
+
 The bundler downloads the AppImage's tools, AppRun, linuxdeploy, and its AppImage
 plugin, without checking them, the plugin from a release that changes, and the
 plugin's `appimagetool` downloads the AppImage runtime the same way. So the

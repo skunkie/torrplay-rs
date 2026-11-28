@@ -8,6 +8,7 @@ SPDX-License-Identifier: MIT
   import Hero from "../components/Hero.svelte";
   import Icon from "../components/Icon.svelte";
   import MediaIcon from "../components/MediaIcon.svelte";
+  import PlayerChooser from "../components/PlayerChooser.svelte";
   import Poster from "../components/Poster.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
   import TemporaryTorrentRows from "../components/TemporaryTorrentRows.svelte";
@@ -99,12 +100,14 @@ SPDX-License-Identifier: MIT
         <!-- When the actions stack, this spans both sides so Up and Down can reach Dismiss. -->
         <a
           href={watchPath(lead.torrent.id, lead.file.id)}
+          data-playback
           data-focus-start
           class="btn btn-hero max-md:px-3 max-md:@max-[18rem]:h-auto max-md:@max-[18rem]:min-h-12 max-md:@max-[18rem]:w-full max-md:@max-[18rem]:wrap-anywhere"
         >
           <Icon name="play" class="size-4" />
           {lead.reason === "next_episode" ? t().common.play : t().progress.resume}
         </a>
+        <PlayerChooser path={watchPath(lead.torrent.id, lead.file.id)} />
         <!-- On phones, keep this link in the same column as Dismiss. -->
         <a
           href={titlePath(lead.torrent.id)}
@@ -136,6 +139,7 @@ SPDX-License-Identifier: MIT
             <li class="flex items-center gap-2 rounded-2xl bg-tile pr-2">
               <a
                 href={watchPath(entry.torrent.id, entry.file.id)}
+                data-playback
                 class="flex min-h-19 min-w-0 grow items-center gap-3.5 rounded-2xl pl-4"
               >
                 <span
@@ -161,6 +165,7 @@ SPDX-License-Identifier: MIT
                   </span>
                 </span>
               </a>
+              <PlayerChooser path={watchPath(entry.torrent.id, entry.file.id)} />
               {@render dismiss(entry, "text-text-muted")}
             </li>
           {/each}

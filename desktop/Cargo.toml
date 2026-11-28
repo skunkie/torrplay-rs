@@ -26,7 +26,10 @@ unwrap_used = "warn"
 default = ["engine"]
 # The application: the server and its engine in this process. The build takes one of
 # this and `client`.
-engine = ["dep:tempfile", "dep:tokio", "dep:torrplay", "dep:torrplay-engine"]
+engine = [
+    "dep:getrandom", "dep:gtk", "dep:reqwest", "dep:serde", "dep:tempfile", "dep:tokio", "dep:torrplay",
+    "dep:torrplay-api", "dep:torrplay-engine",
+]
 # The client adds a GTK Help button on Linux and finds the service's process
 # through the service manager on Windows. Build with `--no-default-features --features client`.
 client = ["dep:gtk", "dep:tauri-plugin-shell", "dep:windows-service"]
@@ -44,7 +47,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"], optional = true }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync"], optional = true }
 torrplay = { path = "../crates/torrplay", optional = true }
 torrplay-engine = { path = "../crates/torrplay-engine", optional = true }
 torrplay-settings-file = { path = "../crates/torrplay-settings-file" }
@@ -55,8 +58,13 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 windows-service = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+getrandom = { version = "0.3", optional = true }
 gtk = { version = "0.18", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 tauri-plugin-shell = { version = "2.6", optional = true }
+tempfile = { version = "3", optional = true }
+torrplay-api = { path = "../crates/torrplay-api", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = { version = "3", optional = true }

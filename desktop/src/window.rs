@@ -239,6 +239,11 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
         });
     #[cfg(windows)]
     let builder = builder.initialization_script(help_script);
+    #[cfg(all(target_os = "linux", feature = "engine"))]
+    let builder = match app.try_state::<crate::player_choice::NativePlayers>() {
+        Some(players) => builder.initialization_script(players.initialization_script()),
+        None => builder,
+    };
     #[cfg(all(target_os = "linux", feature = "client"))]
     let (builder, has_help) = {
         let has_help = std::path::Path::new(crate::client::HELP_PATH).is_file();

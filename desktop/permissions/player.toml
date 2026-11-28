@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+[[permission]]
+identifier = "allow-player-choice"
+description = "Access to the standalone Linux application's player controls."
+commands.allow = ["player_choice"]

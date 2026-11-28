@@ -30,12 +30,14 @@ export class PlaybackPreload {
   #fileId: string;
   #stopPolling: (() => void) | undefined;
   #closed = false;
+  #starting: Promise<void>;
+  #cancelled: Promise<void> | undefined;
 
   constructor(backend: Backend, torrentId: string, fileId: string, offset: number | undefined) {
     this.#backend = backend;
     this.#torrentId = torrentId;
     this.#fileId = fileId;
-    void this.#start(offset);
+    this.#starting = this.#start(offset);
   }
 
   /** Starts playback without waiting for the rest of the preload, which
@@ -48,12 +50,21 @@ export class PlaybackPreload {
   destroy(): void {
     this.#closed = true;
     this.#stopPolling?.();
-    if (!this.settled && this.current) {
-      this.#backend
-        .deletePreload(this.#torrentId, this.#fileId, this.current.id)
-        // It expires by itself if this fails.
-        .catch(() => {});
-    }
+    if (!this.settled) void this.#cancel().catch(() => {});
+  }
+
+  /** A handoff cancels even a settled preload and waits for the release. */
+  async release(): Promise<void> {
+    this.#closed = true;
+    this.#stopPolling?.();
+    await this.#starting;
+    await this.#cancel();
+  }
+
+  #cancel(): Promise<void> {
+    if (!this.current) return Promise.resolve();
+    this.#cancelled ??= this.#backend.deletePreload(this.#torrentId, this.#fileId, this.current.id);
+    return this.#cancelled;
   }
 
   async #start(offset: number | undefined): Promise<void> {

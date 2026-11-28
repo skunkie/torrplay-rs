@@ -121,6 +121,9 @@ English message.
 | Play now / Stay here | Смотреть сейчас / Остаться | The end of an episode; `Начнётся через 8 секунд` counts down |
 | Search | Поиск | `Найти` for the action |
 | Player | Плеер | Inanimate: `выберите плеер` |
+| Default player | Плеер по умолчанию | Local playback preference |
+| Built-in player | Встроенный плеер | Playback in the TorrPlay window |
+| Installed player | Установленный плеер | An application chosen with the system picker |
 | Audio track | Звуковая дорожка | `Дорожка` alone once the context is clear; not `аудиотрек`. Menus label a track by its language from `Intl.DisplayNames`, capitalized at the start: `Английский (AC-3, 5.1)` |
 | Mono / Stereo / channels | Моно / Стерео / `6 каналов` | Surround layouts stay `5.1` and `7.1` |
 | Unknown language | Язык не указан | A track whose container names no language |

@@ -44,6 +44,21 @@ export const en = {
     signOut: "Sign out",
   },
   themes: { system: "System", light: "Light", dark: "Dark" },
+  playerChoice: {
+    defaultPlayer: "Default player",
+    choose: "Choose player",
+    builtIn: "Built-in player",
+    torrplay: "TorrPlay Player",
+    installed: "Installed player",
+    separateWindow: "Opens in a separate window",
+    chooseApplication: "Choose application",
+    settingsFailed: "Could not update player settings.",
+    playBuiltIn: "Play in built-in player",
+    launchFailed: "The selected player could not start.",
+    launching: "Opening player…",
+    stopInstalled: "Have you stopped playback in the installed player?",
+    progressUnconfirmed: "Some playback progress could not be confirmed.",
+  },
   settings: {
     title: "Settings",
     sections: {

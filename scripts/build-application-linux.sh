@@ -10,8 +10,9 @@
 # with its manual page, and an AppImage. Run it from the repository root on
 # x86_64 or aarch64 once the web client is built (`pnpm build` in client),
 # with the Tauri CLI, Python 3.11 or later, Pandoc 3.12.1, patchelf,
-# cargo-about, and GStreamer's plugins installed. DEB and APPIMAGE are the
-# packages to write:
+# cargo-about, mpv, and GStreamer's plugins installed. APT needs the
+# distribution's source indexes for the installed mpv. DEB and APPIMAGE
+# are the packages to write:
 #
 #   scripts/build-application-linux.sh target/debian/torrplay.deb target/appimage/torrplay.AppImage
 
@@ -23,23 +24,37 @@ if [[ $# -ne 2 ]]; then
 fi
 out=$1
 appimage_out=$2
+mpv_source_out="${appimage_out%.AppImage}.mpv-source.tar"
 arch=$(uname -m)
+target=$(rustc -vV | sed -n 's/^host: //p')
 [[ -f client/dist/index.html ]] || {
   echo "the web client is not built: run pnpm build in client" >&2
+  exit 1
+}
+mpv_version=$(dpkg-query -W -f='${Version}' mpv) || {
+  echo "install the distribution's mpv before building the application packages" >&2
+  exit 1
+}
+dpkg --compare-versions "$mpv_version" ge 0.37.0 || {
+  echo "mpv 0.37.0 or newer is required, found $mpv_version" >&2
   exit 1
 }
 
 scripts/build-man-pages.sh target/man >/dev/null
 # TorrPlay's license and the third-party notices, which the packages install
 # beside it.
-python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt >/dev/null
+python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt \
+  --gpui-target "$target" >/dev/null
 
 # The bundler takes an extra executable named for the target, from beside the
 # configuration, and installs it without that suffix.
-cargo build --release --locked -p torrplay
-target=$(rustc -vV | sed -n 's/^host: //p')
+cargo build --release --locked -p torrplay --target-dir target
+cargo build --release --locked --manifest-path player/Cargo.toml \
+  --target-dir target/gpui-player
 mkdir -p desktop/binaries
 cp target/release/torrplay "desktop/binaries/torrplay-$target"
+strip --strip-unneeded -o "desktop/binaries/torrplay-gpui-player-$target" \
+  target/gpui-player/release/torrplay-gpui-player
 
 # The bundler downloads the AppImage's tools into its cache unless they are
 # there already, without checking them, and the AppImage plugin from a
@@ -67,6 +82,26 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 tools="$work/cache/tauri"
 mkdir -p "$tools"
+
+# Use the signed APT archive for the exact source of the distro binary.
+mpv_source=$(dpkg-query -W -f='${source:Package}=${source:Version}' mpv)
+mkdir "$work/mpv-source"
+(cd "$work/mpv-source" && apt-get source --download-only "$mpv_source")
+compgen -G "$work/mpv-source/mpv_*.dsc" >/dev/null
+tar -cf "$work/mpv-source.tar" -C "$work/mpv-source" .
+
+# Linux-only additions to the shared packaging overlay. linuxdeploy scans
+# usr/bin and includes any libraries its executables need.
+cat >"$work/linux.json" <<'EOF'
+{
+  "bundle": {
+    "externalBin": ["binaries/torrplay", "binaries/torrplay-gpui-player"],
+    "linux": {
+      "appimage": { "files": { "/usr/bin/mpv": "/usr/bin/mpv" } }
+    }
+  }
+}
+EOF
 
 # Downloads URL to the file PATH, made executable, once it matches the
 # SHA-256 pinned for KEY.
@@ -138,7 +173,8 @@ mkdir "$work/tmp"
   GSTREAMER_PLUGINS_DIR="$work/gstreamer" \
   TORRPLAY_APPIMAGE_NOTICES="$PWD/../scripts/appimage-notices.py" \
   TORRPLAY_APPIMAGE_PLUGIN="$work/pinned-appimage-plugin.AppImage" \
-  cargo tauri build --verbose --bundles deb,appimage --config tauri.bundle.conf.json -- --locked)
+  cargo tauri build --verbose --bundles deb,appimage --config tauri.bundle.conf.json \
+    --config "$work/linux.json" -- --locked)
 built=("$bundles"/deb/*.deb)
 [[ ${#built[@]} -eq 1 && -f ${built[0]} ]] || {
   echo "the bundler did not make one package in $bundles/deb" >&2
@@ -155,15 +191,17 @@ dpkg-deb --raw-extract "${built[0]}" "$work/root"
 control="$work/root/DEBIAN/control"
 mkdir "$work/debian"
 printf 'Source: torrplay\n\nPackage: torrplay\nArchitecture: any\n' >"$work/debian/control"
-depends=$(cd "$work" && dpkg-shlibdeps -O root/usr/bin/torrplay-desktop root/usr/bin/torrplay)
+depends=$(cd "$work" && dpkg-shlibdeps -O root/usr/bin/torrplay-desktop root/usr/bin/torrplay \
+  root/usr/bin/torrplay-gpui-player)
 depends=${depends#shlibs:Depends=}
 [[ $depends == *libc6* ]] || {
   echo "dpkg-shlibdeps found no C library dependency: $depends" >&2
   exit 1
 }
+# GPUI loads Vulkan at runtime, so dpkg-shlibdeps cannot see this dependency.
 sed -i -e 's/^Package: .*/Package: torrplay/' \
   -e 's/^Version: \(.*\)$/Version: \1-1/' \
-  -e "s/^Depends: .*/Depends: $depends/" "$control"
+  -e "s/^Depends: .*/Depends: $depends, libvulkan1, mpv (>= 0.37.0)/" "$control"
 mkdir -p "$(dirname "$out")"
 dpkg-deb --root-owner-group --build "$work/root" "$out" >/dev/null
 echo "$out"
@@ -202,4 +240,6 @@ if image != runtime:
 EOF
 mkdir -p "$(dirname "$appimage_out")"
 cp "${images[0]}" "$appimage_out"
+cp "$work/mpv-source.tar" "$mpv_source_out"
 echo "$appimage_out"
+echo "$mpv_source_out"

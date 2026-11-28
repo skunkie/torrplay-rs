@@ -3,13 +3,15 @@
 # SPDX-License-Identifier: MIT
 
 # cargo-about's configuration, from which scripts/build-notices.py lists the
-# crates the packages ship and their licenses, for both Cargo workspaces. The
+# crates the packages ship and their licenses across the Cargo workspaces. The
 # accepted licenses are deny.toml's, which decides them; keep the two lists
 # the same.
 
 accepted = [
     "Apache-2.0",
+    "BSD-2-Clause",
     "BSD-3-Clause",
+    "CC0-1.0",
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",

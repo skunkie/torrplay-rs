@@ -38,10 +38,15 @@ echo "== the package"
 [[ "$(field Package)" == torrplay ]] || fail "the package is named $(field Package)"
 [[ "$(field Conflicts)" == *torrplay-service* ]] ||
   fail "the package does not conflict with the service edition's"
+[[ "$(field Depends)" == *"mpv (>= 0.37.0)"* ]] ||
+  fail "the package must depend on mpv"
+if dpkg-deb --fsys-tarfile "$package" | tar -tf - | grep -E '(^|/)usr/bin/mpv$'; then
+  fail "the package includes a copy of mpv"
+fi
 
 echo "== install"
 sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes "$package"
-for path in /usr/bin/torrplay-desktop /usr/bin/torrplay \
+for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplay-gpui-player \
   /usr/share/man/man1/torrplay.1.gz /usr/share/doc/torrplay/copyright \
   /usr/share/doc/torrplay/THIRD-PARTY-NOTICES.txt; do
   [[ -e $path ]] || fail "the package installed no $path"
@@ -57,6 +62,8 @@ version=${version%-*}
   fail "/usr/bin/torrplay-desktop is not this version's"
 [[ "$(/usr/bin/torrplay --version)" == "torrplay $version" ]] ||
   fail "/usr/bin/torrplay is not this version's"
+mpv_version=$(/usr/bin/torrplay-gpui-player --mpv-version)
+[[ $mpv_version == mpv\ * ]] || fail "the GPUI player cannot run the system mpv"
 
 entry=$(dpkg-query --listfiles torrplay | grep '^/usr/share/applications/.*\.desktop$') ||
   fail "the package installed no desktop entry"
@@ -75,7 +82,8 @@ fi
 
 echo "== removal"
 sudo DEBIAN_FRONTEND=noninteractive apt-get purge --yes torrplay
-for path in /usr/bin/torrplay-desktop /usr/bin/torrplay "$entry" /usr/share/doc/torrplay; do
+for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplay-gpui-player \
+  "$entry" /usr/share/doc/torrplay; do
   [[ ! -e $path ]] || fail "removing the package left $path"
 done
 
