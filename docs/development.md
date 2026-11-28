@@ -750,6 +750,38 @@ The client includes its man page and opens
 `/usr/share/doc/torrplay-client/help/index.html` through the title-bar
 **Help** button or the **TorrPlay Client Help** applications-menu entry.
 
+### Testing the Fedora service lifecycle
+
+The lifecycle CI jobs boot a checksum-pinned Fedora 45 Cloud image on
+x86_64 and aarch64 with its stock SELinux policy enforcing. The aarch64
+guest runs under QEMU on an x86_64 runner using RPMs built on aarch64.
+Each job installs two service RPM releases with different settings templates.
+It checks the systemd preset, active and stopped upgrades, disabled and
+masked units, refusal of a hand-installed unit, and retained settings,
+service account, and data after erase and reinstall.
+
+To reproduce a job, download its `lifecycle-fedora-<arch>` artifact into
+`target/fedora-lifecycle/fixtures`. Install the guest architecture's QEMU
+emulator, qemu-img, genisoimage, and OVMF firmware for x86_64 or AAVMF
+firmware for aarch64. Set `FEDORA_VM_ARCH` to the architecture of the
+downloaded RPMs. It defaults to the host architecture.
+
+```sh
+fixtures=target/fedora-lifecycle/fixtures
+(cd "$fixtures" && sha256sum --check SHA256SUMS)
+FEDORA_VM_ARCH=aarch64 bash scripts/run-fedora-service-vm.sh \
+    "$fixtures/base.rpm" "$fixtures/upgrade.rpm" \
+    target/fedora-lifecycle/serial.log
+```
+
+The guest disconnects its network after installing the Fedora prerequisite.
+The fixture uses a nondefault loopback API port and adds a synthetic disk
+torrent to make the packaged service create a file under `/srv`. For a
+custom local download path, give the `torrplay` account write access, add
+the directory to `ReadWritePaths=` in a systemd drop-in, and use
+`restorecon` to apply the policy's expected labels. The test checks the
+labels and queries the SELinux audit log for service denials.
+
 ## Generating offline help
 
 [ADR 14](adr/0014-offline-help.md) uses the same Markdown assembler for

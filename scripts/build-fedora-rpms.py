@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCES = ROOT / "target/reference/fedora"
 LINUX = ROOT / "packaging/linux"
-RELEASE = "1.fc45"
+FEDORA_VERSION = "45"
 PACKAGES = ("torrplay-service", "torrplay-client")
 
 
@@ -43,11 +43,11 @@ def query(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def stage_references(version):
+def stage_references(directory, version):
     generator = (sys.executable, ROOT / "scripts/build-reference.py")
-    run(*generator, "man", "--distribution", "fedora", "--version", version, REFERENCES / "man")
+    run(*generator, "man", "--distribution", "fedora", "--version", version, directory / "man")
     run(*generator, "html", "--platform", "linux", "--edition", "client",
-        "--distribution", "fedora", "--version", version, REFERENCES)
+        "--distribution", "fedora", "--version", version, directory)
 
 
 def check_packages(service, client, arch, version):
@@ -76,25 +76,26 @@ def check_packages(service, client, arch, version):
         raise ValueError("the client help must be installed even with RPM documentation excluded")
 
 
-def package(output, cargo_version, version):
+def package(output, cargo_version, version, release, references, settings_template):
     run(sys.executable, ROOT / "scripts/check-reference.py",
-        "--fedora-references", REFERENCES, "--version", f"{version}-{RELEASE}")
-    if query("rpm", "--eval", "%{?fedora}") != "45":
-        raise ValueError("build the RPMs in a Fedora 45 environment")
+        "--fedora-references", references, "--version", f"{version}-{release}")
+    if query("rpm", "--eval", "%{?fedora}") != FEDORA_VERSION:
+        raise ValueError(f"build the RPMs in a Fedora {FEDORA_VERSION} environment")
     arch = query("rpm", "--eval", "%{_arch}")
     sources = {
         "torrplay": ROOT / "target/release/torrplay",
         "torrplay-client": ROOT / "desktop/target/client/release/torrplay-desktop",
         "icon.png": ROOT / "desktop/icons/icon.png",
-        "index.html": REFERENCES / "help/index.html",
+        "index.html": references / "help/index.html",
         "MIT.txt": ROOT / "LICENSES/MIT.txt",
         "THIRD-PARTY-NOTICES.txt": ROOT / "target/notices/THIRD-PARTY-NOTICES.txt",
+        "torrplay.env": settings_template,
     }
     sources.update((name, LINUX / name) for name in (
-        "torrplay.service", "torrplay.sysusers", "torrplay.env", "torrplay.firewalld.xml",
+        "torrplay.service", "torrplay.sysusers", "torrplay.firewalld.xml",
         "org.torrplay.client.desktop", "org.torrplay.client.help.desktop",
     ))
-    sources.update((name, REFERENCES / "man" / name) for name in (
+    sources.update((name, references / "man" / name) for name in (
         "torrplay.1.gz", "torrplay.env.5.gz", "torrplay-client.1.gz",
     ))
     for name in ("torrplay", "torrplay-client"):
@@ -109,10 +110,10 @@ def package(output, cargo_version, version):
             shutil.copy2(path, topdir / "SOURCES" / name)
         run("rpmbuild", "-bb", "--define", f"_topdir {topdir}",
             "--define", f"_tmppath {topdir}", "--define", f"torrplay_version {version}",
-            "--define", f"torrplay_release {RELEASE}", LINUX / "torrplay.spec")
-        rpms = [topdir / "RPMS" / arch / f"{name}-{version}-{RELEASE}.{arch}.rpm"
+            "--define", f"torrplay_release {release}", LINUX / "torrplay.spec")
+        rpms = [topdir / "RPMS" / arch / f"{name}-{version}-{release}.{arch}.rpm"
                 for name in PACKAGES]
-        check_packages(*rpms, arch, f"{version}-{RELEASE}")
+        check_packages(*rpms, arch, f"{version}-{release}")
         for path in rpms:
             destination = output / path.name
             path.replace(destination)
@@ -122,15 +123,24 @@ def package(output, cargo_version, version):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("stage-references", help="generate the Fedora man pages and offline help")
+    stage = commands.add_parser("stage-references", help="generate the Fedora man pages and offline help")
     build = commands.add_parser("package", help="package the prebuilt binaries and references")
     build.add_argument("output", type=Path)
+    build.add_argument("--settings-template", type=Path, default=LINUX / "torrplay.env",
+                       help="source for the installed service settings template")
+    for command in (stage, build):
+        command.add_argument("--revision", type=int, default=1, help="positive RPM release revision")
     args = parser.parse_args()
+    if args.revision < 1:
+        parser.error("--revision must be positive")
+    release = f"{args.revision}.fc{FEDORA_VERSION}"
+    references = REFERENCES if args.revision == 1 else REFERENCES / f"revision-{args.revision}"
     cargo_version, version = package_versions()
     if args.command == "stage-references":
-        stage_references(f"{version}-{RELEASE}")
+        stage_references(references, f"{version}-{release}")
     else:
-        package(args.output.resolve(), cargo_version, version)
+        package(args.output.resolve(), cargo_version, version, release, references,
+                args.settings_template.resolve())
 
 
 if __name__ == "__main__":
