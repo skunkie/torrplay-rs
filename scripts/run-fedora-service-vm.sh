@@ -7,12 +7,19 @@ set -euo pipefail
 
 if [[ $# != 3 ]]; then
   echo "usage: $0 BASE_SERVICE_RPM UPGRADE_SERVICE_RPM SERIAL_LOG" >&2
+  echo "       $0 --dnf FIXTURE_DIR SERIAL_LOG" >&2
   exit 2
 fi
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-base=$(realpath -e -- "$1")
-upgrade=$(realpath -e -- "$2")
+if [[ $1 == --dnf ]]; then
+  fixtures=$(realpath -e -- "$2")
+  vm_timeout=30m
+else
+  base=$(realpath -e -- "$1")
+  upgrade=$(realpath -e -- "$2")
+  vm_timeout=20m
+fi
 serial=$(realpath -m -- "$3")
 host_arch=$(uname -m)
 arch=${FEDORA_VM_ARCH:-$host_arch}
@@ -56,20 +63,29 @@ if [[ ! -f "$image" ]] || ! verify_image "$image"; then
 fi
 
 mkdir "$work/seed"
-cp "$base" "$work/seed/base.rpm"
-cp "$upgrade" "$work/seed/upgrade.rpm"
-cp "$root/scripts/test-fedora-service.sh" "$work/seed/test-fedora-service.sh"
-printf 'instance-id: torrplay-fedora-lifecycle\nlocal-hostname: torrplay-fedora-lifecycle\n' > "$work/seed/meta-data"
+if [[ $1 == --dnf ]]; then
+  cp -r -- "$fixtures" "$work/seed/fixtures"
+  cp "$root/scripts/test-fedora-dnf.sh" "$work/seed/test-fedora-dnf.sh"
+else
+  cp -- "$base" "$work/seed/base.rpm"
+  cp -- "$upgrade" "$work/seed/upgrade.rpm"
+  cp "$root/scripts/test-fedora-service.sh" "$work/seed/test-fedora-service.sh"
+fi
+printf 'instance-id: torrplay-fedora-test\nlocal-hostname: torrplay-fedora-test\n' > "$work/seed/meta-data"
 cat > "$work/seed/user-data" <<'GUEST'
 #!/usr/bin/env bash
 set -euo pipefail
 exec >/dev/console 2>&1
 trap 'systemctl --no-block poweroff' EXIT
 mount -o ro LABEL=cidata /mnt
-dnf -y install firewalld-filesystem
-printf '\n'
-bash /mnt/test-fedora-service.sh /mnt/base.rpm /mnt/upgrade.rpm
-echo TORRPLAY_FEDORA_LIFECYCLE_COMPLETE
+if [[ -f /mnt/test-fedora-dnf.sh ]]; then
+  bash /mnt/test-fedora-dnf.sh /mnt/fixtures
+else
+  dnf -y install firewalld-filesystem
+  printf '\n'
+  bash /mnt/test-fedora-service.sh /mnt/base.rpm /mnt/upgrade.rpm
+fi
+echo TORRPLAY_FEDORA_VM_CHECKS_COMPLETE
 GUEST
 genisoimage -quiet -volid cidata -rock -joliet -output "$work/seed.iso" "$work/seed"
 qemu-img create -f qcow2 -F qcow2 -b "$image" "$work/guest.qcow2"
@@ -87,13 +103,13 @@ else
 fi
 "qemu-system-$arch" --version
 echo "Booting Fedora $arch on $host_arch using $accel and CPU $cpu"
-if ! timeout 20m "qemu-system-$arch" -machine "$machine,accel=$accel" -cpu "$cpu" -smp 2 -m 2048 \
+if ! timeout "$vm_timeout" "qemu-system-$arch" -machine "$machine,accel=$accel" -cpu "$cpu" -smp 2 -m 2048 \
     "${firmware[@]}" -display none -serial stdio -monitor none -no-reboot \
     -drive "if=virtio,format=qcow2,file=$work/guest.qcow2" \
     -drive "if=virtio,format=raw,readonly=on,file=$work/seed.iso" \
     -nic user,model=virtio-net-pci > "$serial" 2>&1 ||
-    ! grep -qE $'^TORRPLAY_FEDORA_LIFECYCLE_COMPLETE\r?$' "$serial"; then
+    ! grep -qE $'^TORRPLAY_FEDORA_VM_CHECKS_COMPLETE\r?$' "$serial"; then
   tail -n 150 "$serial" >&2
   exit 1
 fi
-grep -E '^== |Fedora lifecycle and SELinux checks passed\.' "$serial"
+grep -E '^== |^Fedora (lifecycle and SELinux|signed DNF transaction) checks passed\.' "$serial"
