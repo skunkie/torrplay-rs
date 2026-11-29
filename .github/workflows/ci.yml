@@ -163,6 +163,7 @@ jobs:
           scripts/build-man-pages.sh target/man
           python3 scripts/build-debian-client.py stage-help
           python3 scripts/build-fedora-rpms.py stage-references
+          python3 scripts/build-fedora-rpms.py stage-references --revision 2
           python3 scripts/build-reference.py html --platform macos --edition application target/reference/macos
           python3 scripts/build-reference.py html --platform windows --edition application target/reference/nsis
           python3 scripts/build-reference.py html --platform windows --edition service target/reference/msi
@@ -387,6 +388,73 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      - name: Build the Fedora lifecycle fixtures
+        run: |
+          mkdir -p target/fedora-lifecycle/fixtures
+          cp packaging/linux/torrplay.env target/fedora-lifecycle/upgrade.env
+          printf '\nTORRPLAY_LISTEN=127.0.0.1:8644\n' >> target/fedora-lifecycle/upgrade.env
+          python3 scripts/build-fedora-rpms.py package target/fedora-lifecycle/upgrade \
+            --revision 2 --settings-template target/fedora-lifecycle/upgrade.env
+          cp target/fedora/torrplay-service-*.rpm target/fedora-lifecycle/fixtures/base.rpm
+          cp target/fedora-lifecycle/upgrade/torrplay-service-*.rpm target/fedora-lifecycle/fixtures/upgrade.rpm
+          (cd target/fedora-lifecycle/fixtures && sha256sum base.rpm upgrade.rpm > SHA256SUMS)
+      - name: Upload the Fedora lifecycle fixtures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lifecycle-fedora-${{ matrix.arch }}
+          path: target/fedora-lifecycle/fixtures/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  fedora-service-lifecycle:
+    name: Fedora 45 service lifecycle (${{ matrix.arch }})
+    needs: fedora-packages
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            qemu: qemu-system-x86 ovmf
+          # Run only the ARM64 guest under emulation on x86_64. The RPMs are built on ARM64.
+          - os: ubuntu-26.04
+            arch: aarch64
+            qemu: qemu-system-arm qemu-efi-aarch64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the VM tools
+        env:
+          QEMU_PACKAGES: ${{ matrix.qemu }}
+        run: |
+          read -ra qemu_packages <<< "$QEMU_PACKAGES"
+          sudo apt-get update
+          sudo apt-get install -y genisoimage qemu-utils "${qemu_packages[@]}"
+      - name: Download the Fedora lifecycle fixtures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lifecycle-fedora-${{ matrix.arch }}
+          path: target/fedora-lifecycle/fixtures
+      - name: Test Fedora's live service lifecycle under enforcing SELinux
+        env:
+          FEDORA_VM_ARCH: ${{ matrix.arch }}
+        run: |
+          fixtures=target/fedora-lifecycle/fixtures
+          (cd "$fixtures" && sha256sum --check SHA256SUMS)
+          bash scripts/run-fedora-service-vm.sh "$fixtures/base.rpm" "$fixtures/upgrade.rpm" \
+            target/fedora-lifecycle/serial.log
+      - name: Upload the Fedora VM console
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fedora-console-${{ matrix.arch }}
+          path: target/fedora-lifecycle/serial.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   application-package:
     name: Application packages (Linux ${{ matrix.arch }})
