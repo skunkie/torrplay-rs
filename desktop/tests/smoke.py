@@ -686,7 +686,15 @@ class PlayerTests(unittest.TestCase):
         root = self.environment.root
         player = self.environment.variables["TORRPLAY_GPUI_PLAYER"]
         with open(player, "w", encoding="utf-8") as output:
-            output.write(f"""#!/usr/bin/python3
+            # The fixture uses the system Python even when the desktop was
+            # started with the AppImage's private libraries.
+            output.write(
+                "#!/bin/sh\n"
+                "unset LD_LIBRARY_PATH LD_PRELOAD\n"
+                'exec /usr/bin/python3 -I "$0.py" 2>"$0.stderr"\n'
+            )
+        with open(player + ".py", "w", encoding="utf-8") as output:
+            output.write(f"""
 import json
 import os
 import sys
@@ -804,7 +812,15 @@ event('completed', 2, 100)
                 except (FileNotFoundError, json.JSONDecodeError):
                     return None
 
-            incoming = wait_until(lambda: command("incoming.json"), 20, "the next episode command")
+            try:
+                incoming = wait_until(lambda: command("incoming.json"), 20, "the next episode command")
+            except AssertionError as error:
+                try:
+                    with open(player + ".stderr", encoding="utf-8") as held:
+                        diagnostic = held.read().strip()
+                except FileNotFoundError:
+                    diagnostic = "The fixture did not start."
+                raise AssertionError(f"{error}\n{diagnostic}") from error
             self.assertTrue(incoming["url"].endswith(f"/{second}/content"))
             self.assertEqual(incoming["start_at"], 22)
             self.assertEqual(incoming["buttons"], {"previous": True, "next": False})
