@@ -4,8 +4,9 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
 
+  import PlayerChooser from "../components/PlayerChooser.svelte";
   import { ApiError } from "../lib/api/http";
   import type { PlaybackGrant, Progress, Torrent, TorrentFile } from "../lib/backend";
   import { useBackend } from "../lib/context";
@@ -17,14 +18,21 @@ SPDX-License-Identifier: MIT
   import { playbackGrants, posterUrl, withGrant } from "../lib/playback";
   import { trackLabel } from "../lib/player/audio";
   import { AudioTracks } from "../lib/player/audio-tracks.svelte";
-  import { feedOf, subtitleHost, trackPlayback } from "../lib/player/media";
+  import {
+    explicitPlayback,
+    type Player,
+    playerChoice,
+    saveBuiltIn,
+    updateChoice,
+  } from "../lib/player/choice.svelte";
+  import { feedOf, sampleOf, subtitleHost, trackPlayback } from "../lib/player/media";
   import { PlaybackPreload, resumeOffset } from "../lib/player/preload.svelte";
   import { ProgressSaver, type Sample, startPosition } from "../lib/player/progress";
   import { playSource } from "../lib/player/remux";
   import { subtitleFiles } from "../lib/player/subtitle-files";
   import { subtitleLabel, Subtitles } from "../lib/player/subtitles.svelte";
   import { profiles } from "../lib/profile.svelte";
-  import { titlePath, watchPath } from "../lib/routes";
+  import { addPath, titlePath, watchPath } from "../lib/routes";
   import WatchView from "./WatchView.svelte";
 
   interface Props {
@@ -45,6 +53,7 @@ SPDX-License-Identifier: MIT
    * load the file playing again. */
   let grant = $state.raw<PlaybackGrant | undefined | null>(null);
   let error = $state<string>();
+  let missingTorrent = $state(false);
   let adding = $state(false);
   let added = $state(false);
   let libraryError = $state<string>();
@@ -59,12 +68,62 @@ SPDX-License-Identifier: MIT
 
   const file = $derived(files?.find((candidate) => candidate.id === fileId));
   const profileId = $derived(profiles.current?.id);
+  const blocked = $derived(
+    playerChoice.supported &&
+      (!playerChoice.options ||
+        playerChoice.changingIdentity ||
+        playerChoice.pending ||
+        playerChoice.options.external),
+  );
+  let held = $state(false);
+
+  $effect(() => {
+    if (
+      playerChoice.supported &&
+      (playerChoice.options?.external || playerChoice.pending || playerChoice.failed)
+    )
+      held = true;
+  });
+
+  async function playBuiltIn() {
+    if (playerChoice.pending || playerChoice.changingIdentity) return;
+    const installed = playerChoice.options?.installed_active === true;
+    if (installed && !confirm(t().playerChoice.stopInstalled)) return;
+    playerChoice.pending = true;
+    try {
+      await updateChoice({ action: "stop", stopped_installed: installed });
+      playerChoice.failed = false;
+      await load();
+      held = false;
+    } catch {
+      playerChoice.failed = true;
+    } finally {
+      playerChoice.pending = false;
+    }
+  }
+
+  function choosePlayer(player: Player) {
+    if (player === "built_in") {
+      if (held || blocked) void playBuiltIn();
+      return;
+    }
+    const sample = media && sampleOf(media);
+    if (sample) saver?.flush(sample, false);
+    held = true;
+    const outgoing = preload;
+    const release = tick().then(() => outgoing?.release());
+    explicitPlayback(watchPath(torrentId, fileId), player, sample?.position, release);
+  }
 
   async function load(): Promise<void> {
     error = undefined;
+    missingTorrent = false;
     try {
       const [read, listed, held, current] = await Promise.all([
-        backend.getTorrent(torrentId),
+        backend.getTorrent(torrentId).catch((failure: unknown) => {
+          missingTorrent = failure instanceof ApiError && failure.status === 404;
+          throw failure;
+        }),
         backend.listFiles(torrentId),
         profileId ? backend.listProgress(profileId, torrentId) : [],
         grants.current(),
@@ -88,6 +147,10 @@ SPDX-License-Identifier: MIT
   function save(sample: Sample, keepalive: boolean): void {
     const id = profileId;
     if (!id || error) return;
+    if (playerChoice.supported) {
+      if (!held) saveBuiltIn(torrentId, fileId, sample);
+      return;
+    }
     backend
       .setProgress(
         id,
@@ -136,7 +199,7 @@ SPDX-License-Identifier: MIT
   });
 
   $effect(() => {
-    if (!file || progress === null) return;
+    if (!file || progress === null || blocked || held) return;
     const offset = startOffset;
     // Reading its progress must not start another one.
     const started = untrack(() => new PlaybackPreload(backend, torrentId, fileId, offset));
@@ -145,7 +208,9 @@ SPDX-License-Identifier: MIT
   });
 
   const url = $derived(
-    file && grant !== null && preload?.settled ? withGrant(file.links.content, grant) : undefined,
+    !blocked && !held && file && grant !== null && preload?.settled
+      ? withGrant(file.links.content, grant)
+      : undefined,
   );
 
   $effect(() => {
@@ -247,15 +312,40 @@ SPDX-License-Identifier: MIT
   });
 </script>
 
+{#snippet playerControls()}
+  {#if playerChoice.supported && file}
+    <div class="flex flex-wrap items-center gap-2">
+      <PlayerChooser path={watchPath(torrentId, fileId)} onselect={choosePlayer} />
+      {#if playerChoice.pending}
+        <p role="status">{t().playerChoice.launching}</p>
+      {/if}
+      {#if playerChoice.failed}
+        <p role="alert">{t().playerChoice.launchFailed}</p>
+      {/if}
+      {#if playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
+        <p role="status">{t().playerChoice.progressUnconfirmed}</p>
+      {/if}
+      {#if held}
+        <button type="button" class="btn" disabled={playerChoice.pending} onclick={playBuiltIn}>
+          {t().playerChoice.playBuiltIn}
+        </button>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 <WatchView
   {url}
   title={torrent ? torrentTitle(torrent) : ""}
   {subtitle}
   {startAt}
   backHref={titlePath(torrentId)}
+  addHref={playerChoice.supported && missingTorrent ? addPath : undefined}
   {next}
+  {playerControls}
+  waitingForPlayer={held}
   poster={torrent && posterUrl(torrent, grant)}
-  preloading={preload && !preload.settled
+  preloading={!held && !blocked && preload && !preload.settled
     ? {
         completedBytes: preload.current?.completed_bytes ?? 0,
         targetBytes: preload.current?.target_bytes ?? 0,

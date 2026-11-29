@@ -5,6 +5,7 @@ SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
   import InlineError from "../components/InlineError.svelte";
+  import PlayerSettings from "../components/PlayerSettings.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
   import SettingsShell from "../components/SettingsShell.svelte";
   import { t } from "../lib/i18n/index.svelte";
@@ -167,6 +168,9 @@ SPDX-License-Identifier: MIT
 {/snippet}
 
 <SettingsShell {section} {current} {marked}>
+  {#if current === "playback"}
+    <PlayerSettings />
+  {/if}
   {#if loadError}
     <RetryAlert message={loadError} {onretry} />
   {:else if !loaded}

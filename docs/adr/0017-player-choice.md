@@ -15,12 +15,12 @@ The built-in player in [ADR 11](0011-web-client.md) resumes from profile
 progress, preloads the file, and offers the next episode. The Linux GPUI
 player runs in a separate window and uses mpv to play the same HTTP
 content. It supports seeking and embedded audio and subtitle selection.
-The spike adds **Open in GPUI** to the watch page after the built-in
+The spike added **Open in GPUI** to the watch page after the built-in
 playback flow has started. People who know they want GPUI should be able
 to choose it before that flow starts. People who discover a playback
 issue after pressing Play need a way to switch.
 
-## Proposed decision
+## Decision
 
 Add **Default player** under playback settings in the trusted local
 desktop window. Store the choice and any selected application in that
@@ -321,8 +321,9 @@ spike worktree.
   series title and updated the episode label. A run with synthetic
   tracks showed the audio and subtitle icons in the **TorrPlay Player**
   window. The harness supplied the title, episode metadata, and stream
-  URLs. The surface helper remains opt-in and the existing X11 child
-  window remains the default renderer in the spike.
+  URLs. The surface helper was opt-in in the spike. The Linux packages
+  use the X11 child window renderer. Episode switching and GPUI video
+  overlays remain follow-up work.
 - **Linux installed-player picker.** On GNOME, the GTK/GIO probe saved
   the selected app's ID, relaunched it with the full stream URI despite
   a different system HTTP handler, and detected when the saved app

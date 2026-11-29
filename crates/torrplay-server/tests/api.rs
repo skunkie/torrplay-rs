@@ -5930,7 +5930,20 @@ mod scenario {
             StatusCode::NOT_FOUND,
             "not-found",
         );
-        let created = server.send(put_progress(&item, 600.5, 5400.0, false)).await;
+        let mut create = put_progress(&item, 600.5, 5400.0, false);
+        create
+            .headers_mut()
+            .insert(header::IF_MATCH, "*".parse().unwrap());
+        assert_problem(
+            &server.send(create.clone()).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        create.headers_mut().remove(header::IF_MATCH);
+        create
+            .headers_mut()
+            .insert(header::IF_NONE_MATCH, "*".parse().unwrap());
+        let created = server.send(create.clone()).await;
         assert_eq!(created.status, StatusCode::CREATED);
         assert_eq!(created.header(header::LOCATION), Some(item.as_str()));
         assert_eq!(created.json()["position_seconds"], 600.5);
@@ -5938,8 +5951,34 @@ mod scenario {
             created.json()["links"]["content"],
             format!("{torrent_path}/files/{mkv}/content")
         );
-        let replaced = server.send(put_progress(&item, 900.0, 5400.0, false)).await;
+        assert_problem(
+            &server.send(create).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        let before = server.get(&item).await;
+        let etag: http::HeaderValue = before.header(header::ETAG).unwrap().parse().unwrap();
+        let mut cached = empty(Method::GET, &item);
+        cached
+            .headers_mut()
+            .insert(header::IF_NONE_MATCH, etag.clone());
+        let not_modified = server.send(cached).await;
+        assert_eq!(not_modified.status, StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            not_modified.header(header::ETAG),
+            before.header(header::ETAG)
+        );
+        let mut replace = put_progress(&item, 900.0, 5400.0, false);
+        replace.headers_mut().insert(header::IF_MATCH, etag.clone());
+        let mut stale = put_progress(&item, 300.0, 5400.0, false);
+        stale.headers_mut().insert(header::IF_MATCH, etag);
+        let replaced = server.send(replace).await;
         assert_eq!(replaced.status, StatusCode::OK);
+        assert_problem(
+            &server.send(stale).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
         assert_eq!(server.get(&item).await.json()["position_seconds"], 900.0);
         let magnet = server.create_magnet(&unknown_magnet(70)).await.json()["id"]
             .as_str()
@@ -6837,6 +6876,139 @@ mod scenario {
         let server = server.restart().await;
         let (_, _, item) = add_temporary(&server, &spec, &profile).await;
         assert_problem(&server.get(&item).await, StatusCode::NOT_FOUND, "not-found");
+        server.stop().await;
+    }
+
+    pub async fn progress_write_recovery() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let media = catalog::media_names();
+        let (path, _, item) = add_temporary(&server, &media, &profile).await;
+        let before_removal = server
+            .send(empty(Method::POST, &format!("{item}/write-permit")))
+            .await
+            .json();
+        assert_eq!(
+            server.send(empty(Method::DELETE, &path)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let (path, _, item) = add_temporary(&server, &media, &profile).await;
+        let endpoint = format!("{item}/write-permit");
+        let issue = || empty(Method::POST, &endpoint);
+        let save = |permit: &Value, position| {
+            let mut request = put_progress(&item, position, 100.0, false);
+            request.headers_mut().insert(
+                "progress-write-permit",
+                permit.as_str().unwrap().parse().unwrap(),
+            );
+            request
+        };
+
+        let initial = server.send(issue()).await;
+        assert_eq!(initial.status, StatusCode::OK);
+        assert_eq!(initial.header(header::CACHE_CONTROL), Some("no-store"));
+        let initial = initial.json();
+        assert!(initial["progress"].is_null());
+        assert_eq!(initial["revision"], before_removal["revision"]);
+        let configuration = format!("{path}/configuration");
+        let tag = server
+            .get(&configuration)
+            .await
+            .header(header::ETAG)
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            server
+                .send(merge_patch(
+                    &configuration,
+                    &tag,
+                    &json!({ "retention": "persisted" })
+                ))
+                .await
+                .status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            server.send(save(&initial["permit"], 92.0)).await.status,
+            StatusCode::CREATED
+        );
+        let server = server.restart().await;
+
+        let recovered = server.send(issue()).await.json();
+        assert_eq!(recovered["revision"], initial["permit"]);
+        assert_eq!(recovered["progress"]["position_seconds"], 0.0);
+        assert_eq!(recovered["progress"]["viewed"], true);
+        assert_problem(
+            &server.send(save(&initial["permit"], 50.0)).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+
+        let fenced = server.send(issue()).await.json();
+        assert_eq!(fenced["revision"], recovered["revision"]);
+        assert_problem(
+            &server.send(save(&recovered["permit"], 20.0)).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        assert_eq!(
+            server.send(save(&fenced["permit"], 42.0)).await.status,
+            StatusCode::OK
+        );
+        assert_problem(
+            &server.send_unchecked(save(&json!("invalid"), 20.0)).await,
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+        );
+
+        let pending = server.send(issue()).await.json();
+        assert_eq!(
+            server
+                .send(put_progress(&item, 10.0, 100.0, false))
+                .await
+                .status,
+            StatusCode::OK
+        );
+        assert_problem(
+            &server.send(save(&pending["permit"], 20.0)).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        let pending = server.send(issue()).await.json();
+        assert_eq!(
+            server.send(empty(Method::DELETE, &item)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let replaced = server.send(issue()).await.json();
+        assert_ne!(replaced["revision"], pending["revision"]);
+        assert_ne!(replaced["revision"], pending["permit"]);
+        assert!(replaced["progress"].is_null());
+
+        let unknown = format!("{profile}/torrents/unknown/progress/unknown/write-permit");
+        assert_problem(
+            &server.send(empty(Method::POST, &unknown)).await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
+        let device = device_profile(&server).await;
+        let device_endpoint = endpoint.replacen(&profile, &device, 1);
+        assert_problem(
+            &server.send(empty(Method::POST, &device_endpoint)).await,
+            StatusCode::CONFLICT,
+            "lifecycle-conflict",
+        );
+        server.app.store().fail_writes(true);
+        assert_eq!(
+            server.send(issue()).await.status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        server.app.store().fail_writes(false);
+        server.app.begin_shutdown();
+        assert_problem(
+            &server.send(issue()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine-unavailable",
+        );
         server.stop().await;
     }
 
@@ -8277,6 +8449,7 @@ scenarios!(
     facets,
     profiles,
     progress,
+    progress_write_recovery,
     up_next,
     device_profile_name_taken,
     profiles_restart,

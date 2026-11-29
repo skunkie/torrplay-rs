@@ -48,7 +48,7 @@ mkdir -p "$dir"
 root="$(realpath "$dir")/squashfs-root"
 rm -rf "$root"
 (cd "$dir" && "$image" --appimage-extract >/dev/null)
-for path in AppRun usr/bin/torrplay-desktop usr/bin/torrplay; do
+for path in AppRun usr/bin/torrplay-desktop usr/bin/torrplay usr/bin/torrplay-gpui-player usr/bin/mpv; do
   [[ -x "$root/$path" ]] || fail "the AppImage holds no $path"
 done
 cmp -s "$root/usr/share/doc/torrplay/copyright" "$repository/LICENSES/MIT.txt" ||
@@ -61,6 +61,14 @@ native_notices="$root/usr/share/doc/torrplay/NATIVE-NOTICES.txt"
   fail "the AppImage holds no runtime license notices"
 grep -q '^gstreamer1.0-plugins-bad[: ]' "$native_notices" ||
   fail "the AppImage holds no native source information for its GStreamer plugins"
+grep -q '^mpv[: ]' "$native_notices" ||
+  fail "the AppImage holds no native source information for mpv"
+source_archive="${image%.AppImage}.mpv-source.tar"
+source_files=$(tar -tf "$source_archive")
+[[ $source_files == *mpv_*.dsc* ]] || fail "the matching mpv source archive has no source description"
+# The player must resolve mpv from inside the AppImage with no executables on PATH.
+mpv_version=$(PATH=/nonexistent LD_LIBRARY_PATH="$root/usr/lib" "$root/usr/bin/torrplay-gpui-player" --mpv-version)
+[[ $mpv_version == mpv\ * ]] || fail "the GPUI player cannot run the bundled mpv"
 while IFS= read -r path; do
   [[ -s "$root/$path" ]] || fail "the AppImage holds no $path from its native notices"
 done < <(sed -n 's/^  Notices: //p' "$native_notices")

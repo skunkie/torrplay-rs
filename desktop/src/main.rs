@@ -34,6 +34,12 @@ mod merge_patch;
 mod opening;
 #[cfg(feature = "client")]
 mod owner;
+#[cfg(all(feature = "engine", target_os = "linux"))]
+mod player_choice;
+#[cfg(all(feature = "engine", target_os = "linux"))]
+mod player_session;
+#[cfg(all(feature = "engine", target_os = "linux"))]
+mod progress_recovery;
 mod window;
 
 use std::process::ExitCode;

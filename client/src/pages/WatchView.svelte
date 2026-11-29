@@ -9,6 +9,8 @@ SPDX-License-Identifier: MIT
   import "@videojs/html/video/ui";
   import "../lib/player/labels";
 
+  import type { Snippet } from "svelte";
+
   import Dotted from "../components/Dotted.svelte";
   import Hero from "../components/Hero.svelte";
   import Icon from "../components/Icon.svelte";
@@ -30,6 +32,7 @@ SPDX-License-Identifier: MIT
     /** The position to start from, in seconds. */
     startAt: number;
     backHref: string;
+    addHref?: string | undefined;
     /** The title's poster, shown while a preload runs. */
     poster: string | undefined;
     /** The preload playback waits for, if any, with `targetBytes` 0 until
@@ -38,6 +41,8 @@ SPDX-License-Identifier: MIT
     onskippreload: () => void;
     /** The next episode, offered when playback ends. */
     next: { href: string; label: string } | undefined;
+    playerControls?: Snippet;
+    waitingForPlayer?: boolean;
     error: string | undefined;
     /** How far a temporary torrent got to joining the library; `undefined`
      * for one that was already there. */
@@ -78,10 +83,13 @@ SPDX-License-Identifier: MIT
     subtitle,
     startAt,
     backHref,
+    addHref,
     poster,
     preloading,
     onskippreload,
     next,
+    playerControls,
+    waitingForPlayer = false,
     error,
     library,
     libraryError,
@@ -273,6 +281,7 @@ SPDX-License-Identifier: MIT
         <p class="truncate text-meta text-hero-muted">{subtitle}</p>
       {/if}
     </div>
+    {@render playerControls?.()}
     {#if library === "added"}
       <p role="status" class="ml-auto flex shrink-0 items-center gap-2 text-sm font-semibold">
         <svg
@@ -339,7 +348,12 @@ SPDX-License-Identifier: MIT
 >
   {#if error}
     {@render topBar()}
-    <p role="alert" class="m-auto p-4">{error}</p>
+    <div class="m-auto flex flex-col items-center gap-4 p-4">
+      <p role="alert">{error}</p>
+      {#if addHref}
+        <a href={addHref} class="btn btn-hero">{t().add.heading}</a>
+      {/if}
+    </div>
   {:else if url}
     <media-i18n class="block size-full">
       <video-player class="block size-full">
@@ -553,7 +567,7 @@ SPDX-License-Identifier: MIT
                   {/if}
                   <div class="mt-1 flex gap-2.5">
                     <!-- svelte-ignore a11y_autofocus -->
-                    <a href={next.href} autofocus class="btn btn-hero grow">
+                    <a href={next.href} data-playback autofocus class="btn btn-hero grow">
                       {staying ? t().common.play : t().player.playNow}
                     </a>
                     {#if !staying}
@@ -598,6 +612,7 @@ SPDX-License-Identifier: MIT
             >
               <media-dialog-title class="text-lg font-bold"></media-dialog-title>
               <media-dialog-description class="text-text-muted"></media-dialog-description>
+              {@render playerControls?.()}
               <media-dialog-close class="btn self-end btn-secondary"></media-dialog-close>
             </media-dialog-popup>
           </media-error-dialog>
@@ -680,6 +695,8 @@ SPDX-License-Identifier: MIT
     </Hero>
   {:else}
     {@render topBar()}
-    <p class="m-auto text-hero-muted" role="status">{t().common.loading}</p>
+    {#if !waitingForPlayer}
+      <p class="m-auto text-hero-muted" role="status">{t().common.loading}</p>
+    {/if}
   {/if}
 </div>

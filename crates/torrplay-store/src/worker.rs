@@ -19,7 +19,7 @@ use torrplay_core::lifecycle::Configuration;
 use crate::images::{self, Images};
 use crate::schema::{self, to_ns, version};
 use crate::{Command, StoreError, StoredTorrent};
-use crate::{backup, credentials, profiles};
+use crate::{backup, credentials, profiles, progress_permits};
 
 pub(crate) struct Worker {
     pub(crate) connection: Connection,
@@ -156,14 +156,34 @@ impl Worker {
                             images::one(connection, Images::Avatars, id.as_str())
                         }));
                 }
-                Command::SetProgress(progress, reply) => {
-                    let _ = reply.send(
-                        self.write(|connection| profiles::set_progress(connection, &progress)),
-                    );
+                Command::IssueProgressWritePermit(profile, hash, file, now, cutoff, reply) => {
+                    let _ = reply.send(self.write(|connection| {
+                        progress_permits::issue(connection, &profile, &hash, &file, now, cutoff)
+                    }));
+                }
+                Command::SetProgress(progress, permit, reply) => {
+                    let _ = reply.send(self.write(|connection| {
+                        let hash = progress_permits::info_hash(connection, &progress.torrent)?;
+                        if !progress_permits::advance(
+                            connection,
+                            &progress.profile,
+                            &hash,
+                            &progress.file,
+                            permit.as_deref(),
+                            Some(progress.progress.updated_at),
+                        )? {
+                            return Ok(false);
+                        }
+                        profiles::set_progress(connection, &progress)?;
+                        Ok(true)
+                    }));
                 }
                 Command::DeleteProgress(profile, torrent, file, reply) => {
                     let _ = reply.send(self.write(|connection| {
-                        profiles::delete_progress(connection, &profile, &torrent, &file)
+                        let hash = progress_permits::info_hash(connection, &torrent)?;
+                        profiles::delete_progress(connection, &profile, &torrent, &file)?;
+                        progress_permits::advance(connection, &profile, &hash, &file, None, None)?;
+                        Ok(())
                     }));
                 }
                 Command::SetTitleProgress(progress, replaced, reply) => {
@@ -178,19 +198,42 @@ impl Worker {
                         profiles::set_title_progress(connection, &progress)
                     }));
                 }
-                Command::SetTemporaryProgress(progress, reply) => {
+                Command::SetTemporaryProgress(progress, permit, reply) => {
                     let _ = reply.send(self.write(|connection| {
-                        profiles::set_temporary_progress(connection, &progress)
+                        if !progress_permits::advance(
+                            connection,
+                            &progress.profile,
+                            progress.info_hash.as_bytes(),
+                            &progress.file,
+                            permit.as_deref(),
+                            Some(progress.progress.updated_at),
+                        )? {
+                            return Ok(false);
+                        }
+                        profiles::set_temporary_progress(connection, &progress)?;
+                        Ok(true)
                     }));
                 }
                 Command::DeleteTemporaryProgress(profile, info_hash, file, reply) => {
                     let _ = reply.send(self.write(|connection| {
-                        profiles::delete_temporary_progress(connection, &profile, &info_hash, &file)
+                        profiles::delete_temporary_progress(
+                            connection, &profile, &info_hash, &file,
+                        )?;
+                        progress_permits::advance(
+                            connection,
+                            &profile,
+                            info_hash.as_bytes(),
+                            &file,
+                            None,
+                            None,
+                        )?;
+                        Ok(())
                     }));
                 }
                 Command::ExpireTemporaryProgress(cutoff, reply) => {
                     let _ = reply.send(self.write(|connection| {
-                        profiles::expire_temporary_progress(connection, cutoff)
+                        profiles::expire_temporary_progress(connection, cutoff)?;
+                        progress_permits::expire(connection, cutoff)
                     }));
                 }
                 Command::DeleteTitleProgress(profile, key, reply) => {
@@ -229,6 +272,11 @@ impl Worker {
                 }
                 Command::Delete(id, reply) => {
                     let _ = reply.send(self.write(|connection| {
+                        connection.execute(
+                            "DELETE FROM progress_write_permits
+                             WHERE info_hash = (SELECT info_hash FROM torrents WHERE id = ?1)",
+                            [id.as_str()],
+                        )?;
                         // The torrent file, library lists, poster, progress,
                         // and dismissals go through the foreign keys.
                         connection.execute("DELETE FROM torrents WHERE id = ?1", [id.as_str()])?;
@@ -251,10 +299,10 @@ impl Worker {
 
     /// Runs `apply` in one immediate transaction, committed only if it
     /// succeeds.
-    fn write(
+    fn write<T>(
         &mut self,
-        apply: impl FnOnce(&Connection) -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
+        apply: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         #[cfg(feature = "test-support")]
         if self.failing.load(Ordering::SeqCst) {
             return Err(StoreError::Injected);
@@ -262,9 +310,9 @@ impl Worker {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        apply(&transaction)?;
+        let result = apply(&transaction)?;
         transaction.commit()?;
-        Ok(())
+        Ok(result)
     }
 
     /// Copies the database to `path`. VACUUM INTO reads in its own

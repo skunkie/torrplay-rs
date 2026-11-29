@@ -701,7 +701,7 @@ export interface paths {
         get: operations["getFileProgress"];
         /**
          * Save a file's progress
-         * @description Replaces the profile's progress of the file. Players save it as they play, so the last write wins and no precondition is needed. A position at or past 90% of the duration marks the file viewed and resets the position to 0, which the response shows, as docs/lifecycle.md describes. Progress needs no engine and is stored before this returns. A temporary torrent's progress is kept by its info hash for the temporary_progress_seconds setting after it was last saved. It is lifecycle-conflict until metadata is available, and always in the device profile, whose progress only the application infers.
+         * @description Replaces the profile's progress of the file. Players save it as they play. Without a precondition the last write wins. If-Match compares against the current progress before replacing it. If-None-Match: * creates progress only when the file has none. A position at or past 90% of the duration marks the file viewed and resets the position to 0, which the response shows, as docs/lifecycle.md describes. Progress needs no engine and is stored before this returns. A temporary torrent's progress is kept by its info hash for the temporary_progress_seconds setting after it was last saved. It is lifecycle-conflict until metadata is available, and always in the device profile, whose progress only the application infers.
          */
         put: operations["setFileProgress"];
         post?: never;
@@ -710,6 +710,42 @@ export interface paths {
          * @description Removes the profile's progress of the file, viewed mark included.
          */
         delete: operations["deleteFileProgress"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/write-permit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description The profile's ID.
+                 * @example prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                 */
+                profile_id: components["parameters"]["ProfileId"];
+                /**
+                 * @description The torrent's ID.
+                 * @example trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+                 */
+                torrent_id: components["parameters"]["TorrentId"];
+                /**
+                 * @description The file's ID within its torrent.
+                 * @example fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                file_id: components["parameters"]["FileId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Issue a single-use permit for a file progress save
+         * @description Invalidates the previous permit and returns current progress and its revision in one operation. A save made with a permit consumes the permit and sets the revision to that permit's ID. Other progress changes invalidate the permit and assign a new revision. Recovery after an uncertain response issues a new permit and compares the revision to the old permit ID and to the revision seen when that permit was issued. An equal old permit ID confirms the save. An equal original revision means the save did not commit and the client may retry with the new permit. A different revision supersedes the save. Permit state belongs to the profile, info hash, and file ID across temporary re-adds and promotion. Temporary state follows progress retention. Only person profiles can issue permits.
+         */
+        post: operations["issueProgressWritePermit"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -3505,6 +3541,15 @@ export interface components {
                 content: string;
             };
         };
+        /** @description A single-use progress write permit and a snapshot for recovering a prior save. */
+        ProgressWritePermit: {
+            /** @example 90c04bfe73814e9f87dccd528cd1bbdd */
+            permit: string;
+            /** @example 3fd20cfbe76a49c0a2a5ade27fe9f69c */
+            revision: string;
+            /** @example null */
+            progress: components["schemas"]["Progress"] | null;
+        };
         /** @description A file's progress as a player saves it, replacing the saved progress. The position must not exceed the duration. */
         ProgressUpdate: {
             /**
@@ -4038,6 +4083,15 @@ export interface components {
                 "application/problem+json": components["schemas"]["ProfileConflictProblem"];
             };
         };
+        /** @description The progress does not satisfy the write precondition. */
+        ProgressPreconditionFailed: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
         /** @description If-Match does not match the profile's current ETag. */
         ProfilePreconditionFailed: {
             headers: {
@@ -4367,6 +4421,21 @@ export interface components {
          */
         SettingsIfMatch: string;
         /**
+         * @description A single-use ID from issueProgressWritePermit. A used, superseded, expired, or differently scoped permit receives 412. Omitting this header saves progress normally and invalidates any outstanding permit for the file.
+         * @example 90c04bfe73814e9f87dccd528cd1bbdd
+         */
+        ProgressWritePermit: string;
+        /**
+         * @description A strong ETag returned by reading file progress, a list of those tags, or * to require existing progress. A failed condition receives 412.
+         * @example "progress-5f1c0a9e2b7d4c3a8e6f1b2d"
+         */
+        ProgressIfMatch: string;
+        /**
+         * @description An ETag, a list of ETags, or * to require absent progress. A match receives 412. If both headers are present, If-Match is evaluated first.
+         * @example *
+         */
+        ProgressIfNoneMatch: string;
+        /**
          * @description An ETag the client holds; a match receives 304.
          * @example "st-5f1c0a9e2b7d4c3a8e6f1b2d"
          */
@@ -4424,6 +4493,11 @@ export interface components {
          * @example "pst-5f1c0a9e2b7d4c3a8e6f1b2d"
          */
         PosterETag: string;
+        /**
+         * @description A strong validator for the file's current progress.
+         * @example "progress-5f1c0a9e2b7d4c3a8e6f1b2d"
+         */
+        ProgressETag: string;
         /**
          * @description A strong validator that identifies the torrent file's bytes, which never change for the torrent.
          * @example "mti-0123456789abcdef01234567"
@@ -6196,7 +6270,13 @@ export interface operations {
     getFileProgress: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /**
+                 * @description An ETag the client holds; a match receives 304.
+                 * @example "st-5f1c0a9e2b7d4c3a8e6f1b2d"
+                 */
+                "If-None-Match"?: components["parameters"]["IfNoneMatch"];
+            };
             path: {
                 /**
                  * @description The profile's ID.
@@ -6221,6 +6301,7 @@ export interface operations {
             /** @description The progress. */
             200: {
                 headers: {
+                    ETag: components["headers"]["ProgressETag"];
                     "Cache-Control": components["headers"]["CacheControl"];
                     [name: string]: unknown;
                 };
@@ -6228,6 +6309,7 @@ export interface operations {
                     "application/json": components["schemas"]["Progress"];
                 };
             };
+            304: components["responses"]["NotModified"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["LifecycleConflict"];
             500: components["responses"]["InternalError"];
@@ -6237,7 +6319,23 @@ export interface operations {
     setFileProgress: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /**
+                 * @description A strong ETag returned by reading file progress, a list of those tags, or * to require existing progress. A failed condition receives 412.
+                 * @example "progress-5f1c0a9e2b7d4c3a8e6f1b2d"
+                 */
+                "If-Match"?: components["parameters"]["ProgressIfMatch"];
+                /**
+                 * @description An ETag, a list of ETags, or * to require absent progress. A match receives 412. If both headers are present, If-Match is evaluated first.
+                 * @example *
+                 */
+                "If-None-Match"?: components["parameters"]["ProgressIfNoneMatch"];
+                /**
+                 * @description A single-use ID from issueProgressWritePermit. A used, superseded, expired, or differently scoped permit receives 412. Omitting this header saves progress normally and invalidates any outstanding permit for the file.
+                 * @example 90c04bfe73814e9f87dccd528cd1bbdd
+                 */
+                "Progress-Write-Permit"?: components["parameters"]["ProgressWritePermit"];
+            };
             path: {
                 /**
                  * @description The profile's ID.
@@ -6287,6 +6385,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             408: components["responses"]["RequestTimeout"];
             409: components["responses"]["LifecycleConflict"];
+            412: components["responses"]["ProgressPreconditionFailed"];
             413: components["responses"]["ContentTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
             422: components["responses"]["ValidationFailed"];
@@ -6325,6 +6424,47 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["LifecycleConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    issueProgressWritePermit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description The profile's ID.
+                 * @example prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                 */
+                profile_id: components["parameters"]["ProfileId"];
+                /**
+                 * @description The torrent's ID.
+                 * @example trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+                 */
+                torrent_id: components["parameters"]["TorrentId"];
+                /**
+                 * @description The file's ID within its torrent.
+                 * @example fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                file_id: components["parameters"]["FileId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The single-use permit and the current progress snapshot. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProgressWritePermit"];
+                };
             };
             404: components["responses"]["NotFound"];
             409: components["responses"]["LifecycleConflict"];

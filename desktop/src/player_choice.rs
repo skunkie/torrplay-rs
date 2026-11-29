@@ -1,0 +1,738 @@
+// SPDX-FileCopyrightText: 2026 TorrPlay
+//
+// SPDX-License-Identifier: MIT
+
+//! Playback preferences and native application selection in standalone Linux.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use gtk::{gio, prelude::*};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, Url, WebviewWindow};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use torrplay_api::{PlaybackToken, PlaybackTokenCreation, ProgressUpdate, Torrent};
+
+use crate::player_session::{Companion, FilePlayback, SessionAction};
+use crate::progress_recovery::{ProgressKey, ProgressRecovery};
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Player {
+    #[default]
+    BuiltIn,
+    Torrplay,
+    Installed,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Preferences {
+    player: Player,
+    application_id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Options {
+    player: Player,
+    torrplay: bool,
+    installed: Option<String>,
+    external: bool,
+    installed_active: bool,
+    unconfirmed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum Choice {
+    Options,
+    Set {
+        player: Player,
+    },
+    PickApplication,
+    Launch {
+        player: Player,
+        target: PlayTarget,
+        stopped_installed: bool,
+    },
+    Stop {
+        stopped_installed: bool,
+    },
+    Invalidate,
+    Recover {
+        profile_id: String,
+        credential: Option<String>,
+    },
+    SaveBuiltIn {
+        target: PlayTarget,
+        sample: ProgressUpdate,
+        terminal: bool,
+    },
+}
+
+#[derive(Clone, Deserialize)]
+pub(crate) struct PlayTarget {
+    profile_id: String,
+    torrent_id: String,
+    file_id: String,
+    credential: Option<String>,
+    start_at: Option<f64>,
+}
+
+impl PlayTarget {
+    fn same_file(&self, other: &Self) -> bool {
+        self.profile_id == other.profile_id
+            && self.torrent_id == other.torrent_id
+            && self.file_id == other.file_id
+            && self.credential == other.credential
+    }
+}
+
+struct LiveSession {
+    target: PlayTarget,
+    action: watch::Sender<SessionAction>,
+    focus: mpsc::Sender<()>,
+    ready: watch::Receiver<Option<bool>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LiveSession {
+    fn starting(&self) -> bool {
+        !self.task.is_finished() && self.ready.borrow().is_none()
+    }
+
+    async fn stop(self, action: SessionAction) -> Result<()> {
+        let _ = self.action.send(action);
+        self.task.await?;
+        Ok(())
+    }
+}
+
+pub(crate) struct NativePlayers {
+    origin: Url,
+    capability_key: String,
+    settings: PathBuf,
+    preferences: Mutex<Preferences>,
+    recovery: Arc<AsyncMutex<ProgressRecovery>>,
+    session: AsyncMutex<Option<LiveSession>>,
+    installed_active: AtomicBool,
+    generation: Arc<AtomicU64>,
+    unconfirmed: Arc<AtomicBool>,
+}
+
+impl NativePlayers {
+    pub fn attach(app: &AppHandle, origin: Url, data_dir: &Path) -> Result<()> {
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let capability_key = URL_SAFE_NO_PAD.encode(secret);
+        let settings = app.path().app_config_dir()?.join("player.json");
+        let preferences = match fs::read(&settings) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("reading player settings")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Preferences::default(),
+            Err(error) => return Err(error).context("opening player settings"),
+        };
+        app.add_capability(
+            serde_json::json!({
+                "identifier": "standalone-linux-player",
+                "local": false,
+                "remote": { "urls": [format!("{}/*", origin.origin().ascii_serialization())] },
+                "windows": [crate::window::MAIN_WINDOW],
+                "permissions": ["allow-player-choice"]
+            })
+            .to_string()
+            .as_str(),
+        )?;
+        let recovery = Arc::new(AsyncMutex::new(ProgressRecovery::new(
+            origin.clone(),
+            data_dir,
+        )?));
+        ensure!(
+            app.manage(Self {
+                origin,
+                capability_key,
+                settings,
+                preferences: Mutex::new(preferences),
+                recovery,
+                session: AsyncMutex::new(None),
+                installed_active: AtomicBool::new(false),
+                generation: Arc::new(AtomicU64::new(0)),
+                unconfirmed: Arc::new(AtomicBool::new(false)),
+            }),
+            "standalone player choices were already initialized",
+        );
+        Ok(())
+    }
+
+    pub fn initialization_script(&self) -> String {
+        format!(
+            "if (window === window.top && location.origin === {} &&
+                location.pathname !== '/demo' && !location.pathname.startsWith('/demo/')) {{
+                const key = {};
+                const invoke = (choice, before) => {{
+                    const send = () => window.__TAURI_INTERNALS__.invoke('player_choice', {{ key, choice }});
+                    return before ? before.then(send) : send();
+                }};
+                const bridge = (choice, before) => {{
+                    if (['launch', 'pick_application'].includes(choice.action) &&
+                        !navigator.userActivation?.isActive) {{
+                        before?.catch(() => {{}});
+                        return Promise.reject();
+                    }}
+                    return invoke(choice, before);
+                }};
+                Object.defineProperty(bridge, 'playbackAction', {{ value: () => {{
+                    if (!navigator.userActivation?.isActive) return;
+                    let used = false;
+                    return (choice, before) => {{
+                        if (used || choice.action !== 'launch') {{
+                            before?.catch(() => {{}});
+                            return Promise.reject();
+                        }}
+                        used = true;
+                        return invoke(choice, before);
+                    }};
+                }} }});
+                Object.defineProperty(window, '__TORRPLAY_PLAYER_CHOICE__', {{ value: bridge }});
+            }}",
+            serde_json::json!(self.origin.origin().ascii_serialization()),
+            serde_json::json!(self.capability_key),
+        )
+    }
+
+    fn change(&self, preferences: &Preferences) -> Result<()> {
+        let directory = self.settings.parent().context("locating player settings")?;
+        fs::create_dir_all(directory)?;
+        let file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(file.as_file(), preferences)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.settings)?;
+        File::open(directory)?.sync_all()?;
+        Ok(())
+    }
+
+    fn options(&self, preferences: &Preferences) -> Options {
+        let (installed_active, external) = {
+            let session = self.session.try_lock();
+            let installed_active = self.installed_active.load(Ordering::Acquire);
+            let external = installed_active
+                || session.map_or(true, |session| {
+                    session
+                        .as_ref()
+                        .is_some_and(|session| !session.task.is_finished())
+                });
+            (installed_active, external)
+        };
+        Options {
+            player: preferences.player,
+            torrplay: configured_player().is_some(),
+            installed: preferences
+                .application_id
+                .as_deref()
+                .and_then(installed_player)
+                .map(|app| app.display_name().to_string()),
+            installed_active,
+            unconfirmed: self.unconfirmed.load(Ordering::Acquire),
+            external,
+        }
+    }
+
+    /// Called with the session lock held so the launch result cannot change
+    /// between checking for an outstanding handoff and starting playback.
+    fn confirm_handoff(&self, stopped: bool) -> Result<()> {
+        ensure!(
+            stopped || !self.installed_active.load(Ordering::Acquire),
+            "close the installed player before starting playback"
+        );
+        if stopped {
+            self.installed_active.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    async fn launch_installed(&self, target: PlayTarget, stopped_installed: bool) -> Result<()> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let mut active = self
+            .session
+            .try_lock()
+            .context("another player is starting")?;
+        ensure!(
+            !active.as_ref().is_some_and(LiveSession::starting),
+            "another player is starting"
+        );
+        ensure!(
+            self.generation.load(Ordering::Acquire) == generation,
+            "playback identity changed"
+        );
+        self.confirm_handoff(stopped_installed)?;
+        if let Some(previous) = active.take() {
+            previous.stop(SessionAction::Finish).await?;
+        }
+        let id = self
+            .preferences
+            .lock()
+            .map_err(|_| anyhow::anyhow!("player settings are unavailable"))?
+            .application_id
+            .clone()
+            .context("choose an installed player in Settings")?;
+        let recovery = self.recovery.lock().await;
+        let (_, url) = prepare(&recovery, self.origin.clone(), target).await?;
+        let current = self.generation.clone();
+        tokio::task::spawn_blocking(move || {
+            ensure!(
+                current.load(Ordering::Acquire) == generation,
+                "playback identity changed"
+            );
+            let application =
+                installed_player(&id).context("the installed player is unavailable")?;
+            let context = gio::AppLaunchContext::new();
+            if let Some(appdir) = std::env::var_os("APPDIR").map(PathBuf::from) {
+                // The application picker launches a host application. Do not
+                // let it inherit the bundle's private executables or libraries.
+                for variable in ["PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS"] {
+                    if let Some(value) = std::env::var_os(variable) {
+                        let paths =
+                            std::env::split_paths(&value).filter(|path| !path.starts_with(&appdir));
+                        let value = std::env::join_paths(paths)?;
+                        if value.is_empty() {
+                            context.unsetenv(variable);
+                        } else {
+                            context.setenv(variable, value);
+                        }
+                    }
+                }
+                context.unsetenv("APPDIR");
+                context.unsetenv("APPIMAGE");
+            }
+            application
+                .launch_uris(&[url.as_str()], Some(&context))
+                .map_err(|_| anyhow::anyhow!("the installed player could not open the file"))
+        })
+        .await??;
+        self.installed_active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub async fn stop(&self, action: SessionAction) -> Result<()> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut active = self.session.lock().await;
+        if let Some(session) = active.take() {
+            session.stop(action).await?;
+        }
+        Ok(())
+    }
+
+    async fn switch_to_built_in(&self, stopped_installed: bool) -> Result<()> {
+        let mut active = self
+            .session
+            .try_lock()
+            .context("another player is starting")?;
+        ensure!(
+            !active.as_ref().is_some_and(LiveSession::starting),
+            "another player is starting"
+        );
+        self.confirm_handoff(stopped_installed)?;
+        if let Some(session) = active.take() {
+            session.stop(SessionAction::Finish).await?;
+        }
+        Ok(())
+    }
+
+    async fn launch(&self, target: PlayTarget, stopped_installed: bool) -> Result<()> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let mut ready = {
+            let mut active = self
+                .session
+                .try_lock()
+                .context("another player is starting")?;
+            ensure!(
+                self.generation.load(Ordering::Acquire) == generation,
+                "playback identity changed"
+            );
+            if let Some(session) = active.as_ref() {
+                ensure!(
+                    !session.starting() || session.target.same_file(&target),
+                    "another player is starting"
+                );
+            }
+            self.confirm_handoff(stopped_installed)?;
+            if let Some(session) = active
+                .as_ref()
+                .filter(|session| !session.task.is_finished() && session.target.same_file(&target))
+            {
+                // Coalesce repeated requests while the player is busy.
+                let _ = session.focus.try_send(());
+                session.ready.clone()
+            } else {
+                if let Some(previous) = active.take() {
+                    previous.stop(SessionAction::Finish).await?;
+                }
+                ensure!(
+                    self.generation.load(Ordering::Acquire) == generation,
+                    "playback identity changed"
+                );
+                let path = configured_player().context("TorrPlay Player is unavailable")?;
+                let (action, mut stop) = watch::channel(SessionAction::Play);
+                let (focus, focus_requests) = mpsc::channel(1);
+                let (send, ready) = watch::channel(None);
+                let origin = self.origin.clone();
+                let current = self.generation.clone();
+                let unconfirmed = self.unconfirmed.clone();
+                let recovery = self.recovery.clone();
+                let requested = target.clone();
+                let task = tokio::spawn(async move {
+                    let mut recovery = tokio::select! {
+                        biased;
+                        _ = stop.changed() => return,
+                        recovery = recovery.lock() => recovery,
+                    };
+                    let prepared = tokio::select! {
+                        biased;
+                        _ = stop.changed() => return,
+                        prepared = prepare(&recovery, origin, requested) => prepared,
+                    };
+                    let (playback, url) = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(_) => {
+                            let _ = send.send(Some(false));
+                            return;
+                        }
+                    };
+                    let credential = playback.credential.as_deref();
+                    if *stop.borrow() != SessionAction::Play
+                        || current.load(Ordering::Acquire) != generation
+                    {
+                        return;
+                    }
+                    // Recovery may be writing the journal on a blocking worker.
+                    // Keep its lock until that operation has settled.
+                    let recovered = recovery
+                        .recover(&playback.key, &playback.torrent_id, credential)
+                        .await;
+                    unconfirmed.store(recovered.is_err(), Ordering::Release);
+                    let start_at = playback
+                        .start_at
+                        .or(recovered
+                            .ok()
+                            .flatten()
+                            .map(|progress| progress.position_seconds))
+                        .unwrap_or_default();
+                    if *stop.borrow() != SessionAction::Play
+                        || current.load(Ordering::Acquire) != generation
+                    {
+                        return;
+                    }
+                    let companion = match Companion::start(&path, url.as_str(), start_at).await {
+                        Ok(companion) => companion,
+                        Err(_) => {
+                            let _ = send.send(Some(false));
+                            return;
+                        }
+                    };
+                    let (report, receive) = oneshot::channel::<Result<()>>();
+                    let events = async {
+                        let _ = send.send(Some(receive.await.is_ok_and(|result| result.is_ok())));
+                    };
+                    let (result, ()) = tokio::join!(
+                        companion.run(
+                            &mut recovery,
+                            &playback,
+                            stop,
+                            focus_requests,
+                            report,
+                            unconfirmed
+                        ),
+                        events,
+                    );
+                    if result.is_err() {
+                        tracing::warn!(
+                            "TorrPlay Player stopped with an unconfirmed save or playback error"
+                        );
+                    }
+                });
+                *active = Some(LiveSession {
+                    target,
+                    action,
+                    focus,
+                    ready: ready.clone(),
+                    task,
+                });
+                ready
+            }
+        };
+        loop {
+            if let Some(started) = *ready.borrow_and_update() {
+                ensure!(started, "TorrPlay Player did not start");
+                return Ok(());
+            }
+            ready
+                .changed()
+                .await
+                .context("TorrPlay Player launch was canceled")?;
+        }
+    }
+}
+
+fn valid_id(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|value| {
+        value.len() == 26
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
+    })
+}
+
+async fn prepare(
+    recovery: &ProgressRecovery,
+    origin: Url,
+    target: PlayTarget,
+) -> Result<(FilePlayback, Url)> {
+    let playback = file_playback(recovery, target).await?;
+    let credential = playback.credential.as_deref();
+    let mut url = origin.join(&format!(
+        "/api/v1/torrents/{}/files/{}/content",
+        playback.torrent_id, playback.key.file_id,
+    ))?;
+    let response = recovery
+        .server_request(Method::POST, "/api/v1/playback-tokens", credential)?
+        .json(&PlaybackTokenCreation {
+            torrent_id: Some(Some(playback.torrent_id.clone())),
+            expires_in_seconds: Some(86_400),
+        })
+        .send()
+        .await?
+        .error_for_status()?;
+    if response.status() != reqwest::StatusCode::NO_CONTENT {
+        let token = response.json::<PlaybackToken>().await?;
+        url.query_pairs_mut().append_pair("token", &token.token);
+    }
+    Ok((playback, url))
+}
+
+async fn file_playback(recovery: &ProgressRecovery, target: PlayTarget) -> Result<FilePlayback> {
+    ensure!(
+        valid_id(&target.profile_id, "prf_")
+            && valid_id(&target.torrent_id, "trr_")
+            && valid_id(&target.file_id, "fil_"),
+        "invalid playback target"
+    );
+    ensure!(
+        target
+            .start_at
+            .is_none_or(|seconds| (0.0..=1_000_000.0).contains(&seconds)),
+        "invalid starting position"
+    );
+    let credential = target.credential.as_deref();
+    let path = format!("/api/v1/torrents/{}", target.torrent_id);
+    let torrent: Torrent = recovery
+        .server_request(Method::GET, &path, credential)?
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let hash = torrent
+        .info_hashes
+        .into_iter()
+        .next()
+        .context("torrent has no info hash")?;
+    Ok(FilePlayback {
+        key: ProgressKey {
+            profile_id: target.profile_id,
+            info_hash: hash.value,
+            file_id: target.file_id,
+        },
+        torrent_id: target.torrent_id,
+        credential: target.credential,
+        start_at: target.start_at,
+    })
+}
+
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_absolute()
+        && path
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+fn configured_player() -> Option<PathBuf> {
+    if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
+        return None;
+    }
+    let path = match std::env::var_os("TORRPLAY_GPUI_PLAYER") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_exe()
+            .ok()?
+            .with_file_name("torrplay-gpui-player"),
+    };
+    executable(&path).then_some(path)
+}
+
+fn installed_player(id: &str) -> Option<gio::DesktopAppInfo> {
+    gio::DesktopAppInfo::new(id).filter(|application| application.supports_uris())
+}
+
+async fn pick_application(window: &WebviewWindow) -> Result<Option<String>> {
+    let parent = window.clone();
+    let (send, receive) = oneshot::channel();
+    window.run_on_main_thread(move || {
+        let Ok(parent) = parent.gtk_window() else {
+            return;
+        };
+        let dialog = gtk::AppChooserDialog::for_content_type(
+            Some(&parent),
+            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+            "video/mp4",
+        );
+        let send = std::cell::RefCell::new(Some(send));
+        dialog.connect_response(move |dialog, response| {
+            let selected = (response == gtk::ResponseType::Ok)
+                .then(|| {
+                    dialog
+                        .app_info()
+                        .filter(|app| app.supports_uris())
+                        .and_then(|app| app.id())
+                        .map(|id| id.to_string())
+                })
+                .flatten();
+            if let Some(send) = send.borrow_mut().take() {
+                let _ = send.send(selected);
+            }
+            dialog.close();
+        });
+        dialog.show_all();
+    })?;
+    receive.await.context("opening the application chooser")
+}
+
+#[tauri::command]
+pub(crate) async fn player_choice(
+    window: WebviewWindow,
+    key: String,
+    choice: Choice,
+) -> std::result::Result<Options, String> {
+    async {
+        let state = window
+            .try_state::<NativePlayers>()
+            .context("player choices are unavailable")?;
+        ensure!(
+            window.label() == crate::window::MAIN_WINDOW
+                && state.capability_key == key
+                && window.url()?.origin() == state.origin.origin(),
+            "player choices require the standalone window"
+        );
+        let picked = match choice {
+            Choice::PickApplication => pick_application(&window).await?,
+            Choice::Stop { stopped_installed } => {
+                state.switch_to_built_in(stopped_installed).await?;
+                None
+            }
+            Choice::Invalidate => {
+                state.stop(SessionAction::Cancel).await?;
+                None
+            }
+            Choice::Recover {
+                ref profile_id,
+                ref credential,
+            } => {
+                if let Ok(mut recovery) = state.recovery.try_lock() {
+                    let pending = recovery
+                        .recover_pending(profile_id, credential.as_deref())
+                        .await;
+                    state.unconfirmed.store(
+                        pending.as_ref().map_or(true, |pending| !pending.is_empty()),
+                        Ordering::Release,
+                    );
+                    pending?;
+                }
+                None
+            }
+            Choice::SaveBuiltIn {
+                ref target,
+                ref sample,
+                terminal,
+            } => {
+                let generation = state.generation.load(Ordering::Acquire);
+                let mut recovery = state
+                    .recovery
+                    .try_lock()
+                    .map_err(|_| anyhow::anyhow!("a player handoff is in progress"))?;
+                let playback = file_playback(&recovery, target.clone()).await?;
+                let settled = recovery
+                    .recover_if_pending(
+                        &playback.key,
+                        &playback.torrent_id,
+                        playback.credential.as_deref(),
+                    )
+                    .await;
+                if !terminal {
+                    settled?;
+                }
+                ensure!(
+                    state.generation.load(Ordering::Acquire) == generation,
+                    "playback identity changed"
+                );
+                recovery
+                    .save(
+                        &playback.key,
+                        &playback.torrent_id,
+                        playback.credential.as_deref(),
+                        sample.clone(),
+                        terminal,
+                    )
+                    .await?;
+                None
+            }
+            Choice::Launch {
+                player,
+                ref target,
+                stopped_installed,
+            } => {
+                match player {
+                    Player::Torrplay => state.launch(target.clone(), stopped_installed).await?,
+                    Player::Installed => {
+                        state
+                            .launch_installed(target.clone(), stopped_installed)
+                            .await?
+                    }
+                    Player::BuiltIn => state.switch_to_built_in(stopped_installed).await?,
+                }
+                None
+            }
+            _ => None,
+        };
+        let mut preferences = state
+            .preferences
+            .lock()
+            .map_err(|_| anyhow::anyhow!("player settings are unavailable"))?;
+        let mut next = Preferences {
+            player: preferences.player,
+            application_id: preferences.application_id.clone(),
+        };
+        match choice {
+            Choice::Set { player } => {
+                let options = state.options(&preferences);
+                ensure!(
+                    match player {
+                        Player::BuiltIn => true,
+                        Player::Torrplay => options.torrplay,
+                        Player::Installed => options.installed.is_some(),
+                    },
+                    "the selected player is unavailable"
+                );
+                next.player = player;
+            }
+            Choice::PickApplication if picked.is_some() => next.application_id = picked,
+            _ => return Ok(state.options(&preferences)),
+        }
+        state.change(&next)?;
+        *preferences = next;
+        Ok(state.options(&preferences))
+    }
+    .await
+    .map_err(|error: anyhow::Error| error.to_string())
+}

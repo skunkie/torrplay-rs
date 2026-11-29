@@ -52,8 +52,21 @@ fn serve(
             move |listening| {
                 let shell = opener.state::<Shell>();
                 shell.advance(Stage::Running);
-                let opened =
-                    window::window_url(listening).and_then(|own| window::open_window(&opener, own));
+                let opened = window::window_url(listening).and_then(|own| {
+                    #[cfg(target_os = "linux")]
+                    if (listening.ip().is_loopback() || listening.ip().is_unspecified())
+                        && let Err(error) = config.data_dir().and_then(|data_dir| {
+                            crate::player_choice::NativePlayers::attach(
+                                &opener,
+                                own.clone(),
+                                &data_dir,
+                            )
+                        })
+                    {
+                        tracing::warn!(%error, "standalone player choices are unavailable");
+                    }
+                    window::open_window(&opener, own)
+                });
                 if let Err(error) = opened {
                     // Stops in order like any other way out, and is reported then.
                     shell.fail_window(error);
@@ -418,6 +431,10 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
         .plugin(tauri_plugin_opener::init())
         .manage(Shell::new(stop, options))
         .manage(Pages::default());
+    #[cfg(target_os = "linux")]
+    let app = app.invoke_handler(tauri::generate_handler![
+        crate::player_choice::player_choice
+    ]);
     #[cfg(target_os = "macos")]
     let app = app.menu(macos_menu).on_menu_event(|app, event| {
         if event.id() == HELP_ITEM_ID {
@@ -485,7 +502,20 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
             // The last window closed: the server shuts down in order first, and
             // ends the application with a code when it has.
             api.prevent_exit();
+            #[cfg(not(target_os = "linux"))]
             app.state::<Shell>().request_stop();
+            #[cfg(target_os = "linux")]
+            {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(players) = app.try_state::<crate::player_choice::NativePlayers>() {
+                        let _ = players
+                            .stop(crate::player_session::SessionAction::Finish)
+                            .await;
+                    }
+                    app.state::<Shell>().request_stop();
+                });
+            }
         }
         // The new run starts here, once the single instance's lock is let go, which Tauri
         // does only on cleaning up after this event.

@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -30,12 +31,12 @@ use torrplay_store::{StoreError, StoredProgress, StoredTemporaryProgress};
 use crate::app::{App, store_failed};
 use crate::body::{JSON_MAX_BYTES, read_limited};
 use crate::files::with_metadata;
-use crate::headers::{MediaType, negotiate};
+use crate::headers::{EntityTags, MediaType, negotiate};
 use crate::problem::{InvalidValue, Problem, ProblemType};
 use crate::profiles as profile_routes;
 use crate::query::{Paging, Query, page_error, reject};
-use crate::representation::{self, JSON, NO_CACHE, json, progress_path};
-use crate::torrents::{self, object, parse_json, unknown_member};
+use crate::representation::{self, JSON, NO_CACHE, NO_STORE, json, progress_path};
+use crate::torrents::{self, not_modified, object, parse_json, unknown_member, with_etag};
 
 /// Maps a store failure, where an unknown profile or torrent was deleted
 /// meanwhile.
@@ -61,6 +62,19 @@ struct Resolved {
 }
 
 impl Resolved {
+    /// Refreshes the write target inside the write lane after resolving metadata.
+    fn refresh<E: Engine>(&mut self, app: &App<E>) -> Result<InfoHashV1, Problem> {
+        let record = app
+            .registry()?
+            .get(self.torrent.as_str())
+            .ok_or_else(torrents::not_found)?;
+        self.temporary = app
+            .temporaries()
+            .contains(&record.id)
+            .then_some(record.info_hash);
+        Ok(record.info_hash)
+    }
+
     /// The profile's saved progress of the torrent's files.
     fn saved<E: Engine>(&self, app: &App<E>) -> Result<BTreeMap<FileId, Progress>, Problem> {
         let viewing = app.viewing()?;
@@ -172,13 +186,125 @@ pub(crate) async fn get<E: Engine>(
         .get(&file)
         .copied()
         .ok_or_else(no_progress)?;
-    let mut response = json(
-        StatusCode::OK,
-        &representation::progress(&resolved.profile.id, &resolved.torrent, &file, &progress),
-    )?;
+    let body = representation::progress(&resolved.profile.id, &resolved.torrent, &file, &progress);
+    let etag = representation::body_etag("progress", &body)?;
+    let mut response = match not_modified(&headers, &etag) {
+        Some(response) => response,
+        None => with_etag(json(StatusCode::OK, &body)?, &etag)?,
+    };
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, NO_CACHE);
+    Ok(response)
+}
+
+fn require_write_preconditions(
+    request: &HeaderMap,
+    resolved: &Resolved,
+    file: &FileId,
+    previous: Option<&Progress>,
+) -> Result<(), Problem> {
+    if !request.contains_key(header::IF_MATCH) && !request.contains_key(header::IF_NONE_MATCH) {
+        return Ok(());
+    }
+    let current = previous
+        .map(|progress| {
+            let body =
+                representation::progress(&resolved.profile.id, &resolved.torrent, file, progress);
+            representation::body_etag("progress", &body)
+        })
+        .transpose()?;
+    for (name, strong) in [(header::IF_MATCH, true), (header::IF_NONE_MATCH, false)] {
+        let Some(tags) = EntityTags::parse(request, &name) else {
+            continue;
+        };
+        let tags = tags.map_err(|()| {
+            Problem::new(
+                ProblemType::MalformedRequest,
+                format!("The {name} header is not a valid entity-tag condition."),
+            )
+        })?;
+        let matches = current.as_ref().is_some_and(|current| {
+            if strong {
+                tags.matches_strongly(current.opaque())
+            } else {
+                tags.matches_weakly(current.opaque())
+            }
+        });
+        if matches != strong {
+            return Err(Problem::new(
+                ProblemType::PreconditionFailed,
+                "The file's progress does not satisfy the write precondition.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+const WRITE_PERMIT_HEADER: &str = "progress-write-permit";
+
+fn write_permit(headers: &HeaderMap) -> Result<Option<String>, Problem> {
+    let mut values = headers.get_all(WRITE_PERMIT_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let value = value.to_str().ok().filter(|value| {
+        value.len() == 32
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    });
+    match (value, values.next()) {
+        (Some(value), None) => Ok(Some(value.to_owned())),
+        _ => Err(Problem::new(
+            ProblemType::MalformedRequest,
+            "The Progress-Write-Permit header must be one 32-digit lowercase hexadecimal value.",
+        )),
+    }
+}
+
+fn expired_permit() -> Problem {
+    Problem::new(
+        ProblemType::PreconditionFailed,
+        "The file's progress write permit is no longer current.",
+    )
+}
+
+pub(crate) async fn issue_write_permit<E: Engine>(
+    State(app): State<Arc<App<E>>>,
+    Path((profile, torrent, file_id)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
+    negotiate(&headers, JSON)?;
+    let mut resolved = resolve(&app, &profile, &torrent).await?;
+    let file = file(&resolved.metadata, &file_id)?;
+    if resolved.profile.kind == ProfileKind::Device {
+        return Err(profile_routes::device_conflict());
+    }
+    app.require_running()?;
+    let _lane = app.write_lane().await;
+    let info_hash = resolved.refresh(&app)?;
+    let now = app.now();
+    let cutoff = now
+        .checked_sub(app.effective_settings().temporary_progress)
+        .unwrap_or(UNIX_EPOCH);
+    let progress = resolved.saved(&app)?.get(&file).map(|progress| {
+        representation::progress(&resolved.profile.id, &resolved.torrent, &file, progress)
+    });
+    let issued = app
+        .store()
+        .issue_progress_write_permit(&resolved.profile.id, info_hash, &file, now, cutoff)
+        .await
+        .map_err(stored)?;
+    let body = api::ProgressWritePermit {
+        permit: issued.permit,
+        revision: issued.revision,
+        progress,
+    };
+    let mut response = json(StatusCode::OK, &body)?;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, NO_STORE);
     Ok(response)
 }
 
@@ -268,10 +394,9 @@ pub(crate) async fn set<E: Engine>(
     body: Body,
 ) -> Result<Response, Problem> {
     negotiate(&headers, JSON)?;
-    let resolved = resolve(&app, &profile, &torrent).await?;
+    let mut resolved = resolve(&app, &profile, &torrent).await?;
     let file = file(&resolved.metadata, &file_id)?;
-    let (profile, torrent) = (&resolved.profile, &resolved.torrent);
-    if profile.kind == ProfileKind::Device {
+    if resolved.profile.kind == ProfileKind::Device {
         return Err(profile_routes::device_conflict());
     }
     if MediaType::of_request(&headers).is_none_or(|media| media.essence != JSON) {
@@ -290,41 +415,65 @@ pub(crate) async fn set<E: Engine>(
     )
     .await?;
     let update = update(parse_json(&bytes)?)?;
-    app.require_running()?;
-    let (progress, created) = {
+    let permit = write_permit(&headers)?;
+    // Once accepted, finish updating both the store and the in-memory view
+    // even if the HTTP client disconnects before receiving its response.
+    let (resolved, file, progress, created) = tokio::spawn(async move {
         let _lane = app.write_lane().await;
+        app.require_running()?;
+        // The torrent can be removed or promoted while the body is arriving.
+        // Use the same progress identity for the check and the update.
+        resolved.refresh(&app)?;
         let viewing = app.viewing()?;
         let previous = resolved.saved(&app)?.get(&file).copied();
+        require_write_preconditions(&headers, &resolved, &file, previous.as_ref())?;
         let progress = profiles::apply_update(previous.as_ref(), update, app.now());
+        let (profile, torrent) = (&resolved.profile, &resolved.torrent);
         match resolved.temporary {
             Some(info_hash) => {
-                app.store()
-                    .set_temporary_progress(&StoredTemporaryProgress {
-                        profile: profile.id.clone(),
-                        info_hash,
-                        file: file.clone(),
-                        progress,
-                    })
+                let saved = app
+                    .store()
+                    .save_temporary_progress(
+                        &StoredTemporaryProgress {
+                            profile: profile.id.clone(),
+                            info_hash,
+                            file: file.clone(),
+                            progress,
+                        },
+                        permit.as_deref(),
+                    )
                     .await
                     .map_err(stored)?;
+                if !saved {
+                    return Err(expired_permit());
+                }
                 viewing.set_temporary_progress(&profile.id, info_hash, &file, progress);
             }
             None => {
-                app.store()
-                    .set_progress(&StoredProgress {
-                        profile: profile.id.clone(),
-                        torrent: torrent.clone(),
-                        file: file.clone(),
-                        progress,
-                    })
+                let saved = app
+                    .store()
+                    .save_progress(
+                        &StoredProgress {
+                            profile: profile.id.clone(),
+                            torrent: torrent.clone(),
+                            file: file.clone(),
+                            progress,
+                        },
+                        permit.as_deref(),
+                    )
                     .await
                     .map_err(stored)?;
+                if !saved {
+                    return Err(expired_permit());
+                }
                 viewing.set_progress(&profile.id, torrent, &file, progress);
             }
         }
-        (progress, previous.is_none())
-    };
-    let body = representation::progress(&profile.id, torrent, &file, &progress);
+        Ok::<_, Problem>((resolved, file, progress, previous.is_none()))
+    })
+    .await
+    .map_err(|_| Problem::internal())??;
+    let body = representation::progress(&resolved.profile.id, &resolved.torrent, &file, &progress);
     if !created {
         return json(StatusCode::OK, &body);
     }
@@ -339,11 +488,12 @@ pub(crate) async fn delete<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path((profile, torrent, file_id)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
-    let resolved = resolve(&app, &profile, &torrent).await?;
+    let mut resolved = resolve(&app, &profile, &torrent).await?;
     let file = file(&resolved.metadata, &file_id)?;
     let (profile, torrent) = (resolved.profile.clone(), resolved.torrent.clone());
     app.require_running()?;
     let _lane = app.write_lane().await;
+    resolved.refresh(&app)?;
     let viewing = app.viewing()?;
     if !resolved.saved(&app)?.contains_key(&file) {
         return Err(no_progress());

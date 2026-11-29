@@ -8,6 +8,7 @@ SPDX-License-Identifier: MIT
   import { showIntro } from "../lib/demo-intro.svelte";
   import { chooseLocale, i18n, isLocale, locales, profileName, t } from "../lib/i18n/index.svelte";
   import { navigate } from "../lib/navigation.svelte";
+  import { changePlaybackIdentity } from "../lib/player/choice.svelte";
   import { chooseProfile, profiles, resetProfiles } from "../lib/profile.svelte";
   import { demo, homePath, settingsPath, signInPath } from "../lib/routes";
   import { session, signOut } from "../lib/session.svelte";
@@ -33,15 +34,18 @@ SPDX-License-Identifier: MIT
    * for a server that does not answer. */
   async function leave(): Promise<void> {
     document.getElementById("app-menu")?.hidePopover();
-    if (session.tokenId) {
-      await Promise.race([
-        backend.deleteAccessToken(session.tokenId).catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, REVOKE_WAIT_MS)),
-      ]);
-    }
-    signOut();
-    resetProfiles();
-    navigate(signInPath);
+    const revoke = async () => {
+      if (session.tokenId) {
+        await Promise.race([
+          backend.deleteAccessToken(session.tokenId).catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, REVOKE_WAIT_MS)),
+        ]);
+      }
+      signOut();
+      resetProfiles();
+      navigate(signInPath);
+    };
+    await changePlaybackIdentity(revoke).catch(revoke);
   }
 </script>
 
@@ -85,7 +89,9 @@ SPDX-License-Identifier: MIT
         onchange={(event) => {
           const id = event.currentTarget.value;
           const chosen = profiles.people?.find((profile) => profile.id === id);
-          if (chosen) chooseProfile(chosen);
+          if (chosen) {
+            void changePlaybackIdentity(async () => chooseProfile(chosen)).catch(() => {});
+          }
         }}
         class="field bg-surface font-normal"
       >

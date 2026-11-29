@@ -59,7 +59,10 @@ def native_packages(appdir):
         if path.is_symlink() or not path.is_file():
             continue
         name = path.relative_to(appdir).as_posix()
-        if name in {"AppRun", "AppRun.wrapped", "usr/bin/torrplay", "usr/bin/torrplay-desktop"}:
+        if name in {
+            "AppRun", "AppRun.wrapped", "usr/bin/torrplay", "usr/bin/torrplay-desktop",
+            "usr/bin/torrplay-gpui-player",
+        }:
             continue
         identity = binary_identity(path)
         if identity is None:
@@ -102,6 +105,7 @@ def main():
         "File paths are relative to the AppImage filesystem.",
         "",
         "AppRun and AppImage runtime: usr/share/doc/torrplay/APPIMAGE-RUNTIME-NOTICES.txt",
+        "The matching mpv source archive is distributed beside the AppImage.",
         "",
     ]
     sources = [line.split("\t") for line in metadata.splitlines()]
@@ -140,10 +144,12 @@ def main():
         directory = appdir / "usr/share/common-licenses"
         directory.mkdir(parents=True, exist_ok=True)
         for name in sorted(common_licenses):
-            # Some copyright files call LGPL version 2 LGPL-2.0. Preserve
-            # their referenced path using the distro's canonical license text.
-            source_name = "LGPL-2" if name == "LGPL-2.0" else name
-            shutil.copyfile(Path("/usr/share/common-licenses") / source_name, directory / name)
+            # Debian copyright files can use the .0 spelling even when the
+            # distribution keeps the same license under its major version.
+            source = Path("/usr/share/common-licenses") / name
+            if not source.is_file() and re.fullmatch(r"A?GPL-\d+\.0|LGPL-\d+\.0", name):
+                source = source.with_name(name.removesuffix(".0"))
+            shutil.copyfile(source, directory / name)
     notices = root / "torrplay/NATIVE-NOTICES.txt"
     notices.parent.mkdir(parents=True, exist_ok=True)
     notices.write_text("\n".join(lines), encoding="utf-8")

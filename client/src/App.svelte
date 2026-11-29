@@ -27,6 +27,7 @@ SPDX-License-Identifier: MIT
   import { librarySearch } from "./lib/library-search.svelte";
   import { here, listPath, location, navigate, startNavigation } from "./lib/navigation.svelte";
   import { pageTitle } from "./lib/page-title.svelte";
+  import { explicitPlayback, playerChoice, updateChoice } from "./lib/player/choice.svelte";
   import { poll } from "./lib/poll";
   import { loadProfiles, profiles, resetProfiles } from "./lib/profile.svelte";
   import { addPath, demo, homePath, libraryPath, match, pagePath, signInPath } from "./lib/routes";
@@ -74,9 +75,54 @@ SPDX-License-Identifier: MIT
   // svelte-ignore state_referenced_locally
   provideBackend(backend);
 
-  $effect(() => startNavigation());
+  $effect(() => startNavigation(explicitPlayback));
   $effect(() => startArrowNavigation());
   $effect(() => followSystem());
+
+  $effect(() => {
+    if (!playerChoice.supported) return;
+    return poll(async () => {
+      if (!playerChoice.pending) await updateChoice({ action: "options" }).catch(() => {});
+    }, 1000);
+  });
+
+  $effect(() => {
+    if (!playerChoice.supported) return;
+    return untrack(() =>
+      poll(async () => {
+        const profile_id = profiles.current?.id;
+        if (
+          profile_id &&
+          !playerChoice.changingIdentity &&
+          !playerChoice.pending &&
+          !playerChoice.options?.external &&
+          (playerChoice.unconfirmed || playerChoice.options?.unconfirmed)
+        ) {
+          try {
+            await updateChoice({ action: "recover", profile_id, credential: session.token });
+            playerChoice.unconfirmed = false;
+          } catch {
+            playerChoice.unconfirmed = true;
+          }
+        }
+      }, 5000),
+    );
+  });
+
+  let lastPlaybackIdentity: string | undefined;
+  $effect(() => {
+    if (!playerChoice.supported) return;
+    const profile_id = profiles.current?.id;
+    const credential = session.token;
+    const identity = profile_id && `${profile_id}:${credential ?? ""}`;
+    const changed = lastPlaybackIdentity !== undefined && identity !== lastPlaybackIdentity;
+    lastPlaybackIdentity = identity;
+    void (async () => {
+      if (changed) await updateChoice({ action: "invalidate" });
+      if (profile_id) await updateChoice({ action: "recover", profile_id, credential });
+      playerChoice.unconfirmed = false;
+    })().catch(() => (playerChoice.unconfirmed = true));
+  });
 
   $effect(() => {
     // Sooner while something is wrong, so the banner goes as soon as it can.
@@ -433,6 +479,14 @@ SPDX-License-Identifier: MIT
 
 {#if page?.name !== "watch"}
   <EngineBanner />
+  {#if playerChoice.pending || playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
+    <p
+      role="status"
+      class="fixed right-4 bottom-24 z-20 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4"
+    >
+      {playerChoice.pending ? t().playerChoice.launching : t().playerChoice.progressUnconfirmed}
+    </p>
+  {/if}
 {/if}
 
 {#if dropping}

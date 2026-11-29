@@ -632,10 +632,23 @@ use every profile.
 A file's progress is a profile's playback position in it, as the player
 reports it in seconds, with the file's duration and a viewed mark.
 
-- A `PUT` replaces it and the last write wins, since players save it every
-  few seconds, possibly from several devices. Positions and durations are
-  rounded to the millisecond, and a position past the duration is
+- A `PUT` replaces it. The last write wins when the player supplies no
+  precondition. A player can send the ETag from a progress read as
+  `If-Match`, or send `If-None-Match: *` to create progress only if none
+  exists. The server checks the condition with the write and returns
+  `precondition-failed` if it fails. Positions and durations are rounded
+  to the millisecond, and a position past the duration is
   `validation-failed`.
+- A person profile can issue a single-use permit with `POST` to the
+  file's progress `write-permit` subresource. The response includes
+  current progress and its revision. Supply the permit in
+  `Progress-Write-Permit` on the next `PUT`. A newer permit or a progress
+  change fences the earlier permit. A successful permitted save consumes
+  the permit and uses its ID as the new revision. After an uncertain
+  response, issue a new permit. The old permit ID confirms the save. The
+  original revision means the save can be retried with the new permit.
+  Any other revision supersedes it. Permit state follows the profile,
+  info hash, and file ID across a temporary re-add or promotion.
 - A file is in progress while its position is at least 1% of its
   duration. Reaching 90% marks it viewed and resets its position to 0, and
   so does marking a file viewed that was not. A viewed file keeps the

@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { fakeBackend, preload } from "../../testing";
+import { ApiError } from "../api/http";
 import { PlaybackPreload, resumeOffset } from "./preload.svelte";
 
 beforeEach(() => {
@@ -122,6 +123,16 @@ it("cancels a preload created after the page left", async () => {
   await vi.advanceTimersByTimeAsync(0);
   expect(backend.deletePreload).toHaveBeenCalledTimes(1);
   expect(backend.getPreload).not.toHaveBeenCalled();
+});
+
+it("releases an expired preload for a player handoff", async () => {
+  const backend = fakeBackend({
+    createPreload: vi.fn(async () => preload("ready", 32)),
+    deletePreload: vi.fn().mockRejectedValue(new ApiError(404, undefined)),
+  });
+  const held = new PlaybackPreload(backend, "t", "f", undefined);
+  await expect(held.release()).resolves.toBeUndefined();
+  expect(backend.deletePreload).toHaveBeenCalledWith("t", "f", preload("ready", 32).id);
 });
 
 it("reads no progress when playback started before the preload was created", async () => {

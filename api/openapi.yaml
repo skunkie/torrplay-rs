@@ -2340,10 +2340,14 @@ paths:
         Returns the profile's progress of the file, which is not-found while
         none was saved. It is lifecycle-conflict until metadata is available.
       tags: [Progress]
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
       responses:
         '200':
           description: The progress.
           headers:
+            ETag:
+              $ref: '#/components/headers/ProgressETag'
             Cache-Control:
               $ref: '#/components/headers/CacheControl'
           content:
@@ -2367,6 +2371,8 @@ paths:
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
                       content: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content
+        '304':
+          $ref: '#/components/responses/NotModified'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -2380,7 +2386,9 @@ paths:
       summary: Save a file's progress
       description: >-
         Replaces the profile's progress of the file. Players save it as they
-        play, so the last write wins and no precondition is needed. A position
+        play. Without a precondition the last write wins. If-Match compares
+        against the current progress before replacing it. If-None-Match: *
+        creates progress only when the file has none. A position
         at or past 90% of the duration marks the file viewed and resets the
         position to 0, which the response shows, as docs/lifecycle.md
         describes. Progress needs no engine and is stored before this returns.
@@ -2389,6 +2397,10 @@ paths:
         lifecycle-conflict until metadata is available, and always in the
         device profile, whose progress only the application infers.
       tags: [Progress]
+      parameters:
+        - $ref: '#/components/parameters/ProgressIfMatch'
+        - $ref: '#/components/parameters/ProgressIfNoneMatch'
+        - $ref: '#/components/parameters/ProgressWritePermit'
       requestBody:
         description: >-
           The position, duration, and viewed mark, in a JSON body of at most
@@ -2470,6 +2482,8 @@ paths:
           $ref: '#/components/responses/RequestTimeout'
         '409':
           $ref: '#/components/responses/LifecycleConflict'
+        '412':
+          $ref: '#/components/responses/ProgressPreconditionFailed'
         '413':
           $ref: '#/components/responses/ContentTooLarge'
         '415':
@@ -2488,6 +2502,52 @@ paths:
       responses:
         '204':
           description: The progress was removed.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/LifecycleConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
+
+  /api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/write-permit:
+    parameters:
+      - $ref: '#/components/parameters/ProfileId'
+      - $ref: '#/components/parameters/TorrentId'
+      - $ref: '#/components/parameters/FileId'
+    post:
+      operationId: issueProgressWritePermit
+      summary: Issue a single-use permit for a file progress save
+      description: >-
+        Invalidates the previous permit and returns current progress and its revision in one
+        operation. A save made with a permit consumes the permit and sets the revision to that
+        permit's ID. Other progress changes invalidate the permit and assign a new revision.
+        Recovery after an uncertain response issues a new permit and compares the revision to
+        the old permit ID and to the revision seen when that permit was issued. An equal old
+        permit ID confirms the save. An equal original revision means the save did not commit
+        and the client may retry with the new permit. A different revision supersedes the save.
+        Permit state belongs to the profile, info hash, and file ID across temporary re-adds
+        and promotion. Temporary state follows progress retention. Only person profiles can
+        issue permits.
+      tags: [Progress]
+      responses:
+        '200':
+          description: The single-use permit and the current progress snapshot.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProgressWritePermit'
+              examples:
+                no_progress:
+                  summary: A file with no saved progress
+                  value:
+                    permit: 90c04bfe73814e9f87dccd528cd1bbdd
+                    revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
+                    progress: null
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -4046,6 +4106,35 @@ components:
       schema:
         type: string
       example: '"set-2"'
+    ProgressWritePermit:
+      name: Progress-Write-Permit
+      in: header
+      description: >-
+        A single-use ID from issueProgressWritePermit. A used, superseded, expired,
+        or differently scoped permit receives 412. Omitting this header saves
+        progress normally and invalidates any outstanding permit for the file.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}$'
+      example: 90c04bfe73814e9f87dccd528cd1bbdd
+    ProgressIfMatch:
+      name: If-Match
+      in: header
+      description: >-
+        A strong ETag returned by reading file progress, a list of those tags,
+        or * to require existing progress. A failed condition receives 412.
+      schema:
+        type: string
+      example: '"progress-5f1c0a9e2b7d4c3a8e6f1b2d"'
+    ProgressIfNoneMatch:
+      name: If-None-Match
+      in: header
+      description: >-
+        An ETag, a list of ETags, or * to require absent progress. A match
+        receives 412. If both headers are present, If-Match is evaluated first.
+      schema:
+        type: string
+      example: '*'
     IfNoneMatch:
       name: If-None-Match
       in: header
@@ -4132,6 +4221,13 @@ components:
         type: string
         pattern: '^"pst-[0-9a-f]{24}"$'
       example: '"pst-5f1c0a9e2b7d4c3a8e6f1b2d"'
+    ProgressETag:
+      description: A strong validator for the file's current progress.
+      required: true
+      schema:
+        type: string
+        pattern: '^"progress-[0-9a-f]{24}"$'
+      example: '"progress-5f1c0a9e2b7d4c3a8e6f1b2d"'
     MetainfoETag:
       description: >-
         A strong validator that identifies the torrent file's bytes, which
@@ -4502,6 +4598,20 @@ components:
                 title: Lifecycle conflict
                 status: 409
                 detail: The device profile's name is fixed.
+    ProgressPreconditionFailed:
+      description: The progress does not satisfy the write precondition.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            stale:
+              summary: A stale ETag
+              value:
+                type: tag:skunkie.github.io,2026:torrplay/problems/precondition-failed
+                title: Precondition failed
+                status: 412
+                detail: The file's progress does not satisfy the write precondition.
     ProfilePreconditionFailed:
       description: If-Match does not match the profile's current ETag.
       content:
@@ -7817,6 +7927,25 @@ components:
               description: The file's content, to resume streaming.
               examples: [/api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content]
 
+    ProgressWritePermit:
+      type: object
+      description: A single-use progress write permit and a snapshot for recovering a prior save.
+      additionalProperties: false
+      required: [permit, revision, progress]
+      properties:
+        permit:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          examples: [90c04bfe73814e9f87dccd528cd1bbdd]
+        revision:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          examples: [3fd20cfbe76a49c0a2a5ade27fe9f69c]
+        progress:
+          examples: [null]
+          oneOf:
+            - $ref: '#/components/schemas/Progress'
+            - type: 'null'
     ProgressUpdate:
       type: object
       description: >-

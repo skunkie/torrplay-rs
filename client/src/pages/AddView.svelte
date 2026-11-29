@@ -7,6 +7,7 @@ SPDX-License-Identifier: MIT
   import Dotted from "../components/Dotted.svelte";
   import Hero from "../components/Hero.svelte";
   import Icon from "../components/Icon.svelte";
+  import PlayerChooser from "../components/PlayerChooser.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
   import type { AdditionSource } from "../lib/addition.svelte";
   import type { PreviewFile, StorageMode, Torrent, TorrentContents } from "../lib/backend";
@@ -264,11 +265,13 @@ SPDX-License-Identifier: MIT
               {#if existing}
                 <a
                   href={watchPath(existing.id, file.id)}
+                  data-playback
                   aria-label={t().add.playFile(base)}
                   class="btn size-11 shrink-0 px-0 text-text"
                 >
                   <Icon name="play" class="size-4" />
                 </a>
+                <PlayerChooser path={watchPath(existing.id, file.id)} />
               {:else}
                 <button
                   type="button"

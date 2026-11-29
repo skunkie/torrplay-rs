@@ -25,7 +25,7 @@ use crate::images::{self, Images};
 use crate::{StoreError, StoredTorrent};
 
 /// The schema version this build creates and migrates to.
-pub(crate) const VERSION: u32 = 18;
+pub(crate) const VERSION: u32 = 19;
 
 /// The schema at each version, applied in order to reach the next one.
 const MIGRATIONS: [&str; VERSION as usize] = [
@@ -283,6 +283,18 @@ const MIGRATIONS: [&str; VERSION as usize] = [
     INSERT INTO access_tokens SELECT id, secret_digest, name, scope, created_at_ns,
         expires_at_ns, last_used_at_ns FROM access_tokens_v17;
     DROP TABLE access_tokens_v17;",
+    // Version 19: the latest file progress revision and its single-use write permit.
+    "CREATE TABLE progress_write_permits (
+        profile_id TEXT NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+        info_hash BLOB NOT NULL CHECK (length(info_hash) = 20),
+        file_id TEXT NOT NULL,
+        permit TEXT,
+        revision TEXT NOT NULL,
+        touched_at_ns INTEGER NOT NULL CHECK (touched_at_ns >= 0),
+        PRIMARY KEY (profile_id, info_hash, file_id)
+    ) STRICT;
+    CREATE INDEX progress_write_permits_torrent_idx ON progress_write_permits (info_hash);
+    CREATE INDEX progress_write_permits_expiry_idx ON progress_write_permits (touched_at_ns);",
 ];
 
 /// Opens the database at `path`, takes its lock, and migrates it.

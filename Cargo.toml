@@ -24,7 +24,7 @@ members = [
 
 # The desktop shell needs WebKitGTK to build on Linux, so it keeps its own workspace and
 # lockfile, and building or testing this one does not need it.
-exclude = ["desktop"]
+exclude = ["desktop", "player"]
 
 [workspace.package]
 edition = "2024"

@@ -45,6 +45,7 @@ mod backup;
 mod credentials;
 mod images;
 mod profiles;
+mod progress_permits;
 mod schema;
 mod worker;
 
@@ -90,6 +91,13 @@ pub struct StoredProgress {
     pub file: FileId,
     /// The progress.
     pub progress: Progress,
+}
+
+/// The next single-use write permit and the latest committed progress revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgressWritePermit {
+    pub permit: String,
+    pub revision: String,
 }
 
 /// A profile's stored progress of one title.
@@ -242,10 +250,18 @@ enum Command {
     SetAvatar(ProfileId, ImageInfo, Vec<u8>, Reply<()>),
     DeleteAvatar(ProfileId, Reply<()>),
     Avatar(ProfileId, Reply<Option<(ImageInfo, Vec<u8>)>>),
-    SetProgress(StoredProgress, Reply<()>),
+    IssueProgressWritePermit(
+        ProfileId,
+        InfoHashV1,
+        FileId,
+        SystemTime,
+        SystemTime,
+        Reply<ProgressWritePermit>,
+    ),
+    SetProgress(StoredProgress, Option<String>, Reply<bool>),
     DeleteProgress(ProfileId, TorrentId, FileId, Reply<()>),
     SetTitleProgress(StoredTitleProgress, Option<TitleKey>, Reply<()>),
-    SetTemporaryProgress(StoredTemporaryProgress, Reply<()>),
+    SetTemporaryProgress(StoredTemporaryProgress, Option<String>, Reply<bool>),
     DeleteTemporaryProgress(ProfileId, InfoHashV1, FileId, Reply<()>),
     ExpireTemporaryProgress(SystemTime, Reply<()>),
     Promote(StoredTorrent, Option<(ImageInfo, Vec<u8>)>, Reply<()>),
@@ -490,8 +506,35 @@ impl Store {
 
     /// Stores a profile's progress of a file of a stored torrent.
     pub async fn set_progress(&self, progress: &StoredProgress) -> Result<(), StoreError> {
+        self.save_progress(progress, None).await.map(|_| ())
+    }
+
+    /// Issues a permit and returns the revision that it protects.
+    pub async fn issue_progress_write_permit(
+        &self,
+        profile: &ProfileId,
+        info_hash: InfoHashV1,
+        file: &FileId,
+        now: SystemTime,
+        cutoff: SystemTime,
+    ) -> Result<ProgressWritePermit, StoreError> {
+        let (profile, file) = (profile.clone(), file.clone());
+        self.send(|reply| {
+            Command::IssueProgressWritePermit(profile, info_hash, file, now, cutoff, reply)
+        })
+        .await
+    }
+
+    /// Saves progress, atomically consuming the permit if one was supplied.
+    /// Returns false when the permit is no longer current.
+    pub async fn save_progress(
+        &self,
+        progress: &StoredProgress,
+        permit: Option<&str>,
+    ) -> Result<bool, StoreError> {
         let progress = progress.clone();
-        self.send(|reply| Command::SetProgress(progress, reply))
+        let permit = permit.map(str::to_owned);
+        self.send(|reply| Command::SetProgress(progress, permit, reply))
             .await
     }
 
@@ -512,8 +555,20 @@ impl Store {
         &self,
         progress: &StoredTemporaryProgress,
     ) -> Result<(), StoreError> {
+        self.save_temporary_progress(progress, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Saves temporary progress by info hash, consuming the permit in the same transaction.
+    pub async fn save_temporary_progress(
+        &self,
+        progress: &StoredTemporaryProgress,
+        permit: Option<&str>,
+    ) -> Result<bool, StoreError> {
         let progress = progress.clone();
-        self.send(|reply| Command::SetTemporaryProgress(progress, reply))
+        let permit = permit.map(str::to_owned);
+        self.send(|reply| Command::SetTemporaryProgress(progress, permit, reply))
             .await
     }
 
