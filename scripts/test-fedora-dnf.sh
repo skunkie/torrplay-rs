@@ -27,7 +27,7 @@ source /etc/os-release
 service=torrplay-service
 client=torrplay-client
 settings=/etc/torrplay/torrplay.env
-desktop_packages=("$client" webkit2gtk4.1 xdg-utils gstreamer1-plugins-good
+desktop_dependencies=(webkit2gtk4.1 xdg-utils gstreamer1-plugins-good
   gstreamer1-plugins-bad-free gstreamer1-plugin-libav)
 assert_absent() {
   for package in "$@"; do
@@ -37,7 +37,7 @@ assert_absent() {
   done
 }
 
-assert_absent "$service" "${desktop_packages[@]}"
+assert_absent "$service" "$client" "${desktop_dependencies[@]}"
 [[ ! -e $settings && ! -L $settings ]] || fail "the guest already has startup settings"
 (cd "$fixtures" && sha256sum --check SHA256SUMS)
 rpmkeys --import "$fixtures/trusted.asc"
@@ -66,7 +66,7 @@ assert_installed() {
 stage "install the trusted local service RPM without desktop dependencies"
 dnf_checked install "$fixtures/repo/service.rpm"
 assert_installed "$service" "$fixtures/repo/service.rpm"
-assert_absent "${desktop_packages[@]}"
+assert_absent "$client" "${desktop_dependencies[@]}"
 [[ $(systemctl show torrplay.service --property=ActiveState --value) == inactive ]] ||
   fail "installation started the service"
 
@@ -94,11 +94,12 @@ sha256sum --check "$work/settings.sha256"
 
 stage "install the client from a local repository and resolve its matching service"
 dnf_checked remove "$service"
-assert_absent "$service" "${desktop_packages[@]}"
+assert_absent "$service" "$client" "${desktop_dependencies[@]}"
 dnf_checked --repofrompath="torrplay-test,file://$fixtures/repo" \
   --setopt=torrplay-test.pkg_gpgcheck=1 install "$client"
 assert_installed "$client" "$fixtures/repo/client.rpm"
 assert_installed "$service" "$fixtures/repo/service.rpm"
+rpm -q "${desktop_dependencies[@]}"
 [[ $(identify -q "$client") == "$(identify -q "$service")" ]] ||
   fail "the client and service have different package versions or architectures"
 

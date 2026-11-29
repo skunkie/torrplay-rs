@@ -97,11 +97,13 @@ dnf_checked install "$fixtures/repo/service.rpm" "$fixtures/repo/client.rpm"
 check_packages "$fixtures/repo/service.rpm" "$fixtures/repo/client.rpm"
 rpm -q webkit2gtk4.1 xdg-utils gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav
 
-stage "provision the Fedora Workstation environment and the desktop test tools"
-dnf_checked environment install workstation-product-environment
-dnf_checked install aria2 desktop-file-utils pipewire-pulseaudio pulseaudio-utils \
-  python3-gobject python3-pyatspi wireplumber \
-  /usr/bin/{dbus-run-session,gdbus,gtk-launch,WebKitWebDriver} xorg-x11-server-Xvfb
+if [[ -f $scripts/use-prepared-workstation ]]; then
+  stage "verify the prepared Fedora Workstation image"
+  [[ -f /var/lib/torrplay-ci/workstation-prepared ]] || fail "the Workstation image was not provisioned"
+else
+  stage "provision the Fedora Workstation environment and the desktop test tools"
+  bash "$scripts/provision-fedora-workstation.sh"
+fi
 useradd --create-home --shell /bin/bash "$user"
 install -d -m 0700 -o "$user" "$work/runtime"
 check_references

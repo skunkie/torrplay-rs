@@ -808,8 +808,8 @@ The Fedora VM checks a local service install and upgrade with
 changing the installed packages, package-owned files, or edited settings.
 It also checks that the service installs without the client's desktop
 dependencies, that installing the client from the test repository
-resolves the matching service version, and that DNF upgrades the pair
-together from signed local RPMs.
+resolves the matching service version and installs the playback dependencies,
+and that DNF upgrades the pair together from signed local RPMs.
 
 Download `signed-dnf-fedora-aarch64` into `target/fedora-dnf/fixtures`
 and use the same VM tools as for the lifecycle tests. For x86_64, use
@@ -824,11 +824,16 @@ fixtures=target/fedora-dnf/fixtures
 
 ### Testing Fedora desktop playback and offline Help
 
-The x86_64 and aarch64 desktop jobs boot the Fedora 45 Cloud image, install
-the signed service and client RPMs, and provision Fedora Workstation's DNF
-environment. They use an isolated X11 display and an ordinary user. After
-provisioning, the guest disconnects its external network. The installed
-client plays VP9/Opus WebM and H.264/AAC MP4 served by the installed service
+The desktop jobs boot Fedora 45 and install the signed service and client
+RPMs on a fresh writable disk backed by a read-only image. Each test boot
+receives its own seed with the current signed RPMs. Both architectures
+provision Fedora Workstation's DNF environment during the test until a
+verified aarch64 image is published and pinned. The x86_64 job continues to
+provision Workstation during the test after the aarch64 image is enabled.
+
+The jobs use an isolated X11 display and an ordinary user. After setup,
+the guest disconnects its external network. The installed client plays
+VP9/Opus WebM and H.264/AAC MP4 served by the installed service
 from a synthetic loopback swarm. The test verifies decoded video and records
 audio through the session's PipeWire monitor. The title-bar **Help** button
 and the installed applications-menu entry both open the local HTML through
@@ -848,6 +853,41 @@ fixtures=target/fedora-desktop/fixtures
 (cd "$fixtures" && sha256sum --check SHA256SUMS) &&
     FEDORA_VM_ARCH=aarch64 bash scripts/run-fedora-service-vm.sh --desktop \
         "$fixtures" target/fedora-desktop/serial.log
+```
+
+#### Preparing the Fedora ARM64 Workstation image
+
+The faster ARM64 path is pending its first verified image and hosted CI
+run. Use the **Prepare Fedora Workstation ARM64 image** workflow on
+`main` and give it a successful **CI** run ID for the same commit. The
+preparation workflow builds the full Workstation environment from the
+checksum-pinned Fedora Cloud image. It runs the desktop suite with the
+signed RPM fixtures from that CI run on a disposable disk and verifies
+that the backing image's SHA-256 is unchanged before uploading it.
+
+After the preparation workflow succeeds, set the repository variable
+`FEDORA_45_WORKSTATION_IMAGE` to the run ID and SHA-256 printed in its
+summary, separated by one space. The ARM64 job downloads
+`workstation-aarch64.qcow2` from exactly that run and verifies the image
+against the pin before booting. Check that CI completes with the pinned
+image before treating the speedup as active. Dispatch a new preparation
+run and update the pin before the artifact expires or when changing the
+image recipe. A configured pin that fails to download or verify fails
+the job. With the pin unset, CI runs the full desktop suite directly
+from Fedora Cloud. Callers of reusable CI need `actions: read` for the
+cross-run artifact download.
+
+To reuse the Workstation setup locally, prepare an image once and pass its
+path to subsequent desktop runs. Keep the guest architecture the same for
+both commands.
+
+```sh
+image=target/fedora-desktop/workstation-aarch64.qcow2
+FEDORA_VM_ARCH=aarch64 bash scripts/run-fedora-service-vm.sh --prepare-workstation \
+    "$image" target/fedora-desktop/workstation-serial.log
+FEDORA_VM_ARCH=aarch64 FEDORA_WORKSTATION_IMAGE="$image" \
+    bash scripts/run-fedora-service-vm.sh --desktop \
+        target/fedora-desktop/fixtures target/fedora-desktop/serial.log
 ```
 
 ## Generating offline help

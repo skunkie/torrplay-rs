@@ -113,6 +113,12 @@ repository can be considered separately.
    the ephemeral key separate from release signing.
 5. Document local builds and package operations in the development guide.
    Verify release signatures and checksums before publishing.
+6. Move ARM64 Workstation image preparation outside pull request CI.
+   Publish a checksum-pinned image after the full desktop suite passes
+   from a disposable writable disk. Keep fresh signed TorrPlay RPM
+   installs and the same desktop checks in CI. Activation and hosted
+   verification of the faster path are pending. See the
+   [development guide](../development.md#preparing-the-fedora-arm64-workstation-image).
 
 ## Consequences
 
