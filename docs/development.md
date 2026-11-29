@@ -796,6 +796,32 @@ the directory to `ReadWritePaths=` in a systemd drop-in, and use
 `restorecon` to apply the policy's expected labels. The test checks the
 labels and queries the SELinux audit log for service denials.
 
+### Testing signed Fedora DNF transactions
+
+CI signs copies of the service and client RPMs with an ephemeral test key.
+It signs a second copy of the service upgrade RPM with a different key.
+Only the trusted public key goes into the test artifact. The RPM build
+artifacts contain the original unsigned packages.
+
+The Fedora VM checks a local service install and upgrade with
+`localpkg_gpgcheck=1`, including rejection of the untrusted upgrade without
+changing the installed packages, package-owned files, or edited settings.
+It also checks that the service installs without the client's desktop
+dependencies, that installing the client from the test repository
+resolves the matching service version, and that DNF upgrades the pair
+together from signed local RPMs.
+
+Download `signed-dnf-fedora-aarch64` into `target/fedora-dnf/fixtures`
+and use the same VM tools as for the lifecycle tests. For x86_64, use
+the corresponding artifact and set `FEDORA_VM_ARCH=x86_64`.
+
+```sh
+fixtures=target/fedora-dnf/fixtures
+(cd "$fixtures" && sha256sum --check SHA256SUMS) &&
+    FEDORA_VM_ARCH=aarch64 bash scripts/run-fedora-service-vm.sh --dnf \
+        "$fixtures" target/fedora-dnf/serial.log
+```
+
 ## Generating offline help
 
 [ADR 14](adr/0014-offline-help.md) uses the same Markdown assembler for

@@ -334,9 +334,9 @@ jobs:
     steps:
       - name: Install Fedora build dependencies
         run: |
-          dnf install -y curl desktop-file-utils findutils gcc git-core groff-base gzip \
+          dnf install -y createrepo_c curl desktop-file-utils findutils gcc git-core gnupg2 groff-base gzip \
             librsvg2-devel libxdo-devel make pkgconf-pkg-config python3 redhat-rpm-config \
-            rpm-build systemd-rpm-macros tar webkit2gtk4.1-devel
+            rpm-build rpm-sign systemd-rpm-macros tar webkit2gtk4.1-devel
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -406,15 +406,36 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      - name: Sign Fedora DNF test fixtures
+        run: |
+          bash scripts/stage-fedora-dnf-fixtures.sh target/fedora-dnf/fixtures \
+            target/fedora/torrplay-service-*.rpm target/fedora/torrplay-client-*.rpm \
+            target/fedora-lifecycle/fixtures/upgrade.rpm target/fedora-lifecycle/upgrade/torrplay-client-*.rpm
+      - name: Upload the signed Fedora DNF test fixtures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-dnf-fedora-${{ matrix.arch }}
+          path: target/fedora-dnf/fixtures/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
 
   fedora-service-lifecycle:
-    name: Fedora 45 service lifecycle (${{ matrix.arch }})
+    name: Fedora 45 ${{ matrix.suite.name }} (${{ matrix.arch }})
     needs: fedora-packages
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86_64, aarch64]
+        suite:
+          - name: service lifecycle
+            artifact: lifecycle
+            console: fedora-console
+          - name: signed DNF transactions
+            artifact: signed-dnf
+            console: fedora-dnf-console
         include:
           - os: ubuntu-24.04
             arch: x86_64
@@ -434,24 +455,29 @@ jobs:
           read -ra qemu_packages <<< "$QEMU_PACKAGES"
           sudo apt-get update
           sudo apt-get install -y genisoimage qemu-utils "${qemu_packages[@]}"
-      - name: Download the Fedora lifecycle fixtures
+      - name: Download the Fedora test fixtures
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: lifecycle-fedora-${{ matrix.arch }}
+          name: ${{ matrix.suite.artifact }}-fedora-${{ matrix.arch }}
           path: target/fedora-lifecycle/fixtures
-      - name: Test Fedora's live service lifecycle under enforcing SELinux
+      - name: Run the Fedora VM checks
         env:
           FEDORA_VM_ARCH: ${{ matrix.arch }}
+          FEDORA_VM_SUITE: ${{ matrix.suite.artifact }}
         run: |
           fixtures=target/fedora-lifecycle/fixtures
           (cd "$fixtures" && sha256sum --check SHA256SUMS)
-          bash scripts/run-fedora-service-vm.sh "$fixtures/base.rpm" "$fixtures/upgrade.rpm" \
-            target/fedora-lifecycle/serial.log
+          if [[ "$FEDORA_VM_SUITE" == signed-dnf ]]; then
+            bash scripts/run-fedora-service-vm.sh --dnf "$fixtures" target/fedora-lifecycle/serial.log
+          else
+            bash scripts/run-fedora-service-vm.sh "$fixtures/base.rpm" "$fixtures/upgrade.rpm" \
+              target/fedora-lifecycle/serial.log
+          fi
       - name: Upload the Fedora VM console
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fedora-console-${{ matrix.arch }}
+          name: ${{ matrix.suite.console }}-${{ matrix.arch }}
           path: target/fedora-lifecycle/serial.log
           if-no-files-found: ignore
           retention-days: 7
