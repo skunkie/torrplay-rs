@@ -186,6 +186,14 @@ or recovery, seed the next writer from the latest confirmed server
 progress before it saves. Replaying a viewed file preserves its viewed
 status.
 
+In TorrPlay Player, **Previous episode** and **Next episode** follow the
+built-in player's order of numbered videos. Metadata order breaks ties
+between episodes with the same number. A switch stays in the same
+window. The desktop saves the outgoing file's position, obtains a fresh
+playback URL, and recovers the incoming file's saved position. Progress
+reports identify which episode load produced them, so a report from the
+outgoing file cannot affect the incoming file.
+
 When the current playback reports a successful end of file, save its
 final valid position and duration through the same progress writer,
 even if the GPUI window stays open. Capture the sample before the player
@@ -305,10 +313,8 @@ spike worktree.
   coordinator and progress server.
 - **GPUI episode navigation.** With three ordered fixtures, the GPUI
   probe switched to previous and next episodes in the same window,
-  saved and restored positions per episode, and reaped the outgoing
-  mpv process. The harness supplied the order, URLs, and initial resume
-  positions. The desktop resolver and launch protocol still need
-  integration if episode navigation is adopted.
+  saved and restored positions per episode, and reaped the outgoing mpv
+  process. The harness supplied the order, URLs, and resume positions.
 - **GPUI surface and overlays.** On GNOME XWayland with software
   Vulkan, an opt-in libmpv helper copied 640 × 360 software-rendered
   frames to GPUI. GPUI drew the video, series and episode header,
@@ -322,8 +328,8 @@ spike worktree.
   tracks showed the audio and subtitle icons in the **TorrPlay Player**
   window. The harness supplied the title, episode metadata, and stream
   URLs. The surface helper was opt-in in the spike. The Linux packages
-  use the X11 child window renderer. Episode switching and GPUI video
-  overlays remain follow-up work.
+  use the X11 child window renderer. GPUI video overlays remain
+  follow-up work.
 - **Linux installed-player picker.** On GNOME, the GTK/GIO probe saved
   the selected app's ID, relaunched it with the full stream URI despite
   a different system HTTP handler, and detected when the saved app
@@ -391,6 +397,11 @@ Verify direct external launches avoid built-in readers and preloads. Cover
 temporary expiration and re-adding the same torrent. Verify that pending
 progress recovery follows the same file across re-add and promotion.
 Confirm that an installed player launch preserves saved progress.
+
+Switch episodes in both directions across a season boundary. Check
+duplicate episode numbers, disabled buttons at each end, and rapid
+clicks. Verify that both episodes resume independently, that a failed
+switch leaves usable controls, and that signing out cancels a switch.
 
 Before enabling the GPUI surface renderer in a release, verify the
 overlay layout and interactions against the built-in player on Linux

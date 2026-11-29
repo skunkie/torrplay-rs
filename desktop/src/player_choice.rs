@@ -16,9 +16,11 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Url, WebviewWindow};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
-use torrplay_api::{PlaybackToken, PlaybackTokenCreation, ProgressUpdate, Torrent};
+use torrplay_api::{PlaybackToken, PlaybackTokenCreation, ProgressUpdate, Torrent, TorrentKind};
 
-use crate::player_session::{Companion, FilePlayback, SessionAction};
+use crate::player_session::{
+    Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
+};
 use crate::progress_recovery::{ProgressKey, ProgressRecovery};
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -83,17 +85,9 @@ pub(crate) struct PlayTarget {
     start_at: Option<f64>,
 }
 
-impl PlayTarget {
-    fn same_file(&self, other: &Self) -> bool {
-        self.profile_id == other.profile_id
-            && self.torrent_id == other.torrent_id
-            && self.file_id == other.file_id
-            && self.credential == other.credential
-    }
-}
-
 struct LiveSession {
     target: PlayTarget,
+    file: watch::Receiver<String>,
     action: watch::Sender<SessionAction>,
     focus: mpsc::Sender<()>,
     ready: watch::Receiver<Option<bool>>,
@@ -101,6 +95,13 @@ struct LiveSession {
 }
 
 impl LiveSession {
+    fn matches(&self, target: &PlayTarget) -> bool {
+        self.file.borrow().as_str() == target.file_id
+            && self.target.profile_id == target.profile_id
+            && self.target.torrent_id == target.torrent_id
+            && self.target.credential == target.credential
+    }
+
     fn starting(&self) -> bool {
         !self.task.is_finished() && self.ready.borrow().is_none()
     }
@@ -279,7 +280,7 @@ impl NativePlayers {
             .clone()
             .context("choose an installed player in Settings")?;
         let recovery = self.recovery.lock().await;
-        let (_, url) = prepare(&recovery, self.origin.clone(), target).await?;
+        let (_, url) = prepare(&recovery, &self.origin, target).await?;
         let current = self.generation.clone();
         tokio::task::spawn_blocking(move || {
             ensure!(
@@ -354,14 +355,14 @@ impl NativePlayers {
             );
             if let Some(session) = active.as_ref() {
                 ensure!(
-                    !session.starting() || session.target.same_file(&target),
+                    !session.starting() || session.matches(&target),
                     "another player is starting"
                 );
             }
             self.confirm_handoff(stopped_installed)?;
             if let Some(session) = active
                 .as_ref()
-                .filter(|session| !session.task.is_finished() && session.target.same_file(&target))
+                .filter(|session| !session.task.is_finished() && session.matches(&target))
             {
                 // Coalesce repeated requests while the player is busy.
                 let _ = session.focus.try_send(());
@@ -378,6 +379,7 @@ impl NativePlayers {
                 let (action, mut stop) = watch::channel(SessionAction::Play);
                 let (focus, focus_requests) = mpsc::channel(1);
                 let (send, ready) = watch::channel(None);
+                let (current_file, file) = watch::channel(target.file_id.clone());
                 let origin = self.origin.clone();
                 let current = self.generation.clone();
                 let unconfirmed = self.unconfirmed.clone();
@@ -392,7 +394,7 @@ impl NativePlayers {
                     let prepared = tokio::select! {
                         biased;
                         _ = stop.changed() => return,
-                        prepared = prepare(&recovery, origin, requested) => prepared,
+                        prepared = prepare(&recovery, &origin, requested) => prepared,
                     };
                     let (playback, url) = match prepared {
                         Ok(prepared) => prepared,
@@ -402,6 +404,15 @@ impl NativePlayers {
                         }
                     };
                     let credential = playback.credential.as_deref();
+                    let episodes = if playback.series {
+                        tokio::select! {
+                            biased;
+                            _ = stop.changed() => return,
+                            episodes = EpisodeOrder::read(&recovery, &playback) => episodes.unwrap_or_default(),
+                        }
+                    } else {
+                        EpisodeOrder::default()
+                    };
                     if *stop.borrow() != SessionAction::Play
                         || current.load(Ordering::Acquire) != generation
                     {
@@ -439,11 +450,14 @@ impl NativePlayers {
                     let (result, ()) = tokio::join!(
                         companion.run(
                             &mut recovery,
-                            &playback,
-                            stop,
-                            focus_requests,
-                            report,
-                            unconfirmed
+                            playback,
+                            EpisodeNavigation::new(episodes, origin, current_file),
+                            SessionControl {
+                                action: stop,
+                                focus: focus_requests,
+                                ready: report,
+                                unconfirmed,
+                            },
                         ),
                         events,
                     );
@@ -455,6 +469,7 @@ impl NativePlayers {
                 });
                 *active = Some(LiveSession {
                     target,
+                    file,
                     action,
                     focus,
                     ready: ready.clone(),
@@ -487,10 +502,19 @@ fn valid_id(id: &str, prefix: &str) -> bool {
 
 async fn prepare(
     recovery: &ProgressRecovery,
-    origin: Url,
+    origin: &Url,
     target: PlayTarget,
 ) -> Result<(FilePlayback, Url)> {
     let playback = file_playback(recovery, target).await?;
+    let url = playback_url(recovery, origin, &playback).await?;
+    Ok((playback, url))
+}
+
+pub(crate) async fn playback_url(
+    recovery: &ProgressRecovery,
+    origin: &Url,
+    playback: &FilePlayback,
+) -> Result<Url> {
     let credential = playback.credential.as_deref();
     let mut url = origin.join(&format!(
         "/api/v1/torrents/{}/files/{}/content",
@@ -509,7 +533,7 @@ async fn prepare(
         let token = response.json::<PlaybackToken>().await?;
         url.query_pairs_mut().append_pair("token", &token.token);
     }
-    Ok((playback, url))
+    Ok(url)
 }
 
 async fn file_playback(recovery: &ProgressRecovery, target: PlayTarget) -> Result<FilePlayback> {
@@ -540,6 +564,7 @@ async fn file_playback(recovery: &ProgressRecovery, target: PlayTarget) -> Resul
         .next()
         .context("torrent has no info hash")?;
     Ok(FilePlayback {
+        series: torrent.kind == Some(TorrentKind::Series),
         key: ProgressKey {
             profile_id: target.profile_id,
             info_hash: hash.value,
