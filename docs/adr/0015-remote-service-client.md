@@ -145,8 +145,8 @@ platforms.
    browser sign-in, and backup and external-link workflows.
 4. After acceptance, update ADR 12 and the client reference with a
    reverse-proxy example, the required HTTPS origin, and failure messages.
-   When the offline help from ADR 14 ships, include these instructions in
-   the client reference for packages that support remote mode.
+   Include these instructions in the offline help from ADR 14 for
+   packages that support remote mode.
 
 ## Consequences
 

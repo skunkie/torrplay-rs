@@ -7,9 +7,10 @@
 # Tauri bundler packages torrplay-desktop with `torrplay` beside it and its
 # desktop entry, from desktop/tauri.conf.json with
 # desktop/tauri.bundle.conf.json merged over it, into the .deb `torrplay`,
-# with its manual page, and an AppImage. Run it from the repository root on
-# x86_64 or aarch64 once the web client is built (`pnpm build` in client),
-# with the Tauri CLI, Python 3.11 or later, Pandoc 3.12.1, patchelf,
+# with its manual page, and an AppImage. Both include offline help. Run it
+# from the repository root on x86_64 or aarch64 once the web client is built
+# (`pnpm build` in client), with the Tauri CLI, Python 3.11 or later,
+# Pandoc 3.12.1, patchelf,
 # cargo-about, mpv, and GStreamer's plugins installed. APT needs the
 # distribution's source indexes for the installed mpv. DEB and APPIMAGE
 # are the packages to write:
@@ -41,6 +42,9 @@ dpkg --compare-versions "$mpv_version" ge 0.37.0 || {
 }
 
 scripts/build-man-pages.sh target/man >/dev/null
+help_directory=target/reference/linux-application
+python3 scripts/build-reference.py html --platform linux --edition application "$help_directory"
+python3 scripts/check-reference.py --linux-application-help "$help_directory/help/index.html"
 # TorrPlay's license and the third-party notices, which the packages install
 # beside it.
 python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt \
@@ -201,7 +205,7 @@ depends=${depends#shlibs:Depends=}
 # GPUI loads Vulkan at runtime, so dpkg-shlibdeps cannot see this dependency.
 sed -i -e 's/^Package: .*/Package: torrplay/' \
   -e 's/^Version: \(.*\)$/Version: \1-1/' \
-  -e "s/^Depends: .*/Depends: $depends, libvulkan1, mpv (>= 0.37.0)/" "$control"
+  -e "s/^Depends: .*/Depends: $depends, libvulkan1, mpv (>= 0.37.0), xdg-utils/" "$control"
 mkdir -p "$(dirname "$out")"
 dpkg-deb --root-owner-group --build "$work/root" "$out" >/dev/null
 echo "$out"

@@ -27,12 +27,12 @@ default = ["engine"]
 # The application: the server and its engine in this process. The build takes one of
 # this and `client`.
 engine = [
-    "dep:getrandom", "dep:gtk", "dep:reqwest", "dep:serde", "dep:tempfile", "dep:tokio", "dep:torrplay",
-    "dep:torrplay-api", "dep:torrplay-engine",
+    "dep:getrandom", "dep:gtk", "dep:reqwest", "dep:serde", "dep:tauri-plugin-shell", "dep:tempfile",
+    "dep:tokio", "dep:torrplay", "dep:torrplay-api", "dep:torrplay-engine", "dep:webkit2gtk",
 ]
-# The client adds a GTK Help button on Linux and finds the service's process
-# through the service manager on Windows. Build with `--no-default-features --features client`.
-client = ["dep:gtk", "dep:tauri-plugin-shell", "dep:windows-service"]
+# The client connects to the local service and uses the service manager to find it on
+# Windows. Build with `--no-default-features --features client`.
+client = ["dep:gtk", "dep:tauri-plugin-shell", "dep:webkit2gtk", "dep:windows-service"]
 
 [build-dependencies]
 serde_json = "1"
@@ -65,6 +65,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 tauri-plugin-shell = { version = "2.6", optional = true }
 tempfile = { version = "3", optional = true }
 torrplay-api = { path = "../crates/torrplay-api", optional = true }
+webkit2gtk = { version = "2", features = ["v2_40"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = { version = "3", optional = true }

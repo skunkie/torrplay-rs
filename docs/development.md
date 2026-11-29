@@ -380,6 +380,18 @@ or parser, so a plugin wrongly on it costs only size, never playback. The bundle
 after the product, `torr-play`, with no setting for it, so
 `scripts/build-application-linux.sh` renames it.
 
+Both packages include the standalone **TorrPlay Help** guide with the
+application version. The app's 32-pixel title bar follows the web
+interface's theme. Its **Help** button opens the packaged guide in the
+system's HTML handler through `xdg-open`. The Debian package depends on
+`xdg-utils`. The AppImage uses the host's `xdg-open` and copies the guide
+to `~/TorrPlay Help` so the browser can read it after the AppImage closes.
+It reuses the same copy while the guide content stays the same.
+The Debian package installs the guide at
+`/usr/share/doc/torrplay/help/index.html`. To read it without launching the
+AppImage, run `./torrplay.AppImage --appimage-extract` and open
+`squashfs-root/usr/share/doc/torrplay/help/index.html` in a browser.
+
 The standalone Linux application also packages TorrPlay Player as specified
 in [ADR 17](adr/0017-player-choice.md#linux-packages). Install the distribution's
 mpv 0.37 or newer and enable its APT source index before building. The Debian
@@ -407,8 +419,9 @@ build, the script checks that the AppImage starts with the pinned runtime.
 
 The build needs the Tauri CLI 2.12.4, Python 3.11 or later,
 [Pandoc 3.12.1](#installing-the-pinned-pandoc-on-linux), and patchelf.
-The AppImage test also needs PyGObject and GStreamer's
-introspection data. From the repository root, once the web client is built:
+The AppImage tests also need PyGObject, GStreamer's introspection data,
+and AT-SPI (`at-spi2-core` and `gir1.2-atspi-2.0`). From the repository
+root, once the web client is built:
 
 ```bash
 cargo install tauri-cli --version 2.12.4 --locked
@@ -417,20 +430,23 @@ scripts/test-application-deb.sh --keep target/debian/torrplay.deb
 (cd desktop && dbus-run-session -- python3 tests/smoke.py /usr/bin/torrplay-desktop)
 scripts/test-application-deb.sh target/debian/torrplay.deb
 scripts/test-application-appimage.sh target/appimage/torrplay.AppImage target/appimage/unpacked
-(cd desktop && dbus-run-session -- python3 tests/smoke.py ../target/appimage/unpacked/run)
+(cd desktop && TORRPLAY_SMOKE_APPDIR="$PWD/../target/appimage/unpacked/squashfs-root" \
+  dbus-run-session -- python3 tests/smoke.py ../target/appimage/unpacked/run)
 ```
 
 `scripts/test-application-deb.sh` installs the package and checks its name,
-conflict, files, versions, desktop entry, and the companion's access to the
-distribution's mpv. The `--keep` flag leaves the package installed for the
-desktop smoke test. Without the flag, the script removes it. CI runs these
-checks on disposable x86_64 and arm64 Ubuntu 24.04 runners.
+conflict, files, versions, offline guide, desktop entry, and the companion's
+access to the distribution's mpv. The `--keep` flag leaves the package
+installed for the desktop smoke test. Without the flag, the script removes
+it. CI runs these checks on disposable x86_64 and arm64 Ubuntu 24.04 runners.
 `scripts/test-application-appimage.sh` checks that the AppImage's runtime starts
-this version. It unpacks the image and checks its files, versions, desktop
-entry, bundled mpv, and matching source archive. Its GStreamer check verifies
-that the bundled demuxers and decoders load. WMV requires GStreamer's ugly
-plugin set, which the packages exclude. The script writes a `run` wrapper
-beside the unpacked image so CI can run the desktop smoke tests without FUSE.
+this version. It unpacks the image and checks its files, versions, offline
+guide, desktop entry, bundled mpv, and matching source archive. Its GStreamer
+check verifies that the bundled demuxers and decoders load. WMV requires
+GStreamer's ugly plugin set, which the packages exclude. The script writes
+a `run` wrapper beside the unpacked image so CI can run the desktop smoke
+tests without FUSE. The AppImage Help smoke test checks the opener's
+environment and compares the saved guide with the bundled file after exit.
 These tests use a synthetic companion to exercise the chooser and progress
 handoff. Real media decoding needs a separate playback test.
 
@@ -698,8 +714,9 @@ The client package command verifies the staged HTML at
 `target/reference/debian/help/index.html` before running `cargo deb --no-build`.
 It accepts a reference staged by CI or generated locally with `stage-help`.
 The page must match the Debian client target and the full package version,
-including the Debian revision. After installation, click **Help** in the
-client title bar to open
+including the Debian revision. The Linux client has a separate 32-pixel title
+bar that follows the web interface's theme. After installation, click **Help**
+in the title bar to open
 `/usr/share/doc/torrplay-client/help/index.html` in the system's HTML handler.
 If the service is stopped and the client window cannot open, choose
 **TorrPlay Client Help** from the applications menu. That launcher uses
@@ -833,6 +850,7 @@ repository root:
 python3 scripts/build-reference.py html --platform macos --edition application target/reference/macos
 python3 scripts/build-reference.py html --platform windows --edition application target/reference/nsis
 python3 scripts/build-reference.py html --platform windows --edition service target/reference/msi
+python3 scripts/build-reference.py html --platform linux --edition application target/reference/linux-application
 python3 scripts/build-debian-client.py stage-help
 python3 scripts/build-fedora-rpms.py stage-references
 ```
@@ -847,11 +865,13 @@ The theme icon follows the system by default. Click it to cycle through
 has keyboard focus. Check that the contents are accessible from the sidebar
 on wide screens and above the article on narrow screens.
 
-With `scripts/build-reference.py`, `--version` overrides the version from
-`desktop/tauri.conf.json` for macOS and Windows HTML and from
-`crates/torrplay/Cargo.toml` for other targets. The MSI guide displays a
-numeric prerelease or build suffix as a fourth version field, like the
-installer. `--markdown` writes the assembled Markdown without Pandoc.
+With `scripts/build-reference.py`, `--version` overrides the default
+version. Standalone application guides and Windows service help use
+`desktop/tauri.conf.json`. Linux service client guides and man pages
+default to `crates/torrplay/Cargo.toml`. The Debian client and Fedora
+service staging commands pass the package release. The MSI guide displays
+a numeric prerelease or build suffix as a fourth version field, like the installer.
+`--markdown` writes the assembled Markdown without Pandoc.
 The client references use `--client-mode local`. For a custom Debian preview,
 use a separate output directory to keep the staged package help intact:
 

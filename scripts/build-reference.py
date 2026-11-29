@@ -32,6 +32,7 @@ HTML_TARGETS = {
     ("windows", "service", None): (
         "windows-service", "TorrPlay Service Help", "Windows (MSI)"
     ),
+    ("linux", "application", None): ("linux-application", "TorrPlay Help", "Linux"),
     ("linux", "client", "debian"): (
         "linux-client", "TorrPlay Client Help", "Linux (Debian)"
     ),
@@ -63,8 +64,8 @@ def assemble(source, selections, parents=()):
     return assembled
 
 
-def package_version(platform):
-    if platform in ("macos", "windows"):
+def package_version(platform, edition):
+    if edition == "application" or platform == "windows":
         return desktop_bundle_version(ROOT)
     with (ROOT / "crates/torrplay/Cargo.toml").open("rb") as manifest:
         return tomllib.load(manifest)["package"]["version"]
@@ -93,7 +94,8 @@ def cli():
         target = (platform, args.edition, args.distribution)
         if target not in HTML_TARGETS:
             parser.error("unsupported platform, edition, and distribution combination")
-    version = args.version if args.version is not None else package_version(platform)
+    edition = args.edition if args.format == "html" else None
+    version = args.version if args.version is not None else package_version(platform, edition)
     pattern = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?"
     if args.format == "man" or platform == "linux":
         pattern = r"[0-9]+\.[0-9]+\.[0-9]+(?:[~+-][0-9A-Za-z.+~-]+)?"

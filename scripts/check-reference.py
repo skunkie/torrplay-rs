@@ -25,6 +25,7 @@ SETTING_NAME = r"TORRPLAY_[A-Z0-9_]+"
 CLIENT_TITLE = "TorrPlay Client Help"
 CLIENT_SECTIONS = {"client-usage", "client-options", "client-connection", "troubleshooting"}
 APPLICATION_SECTIONS = {"startup-settings", "options", "commands", "example"}
+LINUX_APPLICATION_SECTIONS = APPLICATION_SECTIONS | {"offline-guide"}
 MACOS_SECTIONS = APPLICATION_SECTIONS | {"startup-recovery"}
 MSI_TITLE = "TorrPlay Service Help"
 MSI_SECTIONS = CLIENT_SECTIONS | {"service-administration", "startup-settings", "options", "commands"}
@@ -294,9 +295,10 @@ def check_html(directory, target, title, label, sections, names, version, *, ove
     generated = first / "help/index.html"
     assert generated.read_bytes() == (second / "help/index.html").read_bytes(), target
     page, parsed = check_html_file(generated, title, label, version, sections)
-    if platform != "linux":
+    if edition == "application" or platform != "linux":
         settings_links = {"allowed-hosts", "download-directory", "listen-address", "log-format"}
         assert settings_links <= parsed.body_links, f"{target}: missing setting cross-links"
+    if platform != "linux":
         for linux_detail in ("systemctl", "/etc/torrplay", "journalctl", "/var/lib/torrplay"):
             assert linux_detail not in page, f"{target}: unexpected {linux_detail}"
     assert str(ROOT) not in page, target
@@ -346,13 +348,17 @@ def main():
     parser.add_argument("--client", type=Path, help="built torrplay-client executable")
     packaged_help = parser.add_mutually_exclusive_group()
     packaged_help.add_argument("--debian-client-help", type=Path, help="check staged or installed Debian client HTML")
+    packaged_help.add_argument("--linux-application-help", type=Path, help="check staged or packaged standalone Linux HTML")
     packaged_help.add_argument("--fedora-references", type=Path, help="check staged Fedora man pages and HTML")
     packaged_help.add_argument("--macos-help", type=Path, help="check staged or bundled macOS application HTML")
     packaged_help.add_argument("--nsis-help", type=Path, help="check staged or installed NSIS application HTML")
     packaged_help.add_argument("--msi-help", type=Path, help="check staged or installed MSI service HTML")
-    parser.add_argument("--version", help="expected package version (including its release for Linux)")
+    parser.add_argument(
+        "--version", help="expected reference version, including the package release for Linux service packages"
+    )
     args = parser.parse_args()
-    if path := args.debian_client_help or args.fedora_references or args.macos_help or args.nsis_help or args.msi_help:
+    if path := (args.debian_client_help or args.linux_application_help or args.fedora_references
+                or args.macos_help or args.nsis_help or args.msi_help):
         if args.torrplay or args.client:
             parser.error("packaged help checks do not take executable paths")
         if args.fedora_references:
@@ -368,6 +374,9 @@ def main():
         elif args.msi_help:
             title, label, sections = MSI_TITLE, "Windows (MSI)", MSI_SECTIONS
             version = msi_product_version(args.version or desktop_bundle_version(ROOT))
+        elif args.linux_application_help:
+            title, label, sections = "TorrPlay Help", "Linux", LINUX_APPLICATION_SECTIONS
+            version = args.version or desktop_bundle_version(ROOT)
         else:
             title = "TorrPlay Help"
             label, sections = ("macOS", MACOS_SECTIONS) if args.macos_help else (
@@ -402,6 +411,8 @@ def main():
              MACOS_SECTIONS, desktop | template_settings("macos")),
             (("windows", "application", None), "TorrPlay Help", "Windows (NSIS)",
              APPLICATION_SECTIONS, desktop | template_settings("windows")),
+            (("linux", "application", None), "TorrPlay Help", "Linux",
+             LINUX_APPLICATION_SECTIONS, desktop),
             msi,
         ]
         for distribution in ("debian", "fedora"):
@@ -410,7 +421,7 @@ def main():
         bundle_version = desktop_bundle_version(ROOT)
         msi_version = msi_product_version(bundle_version)
         for target, title, label, sections, names in targets:
-            target_version = bundle_version if target[0] != "linux" else version
+            target_version = version if target[1] == "client" else bundle_version
             if target == msi[0]:
                 target_version = msi_version
             check_html(directory / "-".join(part for part in target if part),

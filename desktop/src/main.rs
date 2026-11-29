@@ -28,6 +28,8 @@ mod application;
 mod client;
 #[cfg(any(windows, all(target_os = "macos", feature = "engine"), test))]
 mod help;
+#[cfg(target_os = "linux")]
+mod linux_title_bar;
 // For its tests only: `build.rs` uses it.
 #[cfg(test)]
 mod merge_patch;

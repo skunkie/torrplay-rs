@@ -39,8 +39,9 @@ unreachable or the Windows MSI was installed without its client.
 ## Decision
 
 Keep the Linux man pages and concise CLI help. Generate a standalone HTML
-reference from the same Markdown sources for the macOS and Windows packages
-and the Linux service client's Debian and Fedora RPM packages.
+reference from the same Markdown sources for the macOS and Windows packages,
+the standalone Linux Debian package and AppImage, and the Linux service
+client's Debian and Fedora RPM packages.
 Open the local file with the system's HTML handler, normally a browser.
 Help works independently of the TorrPlay server and its WebView. Start
 with a table of contents, section anchors, and browser find.
@@ -50,6 +51,7 @@ with a table of contents, section anchors, and browser find.
 | macOS application | **TorrPlay Help**, with macOS startup settings and CLI examples | **Help → TorrPlay Help** opens the app bundle resource |
 | Windows NSIS application | **TorrPlay Help**, with Windows desktop startup settings and CLI examples | **F1** in the application and **TorrPlay Help** in the user's Start menu |
 | Windows service MSI | **TorrPlay Service Help**, with service administration, startup settings, and optional client usage | **F1** in the optional client and an all-users **TorrPlay Service Help** shortcut in Start, including service-only installs |
+| Standalone Linux Debian package and AppImage | **TorrPlay Help**, with application startup settings and CLI examples | **Help** in the application title bar opens the packaged guide. Open `/usr/share/doc/torrplay/help/index.html` directly from the installed package or the same path inside the extracted AppImage |
 | Linux service client Debian and Fedora RPM packages | **TorrPlay Client Help**, with client commands, connection settings, and troubleshooting | **Help** in the client title bar and **TorrPlay Client Help** in the applications menu |
 
 On Windows, the console executable `torrplay.exe --help` in both installers
@@ -107,8 +109,10 @@ report it. The menu and recovery route use the same bundled file.
    uses the existing checksum-verified Pandoc installer and uploads the
    architecture-independent references for the package jobs. It renders
    the MSI upgrade fixture using the same next-version calculation as
-   the MSI build. Local package builds can generate the reference with
-   the pinned Pandoc or use a staged reference that passes the target
+   the MSI build. The standalone Linux build generates and checks its
+   guide before bundling the Debian package and AppImage. Local package
+   builds can generate the reference with the pinned Pandoc or use a
+   staged reference that passes the target
    and version checks. Generate deterministic HTML without timestamps
    or checkout paths. Fail packaging when the required reference is
    missing or mismatched. Run the same target and version preflight
@@ -122,7 +126,12 @@ report it. The menu and recovery route use the same bundled file.
    Add the WiX help file and its all-users Start shortcut under the
    required Service feature, using the installed file as the machine-wide
    key path. Let Windows Installer manage both. Open the same file with
-   **F1** in the optional client. Install the Linux client
+   **F1** in the optional client. Package the standalone Linux guide at
+   `/usr/share/doc/torrplay/help/index.html` in the Debian package and at
+   the same path inside the AppImage. The standalone title bar opens help
+   with the host's `xdg-open`. The AppImage copies its guide to
+   `~/TorrPlay Help` so browsers can read it independently of the mount.
+   Install the Linux client
    reference at `/usr/share/doc/torrplay-client/help/index.html` through
    the client's Debian and RPM packages. Add a freedesktop launcher that
    opens the installed file with `xdg-open`. Declare `xdg-utils` as a
@@ -160,10 +169,13 @@ targets, dependencies, and service installation and removal.
    can open the service-only shortcut, that an MSI upgrade replaces the
    reference version, and that each Windows uninstaller removes its help
    file and shortcut. Resolve Start shortcut targets directly in CI.
-   On Linux, check that the client package installs its HTML, man page, and
-   a valid desktop entry pointing to the installed reference. Verify that
-   removing the client package removes the help file and launcher. Apply
-   the same help checks to the RPM once available.
+   On Linux, check that the Debian and Fedora client packages install
+   their HTML, man page, and a valid desktop entry pointing to the
+   installed reference. Verify that removing the client package removes
+   the help file and launcher. Verify the standalone Linux guide in the
+   installed Debian package and extracted AppImage. Exercise the AppImage
+   Help button, check that the opener receives host settings, and verify
+   the saved copy still matches the packaged guide after the app exits.
 3. **Manual acceptance.** Open help from each entry point without internet
    access. Verify section navigation, browser search,
    and copying commands. Check that the theme icon follows the system by
@@ -177,12 +189,16 @@ targets, dependencies, and service installation and removal.
    characters. Press **F1** in both the NSIS app and the MSI client and
    check that each opens its installed guide. On Linux, open help from the
    client window while connected to the service, then stop the service and
-   open help from the applications menu.
+   open help from the applications menu. Click **Help** in the standalone
+   app from both packages. Close the AppImage and reopen the saved copy
+   in a browser. With the app closed, also open the installed Debian
+   guide and the guide in an extracted AppImage directly.
 4. **Implementation order.** Build the shared content and generator first.
    Add the macOS, NSIS, and Linux Debian client packaging and entry points,
    then add the MSI service help and exercise service-only install, upgrade,
    and removal. Bring the Debian client's help files and launcher into the
-   RPM packaging work.
+   RPM packaging work. Add the standalone Linux guide to the Debian
+   application package and AppImage.
 
 ## Consequences
 
