@@ -99,9 +99,7 @@ class ClientDriver(smoke.Driver):
     """A WebDriver session on the client, which leaves the service alone on stopping."""
 
     def stop(self):
-        self.process.send_signal(smoke.signal.SIGTERM)
-        self.process.wait(10)
-        self.environment.kill_processes()
+        self._stop_processes()
 
     def inbox(self):
         return self.script("return JSON.parse(sessionStorage.getItem('opened') ?? '[]')")
@@ -130,6 +128,50 @@ class ClientWindowTests(unittest.TestCase):
             "the service's page",
         )
         self.assertEqual(self.driver.script("return location.origin"), smoke.ORIGIN)
+
+    def test_the_native_title_bar_is_32_pixels_and_follows_the_web_theme(self):
+        import gi
+
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("GdkX11", "3.0")
+        from gi.repository import Gdk, GdkX11
+
+        display = Gdk.Display.open(smoke.DISPLAY)
+        self.assertIsNotNone(display)
+        windows = Windows()
+
+        def title_bar_is(tile, divider):
+            for xid in windows.closable():
+                window = GdkX11.X11Window.foreign_new_for_display(display, xid)
+                if window is None or window.get_width() < 360:
+                    continue
+                # Sample away from the title and buttons. WebDriver only sees the
+                # page, so read this column from the native window.
+                height = min(window.get_height(), 100)
+                image = Gdk.pixbuf_get_from_window(
+                    window, window.get_width() // 4, 0, 1, height
+                )
+                if image is not None:
+                    pixels = image.get_pixels()
+                    stride = image.get_rowstride()
+                    column = [pixels[y * stride : y * stride + 3] for y in range(height)]
+                    if tile not in column:
+                        continue
+                    top = column.index(tile)
+                    if column[top : top + 32] == [tile] * 31 + [divider]:
+                        return True
+            return False
+
+        try:
+            self.driver.go("/")
+            for theme, tile, divider in [
+                ("light", bytes.fromhex("eef2f7"), bytes.fromhex("cbd5e1")),
+                ("dark", bytes.fromhex("1e293b"), bytes.fromhex("334155")),
+            ]:
+                self.driver.script("document.documentElement.dataset.theme = arguments[0]", theme)
+                wait_until(lambda: title_bar_is(tile, divider), 10, f"the 32 px {theme} title bar")
+        finally:
+            display.close()
 
     def test_hands_the_page_what_its_command_line_names(self):
         wait_until(

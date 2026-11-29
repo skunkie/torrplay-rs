@@ -69,8 +69,7 @@ fn serve(
                 });
                 if let Err(error) = opened {
                     // Stops in order like any other way out, and is reported then.
-                    shell.fail_window(error);
-                    shell.request_stop();
+                    window_failed(&opener, error);
                 }
             },
             torrplay::StopRequests {
@@ -86,6 +85,12 @@ fn serve(
     runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN);
     log.flush();
     result
+}
+
+pub(crate) fn window_failed(app: &AppHandle, error: anyhow::Error) {
+    let shell = app.state::<Shell>();
+    shell.fail_window(error);
+    shell.request_stop();
 }
 
 /// Runs `work`, with a panic as its error, so that the application hears of it and
@@ -432,9 +437,11 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
         .manage(Shell::new(stop, options))
         .manage(Pages::default());
     #[cfg(target_os = "linux")]
-    let app = app.invoke_handler(tauri::generate_handler![
-        crate::player_choice::player_choice
-    ]);
+    let app = app
+        .plugin(tauri_plugin_shell::init())
+        .invoke_handler(tauri::generate_handler![
+            crate::player_choice::player_choice
+        ]);
     #[cfg(target_os = "macos")]
     let app = app.menu(macos_menu).on_menu_event(|app, event| {
         if event.id() == HELP_ITEM_ID {

@@ -19,6 +19,7 @@ import glob
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import signal
@@ -57,10 +58,39 @@ class XEvent(ctypes.Structure):
     ]
 
 
+class XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong),
+        ("window_class", ctypes.c_int),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int),
+        ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
 class Windows:
     """The top-level windows on the virtual display, through libX11."""
 
     CLIENT_MESSAGE = 33
+    IS_VIEWABLE = 2
 
     def __init__(self):
         x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
@@ -84,6 +114,11 @@ class Windows:
             ctypes.c_ulong,
             window_list,
             ctypes.POINTER(ctypes.c_int),
+        ]
+        x11.XGetWindowAttributes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(XWindowAttributes),
         ]
         x11.XSendEvent.argtypes = [
             ctypes.c_void_p,
@@ -126,10 +161,17 @@ class Windows:
         return found
 
     def closable(self):
-        """The windows that take the close message, a window's helpers among them."""
+        """The visible windows that take the close message."""
         self.x11.XSync(self.display, 0)
         found = []
         for window in self._children(self.x11.XDefaultRootWindow(self.display)):
+            # GTK can advertise WM_DELETE_WINDOW before showing its title bar and window.
+            attributes = XWindowAttributes()
+            if (
+                not self.x11.XGetWindowAttributes(self.display, window, ctypes.byref(attributes))
+                or attributes.map_state != self.IS_VIEWABLE
+            ):
+                continue
             protocols = ctypes.POINTER(ctypes.c_ulong)()
             count = ctypes.c_int()
             if self.x11.XGetWMProtocols(
@@ -176,6 +218,43 @@ window.add(box)
 window.show_all()
 print("ready", flush=True)
 Gtk.main()
+"""
+
+NATIVE_HELP_ACTION = """
+import time
+
+import gi
+
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi, GLib
+
+def find_help(node, depth):
+    if node is None or not depth:
+        return None
+    if node.get_role() == Atspi.Role.PUSH_BUTTON and node.get_name() in ("Help", "Справка"):
+        return node.get_action_iface()
+    for index in range(node.get_child_count()):
+        action = find_help(node.get_child_at_index(index), depth - 1)
+        if action is not None:
+            return action
+    return None
+
+Atspi.init()
+desktop = Atspi.get_desktop(0)
+for _ in range(30):
+    for index in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(index)
+        try:
+            for child in range(app.get_child_count()):
+                window = app.get_child_at_index(child)
+                if window.get_name() == "TorrPlay":
+                    action = find_help(window, 6)
+                    if action is not None and action.do_action(0):
+                        raise SystemExit(0)
+        except GLib.Error:
+            continue
+    time.sleep(0.2)
+raise SystemExit("could not activate TorrPlay's native Help button")
 """
 
 
@@ -347,6 +426,7 @@ class Driver:
     """A WebDriver session on the application in its window."""
 
     def __init__(self, environment, extra_arguments=()):
+        self.environment = environment
         self.process = subprocess.Popen(
             ["WebKitWebDriver", f"--port={DRIVER_PORT}"],
             env={
@@ -357,8 +437,17 @@ class Driver:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        try:
+            self._start_session(extra_arguments)
+        except BaseException as startup_error:
+            try:
+                self.stop()
+            except Exception as cleanup_error:
+                startup_error.add_note(f"WebDriver cleanup failed: {cleanup_error}")
+            raise
+
+    def _start_session(self, extra_arguments):
         wait_until(self._driver_up, 20, "WebKitWebDriver")
-        self.environment = environment
         created = self._call(
             "POST",
             "/session",
@@ -367,8 +456,8 @@ class Driver:
                     "alwaysMatch": {
                         "browserName": "wry",
                         "webkitgtk:browserOptions": {
-                            "binary": os.path.abspath(environment.binary),
-                            "args": [*environment.arguments, *extra_arguments],
+                            "binary": os.path.abspath(self.environment.binary),
+                            "args": [*self.environment.arguments, *extra_arguments],
                         },
                     }
                 }
@@ -376,6 +465,16 @@ class Driver:
             READY_SECONDS,
         )
         self.session = f"/session/{created['sessionId']}"
+        # WebDriver can attach to the blank document while the window starts.
+        # Wait for the initial app page before a test tries to navigate away from it.
+        wait_until(
+            lambda: self.script(
+                "return location.origin === arguments[0] && document.readyState === 'complete'",
+                ORIGIN,
+            ),
+            READY_SECONDS,
+            "the application page",
+        )
 
     def _driver_up(self):
         with socket.socket() as probe:
@@ -429,10 +528,19 @@ class Driver:
         )
         return next(iter(found[0].values())) if found else None
 
+    def _stop_processes(self):
+        try:
+            self.process.terminate()
+            try:
+                self.process.wait(10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(10)
+        finally:
+            self.environment.kill_processes()
+
     def stop(self):
-        self.process.send_signal(signal.SIGTERM)
-        self.process.wait(10)
-        self.environment.kill_processes()
+        self._stop_processes()
         wait_until(lambda: not listening(), STOP_SECONDS, "the port to be free")
 
 
@@ -983,6 +1091,63 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn("recording the clean shutdown", messages)
         self.assertEqual(messages[-1], "stopped")
 
+    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires the unpacked AppImage")
+    def test_appimage_help_opens_a_copy_with_host_settings(self):
+        appdir = Path(os.environ["TORRPLAY_SMOKE_APPDIR"]).resolve()
+        expected = (appdir / "usr/share/doc/torrplay/help/index.html").read_bytes()
+        opened = Path(self.environment.root) / "help-opened.json"
+        self.environment.variables["TORRPLAY_SMOKE_HELP_OPENED"] = str(opened)
+        self.environment.variables.pop("XDG_DATA_DIRS", None)
+        qt_plugins = Path(self.environment.home) / "qt-plugins"
+        qt_plugins.mkdir()
+        self.environment.variables["QT_PLUGIN_PATH"] = str(qt_plugins)
+        stub = Path(self.environment.root) / "bin/xdg-open"
+        stub.write_text(
+            """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+result = Path(os.environ["TORRPLAY_SMOKE_HELP_OPENED"])
+pending = result.with_suffix(".tmp")
+settings = {"APPDIR", "APPIMAGE", "PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS",
+            "GI_TYPELIB_PATH", "GIO_MODULE_DIR", "GSETTINGS_SCHEMA_DIR",
+            "PYTHONHOME", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PERLLIB", "QT_PLUGIN_PATH"}
+environment = {
+    name: value for name, value in os.environ.items()
+    if name in settings or name.startswith(("GTK_", "GDK_", "GST_"))
+}
+pending.write_text(json.dumps({"guide": sys.argv[1], "env": environment, "cwd": os.getcwd()}))
+pending.replace(result)
+""",
+            encoding="utf-8",
+        )
+        process = self.start_and_open()
+        # WebDriver cannot click GTK controls, so ask the native accessible button.
+        subprocess.run(
+            [sys.executable, "-c", NATIVE_HELP_ACTION],
+            env=self.environment.variables,
+            check=True,
+            timeout=20,
+        )
+        wait_until(opened.is_file, 10, "the host Help opener")
+        invocation = json.loads(opened.read_text(encoding="utf-8"))
+        guide = Path(invocation["guide"])
+        self.assertEqual(guide.parent, Path(self.environment.home) / "TorrPlay Help")
+        self.assertEqual(invocation["cwd"], "/")
+        self.assertEqual(invocation["env"].get("QT_PLUGIN_PATH"), str(qt_plugins))
+        for name, value in invocation["env"].items():
+            self.assertNotIn(str(appdir), value, name)
+        for setting in (
+            "APPDIR", "APPIMAGE", "GTK_THEME", "GST_REGISTRY_REUSE_PLUGIN_SCANNER",
+            "PYTHONHOME", "PYTHONDONTWRITEBYTECODE", "XDG_DATA_DIRS",
+            "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0",
+        ):
+            self.assertNotIn(setting, invocation["env"])
+        self.windows.close_all()
+        self.assertEqual(process.wait(STOP_SECONDS), 0)
+        self.assert_stopped_cleanly()
+        self.assertEqual(guide.read_bytes(), expected)
+
     def test_closing_the_window_stops_cleanly(self):
         process = self.start_and_open()
         self.windows.close_all()
@@ -1012,7 +1177,7 @@ class LifecycleTests(unittest.TestCase):
             time.sleep(2)
             self.assertIsNone(process.poll(), "the dialog waits for an answer")
 
-            # Again until it ends: a helper window can come up before the dialog does.
+            # Keep answering until the process has finished handling the dialog.
             def answered():
                 self.windows.close_all()
                 return process.poll() is not None
@@ -1027,8 +1192,7 @@ class LifecycleTests(unittest.TestCase):
             stuck.send(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n")
             time.sleep(0.3)
             self.windows.close_all()
-            # Long enough to be stopping: a window's helpers stay listed, so this can't wait
-            # for the list to empty.
+            # Give the server time to start shutting down.
             time.sleep(1)
             # Either the first takes this as a second launch and starts a new run when it
             # has stopped, or it has already stopped and this is the new run.
@@ -1122,6 +1286,22 @@ class LifecycleTests(unittest.TestCase):
             driver.wait_for_add_page("Invented Launched")
         finally:
             driver.stop()
+
+    def test_a_failed_initial_page_check_stops_webdriver_and_the_application(self):
+        failure = RuntimeError("invented initial page failure")
+        register_cleanup = self.addCleanup
+
+        class FailingDriver(Driver):
+            def script(self, *_):
+                register_cleanup(self.stop)
+                raise failure
+
+        with self.assertRaises(RuntimeError) as caught:
+            FailingDriver(self.environment)
+        self.assertIs(caught.exception, failure)
+        self.assertFalse(listening())
+        with socket.socket() as probe:
+            self.assertNotEqual(probe.connect_ex(("127.0.0.1", DRIVER_PORT)), 0)
 
     def test_a_failed_download_is_reported(self):
         os.makedirs(os.path.join(self.environment.home, "Downloads"), mode=0o500)

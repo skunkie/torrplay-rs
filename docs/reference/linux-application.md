@@ -1,0 +1,47 @@
+<!--
+SPDX-FileCopyrightText: 2026 TorrPlay
+
+SPDX-License-Identifier: MIT
+-->
+
+## Startup settings {#startup-settings}
+
+The standalone application runs its server while the window is open.
+Its data directory defaults to `~/.local/share/torrplay` or
+`$XDG_DATA_HOME/torrplay` when set. The database, logs, and downloads
+are kept there unless you select different directories.
+
+Pass startup options on the command line or set the environment variables
+documented below before starting the application. For example, use
+`--listen 127.0.0.1:8642` to limit HTTP access to this computer.
+
+<!-- include: desktop-environment.md -->
+
+## Find this guide offline {#offline-guide}
+
+Click **Help** in the application title bar to open the guide in your
+browser. The Debian package installs the guide at
+`/usr/share/doc/torrplay/help/index.html`. When you click **Help** in
+the AppImage, TorrPlay saves a copy in `~/TorrPlay Help`. You can reopen
+that copy after closing TorrPlay.
+
+To read the AppImage guide before starting TorrPlay, extract the image:
+
+    ./torrplay.AppImage --appimage-extract
+
+Use the image's actual filename, then open
+`squashfs-root/usr/share/doc/torrplay/help/index.html` in a browser.
+
+## CLI example {#example}
+
+Start the installed Debian application in a terminal to see its startup
+messages:
+
+    torrplay-desktop --listen 127.0.0.1:8642
+
+To pass the same option to the AppImage, run
+`./torrplay.AppImage --listen 127.0.0.1:8642` using the image's actual
+filename. The Debian package also installs the `torrplay` CLI. The
+AppImage includes it at `usr/bin/torrplay` inside the image.
+
+<!-- include: desktop-cli.md -->

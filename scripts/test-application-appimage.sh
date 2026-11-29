@@ -53,6 +53,8 @@ for path in AppRun usr/bin/torrplay-desktop usr/bin/torrplay usr/bin/torrplay-gp
 done
 cmp -s "$root/usr/share/doc/torrplay/copyright" "$repository/LICENSES/MIT.txt" ||
   fail "the AppImage holds no copy of TorrPlay's license"
+python3 "$repository/scripts/check-reference.py" \
+  --linux-application-help "$root/usr/share/doc/torrplay/help/index.html" --version "$version"
 grep -q '^GNU Lesser General Public License, version 2.1$' \
   "$root/usr/share/doc/torrplay/THIRD-PARTY-NOTICES.txt" ||
   fail "the AppImage holds no third-party notices with FFmpeg's license"

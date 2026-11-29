@@ -5900,6 +5900,7 @@ dependencies = [
  "torrplay-settings-file",
  "tracing",
  "tracing-subscriber",
+ "webkit2gtk",
  "windows-service",
 ]
 

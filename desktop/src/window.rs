@@ -204,7 +204,15 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
     let help_url = own.join(HELP_REQUEST_PATH)?;
     #[cfg(windows)]
     let help_script = help_shortcut_script(&help_url);
-    let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::External(own.clone()))
+    // Installing GTK's title bar can recreate the native window. Start loading
+    // the application only after that is done.
+    #[cfg(target_os = "linux")]
+    let initial = Url::parse("about:blank")?;
+    #[cfg(not(target_os = "linux"))]
+    let initial = own.clone();
+    let navigation_origin = own.clone();
+    let page_origin = own.origin();
+    let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::External(initial))
         // The product's name, so the client's window is named TorrPlay Client and the
         // application's TorrPlay.
         .title(&app.package_info().name)
@@ -217,7 +225,7 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
                 crate::help::open_help(&opener);
                 return false;
             }
-            match navigation(url, &own) {
+            match navigation(url, &navigation_origin) {
                 Navigation::Stay => true,
                 Navigation::Outside => {
                     if let Err(error) = opener.opener().open_url(url.as_str(), None::<&str>) {
@@ -232,10 +240,11 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
             }
         })
         .on_download(move |_, event| handle_download(&saver, event))
-        .on_page_load(|window, payload| {
+        .on_page_load(move |window, payload| {
             let app = window.app_handle();
-            let loaded = matches!(payload.event(), PageLoadEvent::Finished);
-            app.state::<Pages>().page_loaded(app, loaded);
+            let loaded = matches!(payload.event(), PageLoadEvent::Finished)
+                && payload.url().origin() == page_origin;
+            app.state::<Pages>().page_loaded(&window, loaded);
         });
     #[cfg(windows)]
     let builder = builder.initialization_script(help_script);
@@ -244,12 +253,9 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
         Some(players) => builder.initialization_script(players.initialization_script()),
         None => builder,
     };
-    #[cfg(all(target_os = "linux", feature = "client"))]
-    let (builder, has_help) = {
-        let has_help = std::path::Path::new(crate::client::HELP_PATH).is_file();
-        // GTK must attach the header bar before showing the native window.
-        (builder.visible(!has_help), has_help)
-    };
+    #[cfg(target_os = "linux")]
+    // GTK must attach the title bar before showing the native window.
+    let builder = builder.visible(false);
     let window = builder.build().context("opening the window")?;
     let dragged = window.clone();
     let handle = app.clone();
@@ -258,16 +264,25 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
             handle_drag(&handle, &dragged, drag);
         }
     });
-    #[cfg(all(target_os = "linux", feature = "client"))]
-    if has_help {
-        let native = window.clone();
-        window.run_on_main_thread(move || {
-            if let Err(error) = crate::client::install_help_header(&native) {
-                tracing::warn!(%error, "could not add the Help button to the window");
+    #[cfg(target_os = "linux")]
+    {
+        let main_window = window.clone();
+        window.with_webview(move |webview| {
+            if let Err(error) = crate::linux_title_bar::install(&main_window, &webview.inner()) {
+                tracing::warn!(%error, "could not install the title bar");
             }
-            if let Err(error) = native.show() {
-                tracing::error!(%error, "could not show the client window");
-                native.app_handle().exit(1);
+            let opened = main_window
+                .navigate(own)
+                .context("loading the application page")
+                .and_then(|()| main_window.show().context("showing the window"));
+            if let Err(error) = opened {
+                #[cfg(feature = "engine")]
+                crate::application::window_failed(main_window.app_handle(), error);
+                #[cfg(feature = "client")]
+                {
+                    tracing::error!(%error, "could not open the client window");
+                    main_window.app_handle().exit(1);
+                }
             }
         })?;
     }
@@ -347,28 +362,28 @@ impl Pages {
         };
         if delivery.loaded {
             drop(delivery);
-            run_in_page(app, &script);
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                run_in_page(&window, &script);
+            }
         } else {
             delivery.waiting = Some(script);
         }
     }
 
     /// Notes whether the page has finished loading, running what waited if it has.
-    pub fn page_loaded(&self, app: &AppHandle, loaded: bool) {
+    pub fn page_loaded(&self, window: &WebviewWindow, loaded: bool) {
         let Ok(mut delivery) = self.delivery.lock() else {
             return;
         };
         delivery.loaded = loaded;
         if loaded && let Some(script) = delivery.waiting.take() {
-            run_in_page(app, &script);
+            run_in_page(window, &script);
         }
     }
 }
 
-fn run_in_page(app: &AppHandle, script: &str) {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW)
-        && let Err(error) = window.eval(script)
-    {
+fn run_in_page(window: &WebviewWindow, script: &str) {
+    if let Err(error) = window.eval(script) {
         tracing::warn!(%error, "the page cannot be handed what was opened");
     }
 }

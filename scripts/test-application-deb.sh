@@ -40,6 +40,8 @@ echo "== the package"
   fail "the package does not conflict with the service edition's"
 [[ "$(field Depends)" == *"mpv (>= 0.37.0)"* ]] ||
   fail "the package must depend on mpv"
+[[ "$(field Depends)" == *xdg-utils* ]] ||
+  fail "the package needs xdg-open from xdg-utils to open offline help"
 if dpkg-deb --fsys-tarfile "$package" | tar -tf - | grep -E '(^|/)usr/bin/mpv$'; then
   fail "the package includes a copy of mpv"
 fi
@@ -58,6 +60,8 @@ grep -q '^GNU Lesser General Public License, version 2.1$' \
   fail "the third-party notices lack FFmpeg's license"
 version=$(dpkg-query --showformat='${Version}' --show torrplay)
 version=${version%-*}
+python3 "$(dirname "$0")/check-reference.py" \
+  --linux-application-help /usr/share/doc/torrplay/help/index.html --version "$version"
 [[ "$(/usr/bin/torrplay-desktop --version)" == "torrplay-desktop $version" ]] ||
   fail "/usr/bin/torrplay-desktop is not this version's"
 [[ "$(/usr/bin/torrplay --version)" == "torrplay $version" ]] ||
