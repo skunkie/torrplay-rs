@@ -822,6 +822,34 @@ fixtures=target/fedora-dnf/fixtures
         "$fixtures" target/fedora-dnf/serial.log
 ```
 
+### Testing Fedora desktop playback and offline Help
+
+The x86_64 and aarch64 desktop jobs boot the Fedora 45 Cloud image, install
+the signed service and client RPMs, and provision Fedora Workstation's DNF
+environment. They use an isolated X11 display and an ordinary user. After
+provisioning, the guest disconnects its external network. The installed
+client plays VP9/Opus WebM and H.264/AAC MP4 served by the installed service
+from a synthetic loopback swarm. The test verifies decoded video and records
+audio through the session's PipeWire monitor. The title-bar **Help** button
+and the installed applications-menu entry both open the local HTML through
+Fedora's HTML file handler, which renders the page in WebKitGTK during the
+test.
+
+The jobs also validate the installed references and restart the client after
+an upgrade and after a removal and reinstall. Each launch must discover the
+service's retained nondefault listen address from the installed settings file.
+
+Download `signed-dnf-fedora-aarch64` into `target/fedora-desktop/fixtures`
+and install the lifecycle VM tools and FFmpeg with its `libx264` encoder on
+the host. For x86_64, use the corresponding artifact and guest architecture.
+
+```sh
+fixtures=target/fedora-desktop/fixtures
+(cd "$fixtures" && sha256sum --check SHA256SUMS) &&
+    FEDORA_VM_ARCH=aarch64 bash scripts/run-fedora-service-vm.sh --desktop \
+        "$fixtures" target/fedora-desktop/serial.log
+```
+
 ## Generating offline help
 
 [ADR 14](adr/0014-offline-help.md) uses the same Markdown assembler for

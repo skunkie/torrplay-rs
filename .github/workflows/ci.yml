@@ -424,7 +424,7 @@ jobs:
     name: Fedora 45 ${{ matrix.suite.name }} (${{ matrix.arch }})
     needs: fedora-packages
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.suite.timeout }}
     strategy:
       fail-fast: false
       matrix:
@@ -433,9 +433,18 @@ jobs:
           - name: service lifecycle
             artifact: lifecycle
             console: fedora-console
+            mode: lifecycle
+            timeout: 45
           - name: signed DNF transactions
             artifact: signed-dnf
             console: fedora-dnf-console
+            mode: dnf
+            timeout: 45
+          - name: desktop playback and offline Help
+            artifact: signed-dnf
+            console: fedora-desktop-console
+            mode: desktop
+            timeout: 105
         include:
           - os: ubuntu-24.04
             arch: x86_64
@@ -451,8 +460,12 @@ jobs:
       - name: Install the VM tools
         env:
           QEMU_PACKAGES: ${{ matrix.qemu }}
+          FEDORA_VM_SUITE: ${{ matrix.suite.mode }}
         run: |
           read -ra qemu_packages <<< "$QEMU_PACKAGES"
+          if [[ "$FEDORA_VM_SUITE" == desktop ]]; then
+            qemu_packages+=(ffmpeg)
+          fi
           sudo apt-get update
           sudo apt-get install -y genisoimage qemu-utils "${qemu_packages[@]}"
       - name: Download the Fedora test fixtures
@@ -463,16 +476,20 @@ jobs:
       - name: Run the Fedora VM checks
         env:
           FEDORA_VM_ARCH: ${{ matrix.arch }}
-          FEDORA_VM_SUITE: ${{ matrix.suite.artifact }}
+          FEDORA_VM_SUITE: ${{ matrix.suite.mode }}
         run: |
           fixtures=target/fedora-lifecycle/fixtures
           (cd "$fixtures" && sha256sum --check SHA256SUMS)
-          if [[ "$FEDORA_VM_SUITE" == signed-dnf ]]; then
-            bash scripts/run-fedora-service-vm.sh --dnf "$fixtures" target/fedora-lifecycle/serial.log
-          else
-            bash scripts/run-fedora-service-vm.sh "$fixtures/base.rpm" "$fixtures/upgrade.rpm" \
-              target/fedora-lifecycle/serial.log
-          fi
+          case "$FEDORA_VM_SUITE" in
+            dnf|desktop)
+              bash scripts/run-fedora-service-vm.sh "--$FEDORA_VM_SUITE" "$fixtures" target/fedora-lifecycle/serial.log
+              ;;
+            lifecycle)
+              bash scripts/run-fedora-service-vm.sh "$fixtures/base.rpm" "$fixtures/upgrade.rpm" \
+                target/fedora-lifecycle/serial.log
+              ;;
+            *) exit 2 ;;
+          esac
       - name: Upload the Fedora VM console
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
