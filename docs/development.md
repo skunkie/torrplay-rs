@@ -363,6 +363,8 @@ cargo test --locked --no-default-features --features client
 dbus-run-session -- python3 tests/client_smoke.py ../target/debug/torrplay-desktop
 ```
 
+### Linux application packages
+
 The application's Linux packages, the `.deb` `torrplay` and an AppImage, come
 from one run of the Tauri bundler, as [ADR 13](adr/0013-packaging.md) decides.
 `desktop/tauri.bundle.conf.json`, which only packaging merges in, adds `torrplay`
@@ -407,6 +409,15 @@ rotation of anamorphic video. The rotation fixtures use FFmpeg. The tests
 also verify that the helper exits on request and that the AppImage helper
 loads libmpv from the image.
 
+The packaged desktop smoke test also launches TorrPlayer from the chooser
+with authentication enabled and seeds a synthetic video over loopback.
+It checks saved playback progress and the renderer's loaded libmpv.
+After switching to the built-in player, it checks process cleanup and
+that video playback advances. It uses FFmpeg for the fixture, `aria2`
+for local seeding, and `mesa-vulkan-drivers` for software Vulkan.
+When testing an AppImage from another distribution, use a WebKitWebDriver
+version that matches the WebKitGTK bundled in the image.
+
 For a local development run, build the companion with
 `cargo build --locked --manifest-path player/Cargo.toml` and set
 `TORRPLAY_GPUI_PLAYER` to the absolute path of the resulting executable
@@ -439,10 +450,12 @@ root, once the web client is built:
 cargo install tauri-cli --version 2.12.4 --locked
 scripts/build-application-linux.sh target/debian/torrplay.deb target/appimage/torrplay.AppImage
 scripts/test-application-deb.sh --keep target/debian/torrplay.deb
-(cd desktop && dbus-run-session -- python3 tests/smoke.py /usr/bin/torrplay-desktop)
+(cd desktop && TORRPLAY_SMOKE_PACKAGED_PLAYER=1 \
+  dbus-run-session -- python3 tests/smoke.py /usr/bin/torrplay-desktop)
 scripts/test-application-deb.sh target/debian/torrplay.deb
 scripts/test-application-appimage.sh target/appimage/torrplay.AppImage target/appimage/unpacked
-(cd desktop && TORRPLAY_SMOKE_APPDIR="$PWD/../target/appimage/unpacked/squashfs-root" \
+(cd desktop && TORRPLAY_SMOKE_PACKAGED_PLAYER=1 \
+  TORRPLAY_SMOKE_APPDIR="$PWD/../target/appimage/unpacked/squashfs-root" \
   dbus-run-session -- python3 tests/smoke.py ../target/appimage/unpacked/run)
 ```
 

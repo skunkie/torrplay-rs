@@ -492,8 +492,9 @@ HTTP 401. Settings let the user replace an unavailable application, and
 the authorized stream, playback advanced, and TorrPlay preserved the saved
 position. The AppImage ran with the TorrPlay `.deb` absent.
 
-Repeat these checks with the release packages. Check TorrPlayer discovery
-and the companion's mpv and libmpv resolution separately in both packages.
+Repeat these checks with the release packages. The Linux package smoke
+tests separately verify [TorrPlayer discovery and runtime
+resolution](../development.md#linux-application-packages) for both packages.
 
 [linux-vm-ci]: https://github.com/skunkie/torrplay-rs/actions/runs/46461965965/job/142000745882
 [linux-vm-commit]: https://github.com/skunkie/torrplay-rs/commit/8bcd54a38f34f4db939b46d95f6620b6239c7d56

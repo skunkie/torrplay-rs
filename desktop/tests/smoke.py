@@ -13,10 +13,12 @@ Xvfb, WebKitWebDriver, libX11, libxdo, and PyGObject with GTK 3, which drags a f
 from a window of its own.
 """
 
+import contextlib
 import ctypes
 import ctypes.util
 import glob
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -25,9 +27,11 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -288,6 +292,69 @@ def write_torrent(directory, name):
     return path
 
 
+@contextlib.contextmanager
+def local_tracker(seeder_port):
+    """Announce the single local seeder in compact BitTorrent form."""
+    class Tracker(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.partition("?")[0] != "/announce":
+                self.send_error(404)
+                return
+            peer = socket.inet_aton("127.0.0.1") + struct.pack(">H", seeder_port)
+            body = bencode({"interval": 10, "peers": peer})
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tracker) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/announce"
+        finally:
+            server.shutdown()
+            worker.join(timeout=10)
+            if worker.is_alive():
+                raise AssertionError("the local tracker did not exit")
+
+
+def torrent_for(media, announce):
+    payload = media.read_bytes()
+    piece_length = 16384
+    pieces = b"".join(
+        hashlib.sha1(payload[start:start + piece_length]).digest()
+        for start in range(0, len(payload), piece_length)
+    )
+    return bencode({
+        "announce": announce,
+        "info": {
+            "name": media.name,
+            "length": len(payload),
+            "piece length": piece_length,
+            "pieces": pieces,
+            "private": 1,
+        },
+    })
+
+
+def upload_metainfo(metainfo, credential=None):
+    boundary = "torrplay-player-test"
+    form = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"metainfo\"; "
+        "filename=\"sample.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
+    ).encode() + metainfo + f"\r\n--{boundary}--\r\n".encode()
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    if credential:
+        headers["Authorization"] = f"Bearer {credential}"
+    request = urllib.request.Request(ORIGIN + "/api/v1/torrents", data=form, headers=headers)
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
 def drag(start, end):
     """Presses the mouse at `start`, moves in steps, and lets go at `end`."""
     xdo_library = ctypes.CDLL("libxdo.so.3")
@@ -427,8 +494,9 @@ class Environment:
 class Driver:
     """A WebDriver session on the application in its window."""
 
-    def __init__(self, environment, extra_arguments=()):
+    def __init__(self, environment, extra_arguments=(), *, isolate_process_group=False):
         self.environment = environment
+        self.isolate_process_group = isolate_process_group
         self.process = subprocess.Popen(
             ["WebKitWebDriver", f"--port={DRIVER_PORT}"],
             env={
@@ -438,6 +506,7 @@ class Driver:
             },
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=isolate_process_group,
         )
         try:
             self._start_session(extra_arguments)
@@ -516,6 +585,26 @@ class Driver:
     def go(self, path):
         self._call("POST", f"{self.session}/url", {"url": ORIGIN + path})
 
+    def sign_in(self, password):
+        self.go("/sign-in")
+        wait_until(
+            lambda: self.script("return !!document.querySelector('input[type=password]')"),
+            20,
+            "the sign-in form",
+        )
+        self.script(
+            "const input = document.querySelector('input[type=password]');"
+            "input.value = arguments[0];"
+            "input.dispatchEvent(new Event('input', {bubbles:true}));",
+            password,
+        )
+        self.click("//button[normalize-space()='Sign in']")
+        wait_until(
+            lambda: self.script("return location.pathname !== '/sign-in'"),
+            20,
+            "the signed-in desktop",
+        )
+
     def click(self, xpath):
         element = wait_until(
             lambda: self._find(xpath), 20, f"an element at {xpath}"
@@ -532,12 +621,19 @@ class Driver:
 
     def _stop_processes(self):
         try:
-            self.process.terminate()
-            try:
+            if self.isolate_process_group:
+                # The companion and renderer receive their inputs over pipes,
+                # so they lack the data-directory marker used below.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait(10)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(10)
+            else:
+                self.process.terminate()
+                try:
+                    self.process.wait(10)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(10)
         finally:
             self.environment.kill_processes()
 
@@ -776,21 +872,7 @@ class PlayerTests(unittest.TestCase):
             path = write_torrent(self.environment.root, "Invented Player.mkv")
             with open(path, "rb") as source:
                 metainfo = source.read()
-        boundary = "torrplay-player-test"
-        form = (
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"metainfo\"; "
-            "filename=\"sample.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
-        ).encode() + metainfo + f"\r\n--{boundary}--\r\n".encode()
-        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-        if credential:
-            headers["Authorization"] = f"Bearer {credential}"
-        request = urllib.request.Request(
-            ORIGIN + "/api/v1/torrents",
-            data=form,
-            headers=headers,
-        )
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return json.load(response)
+        return upload_metainfo(metainfo, credential)
 
     def test_player_chooser_opens_over_the_title_card_and_restores_focus(self):
         driver = Driver(self.environment)
@@ -947,24 +1029,7 @@ event('completed', 2, 100)
                 {"password": password, "name": "episode observer", "scope": "api"},
                 "POST",
             )["secret"]
-            driver.go("/sign-in")
-            wait_until(
-                lambda: driver.script("return !!document.querySelector('input[type=password]')"),
-                20,
-                "the sign-in form",
-            )
-            driver.script(
-                "const input = document.querySelector('input[type=password]');"
-                "input.value = arguments[0];"
-                "input.dispatchEvent(new Event('input', {bubbles:true}));",
-                password,
-            )
-            driver.click("//button[normalize-space()='Sign in']")
-            wait_until(
-                lambda: driver.script("return location.pathname !== '/sign-in'"),
-                20,
-                "the signed-in desktop",
-            )
+            driver.sign_in(password)
             torrent = self.upload_video(
                 credential, episode_names=["S02E01.mkv", "Trailer.mkv", "S01E02.mkv"]
             )
@@ -1311,6 +1376,198 @@ event('completed', 2, 100)
             )
         finally:
             driver.stop()
+
+
+@unittest.skipUnless(
+    os.environ.get("TORRPLAY_SMOKE_PACKAGED_PLAYER") == "1", "requires a standalone Linux package",
+)
+class PackagedPlayerTests(unittest.TestCase):
+    @staticmethod
+    def process_executable(pid):
+        try:
+            return Path(f"/proc/{pid}/exe").readlink()
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+
+    def child(self, parent, executable):
+        result = subprocess.run(
+            ["pgrep", "-P", str(parent)], capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode > 1:
+            result.check_returncode()
+        for child in result.stdout.split():
+            if self.process_executable(child) == executable:
+                return int(child)
+        return None
+
+    @staticmethod
+    def libmpv_mappings(pid):
+        try:
+            lines = Path(f"/proc/{pid}/maps").read_text().splitlines()
+        except FileNotFoundError:
+            return set()
+        mappings = set()
+        for line in lines:
+            fields = line.split(maxsplit=5)
+            if len(fields) == 6:
+                path = Path(fields[5])
+                if path.name.startswith("libmpv.so."):
+                    mappings.add(path.resolve())
+        return mappings
+
+    def test_plays_authenticated_torrent_in_packaged_torrplayer(self):
+        environment = Environment()
+        self.addCleanup(environment.remove)
+        environment.variables.pop("TORRPLAY_GPUI_PLAYER", None)
+        environment.variables["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        environment.variables["VK_LOADER_DRIVERS_SELECT"] = "lvp_icd*"
+        appdir = os.environ.get("TORRPLAY_SMOKE_APPDIR")
+        installed_bin = Path(appdir).resolve() / "usr/bin" if appdir else Path("/usr/bin")
+        player_binary = (installed_bin / "torrplay-gpui-player").resolve(strict=True)
+        renderer_binary = (installed_bin / "torrplay-mpv-surface").resolve(strict=True)
+        credential = None
+
+        def request(path, payload=None, method="GET"):
+            headers = {"Content-Type": "application/json"}
+            if credential:
+                headers["Authorization"] = f"Bearer {credential}"
+            req = urllib.request.Request(
+                ORIGIN + path, headers=headers, method=method,
+                data=None if payload is None else json.dumps(payload).encode(),
+            )
+            with urllib.request.urlopen(req, timeout=10) as response:
+                return json.load(response)
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            seeder_port = probe.getsockname()[1]
+        with contextlib.ExitStack() as cleanup:
+            announce = cleanup.enter_context(local_tracker(seeder_port))
+            media = Path(environment.root) / "TorrPlayer Fixture.webm"
+            fixture = Path(__file__).resolve().parents[2] / "client/e2e/fixtures/test-pattern.webm"
+            # Use video only and leave time for the handoff after a periodic progress save.
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-stream_loop", "2", "-i", fixture,
+                 "-map", "0:v:0", "-c", "copy", media],
+                check=True, timeout=15,
+            )
+            metainfo = torrent_for(media, announce)
+            torrent_file = media.with_suffix(".torrent")
+            torrent_file.write_bytes(metainfo)
+            seeder = subprocess.Popen([
+                "aria2c", "--no-conf=true", f"--dir={media.parent}", f"--listen-port={seeder_port}",
+                "--interface=lo", "--disable-ipv6=true", "--check-integrity=true",
+                "--seed-ratio=0.0", "--enable-dht=false", "--enable-dht6=false",
+                "--enable-peer-exchange=false", "--bt-enable-lpd=false",
+                "--summary-interval=0", "--console-log-level=warn", "--show-console-readout=false",
+                str(torrent_file),
+            ])
+
+            def stop_seeder():
+                seeder.terminate()
+                try:
+                    seeder.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    seeder.kill()
+                    seeder.wait(timeout=10)
+
+            cleanup.callback(stop_seeder)
+
+            def seeder_listening():
+                if seeder.poll() is not None:
+                    self.fail(f"the local seeder exited with status {seeder.returncode}")
+                with socket.socket() as connection:
+                    return connection.connect_ex(("127.0.0.1", seeder_port)) == 0
+
+            wait_until(seeder_listening, 10, "the local seeder to listen")
+            driver = Driver(environment, isolate_process_group=True)
+            cleanup.callback(driver.stop)
+            password = "a synthetic packaged player test password"
+            request("/api/v1/password", {"password": password, "revoke_access_tokens": True}, "PUT")
+            credential = request(
+                "/api/v1/access-tokens",
+                {"password": password, "name": "packaged player observer", "scope": "api"},
+                "POST",
+            )["secret"]
+            driver.sign_in(password)
+            torrent = upload_metainfo(metainfo, credential)
+            media_file, = request(torrent["links"]["files"])["items"]
+            content = ORIGIN + media_file["links"]["content"]
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                with urllib.request.urlopen(content, timeout=10):
+                    pass
+            self.assertEqual(denied.exception.code, 401)
+            denied.exception.close()
+            profile = next(p for p in request("/api/v1/profiles")["items"] if p["kind"] == "person")
+            progress = f"/api/v1/profiles/{profile['id']}/torrents/{torrent['id']}/progress/{media_file['id']}"
+
+            desktop = wait_until(
+                lambda: self.child(driver.process.pid, (installed_bin / "torrplay-desktop").resolve()),
+                10, "the packaged desktop process",
+            )
+            driver.go(f"/titles/{torrent['id']}")
+            driver.click("(//button[normalize-space()='Choose player'])[1]")
+            driver.click("//button[normalize-space()='TorrPlayer']")
+            player = wait_until(
+                lambda: self.child(desktop, player_binary), 10, "the packaged TorrPlayer process",
+            )
+            renderer = wait_until(
+                lambda: self.child(player, renderer_binary), 10, "the packaged libmpv renderer",
+            )
+            processes = ((player, player_binary), (renderer, renderer_binary))
+            libraries = wait_until(
+                lambda: self.libmpv_mappings(renderer), 10, "the renderer to load libmpv",
+            )
+            self.assertEqual(len(libraries), 1)
+            library = libraries.pop()
+            if appdir:
+                self.assertTrue(library.is_relative_to(Path(appdir).resolve() / "usr/lib"), library)
+            else:
+                installed = subprocess.check_output(
+                    ["dpkg-query", "--listfiles", "libmpv2"], text=True, timeout=5,
+                ).splitlines()
+                self.assertIn(library, {Path(path).resolve() for path in installed})
+
+            def player_running():
+                return all(self.process_executable(pid) == binary for pid, binary in processes)
+
+            def saved_position():
+                if seeder.poll() is not None:
+                    self.fail(f"the local seeder exited with status {seeder.returncode}")
+                if not player_running():
+                    self.fail("TorrPlayer or its renderer exited before saving playback progress")
+                try:
+                    return request(progress)["position_seconds"]
+                except urllib.error.HTTPError as error:
+                    if error.code != 404:
+                        raise
+                    error.close()
+                    return 0
+
+            wait_until(lambda: saved_position() >= 1, 30, "TorrPlayer to play and save progress")
+            driver.go(f"/watch/{torrent['id']}/{media_file['id']}")
+            switch = "//button[normalize-space()='Play in built-in player']"
+            wait_until(lambda: driver._find(switch), 15, "the built-in playback action")
+            self.assertTrue(
+                player_running(),
+                "TorrPlayer and its renderer must still be running before the switch",
+            )
+            driver.click(switch)
+            wait_until(
+                lambda: all(not Path(f"/proc/{pid}").exists() for pid, _ in processes),
+                15, "TorrPlayer and the renderer to exit after switching back",
+            )
+
+            def built_in_position():
+                return driver.script(
+                    "const video = document.querySelector('video');"
+                    "return video && video.videoWidth && !video.paused ? video.currentTime : 0;"
+                )
+
+            position = wait_until(built_in_position, 20, "decoded video in the built-in player")
+            wait_until(
+                lambda: built_in_position() > position, 10, "built-in playback to advance",
+            )
 
 
 class LifecycleTests(unittest.TestCase):
