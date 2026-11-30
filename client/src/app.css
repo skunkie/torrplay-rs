@@ -251,11 +251,11 @@
   }
 }
 
-/* The player's own composition of Video.js's parts; ADR 11 describes it. The
-   bars and centre buttons fill the player and fade together, and only their
-   own controls take pointer input while they show. */
+/* The player's own composition of Video.js's parts. Equal outer rows center
+   the transport until either bar needs more room. */
 @utility player-controls {
-  @apply absolute inset-0 flex flex-col justify-between transition-opacity duration-200;
+  @apply absolute inset-0 grid gap-y-1 transition-opacity duration-200;
+  grid-template-rows: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
   pointer-events: none;
 
   /* Held open while a remote moves among the controls. */
@@ -267,10 +267,26 @@
     :is(a, button, media-menu, media-time-slider, media-volume-slider, [role="button"]) {
     pointer-events: auto;
   }
+
+  &[data-overflow] {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+
+    &[data-visible] {
+      pointer-events: auto;
+    }
+  }
+}
+
+@utility player-transport {
+  --player-side-size: clamp(44px, min(7cqw, 13cqh), 56px);
+  --player-play-size: clamp(56px, min(9cqw, 16.5cqh), 72px);
+  --player-icon-size: clamp(24px, min(4cqw, 7cqh), 32px);
+  gap: clamp(6px, min(2.4cqw, 4.3cqh), 24px);
 }
 
 @utility player-seek {
-  @apply bg-scrim/60 text-hero-text flex size-12 cursor-pointer items-center justify-center rounded-2xl hover:opacity-85 md:size-14;
+  @apply bg-scrim/60 text-hero-text flex size-(--player-side-size) cursor-pointer items-center justify-center rounded-2xl hover:opacity-85 disabled:cursor-default disabled:opacity-40;
 }
 
 @utility player-slider {
@@ -365,7 +381,9 @@
 }
 
 @layer components {
-  media-container:not(:has(media-controls[data-visible])) {
+  media-container:has(media-controls):not(
+      :has(media-controls:is([data-visible], [data-held]), media-error-dialog[data-open])
+    ) {
     cursor: none;
   }
 

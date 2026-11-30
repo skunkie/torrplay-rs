@@ -16,7 +16,9 @@ SPDX-License-Identifier: MIT
       | "file"
       | "film"
       | "moon"
+      | "next-episode"
       | "play"
+      | "previous-episode"
       | "search"
       | "sun"
       | "system"
@@ -52,6 +54,14 @@ SPDX-License-Identifier: MIT
   <svg class={classes} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"
     ><path d="M7 4.5v15l13-7.5z" /></svg
   >
+{:else if name === "previous-episode" || name === "next-episode"}
+  <svg class={classes} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <path
+      d={name === "previous-episode"
+        ? "M4 5h2v14H4zM8 12l12-7v14z"
+        : "M18 5h2v14h-2zM16 12L4 5v14z"}
+    />
+  </svg>
 {:else if name === "search"}
   <svg
     class={classes}

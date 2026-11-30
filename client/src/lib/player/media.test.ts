@@ -4,7 +4,61 @@
 
 import { expect, it, vi } from "vitest";
 
-import { feedOf, sampleOf, seekWhenReady, trackPlayback } from "./media";
+import { exitPlayerFullscreen, feedOf, sampleOf, seekWhenReady, trackPlayback } from "./media";
+
+it("exits fullscreen on the media element when it owns fullscreen", async () => {
+  const owner = document.implementation.createHTMLDocument();
+  const container = owner.createElement("div");
+  const video = owner.createElement("video");
+  const exit = vi.fn(async () => {});
+  Object.defineProperties(owner, {
+    fullscreenElement: { value: video },
+    exitFullscreen: { value: exit },
+  });
+  await exitPlayerFullscreen(container, video);
+  expect(exit).toHaveBeenCalledOnce();
+});
+
+it("waits for WebKit to leave its native fullscreen presentation", async () => {
+  const owner = document.implementation.createHTMLDocument();
+  const container = owner.createElement("div");
+  const video = owner.createElement("video");
+  const exit = vi.fn();
+  let presentation = "fullscreen";
+  Object.defineProperties(video, {
+    webkitPresentationMode: { get: () => presentation },
+    webkitSetPresentationMode: { value: exit },
+  });
+  const completed = vi.fn();
+  const waiting = exitPlayerFullscreen(container, video).then(completed);
+  await Promise.resolve();
+  expect(exit).toHaveBeenCalledWith("inline");
+  expect(completed).not.toHaveBeenCalled();
+  presentation = "inline";
+  video.dispatchEvent(new Event("webkitpresentationmodechanged"));
+  await waiting;
+  expect(completed).toHaveBeenCalledOnce();
+});
+
+it("waits for the prefixed fullscreen owner to clear", async () => {
+  const owner = document.implementation.createHTMLDocument();
+  const container = owner.createElement("div");
+  const exit = vi.fn();
+  let fullscreen: Element | null = container;
+  Object.defineProperties(owner, {
+    webkitFullscreenElement: { get: () => fullscreen },
+    webkitExitFullscreen: { value: exit },
+  });
+  const completed = vi.fn();
+  const waiting = exitPlayerFullscreen(container, undefined).then(completed);
+  await Promise.resolve();
+  expect(exit).toHaveBeenCalledOnce();
+  expect(completed).not.toHaveBeenCalled();
+  fullscreen = null;
+  owner.dispatchEvent(new Event("webkitfullscreenchange"));
+  await waiting;
+  expect(completed).toHaveBeenCalledOnce();
+});
 
 it("holds activity once per playback and releases it on pause or detach", () => {
   const video = document.createElement("video");

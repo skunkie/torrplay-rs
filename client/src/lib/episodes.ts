@@ -44,13 +44,16 @@ export function firstVideo<File extends Pick<TorrentFile, "media_type" | "episod
   return first ?? videos[0];
 }
 
-/** The episode after `fileId` in a series' order, the order up next
- * follows, or `undefined` after the last one or for a file no episode
- * pattern numbers. */
-export function nextEpisode(items: readonly Playable[], fileId: string): Playable | undefined {
+/** The episodes adjacent to this numbered file, in the order up next follows. */
+export function episodeNeighbors(items: readonly Playable[], fileId: string) {
   const episodes = seasons(items).seasons.flatMap((season) => season.episodes);
   const index = episodes.findIndex((item) => item.file.id === fileId);
-  return index === -1 ? undefined : episodes[index + 1];
+  if (index === -1) return undefined;
+  return { previous: episodes[index - 1], next: episodes[index + 1] };
+}
+
+export function nextEpisode(items: readonly Playable[], fileId: string): Playable | undefined {
+  return episodeNeighbors(items, fileId)?.next;
 }
 
 /** What a title offers to play from `items`, given in playing order: the

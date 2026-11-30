@@ -4,11 +4,7 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
-  import "@videojs/html/i18n";
-  import "@videojs/html/video/player";
-  import "@videojs/html/video/ui";
-  import "../lib/player/labels";
-
+  import type { VideoPlayerElement } from "@videojs/html/video";
   import type { Snippet } from "svelte";
 
   import Dotted from "../components/Dotted.svelte";
@@ -39,8 +35,10 @@ SPDX-License-Identifier: MIT
      * it is created. */
     preloading: { completedBytes: number; targetBytes: number; queued: boolean } | undefined;
     onskippreload: () => void;
-    /** The next episode, offered when playback ends. */
-    next: { href: string; label: string } | undefined;
+    /** Adjacent episodes, with both controls shown for a numbered episode. */
+    episodeNavigation:
+      | { previous: string | undefined; next: { href: string; label: string } | undefined }
+      | undefined;
     playerControls?: Snippet;
     waitingForPlayer?: boolean;
     error: string | undefined;
@@ -71,8 +69,10 @@ SPDX-License-Identifier: MIT
     onsubtitles: (index: number) => void;
     /** The media element appeared, or left with `undefined`. */
     onmedia: (media: HTMLMediaElement | undefined) => void;
-    /** The countdown at the end of an episode finished. */
-    onplaynext: (href: string) => void;
+    /** Moves to an adjacent episode in the built-in player. */
+    onwatchepisode: (href: string) => void;
+    /** Handles an explicit Play now action when the desktop owns playback. */
+    onplaynext: (href: string) => boolean;
     /** The viewer asked to leave, with a remote's back key or Escape. */
     onback: (href: string) => void;
   }
@@ -87,7 +87,7 @@ SPDX-License-Identifier: MIT
     poster,
     preloading,
     onskippreload,
-    next,
+    episodeNavigation,
     playerControls,
     waitingForPlayer = false,
     error,
@@ -105,6 +105,7 @@ SPDX-License-Identifier: MIT
     subtitlesFailed,
     onsubtitles,
     onmedia,
+    onwatchepisode,
     onplaynext,
     onback,
   }: Props = $props();
@@ -134,12 +135,14 @@ SPDX-License-Identifier: MIT
   /** Whether the viewer chose to stay at the end of this episode. */
   let staying = $state(false);
   let controls = $state<HTMLElement>();
+  let controlsOverflow = $state(false);
   let playButton = $state<HTMLElement>();
   /** Whether keys are moving focus among the bars, which then have the arrows. With
    * the bars closed, left and right seek, and up and down open them. */
   let amongBars = $state(false);
   /** Whether the player, not the page's arrow navigation, answers the arrows. */
   const arrowsTaken = $derived(url !== undefined && !error && !ended && !amongBars);
+  const next = $derived(episodeNavigation?.next);
 
   function ownsKeys(event: KeyboardEvent): boolean {
     return (event.target as Element).closest("media-menu, media-error-dialog") !== null;
@@ -156,7 +159,25 @@ SPDX-License-Identifier: MIT
 
   $effect(() => {
     const element = controls;
+    if (!element) {
+      controlsOverflow = false;
+      return;
+    }
+    const measure = () => (controlsOverflow = element.scrollHeight > element.clientHeight);
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    for (const row of element.children) observer.observe(row);
+    measure();
+    return () => observer.disconnect();
+  });
+
+  $effect(() => {
+    const element = controls;
     if (!element) return;
+    const player = element.closest<VideoPlayerElement>("video-player");
+    const showWhileScrolling = () => {
+      if (controlsOverflow) player?.store.toggleControls(true);
+    };
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const hold = () => {
@@ -205,12 +226,16 @@ SPDX-License-Identifier: MIT
     document.addEventListener("pointerdown", pointed, { capture: true });
     element.addEventListener("focusin", entered);
     element.addEventListener("focusout", left);
+    element.addEventListener("wheel", showWhileScrolling, { passive: true });
+    element.addEventListener("scroll", showWhileScrolling, { passive: true });
     return () => {
       clearTimeout(timer);
       document.removeEventListener("keydown", pressed, { capture: true });
       document.removeEventListener("pointerdown", pointed, { capture: true });
       element.removeEventListener("focusin", entered);
       element.removeEventListener("focusout", left);
+      element.removeEventListener("wheel", showWhileScrolling);
+      element.removeEventListener("scroll", showWhileScrolling);
     };
   });
 
@@ -242,7 +267,7 @@ SPDX-License-Identifier: MIT
       secondsLeft -= 1;
       if (secondsLeft <= 0) {
         clearInterval(timer);
-        onplaynext(href);
+        onwatchepisode(href);
       }
     }, 1000);
     return () => clearInterval(timer);
@@ -271,7 +296,7 @@ SPDX-License-Identifier: MIT
 </script>
 
 {#snippet topBar()}
-  <div class="flex items-center gap-4 player-gutter pt-4 md:pt-6">
+  <div class="flex items-center gap-4 player-gutter pt-4 md:pt-6 short:pt-2">
     <a href={backHref} data-returns aria-label={t().common.back} class="btn size-11 btn-glass px-0">
       <Icon name="back" />
     </a>
@@ -317,7 +342,7 @@ SPDX-License-Identifier: MIT
 
 {#snippet seekIcon(forward: boolean)}
   <svg
-    class="size-7 md:size-8"
+    class="size-(--player-icon-size)"
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
@@ -341,10 +366,24 @@ SPDX-License-Identifier: MIT
   </svg>
 {/snippet}
 
+{#snippet episodeButton(previous: boolean, href: string | undefined)}
+  {@const label = previous ? t().progress.previousEpisode : t().progress.nextEpisode}
+  <button
+    type="button"
+    class="player-seek"
+    aria-label={label}
+    title={label}
+    disabled={!href}
+    onclick={() => href && onwatchepisode(href)}
+  >
+    <Icon name={previous ? "previous-episode" : "next-episode"} class="size-(--player-icon-size)" />
+  </button>
+{/snippet}
+
 <div
   data-hero
   data-arrows-taken={arrowsTaken || undefined}
-  class="fixed inset-0 z-50 flex flex-col bg-player text-hero-text"
+  class="relative flex size-full flex-col bg-player text-hero-text"
 >
   {#if error}
     {@render topBar()}
@@ -355,270 +394,284 @@ SPDX-License-Identifier: MIT
       {/if}
     </div>
   {:else if url}
-    <media-i18n class="block size-full">
-      <video-player class="block size-full">
-        <media-container class="relative block size-full overflow-hidden">
-          <video
-            bind:this={video}
-            autoplay
-            playsinline
-            class="size-full object-contain"
-            ontimeupdate={(event) => onplayed(sampleOf(event.currentTarget))}
-            onpause={(event) => onflush(sampleOf(event.currentTarget), false)}
-            onplay={() => {
-              ended = false;
-              staying = false;
-            }}
-            onended={(event) => {
-              ended = true;
-              // The bars go, whatever had focus in them.
-              amongBars = false;
-              onflush(sampleOf(event.currentTarget), false);
-            }}
-          ></video>
+    <video
+      bind:this={video}
+      autoplay
+      playsinline
+      class="size-full object-contain"
+      ontimeupdate={(event) => onplayed(sampleOf(event.currentTarget))}
+      onpause={(event) => onflush(sampleOf(event.currentTarget), false)}
+      onplay={() => {
+        ended = false;
+        staying = false;
+      }}
+      onended={(event) => {
+        ended = true;
+        // The bars go, whatever had focus in them.
+        amongBars = false;
+        onflush(sampleOf(event.currentTarget), false);
+      }}
+    ></video>
 
-          <media-gesture type="tap" action="toggleControls" pointer="touch"></media-gesture>
-          <media-gesture type="tap" action="togglePaused" pointer="mouse" region="center"
-          ></media-gesture>
-          <media-gesture type="doubletap" action="toggleFullscreen" region="center"></media-gesture>
-          <!-- On the whole page, since opening a video puts focus outside the player. -->
-          <media-hotkey target="document" keys="Space" action="togglePaused"></media-hotkey>
-          <media-hotkey target="document" keys="k" action="togglePaused"></media-hotkey>
-          <!-- A remote's confirming key; on a control, the control takes it. -->
-          <media-hotkey target="document" keys="Enter" action="togglePaused" disabled={!arrowsTaken}
-          ></media-hotkey>
-          <media-hotkey
-            target="document"
-            keys="ArrowLeft"
-            action="seekStep"
-            value={-SEEK_SECONDS}
-            disabled={!arrowsTaken}
-          ></media-hotkey>
-          <media-hotkey
-            target="document"
-            keys="ArrowRight"
-            action="seekStep"
-            value={SEEK_SECONDS}
-            disabled={!arrowsTaken}
-          ></media-hotkey>
-          <media-hotkey target="document" keys="m" action="toggleMuted"></media-hotkey>
-          <media-hotkey target="document" keys="f" action="toggleFullscreen"></media-hotkey>
-          <media-hotkey target="document" keys="c" action="toggleSubtitles"></media-hotkey>
+    <media-gesture type="tap" action="toggleControls" pointer="touch"></media-gesture>
+    <media-gesture type="tap" action="togglePaused" pointer="mouse" region="center"></media-gesture>
+    <media-gesture type="doubletap" action="toggleFullscreen" region="center"></media-gesture>
+    <!-- On the whole page, since opening a video puts focus outside the player. -->
+    <media-hotkey target="document" keys="Space" action="togglePaused"></media-hotkey>
+    <media-hotkey target="document" keys="k" action="togglePaused"></media-hotkey>
+    <!-- A remote's confirming key; on a control, the control takes it. -->
+    <media-hotkey target="document" keys="Enter" action="togglePaused" disabled={!arrowsTaken}
+    ></media-hotkey>
+    <media-hotkey
+      target="document"
+      keys="ArrowLeft"
+      action="seekStep"
+      value={-SEEK_SECONDS}
+      disabled={!arrowsTaken}
+    ></media-hotkey>
+    <media-hotkey
+      target="document"
+      keys="ArrowRight"
+      action="seekStep"
+      value={SEEK_SECONDS}
+      disabled={!arrowsTaken}
+    ></media-hotkey>
+    <media-hotkey target="document" keys="m" action="toggleMuted"></media-hotkey>
+    <media-hotkey target="document" keys="f" action="toggleFullscreen"></media-hotkey>
+    <media-hotkey target="document" keys="c" action="toggleSubtitles"></media-hotkey>
 
-          <!-- Buffering shows along the video's bottom edge, and on the seek
+    <!-- Buffering shows along the video's bottom edge, and on the seek
                bar in its place while the bars show. -->
-          <media-buffering-indicator class="player-sweep player-buffering-edge text-accent"
-          ></media-buffering-indicator>
+    <media-buffering-indicator class="player-sweep player-buffering-edge text-accent"
+    ></media-buffering-indicator>
 
-          {#if !ended}
-            <media-controls
-              bind:this={controls}
-              data-held={amongBars || undefined}
-              class="player-controls"
+    {#if !ended}
+      <media-controls
+        bind:this={controls}
+        data-held={amongBars || undefined}
+        data-overflow={controlsOverflow || undefined}
+        class="player-controls"
+      >
+        <div class="self-start bg-linear-to-b from-scrim/85 to-transparent pb-10 short:pb-0">
+          {@render topBar()}
+        </div>
+
+        <div class="flex items-center justify-center player-transport">
+          {#if episodeNavigation}
+            {@render episodeButton(true, episodeNavigation.previous)}
+          {/if}
+          <media-seek-button seconds={-SEEK_SECONDS} class="player-seek">
+            {@render seekIcon(false)}
+          </media-seek-button>
+          <media-play-button
+            bind:this={playButton}
+            class="group flex size-(--player-play-size) cursor-pointer items-center justify-center rounded-panel bg-accent text-on-accent hover:opacity-85"
+          >
+            <svg
+              class="hidden size-(--player-icon-size) group-data-paused:block"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"><path d="M7 4.5v15l13-7.5z" /></svg
             >
-              <div class="bg-linear-to-b from-scrim/85 to-transparent pb-10">
-                {@render topBar()}
-              </div>
+            <svg
+              class="size-(--player-icon-size) group-data-paused:hidden"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"
+              ><rect x="6" y="4" width="4" height="16" rx="1" /><rect
+                x="14"
+                y="4"
+                width="4"
+                height="16"
+                rx="1"
+              /></svg
+            >
+          </media-play-button>
+          <media-seek-button seconds={SEEK_SECONDS} class="player-seek">
+            {@render seekIcon(true)}
+          </media-seek-button>
+          {#if episodeNavigation}
+            {@render episodeButton(false, next?.href)}
+          {/if}
+        </div>
 
-              <!-- Centred in the player, whatever the bars' heights. -->
-              <div class="absolute inset-0 flex items-center justify-center gap-6">
-                <media-seek-button seconds={-SEEK_SECONDS} class="player-seek">
-                  {@render seekIcon(false)}
-                </media-seek-button>
-                <media-play-button
-                  bind:this={playButton}
-                  class="group flex size-16 cursor-pointer items-center justify-center rounded-panel bg-accent text-on-accent hover:opacity-85 md:size-18"
+        <div
+          class="flex flex-col gap-1 self-end bg-linear-to-t from-scrim/90 to-transparent player-gutter pt-12 pb-2 md:pb-5 short:pt-0 short:pb-2"
+        >
+          <div class="flex items-center gap-2.5 md:gap-3.5">
+            <media-time type="current" class="shrink-0 mono whitespace-nowrap"></media-time>
+            <media-time-slider class="player-slider min-w-0 flex-1">
+              <media-slider-track class="player-track">
+                <media-slider-buffer class="player-buffer"></media-slider-buffer>
+                <media-slider-fill class="player-fill bg-accent"></media-slider-fill>
+                <media-buffering-indicator class="player-sweep inset-0 text-arriving"
+                ></media-buffering-indicator>
+              </media-slider-track>
+              <media-slider-thumb class="player-thumb bg-accent"></media-slider-thumb>
+            </media-time-slider>
+            <media-time type="duration" class="shrink-0 mono whitespace-nowrap"></media-time>
+          </div>
+          <div class="flex items-center gap-1 md:gap-2">
+            <media-mute-button class="group btn size-11 shrink-0 px-0">
+              <svg
+                class="size-5"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path d="M4 10v4h4l5 4V6L8 10z" />
+                <path class="group-data-muted:hidden" d="M17 9a4 4 0 0 1 0 6" />
+                <path class="hidden group-data-muted:block" d="M17 10l4 4M21 10l-4 4" />
+              </svg>
+            </media-mute-button>
+            <media-volume-slider class="player-slider hidden w-24 md:flex">
+              <media-slider-track class="player-track">
+                <media-slider-fill class="player-fill bg-hero-text"></media-slider-fill>
+              </media-slider-track>
+              <media-slider-thumb class="player-thumb bg-hero-text"></media-slider-thumb>
+            </media-volume-slider>
+            <div class="grow"></div>
+            {#if tracks.length > 1}
+              <TrackMenu
+                id="audio-menu"
+                label={t().audio.short}
+                icon="audio"
+                options={tracks.map((label, value) => ({ value, label }))}
+                selected={track}
+                onselect={ontrack}
+              />
+            {/if}
+            {#if subtitleTracks.length}
+              <TrackMenu
+                id="subtitles-menu"
+                label={t().subtitles.track}
+                icon="subtitles"
+                options={[
+                  { value: -1, label: t().subtitles.off },
+                  ...subtitleTracks.map((subtitle, value) => ({
+                    value,
+                    label: subtitle.unsupported
+                      ? `${subtitle.label} — ${t().subtitles.unsupported}`
+                      : subtitle.label,
+                    disabled: subtitle.unsupported,
+                  })),
+                ]}
+                selected={subtitleTrack}
+                onselect={onsubtitles}
+              />
+            {/if}
+            <media-fullscreen-button class="group btn size-11 shrink-0 px-0">
+              <svg
+                class="size-5"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path
+                  class="group-data-fullscreen:hidden"
+                  d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"
+                />
+                <path
+                  class="hidden group-data-fullscreen:block"
+                  d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"
+                />
+              </svg>
+            </media-fullscreen-button>
+          </div>
+        </div>
+      </media-controls>
+    {/if}
+
+    {#if ended}
+      <div class="absolute inset-0 flex flex-col bg-scrim/70">
+        {@render topBar()}
+        <section
+          aria-labelledby="after-episode"
+          class="mx-4 mt-auto mb-4 flex flex-col gap-3 rounded-panel bg-surface p-5 sm:ml-auto sm:w-100 md:mr-12 md:mb-12 md:p-6"
+        >
+          {#if next}
+            <p class="mono text-accent-text uppercase">{t().progress.nextEpisode}</p>
+            <h2 id="after-episode" class="text-display-small font-bold">{next.label}</h2>
+            {#if !staying}
+              <p role="status" class="text-text-muted">{t().player.nextIn(secondsLeft)}</p>
+              <span class="h-1.5 overflow-hidden rounded-full bg-empty" aria-hidden="true">
+                <span
+                  class="block h-full rounded-full bg-accent"
+                  style:width="{(secondsLeft / NEXT_SECONDS) * 100}%"
+                ></span>
+              </span>
+            {/if}
+            <div class="mt-1 flex gap-2.5">
+              <!-- svelte-ignore a11y_autofocus -->
+              <a
+                href={next.href}
+                autofocus
+                class="btn btn-hero grow"
+                onclick={(event) => {
+                  if (
+                    !event.defaultPrevented &&
+                    event.button === 0 &&
+                    !event.altKey &&
+                    !event.ctrlKey &&
+                    !event.metaKey &&
+                    !event.shiftKey &&
+                    onplaynext(next.href)
+                  )
+                    event.preventDefault();
+                }}
+              >
+                {staying ? t().common.play : t().player.playNow}
+              </a>
+              {#if !staying}
+                <button
+                  type="button"
+                  class="btn h-12 rounded-button btn-secondary px-5"
+                  onclick={() => (staying = true)}
                 >
-                  <svg
-                    class="hidden size-7 group-data-paused:block md:size-8"
-                    viewBox="0 0 24 24"
-                    fill="currentColor"
-                    aria-hidden="true"><path d="M7 4.5v15l13-7.5z" /></svg
-                  >
-                  <svg
-                    class="size-7 group-data-paused:hidden md:size-8"
-                    viewBox="0 0 24 24"
-                    fill="currentColor"
-                    aria-hidden="true"
-                    ><rect x="6" y="4" width="4" height="16" rx="1" /><rect
-                      x="14"
-                      y="4"
-                      width="4"
-                      height="16"
-                      rx="1"
-                    /></svg
-                  >
-                </media-play-button>
-                <media-seek-button seconds={SEEK_SECONDS} class="player-seek">
-                  {@render seekIcon(true)}
-                </media-seek-button>
-              </div>
-
-              <div
-                class="flex flex-col bg-linear-to-t from-scrim/90 to-transparent player-gutter pt-12 pb-2 md:pb-5"
-              >
-                <media-time-slider class="player-slider">
-                  <media-slider-track class="player-track">
-                    <media-slider-buffer class="player-buffer"></media-slider-buffer>
-                    <media-slider-fill class="player-fill bg-accent"></media-slider-fill>
-                    <media-buffering-indicator class="player-sweep inset-0 text-arriving"
-                    ></media-buffering-indicator>
-                  </media-slider-track>
-                  <media-slider-thumb class="player-thumb bg-accent"></media-slider-thumb>
-                </media-time-slider>
-                <div class="flex items-center gap-1 md:gap-2">
-                  <media-mute-button class="group btn size-11 shrink-0 px-0">
-                    <svg
-                      class="size-5"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      aria-hidden="true"
-                    >
-                      <path d="M4 10v4h4l5 4V6L8 10z" />
-                      <path class="group-data-muted:hidden" d="M17 9a4 4 0 0 1 0 6" />
-                      <path class="hidden group-data-muted:block" d="M17 10l4 4M21 10l-4 4" />
-                    </svg>
-                  </media-mute-button>
-                  <media-volume-slider class="player-slider hidden w-24 md:flex">
-                    <media-slider-track class="player-track">
-                      <media-slider-fill class="player-fill bg-hero-text"></media-slider-fill>
-                    </media-slider-track>
-                    <media-slider-thumb class="player-thumb bg-hero-text"></media-slider-thumb>
-                  </media-volume-slider>
-                  <span class="ml-1 flex gap-1.5 mono whitespace-nowrap md:text-meta">
-                    <media-time type="current"></media-time>
-                    <span aria-hidden="true">/</span>
-                    <media-time type="duration"></media-time>
-                  </span>
-                  <div class="grow"></div>
-                  {#if tracks.length > 1}
-                    <TrackMenu
-                      id="audio-menu"
-                      label={t().audio.short}
-                      icon="audio"
-                      options={tracks.map((label, value) => ({ value, label }))}
-                      selected={track}
-                      onselect={ontrack}
-                    />
-                  {/if}
-                  {#if subtitleTracks.length}
-                    <TrackMenu
-                      id="subtitles-menu"
-                      label={t().subtitles.track}
-                      icon="subtitles"
-                      options={[
-                        { value: -1, label: t().subtitles.off },
-                        ...subtitleTracks.map((subtitle, value) => ({
-                          value,
-                          label: subtitle.unsupported
-                            ? `${subtitle.label} — ${t().subtitles.unsupported}`
-                            : subtitle.label,
-                          disabled: subtitle.unsupported,
-                        })),
-                      ]}
-                      selected={subtitleTrack}
-                      onselect={onsubtitles}
-                    />
-                  {/if}
-                  <media-fullscreen-button class="group btn size-11 shrink-0 px-0">
-                    <svg
-                      class="size-5"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      aria-hidden="true"
-                    >
-                      <path
-                        class="group-data-fullscreen:hidden"
-                        d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"
-                      />
-                      <path
-                        class="hidden group-data-fullscreen:block"
-                        d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"
-                      />
-                    </svg>
-                  </media-fullscreen-button>
-                </div>
-              </div>
-            </media-controls>
-          {/if}
-
-          {#if ended}
-            <div class="absolute inset-0 flex flex-col bg-scrim/70">
-              {@render topBar()}
-              <section
-                aria-labelledby="after-episode"
-                class="mx-4 mt-auto mb-4 flex flex-col gap-3 rounded-panel bg-surface p-5 sm:ml-auto sm:w-100 md:mr-12 md:mb-12 md:p-6"
-              >
-                {#if next}
-                  <p class="mono text-accent-text uppercase">{t().progress.nextEpisode}</p>
-                  <h2 id="after-episode" class="text-display-small font-bold">{next.label}</h2>
-                  {#if !staying}
-                    <p role="status" class="text-text-muted">{t().player.nextIn(secondsLeft)}</p>
-                    <span class="h-1.5 overflow-hidden rounded-full bg-empty" aria-hidden="true">
-                      <span
-                        class="block h-full rounded-full bg-accent"
-                        style:width="{(secondsLeft / NEXT_SECONDS) * 100}%"
-                      ></span>
-                    </span>
-                  {/if}
-                  <div class="mt-1 flex gap-2.5">
-                    <!-- svelte-ignore a11y_autofocus -->
-                    <a href={next.href} data-playback autofocus class="btn btn-hero grow">
-                      {staying ? t().common.play : t().player.playNow}
-                    </a>
-                    {#if !staying}
-                      <button
-                        type="button"
-                        class="btn h-12 rounded-button btn-secondary px-5"
-                        onclick={() => (staying = true)}
-                      >
-                        {t().player.stay}
-                      </button>
-                    {/if}
-                  </div>
-                {:else}
-                  <h2 id="after-episode" class="text-display-small font-bold">
-                    {t().player.finished}
-                  </h2>
-                  <a href={backHref} data-returns class="btn btn-hero">{t().common.back}</a>
-                {/if}
-              </section>
-            </div>
-          {/if}
-
-          <!-- After the end of an episode's screen, which offers the library too. -->
-          {#if subtitlesFailed || trackFailed || libraryError}
-            <div class="absolute inset-x-0 top-20 flex flex-col items-center gap-2 px-4 md:top-24">
-              {#if subtitlesFailed}
-                <p role="status" class="alert bg-surface">{t().subtitles.failed}</p>
-              {/if}
-              {#if trackFailed}
-                <p role="status" class="alert bg-surface">{t().audio.failed}</p>
-              {/if}
-              {#if libraryError}
-                <p role="alert" class="alert bg-surface">{libraryError}</p>
+                  {t().player.stay}
+                </button>
               {/if}
             </div>
+          {:else}
+            <h2 id="after-episode" class="text-display-small font-bold">
+              {t().player.finished}
+            </h2>
+            <a href={backHref} data-returns class="btn btn-hero">{t().common.back}</a>
           {/if}
+        </section>
+      </div>
+    {/if}
 
-          <media-error-dialog class="player-error">
-            <media-dialog-backdrop class="absolute inset-0 bg-scrim/70"></media-dialog-backdrop>
-            <media-dialog-popup
-              class="relative flex max-w-md flex-col gap-3 rounded-panel bg-surface p-6"
-            >
-              <media-dialog-title class="text-lg font-bold"></media-dialog-title>
-              <media-dialog-description class="text-text-muted"></media-dialog-description>
-              {@render playerControls?.()}
-              <media-dialog-close class="btn self-end btn-secondary"></media-dialog-close>
-            </media-dialog-popup>
-          </media-error-dialog>
-        </media-container>
-      </video-player>
-    </media-i18n>
+    <!-- After the end of an episode's screen, which offers the library too. -->
+    {#if subtitlesFailed || trackFailed || libraryError}
+      <div class="absolute inset-x-0 top-20 flex flex-col items-center gap-2 px-4 md:top-24">
+        {#if subtitlesFailed}
+          <p role="status" class="alert bg-surface">{t().subtitles.failed}</p>
+        {/if}
+        {#if trackFailed}
+          <p role="status" class="alert bg-surface">{t().audio.failed}</p>
+        {/if}
+        {#if libraryError}
+          <p role="alert" class="alert bg-surface">{libraryError}</p>
+        {/if}
+      </div>
+    {/if}
+
+    <media-error-dialog class="player-error">
+      <media-dialog-backdrop class="absolute inset-0 bg-scrim/70"></media-dialog-backdrop>
+      <media-dialog-popup
+        class="relative flex max-w-md flex-col gap-3 rounded-panel bg-surface p-6"
+      >
+        <media-dialog-title class="text-lg font-bold"></media-dialog-title>
+        <media-dialog-description class="text-text-muted"></media-dialog-description>
+        {@render playerControls?.()}
+        <media-dialog-close class="btn self-end btn-secondary"></media-dialog-close>
+      </media-dialog-popup>
+    </media-error-dialog>
   {:else if preloading}
     <Hero
       url={poster}

@@ -442,12 +442,10 @@ SPDX-License-Identifier: MIT
     {/key}
   {:else if page?.name === "watch"}
     <!-- The player and its library load only when a file is played. -->
-    {#await import("./pages/WatchPage.svelte")}
+    {#await import("./pages/WatchSession.svelte")}
       <p role="status" class="p-4 text-text-muted md:p-10">{t().common.loading}</p>
-    {:then { default: WatchPage }}
-      {#key `${page.params.torrent_id}/${page.params.file_id}`}
-        <WatchPage torrentId={page.params.torrent_id ?? ""} fileId={page.params.file_id ?? ""} />
-      {/key}
+    {:then { default: WatchSession }}
+      <WatchSession torrentId={page.params.torrent_id ?? ""} fileId={page.params.file_id ?? ""} />
     {:catch}
       <!-- As after an upgrade, when an open page asks for what is no longer there. -->
       <div class="flex flex-col items-start gap-4 p-4 md:p-10">

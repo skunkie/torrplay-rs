@@ -144,7 +144,7 @@ seek index. The plan keeps them.
 | `/library`                      | Library  | Saved torrents, with search, kind, category, and genre filters in the URL                                                                                                                                                                                                                |
 | `/temporary-torrents`           | Temporary torrents | The full list of temporary torrents, reached from Home |
 | `/titles/{torrent_id}`          | Title    | Poster, title, year, description, and genres; for a series, its episodes by season with each one's progress, from the episodes the contract reports on files; otherwise its video files. A **Download** section holds the storage mode and statistics; **Edit** changes the library members and poster |
-| `/watch/{torrent_id}/{file_id}` | Player   | The player, full window; resume, audio and subtitle tracks, and the next episode at the end                                                                                                                                                                                                                       |
+| `/watch/{torrent_id}/{file_id}` | Player   | The player, full window; resume, audio and subtitle tracks, and previous and next episodes                                                                                                                                                                                                                        |
 | `/add`                          | Add      | A magnet URI or torrent file; a torrent file is previewed first. **Play** creates a temporary torrent; **Add to library** a persisted one                                                                                                                                                                         |
 | `/settings/…`                   | Settings | Playback and cache, network and DLNA, Stremio, profiles, security (password and access tokens), and backup                                                                                                                                                                                                        |
 | `/settings/system`              | System   | Version and run, the engine's and cache's statistics, log records with filters, and the log level                                                                                                                                                                                                                 |
@@ -213,11 +213,17 @@ with what to watch.
   viewed. Seasons are tabs that open on that episode's season, and its row is
   outlined. The rest of the mockup's actions arrive with their pages: the
   global rate in the header; Edit and the Download panel on the title.
-- **Player.** The video fills the window. A top bar with Back and the title,
-  centre buttons that move 10 seconds back and forward and play or pause, and a
-  full-width bottom bar fade together while playback runs. The bottom bar holds
-  the seek bar, volume, times, fullscreen, and an Audio and a Subtitles menu,
-  shown as icons on a narrow window. While the video buffers, a highlight
+- **Player.** The video fills the window. The top, center, and bottom controls
+  fade together while playback runs. The top bar shows Back and the title.
+  The center row puts 10-second seeks on either side of Play/Pause and episode
+  buttons at the ends for numbered episodes. The episode buttons switch within
+  the built-in player. The row scales with the window's width and height.
+  In short windows it uses the space between the top and bottom bars to
+  keep the controls clear of one another. When all three rows cannot fit,
+  the controls scroll.
+  Elapsed time and duration sit at the ends of a dedicated seek row. Volume,
+  Audio, Subtitles, and fullscreen sit below it. Audio and Subtitles use icons
+  on a narrow window. While the video buffers, a highlight
   crosses the seek bar, or the video's bottom edge while the bars are hidden,
   so it never covers the picture or the buttons.
   These are the client's own composition of Video.js's parts rather than its

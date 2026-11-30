@@ -166,6 +166,7 @@ export const ru: Messages = {
   progress: {
     viewed: "Просмотрено",
     resume: "Продолжить",
+    previousEpisode: "Предыдущая серия",
     nextEpisode: "Следующая серия",
     minutesLeft: (minutes: number) => `Осталось ${minutes}\u00A0мин`,
   },

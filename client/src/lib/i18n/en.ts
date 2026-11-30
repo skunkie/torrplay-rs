@@ -165,6 +165,7 @@ export const en = {
   progress: {
     viewed: "Viewed",
     resume: "Resume",
+    previousEpisode: "Previous episode",
     nextEpisode: "Next episode",
     minutesLeft: (minutes: number) => `${minutes}\u00A0min left`,
   },

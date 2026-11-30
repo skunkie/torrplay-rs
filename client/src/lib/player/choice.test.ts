@@ -90,7 +90,7 @@ it("dispatches the external player after both the outgoing save and preload rele
   playerChoice.options = status;
 
   saveBuiltIn("torrent", "file", { position: 30, duration: 100 });
-  expect(explicitPlayback("/watch/torrent/file", "torrplay", 30, release.pending)).toBe(true);
+  expect(explicitPlayback("/watch/torrent/file", "torrplay", 30, () => release.pending)).toBe(true);
   await vi.waitFor(() => expect(dispatched).toEqual(["save_built_in"]));
   save.open();
   await Promise.resolve();
