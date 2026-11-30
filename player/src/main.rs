@@ -23,6 +23,7 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use smol::{channel, future};
 use url::Url;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -60,7 +61,7 @@ const TILE: u32 = 0x1e293b;
 const RAISED: u32 = 0x334155;
 const FOCUS: u32 = 0xfbbf24;
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const SURFACE_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const OVERLAY_TIMEOUT: Duration = Duration::from_secs(2);
 const RENDERER_START_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_URL_BYTES: u64 = 16 * 1024;
@@ -561,6 +562,7 @@ impl Playback {
         reporter: Option<Rc<ProgressReporter>>,
         volume: f64,
         muted: bool,
+        frame_ready: &channel::Sender<()>,
     ) -> Result<Self> {
         let (ipc, child_ipc) = UnixStream::pair()?;
         ipc.set_nonblocking(true)?;
@@ -614,7 +616,7 @@ impl Playback {
             reporter,
         };
         if let Some(pipe) = playback.child.stdout.take() {
-            playback.frames = Some(SurfaceFrames::start(pipe)?);
+            playback.frames = Some(SurfaceFrames::start(pipe, frame_ready.clone())?);
             playback.pending_load = Some((url.clone(), Instant::now() + RENDERER_START_TIMEOUT));
         } else {
             playback.load(url)?;
@@ -697,6 +699,7 @@ impl Slider {
 
 struct Player {
     playback: Option<Playback>,
+    frame_ready: channel::Sender<()>,
     video_target: Option<VideoTarget>,
     frame: Option<Arc<RenderImage>>,
     title: Option<String>,
@@ -742,8 +745,9 @@ impl Player {
             std::env::var_os("TORRPLAY_TITLE_BAR_THEME").is_some_and(|theme| theme == "light");
         let russian = sys_locale::get_locale().is_some_and(|locale| locale.starts_with("ru"));
         let mut video_target = None;
+        let (frame_ready, frame_notifications) = channel::bounded(1);
         let poll_interval = if helper.is_some() {
-            FRAME_INTERVAL
+            SURFACE_IDLE_POLL_INTERVAL
         } else {
             POLL_INTERVAL
         };
@@ -757,6 +761,7 @@ impl Player {
                     reporter.borrow().clone(),
                     state.volume,
                     state.muted,
+                    &frame_ready,
                 )
             })
             .inspect_err(|error| {
@@ -775,12 +780,23 @@ impl Player {
         let player = cx.entity().downgrade();
         let poll = window.spawn(cx, async move |cx| {
             loop {
-                Timer::after(poll_interval).await;
+                // IPC, timeouts, and shutdown still need service while frames stop arriving.
+                future::race(
+                    async {
+                        let _ = frame_notifications.recv().await;
+                    },
+                    async {
+                        Timer::after(poll_interval).await;
+                    },
+                )
+                .await;
                 let active =
                     cx.update(|window, cx| player.update(cx, |player, cx| player.poll(window, cx)));
                 if !matches!(active, Ok(Ok(true))) {
                     break;
                 }
+                // A refilled queue must give X11 input and redraws a turn.
+                future::yield_now().await;
             }
         });
         let focus = cx.focus_handle();
@@ -789,6 +805,7 @@ impl Player {
             .then(|| Instant::now() + OVERLAY_TIMEOUT);
         Self {
             playback,
+            frame_ready,
             video_target,
             frame: None,
             title,
@@ -941,7 +958,14 @@ impl Player {
                 .video_target
                 .as_ref()
                 .context("missing video surface")?;
-            Playback::start(target, &url, Some(reporter), volume, muted)
+            Playback::start(
+                target,
+                &url,
+                Some(reporter),
+                volume,
+                muted,
+                &self.frame_ready,
+            )
         });
         match started {
             Ok(playback) => {

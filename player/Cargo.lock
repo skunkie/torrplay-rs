@@ -5544,6 +5544,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "smol",
  "sys-locale",
  "url",
  "x11rb",
