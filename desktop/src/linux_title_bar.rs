@@ -9,6 +9,8 @@ use std::ffi::OsString;
 #[cfg(feature = "engine")]
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "engine")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use tauri::{AppHandle, Manager};
@@ -17,6 +19,18 @@ use tauri_plugin_shell::ShellExt;
 
 #[cfg(feature = "client")]
 const CLIENT_HELP_PATH: &str = "/usr/share/doc/torrplay-client/help/index.html";
+
+#[cfg(feature = "engine")]
+static LIGHT_TITLE_BAR: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "engine")]
+pub(crate) fn player_title_bar_theme() -> &'static str {
+    if LIGHT_TITLE_BAR.load(Ordering::Relaxed) {
+        "light"
+    } else {
+        "dark"
+    }
+}
 
 #[cfg(feature = "engine")]
 fn application_help_path(executable: &Path) -> Option<PathBuf> {
@@ -133,6 +147,8 @@ fn follow_title_bar_theme(webview: &webkit2gtk::WebView, header: &gtk::HeaderBar
         let header = header.downgrade();
         manager.connect_script_message_received(Some(message), move |_, _| {
             if let Some(header) = header.upgrade() {
+                #[cfg(feature = "engine")]
+                LIGHT_TITLE_BAR.store(light, Ordering::Relaxed);
                 let style = header.style_context();
                 if light {
                     style.add_class("light");

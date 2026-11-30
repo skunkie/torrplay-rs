@@ -4,8 +4,10 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
+  import type { VideoPlayerElement } from "@videojs/html/video";
   import { tick } from "svelte";
 
+  import { isBackKey } from "../lib/arrows";
   import { t } from "../lib/i18n/index.svelte";
   import { navigate } from "../lib/navigation.svelte";
   import {
@@ -18,79 +20,140 @@ SPDX-License-Identifier: MIT
 
   interface Props {
     path: string;
+    appearance?: "hero" | "surface" | "player";
     onselect?: (player: Player) => void;
   }
 
-  let { path, onselect }: Props = $props();
+  let { path, appearance = "surface", onselect }: Props = $props();
+  const popupId = $props.id();
   let open = $state(false);
   let trigger: HTMLButtonElement | undefined = $state();
-  let first: HTMLButtonElement | undefined = $state();
+  let popup: HTMLUListElement | undefined = $state();
   const players = $derived(availablePlayers());
 
-  async function toggle() {
-    open = !open;
-    if (open) {
-      await tick();
-      first?.focus();
+  function position() {
+    if (!trigger || !popup || !open) return;
+
+    const gap = 4;
+    const edge = 8;
+    const anchor = trigger.getBoundingClientRect();
+    const viewport = document.documentElement;
+    if (
+      anchor.bottom <= 0 ||
+      anchor.top >= viewport.clientHeight ||
+      anchor.right <= 0 ||
+      anchor.left >= viewport.clientWidth
+    ) {
+      popup.hidePopover();
+      return;
     }
+    const below = viewport.clientHeight - anchor.bottom - gap - edge;
+    const above = anchor.top - gap - edge;
+    const placeAbove = below < popup.scrollHeight && above > below;
+    popup.style.maxHeight = `${Math.max(0, placeAbove ? above : below)}px`;
+    popup.style.top = `${placeAbove ? anchor.top - gap - popup.offsetHeight : anchor.bottom + gap}px`;
+    const rightmost = viewport.clientWidth - popup.offsetWidth - edge;
+    const left = anchor.left <= rightmost ? anchor.left : anchor.right - popup.offsetWidth;
+    popup.style.left = `${Math.max(edge, Math.min(left, rightmost))}px`;
+  }
+
+  $effect(() => {
+    if (!open) return;
+    const releaseControls = popup
+      ?.closest<VideoPlayerElement>("video-player")
+      ?.store.requestControlsLock();
+    window.addEventListener("resize", position);
+    window.addEventListener("scroll", position, { capture: true });
+    return () => {
+      releaseControls?.();
+      window.removeEventListener("resize", position);
+      window.removeEventListener("scroll", position, { capture: true });
+    };
+  });
+
+  async function showOptions(event: ToggleEvent) {
+    if (event.newState !== "open") return;
+    await tick();
+    position();
+    popup?.querySelector("button")?.focus({ preventScroll: true });
+  }
+
+  function closeAndRestoreFocus() {
+    popup?.hidePopover();
+    trigger?.focus();
   }
 
   function choose(player: Player) {
-    open = false;
-    trigger?.focus();
+    closeAndRestoreFocus();
     if (onselect) onselect(player);
     else if (!explicitPlayback(path, player)) navigate(path);
   }
 </script>
 
 {#if players.length > 1}
-  <!-- Escape applies to the trigger and all of the popup's buttons. -->
+  <!-- Let the popover close before the watch page handles Escape as Back. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
-    class="relative"
+    data-player-chooser-open={open || undefined}
     onfocusout={(event) => {
-      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) open = false;
+      if (open && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+        popup?.hidePopover();
+      }
     }}
     onkeydown={(event) => {
-      if (open && event.key === "Escape") {
+      if (!open) return;
+      if (isBackKey(event)) {
+        event.preventDefault();
         event.stopPropagation();
-        open = false;
-        trigger?.focus();
+        closeAndRestoreFocus();
+      } else if (
+        appearance === "player" &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        /^[a-z]$/i.test(event.key)
+      ) {
+        // The document's playback shortcuts must not act through the chooser.
+        event.stopPropagation();
       }
     }}
     role="group"
   >
     <button
       type="button"
-      class="btn btn-glass"
+      class={[
+        "btn",
+        appearance === "hero" && "h-12 rounded-button btn-glass px-5 max-md:px-3",
+        appearance === "surface" && "btn-secondary",
+        appearance === "player" && "btn-glass",
+      ]}
       aria-expanded={open}
+      aria-controls={popupId}
+      popovertarget={popupId}
       bind:this={trigger}
-      onclick={toggle}
       disabled={playerChoice.pending}>{t().playerChoice.choose}</button
     >
-    {#if open}
-      <ul
-        class="absolute inset-e-0 top-full z-10 mt-1 w-max max-w-60 rounded-panel bg-raised p-1 shadow-lg"
-      >
-        {#each players as player, index (player)}
+    <ul
+      id={popupId}
+      popover
+      bind:this={popup}
+      onbeforetoggle={(event) => (open = event.newState === "open")}
+      ontoggle={showOptions}
+      class="fixed inset-auto m-0 player-menu overflow-y-auto shadow-lg"
+    >
+      {#if open}
+        {#each players as player (player)}
           <li>
-            {#if index === 0}
-              <button
-                type="button"
-                class="btn w-full justify-start"
-                bind:this={first}
-                onclick={() => choose(player)}
-              >
-                {playerLabel(player)}
-              </button>
-            {:else}
-              <button type="button" class="btn w-full justify-start" onclick={() => choose(player)}>
-                {playerLabel(player)}
-              </button>
-            {/if}
+            <button
+              type="button"
+              class="player-menu-item w-full text-start hover:bg-tile"
+              onclick={() => choose(player)}
+            >
+              {playerLabel(player)}
+            </button>
           </li>
         {/each}
-      </ul>
-    {/if}
+      {/if}
+    </ul>
   </div>
 {/if}

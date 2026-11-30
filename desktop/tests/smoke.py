@@ -736,10 +736,12 @@ class PlayerTests(unittest.TestCase):
         self.addCleanup(self.environment.remove)
         player = os.path.join(self.environment.root, "test-player")
         self.focus_requested = os.path.join(self.environment.root, "focus-requested")
+        self.player_started = os.path.join(self.environment.root, "player-started")
         with open(player, "w", encoding="utf-8") as output:
             output.write(
                 "#!/bin/sh\n"
                 "IFS= read -r url\n"
+                f': > "{self.player_started}"\n'
                 "printf '%s\\n' '{\"event\":\"position\",\"position\":1,\"duration\":100}'\n"
                 "printf '%s\\n' '{\"event\":\"completed\",\"position\":100,\"duration\":100}'\n"
                 f'if [ "$(head -c 1)" = f ]; then : > "{self.focus_requested}"; fi\n'
@@ -790,6 +792,76 @@ class PlayerTests(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=10) as response:
             return json.load(response)
 
+    def test_player_chooser_opens_over_the_title_card_and_restores_focus(self):
+        driver = Driver(self.environment)
+        try:
+            torrent = self.upload_video(episode_names=["S01E01.mkv", "S01E02.mkv", "S01E03.mkv"])
+            driver.go(f"/titles/{torrent['id']}")
+            trigger = "//section[@data-hero]//button[normalize-space()='Choose player']"
+            driver.click(trigger)
+            wait_until(
+                lambda: driver.script("return document.activeElement.textContent.trim() === 'Built-in player'"),
+                10,
+                "focus to enter the player chooser",
+            )
+            layout = driver.script("""
+                const first = document.activeElement;
+                const card = first.closest("section[data-hero]");
+                const popup = first.closest("ul");
+                const trigger = card.querySelector("button[aria-expanded='true']");
+                const play = card.querySelector("[data-playback]");
+                const rootSize = parseFloat(getComputedStyle(document.documentElement).fontSize);
+                const options = Array.from(popup.querySelectorAll("button")).map(option => {
+                    const { x, y, width, height } = option.getBoundingClientRect();
+                    const centerY = y + height / 2;
+                    return {
+                        visible: option.contains(document.elementFromPoint(x + width / 2, centerY)),
+                        beyondCard: centerY > card.getBoundingClientRect().bottom,
+                        height: height / rootSize,
+                    };
+                });
+                return {
+                    options,
+                    menuWidth: popup.getBoundingClientRect().width / rootSize,
+                    leftOffset: popup.getBoundingClientRect().left - trigger.getBoundingClientRect().left,
+                    sameActionHeight: trigger.offsetHeight === play.offsetHeight,
+                };
+            """)
+            hits = layout["options"]
+            self.assertTrue(any(hit["beyondCard"] for hit in hits), hits)
+            self.assertTrue(all(hit["visible"] for hit in hits), hits)
+            self.assertTrue(all(hit["height"] >= 2.75 for hit in hits), hits)
+            self.assertAlmostEqual(layout["menuWidth"], 18.75, places=1)
+            self.assertAlmostEqual(layout["leftOffset"], 0, delta=1)
+            self.assertTrue(layout["sameActionHeight"], layout)
+            driver._call("POST", f"{driver.session}/actions", {
+                "actions": [{
+                    "type": "key",
+                    "id": "keyboard",
+                    "actions": [
+                        {"type": "keyDown", "value": "\ue00c"},
+                        {"type": "keyUp", "value": "\ue00c"},
+                    ],
+                }],
+            })
+            wait_until(
+                lambda: driver.script("return document.activeElement.textContent.trim() === 'Choose player'"),
+                10,
+                "Escape to return focus to the chooser trigger",
+            )
+            driver.click(trigger)
+            driver.click("//button[normalize-space()='TorrPlayer']")
+            wait_until(
+                lambda: os.path.isfile(self.player_started),
+                10,
+                "the chosen player to start",
+            )
+            self.assertFalse(driver.script(
+                "return document.body.innerText.includes('The selected player could not start.')"
+            ))
+        finally:
+            driver.stop()
+
     def test_switching_episodes_saves_and_resumes_each_file(self):
         root = self.environment.root
         player = self.environment.variables["TORRPLAY_GPUI_PLAYER"]
@@ -830,7 +902,7 @@ def record(name, load):
 
 pipe.readline()
 event('position', 0, 1)
-assert read(b'b') == dict(previous=False, next=True)
+assert read(b'b') == dict(previous=False, next=True, season=1, number=2)
 event('switch', 0, 11, direction='previous')
 read(b'r')
 event('switch', 0, 12, direction='next')
@@ -911,7 +983,7 @@ event('completed', 2, 100)
                 f"//li[a[@href='/watch/{torrent['id']}/{first}']]"
                 "//button[normalize-space()='Choose player']"
             )
-            driver.click("//button[normalize-space()='TorrPlay Player']")
+            driver.click("//button[normalize-space()='TorrPlayer']")
 
             def command(name):
                 try:
@@ -931,13 +1003,18 @@ event('completed', 2, 100)
                 raise AssertionError(f"{error}\n{diagnostic}") from error
             self.assertTrue(incoming["url"].endswith(f"/{second}/content"))
             self.assertEqual(incoming["start_at"], 22)
-            self.assertEqual(incoming["buttons"], {"previous": True, "next": False})
+            self.assertEqual(
+                incoming["buttons"], {"previous": True, "next": False, "season": 2, "number": 1}
+            )
             self.assertEqual(request(progress + first)["position_seconds"], 12)
             with open(os.path.join(root, "go-back"), "w", encoding="utf-8"):
                 pass
             previous = wait_until(lambda: command("previous.json"), 20, "the previous episode command")
             self.assertTrue(previous["url"].endswith(f"/{first}/content"))
             self.assertEqual(previous["start_at"], 12)
+            self.assertEqual(
+                previous["buttons"], {"previous": False, "next": True, "season": 1, "number": 2}
+            )
             saved = request(progress + second)
             self.assertFalse(saved["viewed"])
             self.assertEqual(saved["position_seconds"], 25)
@@ -1041,7 +1118,7 @@ event('completed', 2, 100)
                 send("/api/v1/profiles", {"name": "Other viewer"}, "POST", token["secret"])
             driver.go(f"/titles/{torrent['id']}")
             driver.click("(//button[normalize-space()='Choose player'])[1]")
-            driver.click("//button[normalize-space()='TorrPlay Player']")
+            driver.click("//button[normalize-space()='TorrPlayer']")
             wait_until(lambda: os.path.exists(started), 10, "the starting companion")
             with open(started, encoding="utf-8") as source:
                 pid = int(source.read())
@@ -1120,7 +1197,7 @@ event('completed', 2, 100)
         try:
             driver.go("/settings/playback")
             driver.click("//button[@id='default-player']")
-            driver.click("//*[@role='option' and normalize-space()='TorrPlay Player']")
+            driver.click("//*[@role='option' and normalize-space()='TorrPlayer']")
             wait_until(
                 lambda: driver.script(
                     "return document.querySelector('#default-player')?.value === 'torrplay'"

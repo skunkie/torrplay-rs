@@ -107,6 +107,7 @@ English message.
 | Viewed | Просмотрено | Status of a file |
 | Next episode | Следующая серия | |
 | Previous episode | Предыдущая серия | |
+| Back 10 seconds / Forward 10 seconds | На 10 секунд назад / На 10 секунд вперёд | Playback controls. Keep the number and unit together. |
 | Progress | Прогресс просмотра; often omitted | `Осталось 26 мин` says it without the noun |
 | Dismissal | Убрать из раздела «Продолжить просмотр» | The action; the noun is rarely shown |
 | Profile | Профиль | The chooser's heading is `Выберите профиль`; not `Кто смотрит?`, a calque, nor `Кто будет смотреть?` |
@@ -124,6 +125,7 @@ English message.
 | Player | Плеер | Inanimate: `выберите плеер` |
 | Default player | Плеер по умолчанию | Local playback preference |
 | Built-in player | Встроенный плеер | Playback in the TorrPlay window |
+| TorrPlayer | TorrPlayer | Branded name of the companion player. Keep the Latin spelling. |
 | Installed player | Установленный плеер | An application chosen with the system picker |
 | Audio track | Звуковая дорожка | `Дорожка` alone once the context is clear; not `аудиотрек`. Menus label a track by its language from `Intl.DisplayNames`, capitalized at the start: `Английский (AC-3, 5.1)` |
 | Mono / Stereo / channels | Моно / Стерео / `6 каналов` | Surround layouts stay `5.1` and `7.1` |

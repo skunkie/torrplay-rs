@@ -235,7 +235,7 @@ SPDX-License-Identifier: MIT
               {t().episodes.short(episode.season, episode.number)}
             {/if}
           </a>
-          <PlayerChooser path={watchPath(torrent.id, resume.file.id)} />
+          <PlayerChooser path={watchPath(torrent.id, resume.file.id)} appearance="hero" />
         {/if}
         {#if torrent.retention !== "temporary"}
           <a href={editPath(torrent.id)} class="btn h-12 rounded-button btn-glass px-5">

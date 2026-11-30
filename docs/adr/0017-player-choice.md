@@ -31,17 +31,56 @@ until the first public release.
 | Choice | Behavior |
 | --- | --- |
 | Built-in player | Plays in TorrPlay with profile progress and next-episode handling. |
-| TorrPlay Player | Plays in a separate window. Offer it when the desktop shell detects the companion executable and a supported display. |
+| TorrPlayer | Plays in a separate window. Offer it when the desktop shell detects the companion executable and a supported display. |
 | Installed player | Opens the application the user selected with the system's application picker. Show its name in Settings and let the user change it there. |
 
-Use **TorrPlay Player** in the chooser and as the external window's
+Use **TorrPlayer** in the chooser and as the external window's
 title. In Settings, describe it with **Opens in a separate window**.
 Use GPUI and mpv as implementation names in technical documentation.
 
-Match the built-in player's experience in TorrPlay Player as closely as
+Match the built-in player's experience in TorrPlayer as closely as
 the platform allows. Keep control icons, placement, overlay visibility,
 and playback interactions consistent so viewers can switch players
 without relearning the controls.
+
+Use the client design system from [ADR 11](0011-web-client.md) for every
+player choice and recovery control:
+
+- Match the adjacent playback action on title heroes. Use the secondary
+  button treatment in lists, on file and episode rows, and for playback
+  recovery. Keep the chooser's popup above neighboring cards and dialogs.
+  Align it to the button's left edge when it fits, and keep it inside the
+  window near the right edge. Use the same surface, spacing, and
+  44-pixel minimum option height as the built-in player's track menus.
+- Align the default-player field and its help text with the playback
+  settings rows. Use a secondary button for the application picker and
+  keep the selected application's name next to it. The picker and native
+  installer follow the platform's appearance.
+- Use the watch page's status, alert, and secondary action styles for
+  launch, recovery, and progress messages. Keep the same chooser and
+  focus behavior in the watch header and playback error dialog. Use the
+  same native confirmation as other navigation guards when a viewer
+  must stop an installed player before starting built-in playback.
+- Keep the player's dark surfaces, scrims, and accent colors. In both
+  players, put Back 10 Seconds and Forward 10 Seconds immediately beside
+  a larger, rounded accent Play/Pause button in the center. For ordered
+  episodes, put Previous Episode and Next Episode at the ends of the
+  same row. Adjust button sizes, icon sizes, and gaps to the usable width
+  and height of the player. Use the compact proportions when either
+  dimension is tight. Scale the side buttons from 44 to 56 logical
+  pixels and Play/Pause from 56 to 72 logical pixels. Keep Play/Pause
+  centered and larger at every size. The local X11 child-window fallback
+  puts the same actions in a centered footer row with 44-pixel buttons.
+- In both players, give the seek bar its own row. Put elapsed time at
+  its left end and total duration at its right end. Keep volume, audio
+  and subtitle track selection, and fullscreen on a separate row below
+  the seek bar at every window width. Match the built-in title hierarchy,
+  seek track and thumb, and track menu rows. Show track labels on a wide
+  window and use icons when space is limited.
+- Match the main Linux title bar's height, colors, and window controls
+  in TorrPlayer. Use the main app's theme at launch. The window manager
+  supplies the title bar on X11 when client-side decorations are
+  unavailable.
 
 In Settings, offer the application picker whenever the desktop supports
 picking and launching an app. Users can open it before selecting their
@@ -94,10 +133,10 @@ the watch page during built-in playback and after a built-in playback
 error. Each selection applies to that file for one launch. Replace the
 spike's **Open in GPUI** button and remove its fragment-based launch
 route. Route watch-page selections through the same desktop launch and
-progress handoff as other playback actions. The chooser closes on
-Escape or selection and restores focus to its trigger. Its labels
-follow the client's English and Russian localization and keyboard and
-remote navigation conventions.
+progress handoff as other playback actions. Escape, Back on a remote,
+or a selection closes the chooser and restores focus to its trigger.
+The chooser uses the client's English and Russian labels and follows
+its keyboard and remote navigation conventions.
 
 The desktop shell records a pending native launch before starting the
 handoff or dispatching the launch. Repeated activation of the same
@@ -191,7 +230,7 @@ or recovery, seed the next writer from the latest confirmed server
 progress before it saves. Replaying a viewed file preserves its viewed
 status.
 
-In TorrPlay Player, **Previous episode** and **Next episode** follow the
+In TorrPlayer, **Previous episode** and **Next episode** follow the
 built-in player's order of numbered videos. Metadata order breaks ties
 between episodes with the same number. A switch stays in the same
 window. The desktop saves the outgoing file's position, obtains a fresh
@@ -268,25 +307,30 @@ and the primary action says **Play** when this choice is the default.
 ### Linux packages
 
 Extend [ADR 13](0013-packaging.md) for the standalone Linux application.
-The Debian package installs the GPUI executable next to TorrPlay and
-depends on the distribution's mpv. The AppImage ships both executables,
-their applicable notices, and the extra shared libraries its bundler
-finds. Publish the matching mpv source archive alongside the AppImage.
-The local desktop shell discovers the companion executable at startup.
-The GPUI executable prefers an mpv executable installed next to it.
+The Debian package installs the GPUI companion and its video surface
+helper next to TorrPlay and depends on the distribution's mpv and libmpv2.
+The AppImage carries both runtimes, the helper, and the applicable
+notices. Publish the matching mpv source archive alongside the AppImage.
+The desktop shell discovers the companion at startup. The companion uses
+the helper beside it to render the video and overlays in one window.
+Local development builds without a helper can still use the X11 child
+window renderer and the adjacent or system mpv executable.
+The surface helper preserves the video's display aspect ratio and
+rotation before compositing subtitles. Software frames have a maximum long edge of
+1280 pixels and a maximum short edge of 720 pixels.
 These additions apply to the standalone application's Debian package
 and AppImage.
 
 ### Windows installer
 
-When TorrPlay Player is available on Windows, offer it as an optional
+When TorrPlayer is available on Windows, offer it as an optional
 component in the standalone NSIS installer from
 [ADR 13](0013-packaging.md#the-application). Leave it unselected on fresh
 installs. Interactive upgrades preselect the installed state and let
 users add or remove the component. Quiet upgrades preserve whether the
 component is installed. Install, update, or remove the companion and
 its private playback runtime together. The player chooser offers
-**TorrPlay Player** only when the component is installed and available.
+**TorrPlayer** only when the component is installed and available.
 
 ## Alternatives
 
@@ -330,11 +374,11 @@ spike worktree.
   slider. The probe exercised pause, resume, seek, and episode
   switching in the same window, and verified that the header kept the
   series title and updated the episode label. A run with synthetic
-  tracks showed the audio and subtitle icons in the **TorrPlay Player**
+  tracks showed the audio and subtitle icons in the **TorrPlayer**
   window. The harness supplied the title, episode metadata, and stream
   URLs. The surface helper was opt-in in the spike. The Linux packages
-  use the X11 child window renderer. GPUI video overlays remain
-  follow-up work.
+  install the helper so TorrPlayer can use the same layout with
+  TorrPlay's episode metadata and progress recovery.
 - **Linux installed-player picker.** On GNOME, the GTK/GIO probe saved
   the selected app's ID, relaunched it with the full stream URI despite
   a different system HTTP handler, and detected when the saved app
@@ -410,22 +454,27 @@ switch leaves usable controls, and that signing out cancels a switch.
 
 Before enabling the GPUI surface renderer in a release, verify the
 overlay layout and interactions against the built-in player on Linux
-X11 and XWayland. Cover window resize, fullscreen, high-DPI scaling,
-and long or missing title and episode metadata. Check mouse, keyboard,
-and remote navigation, including reveal, focus, auto-hide, seek drags,
-and choosing audio and subtitle tracks while a menu stays open. Exercise
-volume and mute, and confirm that switching episodes updates the label
-using TorrPlay metadata and uses a fresh playback URL when required.
+X11 and XWayland. Resize through narrow and short windows independently,
+then enter and leave fullscreen at standard and high-DPI scaling. Check
+that the transport buttons remain centered, reach their compact and
+wide sizes, and clear both overlays. Cover 10-second seeks, the separate
+progress row, and long or missing title and episode metadata. Check
+mouse, keyboard, and remote navigation, including reveal, focus,
+auto-hide, and seek drags. Verify that the overlays stay visible while
+navigating track menus and that selecting a track closes the menu,
+restores focus, and restarts the auto-hide timer. Verify that playback
+shortcuts still work when switching to an episode with a different set
+of tracks. Exercise volume and mute, and confirm that switching episodes
+updates the label using TorrPlay metadata and uses a fresh playback URL
+when required.
 
 Test representative resolutions, frame rates, and aspect ratios,
 including sustained playback and seeking with audio and subtitles.
 Measure CPU and memory usage, dropped frames, and audio/video sync to
 assess the software frame-copy path. Verify recovery from a failed
 renderer startup or a rendering error, and verify helper cleanup on
-episode switches and window close. If the surface renderer ships,
-define how the helper and libmpv are installed and discovered. Verify
-playback, dependencies, and applicable notices in the `.deb` and
-AppImage.
+episode switches and window close. Verify playback, dependencies, and
+applicable notices in the `.deb` and AppImage.
 
 On GNOME and KDE Plasma, test Settings and the chooser with an actual
 installed media player from both standalone Linux packages, including

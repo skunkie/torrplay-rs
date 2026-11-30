@@ -48,7 +48,7 @@ export const en = {
     defaultPlayer: "Default player",
     choose: "Choose player",
     builtIn: "Built-in player",
-    torrplay: "TorrPlay Player",
+    torrplay: "TorrPlayer",
     installed: "Installed player",
     separateWindow: "Opens in a separate window",
     installedPlayback: "Starts at the beginning and keeps your saved position in TorrPlay.",

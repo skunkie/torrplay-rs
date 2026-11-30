@@ -49,7 +49,7 @@ export const ru: Messages = {
     defaultPlayer: "Плеер по умолчанию",
     choose: "Выбрать плеер",
     builtIn: "Встроенный плеер",
-    torrplay: "TorrPlay Player",
+    torrplay: "TorrPlayer",
     installed: "Установленный плеер",
     separateWindow: "Откроется в отдельном окне",
     installedPlayback: "Откроет файл с начала. В TorrPlay останется прежняя позиция.",

@@ -109,7 +109,7 @@ SPDX-License-Identifier: MIT
           <Icon name="play" class="size-4" />
           {canResume && lead.reason !== "next_episode" ? t().progress.resume : t().common.play}
         </a>
-        <PlayerChooser path={watchPath(lead.torrent.id, lead.file.id)} />
+        <PlayerChooser path={watchPath(lead.torrent.id, lead.file.id)} appearance="hero" />
         <!-- On phones, keep this link in the same column as Dismiss. -->
         <a
           href={titlePath(lead.torrent.id)}

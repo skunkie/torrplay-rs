@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, MouseButton, PathBuilder, Pixels, Point,
-    ScrollHandle, Subscription, Task, Timer, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    canvas, div, point, prelude::*, px, rgb, size,
+    App, Application, Bounds, Context, Div, FocusHandle, FontWeight, MouseButton, PathBuilder,
+    Pixels, Point, RenderImage, ScrollHandle, Subscription, Task, Timer, TitlebarOptions, Window,
+    WindowBounds, WindowDecorations, WindowOptions, canvas, div, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, rgb, rgba, size,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,14 +31,38 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 mod playback_state;
+mod surface_frames;
+mod title_bar;
 mod track_menu;
+
+use surface_frames::SurfaceFrames;
 
 use playback_state::{PROPERTIES, PlaybackEvents, PlaybackState, Track, TrackKind};
 
 use track_menu::{MENU_RIGHT, MENU_WIDTH, TrackMenu};
 
-const CONTROLS_HEIGHT: f32 = 86.0;
+const CONTROLS_HEIGHT: f32 = 100.0;
+const BAR_BUTTON_SIZE: f32 = 44.0;
+const SLIDER_HEIGHT: f32 = 24.0;
+const CONTROL_ROW_GAP: f32 = 4.0;
+const FALLBACK_CONTROLS_HEIGHT: f32 = CONTROLS_HEIGHT + BAR_BUTTON_SIZE + 2.0 * CONTROL_ROW_GAP;
+const SEEK_SECONDS: i32 = 10;
+
+// The native player uses the same dark playback palette as client/src/app.css.
+const ACCENT: u32 = 0x38bdf8;
+const ACCENT_TEXT: u32 = 0x7dd3fc;
+const ARRIVING_TEXT: u32 = 0xf9a8d4;
+const ON_ACCENT: u32 = 0x082f49;
+const HERO_TEXT: u32 = 0xf8fafc;
+const HERO_MUTED: u32 = 0xcbd5e1;
+const SURFACE: u32 = 0x0f172a;
+const TILE: u32 = 0x1e293b;
+const RAISED: u32 = 0x334155;
+const FOCUS: u32 = 0xfbbf24;
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const OVERLAY_TIMEOUT: Duration = Duration::from_secs(2);
+const RENDERER_START_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_URL_BYTES: u64 = 16 * 1024;
 const EPISODE_START_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -63,6 +88,20 @@ fn run() -> Result<()> {
             .context("start mpv")?;
         if !status.success() {
             bail!("mpv exited with {status}");
+        }
+        return Ok(());
+    }
+    let helper = std::env::current_exe()
+        .ok()
+        .map(|path| path.with_file_name("torrplay-mpv-surface"))
+        .filter(|path| path.is_file());
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--surface-version")) {
+        let status = Command::new(helper.context("find the libmpv renderer")?)
+            .arg("--version")
+            .status()
+            .context("start the libmpv renderer")?;
+        if !status.success() {
+            bail!("the libmpv renderer exited with {status}");
         }
         return Ok(());
     }
@@ -101,7 +140,6 @@ fn run() -> Result<()> {
         bail!("the playback URL is too long");
     }
     let url = playback_url(input.trim_end_matches(['\r', '\n']))?;
-    let russian = sys_locale::get_locale().is_some_and(|locale| locale.starts_with("ru"));
     let failed = Rc::new(Cell::new(false));
     let failed_in_app = failed.clone();
     let reporter = Rc::new(RefCell::new(reporter));
@@ -124,11 +162,16 @@ fn run() -> Result<()> {
         .detach();
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("TorrPlay Player".into()),
+                title: Some(title_bar::TITLE.into()),
                 ..Default::default()
             }),
             window_bounds: Some(WindowBounds::centered(size(px(832.0), px(528.0)), cx)),
-            window_min_size: Some(size(px(600.0), px(230.0))),
+            // Leave room for one full track menu row above the taller fallback footer.
+            window_min_size: Some(size(
+                px(600.0),
+                px(if helper.is_some() { 230.0 } else { 260.0 }),
+            )),
+            window_decorations: Some(WindowDecorations::Client),
             ..Default::default()
         };
         let playback_failed = failed_in_app.clone();
@@ -136,11 +179,11 @@ fn run() -> Result<()> {
             cx.new(|cx| {
                 Player::new(
                     &url,
+                    helper,
                     playback_reporter,
                     commands,
                     window,
                     cx,
-                    russian,
                     playback_failed,
                 )
             })
@@ -186,6 +229,8 @@ struct PlaybackOwner {
 struct EpisodeButtons {
     previous: bool,
     next: bool,
+    season: i32,
+    number: i32,
 }
 
 #[derive(Deserialize)]
@@ -380,14 +425,14 @@ impl VideoSurface {
         let screen = &connection.setup().roots[screen];
         let parent = gpui_window(&connection, screen.root)?;
         let id = connection.generate_id()?;
-        let (width, height) = video_size(window);
+        let (top, width, height) = video_geometry(window);
         connection
             .create_window(
                 x11rb::COPY_DEPTH_FROM_PARENT,
                 id,
                 parent,
                 0,
-                0,
+                top,
                 width,
                 height,
                 0,
@@ -404,7 +449,7 @@ impl VideoSurface {
     }
 
     fn layout(&self, window: &Window, menu_open: bool) -> Result<()> {
-        let (width, height) = video_size(window);
+        let (top, width, height) = video_geometry(window);
         // A separate native child window draws above GPUI. Leave a strip
         // beside the video while the track menu is visible.
         let width = if menu_open {
@@ -416,6 +461,7 @@ impl VideoSurface {
         self.connection.configure_window(
             self.window,
             &ConfigureWindowAux::new()
+                .y(i32::from(top))
                 .width(u32::from(width))
                 .height(u32::from(height)),
         )?;
@@ -460,28 +506,57 @@ fn gpui_window(connection: &RustConnection, root: u32) -> Result<u32> {
     bail!("could not find the GPUI window on X11");
 }
 
-fn video_size(window: &Window) -> (u16, u16) {
+fn video_geometry(window: &Window) -> (i16, u16, u16) {
     let viewport = window.viewport_size();
     let scale = window.scale_factor();
+    let header = if title_bar::visible(window) {
+        title_bar::HEIGHT
+    } else {
+        0.0
+    };
     let width = f32::from(viewport.width) * scale;
-    let height = f32::from(viewport.height - px(CONTROLS_HEIGHT)) * scale;
+    let height = f32::from(viewport.height - px(FALLBACK_CONTROLS_HEIGHT + header)) * scale;
     (
+        (header * scale).round() as i16,
         width.round().max(1.0) as u16,
         height.round().max(1.0) as u16,
     )
+}
+
+#[derive(Clone)]
+enum VideoTarget {
+    Surface(PathBuf),
+    X11(Rc<VideoSurface>),
+}
+
+impl VideoTarget {
+    fn new(helper: Option<PathBuf>, window: &Window) -> Result<Self> {
+        match helper {
+            Some(helper) => Ok(Self::Surface(helper)),
+            None => VideoSurface::attach(window).map(|surface| Self::X11(Rc::new(surface))),
+        }
+    }
+
+    fn layout(&self, window: &Window, menu_open: bool) -> Result<()> {
+        match self {
+            Self::Surface(_) => Ok(()),
+            Self::X11(surface) => surface.layout(window, menu_open),
+        }
+    }
 }
 
 struct Playback {
     child: Child,
     ipc: UnixStream,
     events: PlaybackEvents,
-    surface: Rc<VideoSurface>,
+    frames: Option<SurfaceFrames>,
+    pending_load: Option<(Url, Instant)>,
     reporter: Option<Rc<ProgressReporter>>,
 }
 
 impl Playback {
     fn start(
-        surface: Rc<VideoSurface>,
+        target: &VideoTarget,
         url: &Url,
         reporter: Option<Rc<ProgressReporter>>,
         volume: f64,
@@ -489,40 +564,61 @@ impl Playback {
     ) -> Result<Self> {
         let (ipc, child_ipc) = UnixStream::pair()?;
         ipc.set_nonblocking(true)?;
-        let mut command = Command::new(mpv_path(std::env::current_exe().ok().as_deref()));
+        let mute = if muted { "yes" } else { "no" };
+        let start = reporter.as_ref().map_or(0.0, |reporter| reporter.start);
+        let mut command = match target {
+            VideoTarget::Surface(helper) => {
+                let mut command = Command::new(helper);
+                command
+                    .arg(start.to_string())
+                    .arg(volume.to_string())
+                    .arg(mute)
+                    .stdout(Stdio::piped());
+                command
+            }
+            VideoTarget::X11(surface) => {
+                let mut command = Command::new(mpv_path(std::env::current_exe().ok().as_deref()));
+                command
+                    .args([
+                        "--no-config",
+                        "--no-terminal",
+                        "--no-ytdl",
+                        "--no-osc",
+                        "--vo=gpu",
+                        "--gpu-context=x11egl",
+                        "--gpu-sw",
+                        "--title=TorrPlay playback",
+                        "--input-ipc-client=fd://0",
+                        "--idle=once",
+                        "--keep-open=yes",
+                        "--volume-max=100",
+                    ])
+                    .arg(format!("--wid={}", surface.window))
+                    .arg(format!("--volume={volume}"))
+                    .arg(format!("--mute={mute}"))
+                    .arg(format!("--start={start}"))
+                    .stdout(Stdio::null());
+                command
+            }
+        };
         command
-            .args([
-                "--no-config",
-                "--no-terminal",
-                "--no-ytdl",
-                "--no-osc",
-                "--vo=gpu",
-                "--gpu-context=x11egl",
-                "--gpu-sw",
-                "--title=TorrPlay playback",
-                "--input-ipc-client=fd://0",
-                "--idle=once",
-                "--keep-open=yes",
-                "--volume-max=100",
-            ])
-            .arg(format!("--wid={}", surface.window))
-            .arg(format!("--volume={volume}"))
-            .arg(if muted { "--mute=yes" } else { "--mute=no" })
-            .stdout(Stdio::null())
+            .stdin(Stdio::from(OwnedFd::from(child_ipc)))
             .stderr(Stdio::null());
-        if let Some(reporter) = &reporter {
-            command.arg(format!("--start={}", reporter.start));
-        }
-        command.stdin(Stdio::from(OwnedFd::from(child_ipc)));
         let child = command.spawn().context("start mpv")?;
         let mut playback = Self {
             child,
             ipc,
             events: PlaybackEvents::default(),
-            surface,
+            frames: None,
+            pending_load: None,
             reporter,
         };
-        playback.load(url)?;
+        if let Some(pipe) = playback.child.stdout.take() {
+            playback.frames = Some(SurfaceFrames::start(pipe)?);
+            playback.pending_load = Some((url.clone(), Instant::now() + RENDERER_START_TIMEOUT));
+        } else {
+            playback.load(url)?;
+        }
         Ok(playback)
     }
 
@@ -540,6 +636,23 @@ impl Playback {
     }
 
     fn poll(&mut self) -> io::Result<Option<bool>> {
+        if let Some((_, deadline)) = &self.pending_load {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(Some(status.success()));
+            }
+            if self.frames.as_ref().is_some_and(SurfaceFrames::is_ready) {
+                if let Some((url, _)) = self.pending_load.take() {
+                    self.load(&url)?;
+                }
+            } else if Instant::now() >= *deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "libmpv renderer startup",
+                ));
+            } else {
+                return Ok(None);
+            }
+        }
         let mut buffer = [0; 8192];
         for _ in 0..4 {
             match self.ipc.read(&mut buffer) {
@@ -584,7 +697,11 @@ impl Slider {
 
 struct Player {
     playback: Option<Playback>,
-    surface: Option<Rc<VideoSurface>>,
+    video_target: Option<VideoTarget>,
+    frame: Option<Arc<RenderImage>>,
+    title: Option<String>,
+    light_title_bar: bool,
+    controls_until: Option<Instant>,
     reporter: CurrentReporter,
     commands: Option<(Arc<PlaybackOwner>, Receiver<OwnerCommand>)>,
     episode_buttons: Option<EpisodeButtons>,
@@ -594,6 +711,7 @@ struct Player {
     episode_error: bool,
     state: PlaybackState,
     focus: FocusHandle,
+    control_buttons: [FocusHandle; 7],
     track_buttons: [FocusHandle; 2],
     tracks: Rc<[Track]>,
     track_menu: Option<TrackMenu>,
@@ -610,21 +728,31 @@ struct Player {
 impl Player {
     fn new(
         url: &Url,
+        helper: Option<PathBuf>,
         reporter: CurrentReporter,
         commands: Option<(Arc<PlaybackOwner>, Receiver<OwnerCommand>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        russian: bool,
         failed: Rc<Cell<bool>>,
     ) -> Self {
-        let mut surface = None;
-        let playback = VideoSurface::attach(window)
-            .and_then(|attached| {
-                let attached = Rc::new(attached);
-                surface = Some(attached.clone());
+        let title = std::env::var("TORRPLAY_PLAYBACK_TITLE")
+            .ok()
+            .filter(|title| !title.is_empty());
+        let light_title_bar =
+            std::env::var_os("TORRPLAY_TITLE_BAR_THEME").is_some_and(|theme| theme == "light");
+        let russian = sys_locale::get_locale().is_some_and(|locale| locale.starts_with("ru"));
+        let mut video_target = None;
+        let poll_interval = if helper.is_some() {
+            FRAME_INTERVAL
+        } else {
+            POLL_INTERVAL
+        };
+        let playback = VideoTarget::new(helper, window)
+            .and_then(|target| {
+                let target = video_target.insert(target);
                 let state = PlaybackState::default();
                 Playback::start(
-                    attached,
+                    target,
                     url,
                     reporter.borrow().clone(),
                     state.volume,
@@ -647,7 +775,7 @@ impl Player {
         let player = cx.entity().downgrade();
         let poll = window.spawn(cx, async move |cx| {
             loop {
-                Timer::after(POLL_INTERVAL).await;
+                Timer::after(poll_interval).await;
                 let active =
                     cx.update(|window, cx| player.update(cx, |player, cx| player.poll(window, cx)));
                 if !matches!(active, Ok(Ok(true))) {
@@ -657,9 +785,15 @@ impl Player {
         });
         let focus = cx.focus_handle();
         focus.focus(window);
+        let controls_until = matches!(video_target, Some(VideoTarget::Surface(_)))
+            .then(|| Instant::now() + OVERLAY_TIMEOUT);
         Self {
             playback,
-            surface,
+            video_target,
+            frame: None,
+            title,
+            light_title_bar,
+            controls_until,
             reporter,
             commands,
             episode_buttons: None,
@@ -669,6 +803,7 @@ impl Player {
             episode_error: false,
             state: PlaybackState::default(),
             focus,
+            control_buttons: std::array::from_fn(|_| cx.focus_handle()),
             track_buttons: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             tracks: Rc::default(),
             track_menu: None,
@@ -684,6 +819,18 @@ impl Player {
     }
 
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.hold_controls()
+            && self
+                .controls_until
+                .is_some_and(|until| Instant::now() >= until)
+        {
+            self.controls_until = None;
+            // A hidden track button no longer receives or propagates key events.
+            if self.has_control_focus(window) {
+                self.focus.focus(window);
+            }
+            cx.notify();
+        }
         if let Some(command) = self.commands.as_ref().and_then(|(owner, commands)| {
             if owner.closed.load(Ordering::Acquire) {
                 return None;
@@ -724,7 +871,16 @@ impl Player {
                 }
                 let state = playback.events.state;
                 let tracks = playback.events.tracks.clone();
+                if let Some(frame) = playback.frames.as_ref().and_then(SurfaceFrames::take) {
+                    if let Some(previous) = self.frame.replace(frame) {
+                        let _ = window.drop_image(previous);
+                    }
+                    cx.notify();
+                }
                 if state != self.state {
+                    if self.state.paused && !state.paused || self.state.ended && !state.ended {
+                        self.show_controls(cx);
+                    }
                     self.state = state;
                     cx.notify();
                 }
@@ -732,9 +888,14 @@ impl Player {
                     self.tracks = tracks;
                     if self
                         .track_menu
-                        .is_some_and(|menu| self.track_count(menu.kind) == 0)
+                        .is_some_and(|menu| !self.track_available(menu.kind))
                     {
                         self.close_track_menu(window, cx);
+                    } else if self
+                        .focused_track_button(window)
+                        .is_some_and(|kind| !self.track_available(kind))
+                    {
+                        self.focus.focus(window);
                     }
                     cx.notify();
                 }
@@ -753,8 +914,12 @@ impl Player {
 
     fn load_episode(&mut self, episode: LoadEpisode, window: &mut Window, cx: &mut Context<Self>) {
         self.close_track_menu(window, cx);
-        self.track_menu = None;
+        if let Some(frame) = self.frame.take() {
+            let _ = window.drop_image(frame);
+        }
+        self.show_controls(cx);
         self.drag = None;
+        self.focus.focus(window);
         self.tracks = Rc::default();
         let (volume, muted) = (self.state.volume, self.state.muted);
         self.state = PlaybackState {
@@ -772,8 +937,11 @@ impl Player {
         // any events through the new decoder's socket.
         self.playback = None;
         let started = playback_url(&episode.url).and_then(|url| {
-            let surface = self.surface.clone().context("missing video surface")?;
-            Playback::start(surface, &url, Some(reporter), volume, muted)
+            let target = self
+                .video_target
+                .as_ref()
+                .context("missing video surface")?;
+            Playback::start(target, &url, Some(reporter), volume, muted)
         });
         match started {
             Ok(playback) => {
@@ -798,15 +966,21 @@ impl Player {
             })
     }
 
-    fn episode_button(&self, direction: EpisodeDirection, cx: &Context<Self>) -> impl IntoElement {
+    fn episode_button(
+        &self,
+        direction: EpisodeDirection,
+        placement: ControlPlacement,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let label = match direction {
             EpisodeDirection::Previous => self.text("Previous episode", "Предыдущая серия"),
             EpisodeDirection::Next => self.text("Next episode", "Следующая серия"),
         };
-        control_button(
+        self.control_button(
             label,
             ControlIcon::Episode(direction),
             self.episode_enabled(direction),
+            placement,
             move |player, _, cx| player.switch_episode(direction, cx),
             cx,
         )
@@ -851,6 +1025,104 @@ impl Player {
 }
 
 impl Player {
+    fn surface_mode(&self) -> bool {
+        matches!(self.video_target, Some(VideoTarget::Surface(_)))
+    }
+
+    fn controls_height(&self) -> f32 {
+        if self.surface_mode() {
+            CONTROLS_HEIGHT
+        } else {
+            FALLBACK_CONTROLS_HEIGHT
+        }
+    }
+
+    fn hold_controls(&self) -> bool {
+        self.state.paused
+            || self.state.ended
+            || self.switching_episode
+            || self.episode_error
+            || self.track_menu.is_some()
+            || self.drag.is_some()
+    }
+
+    fn show_controls(&mut self, cx: &mut Context<Self>) {
+        if self.surface_mode()
+            && self
+                .controls_until
+                .replace(Instant::now() + OVERLAY_TIMEOUT)
+                .is_none()
+        {
+            cx.notify();
+        }
+    }
+
+    fn title_overlay(&self, wide: bool) -> Option<Div> {
+        if self.title.is_none() && self.episode_buttons.is_none() && !self.episode_error {
+            return None;
+        }
+        let episode = self
+            .episode_buttons
+            .map(
+                |EpisodeButtons { season, number, .. }| match (self.russian, season) {
+                    (true, 0) => format!("Спецвыпуски, {number}\u{a0}серия"),
+                    (true, _) => format!("{season}\u{a0}сезон, {number}\u{a0}серия"),
+                    (false, 0) => format!("Specials, Episode {number}"),
+                    (false, _) => format!("Season {season}, Episode {number}"),
+                },
+            );
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_4()
+                .px(px(if wide { 32.0 } else { 16.0 }))
+                .pt(px(if wide { 24.0 } else { 16.0 }))
+                .pb_10()
+                .bg(overlay_gradient(180.0, 0xd9))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(self.title.as_ref().map(|title| {
+                            div()
+                                .truncate()
+                                .text_size(px(if wide { 18.0 } else { 15.0 }))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(HERO_TEXT))
+                                .child(title.clone())
+                        }))
+                        .children(episode.map(|label| {
+                            div()
+                                .truncate()
+                                .mt(px(2.0))
+                                .text_size(px(13.0))
+                                .text_color(rgb(HERO_MUTED))
+                                .child(label)
+                        })),
+                )
+                .when(self.episode_error, |header| {
+                    header.child(self.episode_alert())
+                }),
+        )
+    }
+
+    fn episode_alert(&self) -> Div {
+        div()
+            .flex_shrink_0()
+            .rounded(px(14.0))
+            .bg(rgb(TILE))
+            .px_4()
+            .py_2()
+            .text_sm()
+            .text_color(rgb(ARRIVING_TEXT))
+            .child(self.text("Could not switch episodes", "Не удалось переключить серию"))
+    }
+
     fn send(&mut self, command: Value, cx: &mut Context<Self>) {
         if let Some(playback) = &mut self.playback
             && let Err(error) = playback.send(command)
@@ -872,14 +1144,79 @@ impl Player {
         }
     }
 
+    fn can_seek(&self) -> bool {
+        self.status.is_none()
+            && self.state.seekable
+            && self.state.duration.is_some()
+            && !self.switching_episode
+    }
+
+    fn seek_relative(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.can_seek() {
+            let seconds = if forward { SEEK_SECONDS } else { -SEEK_SECONDS };
+            self.send(json!(["seek", seconds, "relative+exact"]), cx);
+        }
+    }
+
+    fn seek_button(
+        &self,
+        forward: bool,
+        placement: ControlPlacement,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let label = if forward {
+            self.text("Forward 10 seconds", "На 10\u{a0}секунд вперёд")
+        } else {
+            self.text("Back 10 seconds", "На 10\u{a0}секунд назад")
+        };
+        self.control_button(
+            label,
+            ControlIcon::Seek { forward },
+            self.can_seek(),
+            placement,
+            move |player, _, cx| player.seek_relative(forward, cx),
+            cx,
+        )
+    }
+
+    fn transport(
+        &self,
+        placement: ControlPlacement,
+        play_label: &'static str,
+        play_icon: ControlIcon,
+        cx: &Context<Self>,
+    ) -> Div {
+        let gap = match placement {
+            ControlPlacement::Center(sizing) => sizing.gap,
+            ControlPlacement::Bar => 4.0,
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(gap))
+            .when(self.episode_buttons.is_some(), |row| {
+                row.child(self.episode_button(EpisodeDirection::Previous, placement, cx))
+            })
+            .child(self.seek_button(false, placement, cx))
+            .child(self.control_button(
+                play_label,
+                play_icon,
+                !self.switching_episode,
+                placement,
+                |player, _, cx| player.toggle_play(cx),
+                cx,
+            ))
+            .child(self.seek_button(true, placement, cx))
+            .when(self.episode_buttons.is_some(), |row| {
+                row.child(self.episode_button(EpisodeDirection::Next, placement, cx))
+            })
+    }
+
     fn set_slider(&mut self, slider: Slider, fraction: f64, cx: &mut Context<Self>) {
         match slider {
             Slider::Seek => {
-                if let Some(duration) = self
-                    .state
-                    .duration
-                    .filter(|_| self.state.seekable && !self.switching_episode)
-                {
+                if let Some(duration) = self.state.duration.filter(|_| self.can_seek()) {
                     self.send(json!(["seek", duration * fraction, "absolute+exact"]), cx);
                 }
             }
@@ -901,6 +1238,7 @@ impl Player {
 
     fn finish_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if let Some((slider, _)) = self.drag.take() {
+            self.show_controls(cx);
             self.set_slider(slider, self.slider_fraction(slider, position), cx);
             cx.notify();
         }
@@ -916,9 +1254,9 @@ impl Player {
     ) -> impl IntoElement {
         let bounds = self.slider_bounds[slider.index()].clone();
         let accent = rgb(if slider == Slider::Seek {
-            0x58bff7
+            ACCENT
         } else {
-            0xf3f4f6
+            HERO_TEXT
         });
         let fraction = fraction.clamp(0.0, 1.0) as f32;
         div()
@@ -926,7 +1264,7 @@ impl Player {
             .relative()
             .flex()
             .items_center()
-            .h(px(24.0))
+            .h(px(SLIDER_HEIGHT))
             .w_full()
             .child(
                 canvas(move |layout, _, _| bounds.set(layout), |_, _, _, _| {})
@@ -937,9 +1275,9 @@ impl Player {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(4.0))
+                    .h(px(6.0))
                     .rounded_full()
-                    .bg(rgb(0x48505e))
+                    .bg(rgba((HERO_TEXT << 8) | 0x40))
                     .child(
                         div()
                             .h_full()
@@ -951,10 +1289,10 @@ impl Player {
                         track.child(
                             div()
                                 .absolute()
-                                .top(px(-3.0))
+                                .top(px(-5.0))
                                 .left(gpui::relative(fraction))
-                                .ml(px(-5.0))
-                                .size(px(10.0))
+                                .ml(px(-8.0))
+                                .size(px(16.0))
                                 .rounded_full()
                                 .bg(accent),
                         )
@@ -982,6 +1320,7 @@ impl Player {
 enum ControlIcon {
     Play,
     Pause,
+    Seek { forward: bool },
     Episode(EpisodeDirection),
     Volume { muted: bool },
     Fullscreen { active: bool },
@@ -989,43 +1328,134 @@ enum ControlIcon {
     Subtitles,
 }
 
-fn control_button(
-    label: &'static str,
-    icon: ControlIcon,
-    enabled: bool,
-    action: impl Fn(&mut Player, &mut Window, &mut Context<Player>) + 'static,
-    cx: &Context<Player>,
-) -> impl IntoElement {
-    div()
-        .id(label)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(32.0))
-        .flex_shrink_0()
-        .rounded_md()
-        .tooltip(move |_, cx| cx.new(|_| ControlTooltip(label)).into())
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x344153)))
-                .on_click(cx.listener(move |player, _, window, cx| action(player, window, cx)))
-        })
-        .when(!enabled, |button| button.opacity(0.45))
-        .child(control_icon(icon))
+#[derive(Clone, Copy)]
+enum ControlPlacement {
+    Bar,
+    Center(TransportSizing),
 }
 
-fn control_icon(icon: ControlIcon) -> impl IntoElement {
-    canvas(
+#[derive(Clone, Copy)]
+struct TransportSizing {
+    side: f32,
+    play: f32,
+    icon: f32,
+    gap: f32,
+}
+
+impl TransportSizing {
+    fn new(width: f32, height: f32) -> Self {
+        // Match the built-in player's container-relative dimensions.
+        Self {
+            side: (width * 0.07).min(height * 0.13).clamp(44.0, 56.0),
+            play: (width * 0.09).min(height * 0.165).clamp(56.0, 72.0),
+            icon: (width * 0.04).min(height * 0.07).clamp(24.0, 32.0),
+            gap: (width * 0.024).min(height * 0.043).clamp(6.0, 24.0),
+        }
+    }
+}
+
+impl Player {
+    fn control_button(
+        &self,
+        label: &'static str,
+        icon: ControlIcon,
+        enabled: bool,
+        placement: ControlPlacement,
+        action: impl Fn(&mut Player, &mut Window, &mut Context<Player>) + 'static,
+        cx: &Context<Player>,
+    ) -> impl IntoElement {
+        let center = matches!(placement, ControlPlacement::Center(_));
+        let primary = center && matches!(icon, ControlIcon::Play | ControlIcon::Pause);
+        let (button_side, icon_side) = match placement {
+            ControlPlacement::Center(sizing) if primary => (sizing.play, sizing.icon),
+            ControlPlacement::Center(sizing) => (sizing.side, sizing.icon),
+            ControlPlacement::Bar => (BAR_BUTTON_SIZE, 20.0),
+        };
+        let focus = self.control_buttons[icon.button_index()]
+            .clone()
+            .tab_stop(enabled);
+        div()
+            .id(label)
+            .track_focus(&focus)
+            .focus(|style| style.border_1().border_color(rgb(FOCUS)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(button_side))
+            .flex_shrink_0()
+            .rounded(px(12.0))
+            .when(center, |button| {
+                button
+                    .rounded(px(if primary { 20.0 } else { 16.0 }))
+                    .bg(if primary {
+                        rgb(ACCENT)
+                    } else {
+                        rgba(0x050c1499)
+                    })
+            })
+            .tooltip(move |_, cx| cx.new(|_| ControlTooltip(label)).into())
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| {
+                        if center {
+                            style.opacity(0.85)
+                        } else {
+                            style.bg(rgba((HERO_TEXT << 8) | 0x26))
+                        }
+                    })
+                    .on_click(cx.listener(move |player, _, window, cx| {
+                        player.show_controls(cx);
+                        action(player, window, cx);
+                    }))
+            })
+            .when(!enabled, |button| button.opacity(0.45))
+            .child(control_icon(
+                icon,
+                icon_side,
+                if primary { ON_ACCENT } else { HERO_TEXT },
+            ))
+    }
+
+    fn has_control_focus(&self, window: &Window) -> bool {
+        self.control_buttons
+            .iter()
+            .any(|button| button.is_focused(window))
+            || self.focused_track_button(window).is_some()
+    }
+}
+
+impl ControlIcon {
+    fn button_index(self) -> usize {
+        match self {
+            Self::Episode(EpisodeDirection::Previous) => 0,
+            Self::Seek { forward: false } => 1,
+            Self::Play | Self::Pause => 2,
+            Self::Seek { forward: true } => 3,
+            Self::Episode(EpisodeDirection::Next) => 4,
+            Self::Volume { .. } => 5,
+            Self::Fullscreen { .. } => 6,
+            Self::Audio | Self::Subtitles => unreachable!("tracks have separate focus handles"),
+        }
+    }
+}
+
+fn control_icon(icon: ControlIcon, side: f32, color: u32) -> impl IntoElement {
+    let scale = side / 24.0;
+    let drawing = canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let at = |x, y| {
-                let x = if matches!(icon, ControlIcon::Episode(EpisodeDirection::Previous)) {
+                let x = if matches!(
+                    icon,
+                    ControlIcon::Episode(EpisodeDirection::Previous)
+                        | ControlIcon::Seek { forward: false }
+                ) {
                     24.0 - x
                 } else {
                     x
                 };
-                bounds.origin + point(px(x), px(y))
+                bounds.origin + point(px(x * scale), px(y * scale))
             };
             let filled = matches!(
                 icon,
@@ -1034,7 +1464,7 @@ fn control_icon(icon: ControlIcon) -> impl IntoElement {
             let mut shape = if filled {
                 PathBuilder::fill()
             } else {
-                PathBuilder::stroke(px(2.0))
+                PathBuilder::stroke(px(2.0 * scale))
             };
             let mut path = |points: &[(f32, f32)], close: bool| {
                 let Some((&(x, y), rest)) = points.split_first() else {
@@ -1049,6 +1479,17 @@ fn control_icon(icon: ControlIcon) -> impl IntoElement {
                 }
             };
             match icon {
+                ControlIcon::Seek { forward } => {
+                    path(&[(20.0, 4.0), (20.0, 8.0), (16.0, 8.0)], false);
+                    shape.move_to(at(20.0, 12.0));
+                    shape.arc_to(
+                        point(px(8.0 * scale), px(8.0 * scale)),
+                        px(0.0),
+                        true,
+                        forward,
+                        at(17.4, 6.1),
+                    );
+                }
                 ControlIcon::Episode(_) => {
                     path(&[(5.0, 5.0), (16.0, 12.0), (5.0, 19.0)], true);
                     path(
@@ -1056,11 +1497,11 @@ fn control_icon(icon: ControlIcon) -> impl IntoElement {
                         true,
                     );
                 }
-                ControlIcon::Play => path(&[(7.0, 4.0), (20.0, 12.0), (7.0, 20.0)], true),
+                ControlIcon::Play => path(&[(7.0, 4.5), (20.0, 12.0), (7.0, 19.5)], true),
                 ControlIcon::Pause => {
-                    path(&[(6.0, 5.0), (10.0, 5.0), (10.0, 19.0), (6.0, 19.0)], true);
+                    path(&[(6.0, 4.0), (10.0, 4.0), (10.0, 20.0), (6.0, 20.0)], true);
                     path(
-                        &[(14.0, 5.0), (18.0, 5.0), (18.0, 19.0), (14.0, 19.0)],
+                        &[(14.0, 4.0), (18.0, 4.0), (18.0, 20.0), (14.0, 20.0)],
                         true,
                     );
                 }
@@ -1138,11 +1579,30 @@ fn control_icon(icon: ControlIcon) -> impl IntoElement {
                 }
             }
             if let Ok(path) = shape.build() {
-                window.paint_path(path, rgb(0xf3f4f6));
+                window.paint_path(path, rgb(color));
             }
         },
     )
-    .size(px(24.0))
+    .size(px(side));
+    div().relative().size(px(side)).child(drawing).when(
+        matches!(icon, ControlIcon::Seek { .. }),
+        |icon| {
+            icon.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .pt(px(scale))
+                    .text_size(px(7.0 * scale))
+                    .line_height(px(9.0 * scale))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(color))
+                    .child(SEEK_SECONDS.to_string()),
+            )
+        },
+    )
 }
 
 struct ControlTooltip(&'static str);
@@ -1153,8 +1613,8 @@ impl Render for ControlTooltip {
             .px_2()
             .py_1()
             .rounded_md()
-            .bg(rgb(0x263040))
-            .text_color(rgb(0xf3f4f6))
+            .bg(rgb(TILE))
+            .text_color(rgb(HERO_TEXT))
             .text_sm()
             .child(self.0)
     }
@@ -1174,9 +1634,42 @@ fn time_label(seconds: f64) -> String {
     }
 }
 
+fn overlay_gradient(angle: f32, alpha: u32) -> gpui::Background {
+    linear_gradient(
+        angle,
+        linear_color_stop(rgba(0x050c1400 | alpha), 0.0),
+        linear_color_stop(rgba(0x050c1400), 1.0),
+    )
+}
+
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = window.is_fullscreen();
+        let title_bar_visible = title_bar::visible(window);
+        let viewport = window.viewport_size();
+        let video_height = f32::from(viewport.height)
+            - if title_bar_visible {
+                title_bar::HEIGHT
+            } else {
+                0.0
+            };
+        let wide = viewport.width >= px(768.0);
+        let roomy = wide && video_height >= 360.0;
+        let surface = self.surface_mode();
+        let bar_height = self.controls_height();
+        let bottom_padding = if roomy { 20.0 } else { 8.0 };
+        let show_overlays = self.controls_until.is_some() || self.hold_controls();
+        if self.status.is_some()
+            && (self.focused_track_button(window).is_some()
+                || self.control_buttons[1..4]
+                    .iter()
+                    .any(|button| button.is_focused(window))
+                || self.control_buttons[5..]
+                    .iter()
+                    .any(|button| button.is_focused(window)))
+        {
+            self.focus.focus(window);
+        }
         let state = self.state;
         let shown_position = match (self.drag, state.duration) {
             (Some((Slider::Seek, fraction)), Some(duration)) => duration * fraction,
@@ -1196,53 +1689,88 @@ impl Render for Player {
             .flex()
             .flex_col()
             .justify_center()
-            .gap_1()
-            .px_4()
-            .h(px(CONTROLS_HEIGHT))
+            .gap(px(CONTROL_ROW_GAP))
+            .px(px(if wide { 32.0 } else { 16.0 }))
+            .h(px(bar_height))
             .flex_shrink_0()
-            .bg(rgb(0x171b24))
-            .text_color(rgb(0xf3f4f6))
+            .bg(rgb(SURFACE))
+            .when(surface, |bar| {
+                bar.absolute()
+                    .left_0()
+                    .bottom_0()
+                    .w_full()
+                    .justify_end()
+                    .pb(px(bottom_padding))
+                    .bg(overlay_gradient(0.0, 0xe6))
+            })
+            .text_color(rgb(HERO_TEXT))
             .text_sm();
         if let Some(status) = self.status {
             bar = bar
-                .child(status)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .rounded(px(14.0))
+                                .bg(rgb(TILE))
+                                .px_4()
+                                .py_2()
+                                .child(status),
+                        )
+                        .when(self.episode_error, |row| row.child(self.episode_alert())),
+                )
                 .when(self.episode_buttons.is_some(), |bar| {
                     bar.child(
                         div()
                             .flex()
                             .gap_1()
-                            .child(self.episode_button(EpisodeDirection::Previous, cx))
-                            .child(self.episode_button(EpisodeDirection::Next, cx)),
+                            .child(self.episode_button(
+                                EpisodeDirection::Previous,
+                                ControlPlacement::Bar,
+                                cx,
+                            ))
+                            .child(self.episode_button(
+                                EpisodeDirection::Next,
+                                ControlPlacement::Bar,
+                                cx,
+                            )),
                     )
                 });
         } else {
-            let time = format!(
-                "{} / {}",
-                time_label(shown_position),
-                state.duration.map_or_else(|| "—".to_owned(), time_label),
-            );
-            let seek_enabled =
-                state.seekable && state.duration.is_some() && !self.switching_episode;
-            bar = bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div().min_w_0().flex_1().child(
-                            self.slider(
-                                Slider::Seek,
-                                self.text("Seek", "Перемотка"),
-                                state
-                                    .duration
-                                    .map_or(0.0, |duration| shown_position / duration),
-                                seek_enabled,
-                                cx,
+            bar = bar
+                .when(!surface, |bar| {
+                    bar.child(self.transport(ControlPlacement::Bar, play_label, play_icon, cx))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(if wide { 14.0 } else { 10.0 }))
+                        .text_size(px(13.0))
+                        .child(div().flex_shrink_0().child(time_label(shown_position)))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                self.slider(
+                                    Slider::Seek,
+                                    self.text("Seek", "Перемотка"),
+                                    state
+                                        .duration
+                                        .map_or(0.0, |duration| shown_position / duration),
+                                    self.can_seek(),
+                                    cx,
+                                ),
                             ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .child(state.duration.map_or_else(|| "—".to_owned(), time_label)),
                         ),
-                    )
-                    .child(div().flex_shrink_0().text_color(rgb(0xc6d1e0)).child(time)),
-            );
+                );
             let mute_label = if state.muted {
                 self.text("Unmute", "Включить звук")
             } else {
@@ -1257,45 +1785,42 @@ impl Render for Player {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .when(self.episode_buttons.is_some(), |row| {
-                        row.child(self.episode_button(EpisodeDirection::Previous, cx))
-                    })
-                    .child(control_button(
-                        play_label,
-                        play_icon,
-                        !self.switching_episode,
-                        |player, _, cx| player.toggle_play(cx),
-                        cx,
-                    ))
-                    .when(self.episode_buttons.is_some(), |row| {
-                        row.child(self.episode_button(EpisodeDirection::Next, cx))
-                    })
-                    .child(control_button(
+                    .gap(px(if wide { 8.0 } else { 4.0 }))
+                    .child(self.control_button(
                         mute_label,
                         ControlIcon::Volume { muted: state.muted },
                         true,
+                        ControlPlacement::Bar,
                         |player, _, cx| player.send(json!(["cycle", "mute"]), cx),
                         cx,
                     ))
-                    .child(div().w(px(80.0)).flex_shrink_0().px_1().child(self.slider(
-                        Slider::Volume,
-                        self.text("Volume", "Громкость"),
-                        shown_volume,
-                        true,
-                        cx,
-                    )))
+                    .child(
+                        div()
+                            .w(px(if wide { 96.0 } else { 80.0 }))
+                            .flex_shrink_0()
+                            .child(self.slider(
+                                Slider::Volume,
+                                self.text("Volume", "Громкость"),
+                                shown_volume,
+                                true,
+                                cx,
+                            )),
+                    )
+                    .when(!surface && self.episode_error, |row| {
+                        row.child(self.episode_alert())
+                    })
                     .child(div().flex_1())
-                    .when(self.track_count(TrackKind::Audio) != 0, |row| {
-                        row.child(self.track_button(TrackKind::Audio, cx))
+                    .when(self.track_available(TrackKind::Audio), |row| {
+                        row.child(self.track_button(TrackKind::Audio, wide, cx))
                     })
-                    .when(self.track_count(TrackKind::Subtitle) != 0, |row| {
-                        row.child(self.track_button(TrackKind::Subtitle, cx))
+                    .when(self.track_available(TrackKind::Subtitle), |row| {
+                        row.child(self.track_button(TrackKind::Subtitle, wide, cx))
                     })
-                    .child(control_button(
+                    .child(self.control_button(
                         fullscreen_label,
                         ControlIcon::Fullscreen { active: fullscreen },
                         true,
+                        ControlPlacement::Bar,
                         |_, window, cx| {
                             window.toggle_fullscreen();
                             cx.notify();
@@ -1304,10 +1829,29 @@ impl Render for Player {
                     )),
             );
         }
-        if self.episode_error {
-            bar = bar.child(self.text("Could not switch episodes", "Не удалось переключить серию"));
-        }
-        let video = div().relative().flex_1().min_h_0();
+        let video = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .children(
+                self.frame
+                    .as_ref()
+                    .map(|frame| img(frame.clone()).absolute().inset_0().size_full()),
+            )
+            .when(surface && show_overlays && self.status.is_none(), |video| {
+                let sizing = TransportSizing::new(f32::from(viewport.width), video_height);
+                // On short windows shift the transport just enough to clear the footer.
+                let footer = bottom_padding + BAR_BUTTON_SIZE + SLIDER_HEIGHT + CONTROL_ROW_GAP;
+                let bottom_inset = (2.0 * footer + sizing.play - video_height).max(0.0);
+                video.children(self.title_overlay(wide)).child(
+                    self.transport(ControlPlacement::Center(sizing), play_label, play_icon, cx)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(bottom_inset)),
+                )
+            });
         let menu_panel = self
             .track_menu
             .map(|menu| self.track_panel(menu, window, cx));
@@ -1320,6 +1864,7 @@ impl Render for Player {
             .flex_col()
             .bg(rgb(0x000000))
             .on_mouse_move(cx.listener(|player, event: &gpui::MouseMoveEvent, _, cx| {
+                player.show_controls(cx);
                 if let Some((slider, _)) = player.drag {
                     player.drag = event
                         .dragging()
@@ -1341,11 +1886,24 @@ impl Render for Player {
             )
             .on_key_down(
                 cx.listener(|player, event: &gpui::KeyDownEvent, window, cx| {
+                    let hidden = player.surface_mode()
+                        && player.controls_until.is_none()
+                        && !player.hold_controls()
+                        && player.status.is_none();
+                    player.show_controls(cx);
                     let key = event.keystroke.key.as_str();
                     let modifiers = event.keystroke.modifiers;
                     if key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
                         player.close_track_menu(window, cx);
-                        if modifiers.shift {
+                        if hidden {
+                            window.on_next_frame(move |window, _| {
+                                if modifiers.shift {
+                                    window.focus_prev();
+                                } else {
+                                    window.focus_next();
+                                }
+                            });
+                        } else if modifiers.shift {
                             window.focus_prev();
                         } else {
                             window.focus_next();
@@ -1363,23 +1921,25 @@ impl Render for Player {
                         return;
                     }
                     match key {
-                        "space" if !event.is_held => player.toggle_play(cx),
+                        "enter" | "space" if player.has_control_focus(window) => return,
+                        "enter" | "space" if !event.is_held => player.toggle_play(cx),
+                        "left" | "up" if player.has_control_focus(window) => window.focus_prev(),
+                        "right" | "down" if player.has_control_focus(window) => window.focus_next(),
+                        "up" | "down" if player.status.is_none() => {
+                            player.control_buttons[ControlIcon::Play.button_index()].focus(window);
+                        }
                         "p" if !event.is_held => {
                             player.switch_episode(EpisodeDirection::Previous, cx)
                         }
                         "n" if !event.is_held => player.switch_episode(EpisodeDirection::Next, cx),
-                        "left" if player.state.seekable && !player.switching_episode => {
-                            player.send(json!(["seek", -5, "relative"]), cx)
-                        }
-                        "right" if player.state.seekable && !player.switching_episode => {
-                            player.send(json!(["seek", 5, "relative"]), cx)
-                        }
-                        "up" => player.set_slider(
+                        "left" => player.seek_relative(false, cx),
+                        "right" => player.seek_relative(true, cx),
+                        "+" | "=" => player.set_slider(
                             Slider::Volume,
                             ((player.state.volume + 5.0) / 100.0).min(1.0),
                             cx,
                         ),
-                        "down" => player.set_slider(
+                        "-" => player.set_slider(
                             Slider::Volume,
                             ((player.state.volume - 5.0) / 100.0).max(0.0),
                             cx,
@@ -1392,6 +1952,9 @@ impl Render for Player {
                     cx.stop_propagation();
                 }),
             )
+            .when(title_bar_visible, |root| {
+                root.child(title_bar::render(window, self.light_title_bar))
+            })
             .child(video.when(menu_panel.is_some(), |video| {
                 video.on_mouse_down(
                     MouseButton::Left,
@@ -1400,7 +1963,36 @@ impl Render for Player {
                     }),
                 )
             }))
-            .child(bar)
+            .when(
+                !surface || show_overlays || self.status.is_some(),
+                |player| player.child(bar),
+            )
             .children(menu_panel)
+            .when(title_bar_visible && !window.is_maximized(), |root| {
+                root.children(title_bar::resize_handles())
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TransportSizing;
+
+    #[test]
+    fn transport_compacts_when_either_dimension_is_tight() {
+        for (width, height) in [(600.0, 680.0), (1100.0, 206.0)] {
+            let sizing = TransportSizing::new(width, height);
+            assert_eq!((sizing.side, sizing.play, sizing.icon), (44.0, 56.0, 24.0));
+            assert!(sizing.gap < 24.0, "gap at {width} × {height}");
+        }
+    }
+
+    #[test]
+    fn transport_stops_growing_on_large_displays() {
+        let sizing = TransportSizing::new(1920.0, 1080.0);
+        assert_eq!(
+            (sizing.side, sizing.play, sizing.icon, sizing.gap),
+            (56.0, 72.0, 32.0, 24.0)
+        );
     }
 }

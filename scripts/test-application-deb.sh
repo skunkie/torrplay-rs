@@ -6,8 +6,9 @@
 # Installs the application's Linux package with apt and checks what it
 # installs, then removes it. It changes the system it runs on, so CI runs it on
 # a disposable runner, which then runs the desktop smoke test against the
-# installed application before this script removes it; it needs passwordless
-# sudo. With `--keep`, it leaves the package installed for that.
+# installed application before this script removes it. It needs passwordless
+# sudo and FFmpeg to generate a playback fixture. With `--keep`, it leaves
+# the package installed for the smoke test.
 #
 #   scripts/test-application-deb.sh target/debian/torrplay.deb
 #   scripts/test-application-deb.sh --keep target/debian/torrplay.deb
@@ -40,6 +41,7 @@ echo "== the package"
   fail "the package does not conflict with the service edition's"
 [[ "$(field Depends)" == *"mpv (>= 0.37.0)"* ]] ||
   fail "the package must depend on mpv"
+[[ "$(field Depends)" == *libmpv2* ]] || fail "the package must depend on libmpv2"
 [[ "$(field Depends)" == *xdg-utils* ]] ||
   fail "the package needs xdg-open from xdg-utils to open offline help"
 if dpkg-deb --fsys-tarfile "$package" | tar -tf - | grep -E '(^|/)usr/bin/mpv$'; then
@@ -47,8 +49,9 @@ if dpkg-deb --fsys-tarfile "$package" | tar -tf - | grep -E '(^|/)usr/bin/mpv$';
 fi
 
 echo "== install"
+command -v ffmpeg >/dev/null || fail "FFmpeg is required to generate the playback fixture"
 sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes "$package"
-for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplay-gpui-player \
+for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplay-gpui-player /usr/bin/torrplay-mpv-surface \
   /usr/share/man/man1/torrplay.1.gz /usr/share/doc/torrplay/copyright \
   /usr/share/doc/torrplay/THIRD-PARTY-NOTICES.txt; do
   [[ -e $path ]] || fail "the package installed no $path"
@@ -68,6 +71,9 @@ python3 "$(dirname "$0")/check-reference.py" \
   fail "/usr/bin/torrplay is not this version's"
 mpv_version=$(/usr/bin/torrplay-gpui-player --mpv-version)
 [[ $mpv_version == mpv\ * ]] || fail "the GPUI player cannot run the system mpv"
+surface_version=$(/usr/bin/torrplay-gpui-player --surface-version)
+[[ $surface_version == "libmpv client API "* ]] || fail "the GPUI player cannot load the system libmpv"
+python3 "$(dirname "$0")/check-mpv-surface.py" /usr/bin/torrplay-mpv-surface
 
 entry=$(dpkg-query --listfiles torrplay | grep '^/usr/share/applications/.*\.desktop$') ||
   fail "the package installed no desktop entry"
@@ -86,7 +92,7 @@ fi
 
 echo "== removal"
 sudo DEBIAN_FRONTEND=noninteractive apt-get purge --yes torrplay
-for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplay-gpui-player \
+for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplay-gpui-player /usr/bin/torrplay-mpv-surface \
   "$entry" /usr/share/doc/torrplay; do
   [[ ! -e $path ]] || fail "removing the package left $path"
 done
