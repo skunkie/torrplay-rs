@@ -463,6 +463,9 @@ of each.
   reading file content, posters, and avatars; or `metrics`, only reading the metrics,
   the system resource, and statistics.
 
+**TorrPlayer**
+: The companion player that plays TorrPlay media in a separate window.
+
 **Playback operation**
 : `GET` or `HEAD` of a file's content, a torrent's poster, or a profile's
   avatar, the operations a `playback` credential allows.

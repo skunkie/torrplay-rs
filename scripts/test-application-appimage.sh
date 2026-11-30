@@ -7,8 +7,8 @@
 # into DIR/squashfs-root, what it holds, and that its own GStreamer loads the
 # elements WebKitGTK plays each served container with. It leaves it unpacked
 # there with DIR/run, which starts it as the AppImage's runtime would, so the
-# desktop smoke test can run it without FUSE, which runners lack. It needs
-# PyGObject with GStreamer's introspection data. Nothing here plays media.
+# desktop smoke test can run it without FUSE. The checks use PyGObject with
+# GStreamer's introspection data and FFmpeg for synthetic playback fixtures.
 #
 #   scripts/test-application-appimage.sh target/appimage/torrplay.AppImage target/appimage/unpacked
 
@@ -48,7 +48,7 @@ mkdir -p "$dir"
 root="$(realpath "$dir")/squashfs-root"
 rm -rf "$root"
 (cd "$dir" && "$image" --appimage-extract >/dev/null)
-for path in AppRun usr/bin/torrplay-desktop usr/bin/torrplay usr/bin/torrplay-gpui-player usr/bin/mpv; do
+for path in AppRun usr/bin/torrplay-desktop usr/bin/torrplay usr/bin/torrplay-gpui-player usr/bin/torrplay-mpv-surface usr/bin/mpv; do
   [[ -x "$root/$path" ]] || fail "the AppImage holds no $path"
 done
 cmp -s "$root/usr/share/doc/torrplay/copyright" "$repository/LICENSES/MIT.txt" ||
@@ -65,12 +65,22 @@ grep -q '^gstreamer1.0-plugins-bad[: ]' "$native_notices" ||
   fail "the AppImage holds no native source information for its GStreamer plugins"
 grep -q '^mpv[: ]' "$native_notices" ||
   fail "the AppImage holds no native source information for mpv"
+grep -q '^libmpv2[: ]' "$native_notices" ||
+  fail "the AppImage holds no native source information for libmpv"
 source_archive="${image%.AppImage}.mpv-source.tar"
 source_files=$(tar -tf "$source_archive")
 [[ $source_files == *mpv_*.dsc* ]] || fail "the matching mpv source archive has no source description"
 # The player must resolve mpv from inside the AppImage with no executables on PATH.
 mpv_version=$(PATH=/nonexistent LD_LIBRARY_PATH="$root/usr/lib" "$root/usr/bin/torrplay-gpui-player" --mpv-version)
 [[ $mpv_version == mpv\ * ]] || fail "the GPUI player cannot run the bundled mpv"
+surface_version=$(PATH=/nonexistent LD_LIBRARY_PATH="$root/usr/lib" "$root/usr/bin/torrplay-gpui-player" --surface-version)
+[[ $surface_version == "libmpv client API "* ]] || fail "the GPUI player cannot load the bundled libmpv"
+helper="$root/usr/bin/torrplay-mpv-surface"
+resolved_mpv=$(LD_LIBRARY_PATH="$root/usr/lib" ldd "$helper" |
+  awk '$1 ~ /^libmpv\.so\./ && $2 == "=>" { print $3 }')
+resolved_mpv=$(realpath -e -- "$resolved_mpv") || fail "the renderer does not resolve libmpv"
+[[ $resolved_mpv == "$root/usr/lib/"* ]] || fail "the renderer uses libmpv outside the AppImage"
+python3 "$repository/scripts/check-mpv-surface.py" "$helper" "$root/usr/lib"
 while IFS= read -r path; do
   [[ -s "$root/$path" ]] || fail "the AppImage holds no $path from its native notices"
 done < <(sed -n 's/^  Notices: //p' "$native_notices")

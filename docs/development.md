@@ -392,20 +392,32 @@ The Debian package installs the guide at
 AppImage, run `./torrplay.AppImage --appimage-extract` and open
 `squashfs-root/usr/share/doc/torrplay/help/index.html` in a browser.
 
-The standalone Linux application also packages TorrPlay Player as specified
-in [ADR 17](adr/0017-player-choice.md#linux-packages). Install the distribution's
-mpv 0.37 or newer and enable its APT source index before building. The Debian
-package installs the companion and depends on mpv. The AppImage carries the
-companion and mpv. Distribute the generated `torrplay.mpv-source.tar` beside
-the AppImage.
+The standalone Linux application also packages TorrPlayer as specified
+in [ADR 17](adr/0017-player-choice.md#linux-packages). Install the
+distribution's mpv 0.37 or newer and its matching `libmpv-dev` package. Enable the APT
+source index before building. The Debian package installs the companion
+and surface helper and depends on mpv and libmpv2. The AppImage includes
+the companion, helper, and both playback runtimes. Distribute the
+generated `torrplay.mpv-source.tar` beside the AppImage.
+
+The Debian and AppImage checks decode three synthetic videos with the
+packaged surface helper. They verify non-widescreen geometry, horizontal
+subtitles after 90-degree rotation, and display geometry after 45-degree
+rotation of anamorphic video. The rotation fixtures use FFmpeg. The tests
+also verify that the helper exits on request and that the AppImage helper
+loads libmpv from the image.
 
 For a local development run, build the companion with
 `cargo build --locked --manifest-path player/Cargo.toml` and set
 `TORRPLAY_GPUI_PLAYER` to the absolute path of the resulting executable
 before starting the standalone app. The companion uses X11 or XWayland and
 requires the Vulkan loader and the X11 keyboard libraries. On Debian and
-Ubuntu, install the development packages `libfontconfig1-dev`,
-`libfreetype-dev`, `libxcb1-dev`, and `libxkbcommon-x11-dev` to build it.
+Ubuntu, install `libfontconfig1-dev`, `libfreetype-dev`, `libxcb1-dev`, and
+`libxkbcommon-x11-dev` to build it. To develop the overlays, compile
+`player/mpv-surface.c` with the compiler and linker flags from
+`pkg-config --cflags --libs mpv` and `-lm`, then place the executable
+`torrplay-mpv-surface` beside the companion. An unbundled companion without
+the helper uses the X11 child window.
 
 The bundler downloads the AppImage's tools, AppRun, linuxdeploy, and its AppImage
 plugin, without checking them, the plugin from a release that changes, and the
@@ -436,13 +448,13 @@ scripts/test-application-appimage.sh target/appimage/torrplay.AppImage target/ap
 
 `scripts/test-application-deb.sh` installs the package and checks its name,
 conflict, files, versions, offline guide, desktop entry, and the companion's
-access to the distribution's mpv. The `--keep` flag leaves the package
-installed for the desktop smoke test. Without the flag, the script removes
+access to the distribution's mpv and libmpv. The `--keep` flag leaves the
+package installed for the desktop smoke test. Without the flag, the script removes
 it. CI runs these checks on disposable x86_64 and arm64 Ubuntu 24.04 runners.
 `scripts/test-application-appimage.sh` checks that the AppImage's runtime starts
 this version. It unpacks the image and checks its files, versions, offline
-guide, desktop entry, bundled mpv, and matching source archive. Its GStreamer
-check verifies that the bundled demuxers and decoders load. WMV requires
+guide, desktop entry, bundled mpv and libmpv, and matching source archive.
+Its GStreamer check verifies that the bundled demuxers and decoders load. WMV requires
 GStreamer's ugly plugin set, which the packages exclude. The script writes
 a `run` wrapper beside the unpacked image so CI can run the desktop smoke
 tests without FUSE. The AppImage Help smoke test checks the opener's

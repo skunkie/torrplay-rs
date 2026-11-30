@@ -325,19 +325,28 @@ SPDX-License-Identifier: MIT
 
 {#snippet playerControls()}
   {#if playerChoice.supported && file}
-    <div class="flex flex-wrap items-center gap-2">
-      <PlayerChooser path={watchPath(torrentId, fileId)} onselect={choosePlayer} />
+    <div class="flex min-w-0 flex-wrap items-center gap-2">
+      <PlayerChooser
+        path={watchPath(torrentId, fileId)}
+        appearance="player"
+        onselect={choosePlayer}
+      />
       {#if playerChoice.pending}
-        <p role="status">{t().playerChoice.launching}</p>
+        <p role="status" class="text-meta text-hero-muted">{t().playerChoice.launching}</p>
       {/if}
       {#if playerChoice.failed}
-        <p role="alert">{t().playerChoice.launchFailed}</p>
+        <p role="alert" class="alert text-arriving-text">{t().playerChoice.launchFailed}</p>
       {/if}
       {#if playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
-        <p role="status">{t().playerChoice.progressUnconfirmed}</p>
+        <p role="status" class="alert text-text-muted">{t().playerChoice.progressUnconfirmed}</p>
       {/if}
       {#if held}
-        <button type="button" class="btn" disabled={playerChoice.pending} onclick={playBuiltIn}>
+        <button
+          type="button"
+          class="btn btn-secondary"
+          disabled={playerChoice.pending}
+          onclick={playBuiltIn}
+        >
           {t().playerChoice.playBuiltIn}
         </button>
       {/if}

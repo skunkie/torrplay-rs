@@ -11,6 +11,7 @@ SPDX-License-Identifier: MIT
   import Hero from "../components/Hero.svelte";
   import Icon from "../components/Icon.svelte";
   import TrackMenu from "../components/TrackMenu.svelte";
+  import { isBackKey } from "../lib/arrows";
   import { heroTitleClasses } from "../lib/describe";
   import { formatBytes } from "../lib/format";
   import { t } from "../lib/i18n/index.svelte";
@@ -126,8 +127,6 @@ SPDX-License-Identifier: MIT
   const SEEK_SECONDS = 10;
   /** How long the bars stay without a key pressed while a remote moves among them. */
   const BARS_HELD_MS = 5000;
-  /** A remote's back key where the browser gives it no name: LG's and Samsung's. */
-  const BACK_KEY_CODES = [461, 10009];
 
   let video = $state<HTMLVideoElement>();
   let ended = $state(false);
@@ -143,17 +142,13 @@ SPDX-License-Identifier: MIT
   /** Whether the player, not the page's arrow navigation, answers the arrows. */
   const arrowsTaken = $derived(url !== undefined && !error && !ended && !amongBars);
   const next = $derived(episodeNavigation?.next);
+  const chooserThatOwnsFocus = "[data-player-chooser-open] [popover]";
 
   function ownsKeys(event: KeyboardEvent): boolean {
-    return (event.target as Element).closest("media-menu, media-error-dialog") !== null;
-  }
-
-  function isBack(event: KeyboardEvent): boolean {
     return (
-      event.key === "Escape" ||
-      event.key === "GoBack" ||
-      event.key === "BrowserBack" ||
-      BACK_KEY_CODES.includes(event.keyCode)
+      (event.target as Element).closest(
+        `media-menu, media-error-dialog, ${chooserThatOwnsFocus}`,
+      ) !== null
     );
   }
 
@@ -184,8 +179,9 @@ SPDX-License-Identifier: MIT
       clearTimeout(timer);
       timer = setTimeout(() => {
         const active = document.activeElement;
-        // Paused, or choosing a track, the viewer is still here.
-        if ((video && isPaused(video)) || active?.closest("media-menu")) hold();
+        // Pause and open menus keep the controls available.
+        if ((video && isPaused(video)) || active?.closest(`media-menu, ${chooserThatOwnsFocus}`))
+          hold();
         else if (active instanceof HTMLElement) active.blur();
       }, BARS_HELD_MS);
     };
@@ -211,8 +207,8 @@ SPDX-License-Identifier: MIT
       }
     };
     const pointed = () => (amongBars = false);
-    const entered = () => {
-      if (!lastInputWasKey()) return;
+    const entered = (event: FocusEvent) => {
+      if (!lastInputWasKey() && !(event.target as Element).closest(chooserThatOwnsFocus)) return;
       amongBars = true;
       hold();
     };
@@ -243,7 +239,7 @@ SPDX-License-Identifier: MIT
     const leave = (event: KeyboardEvent) => {
       // A menu or dialog closes first, by its own handling of the key. In fullscreen,
       // Escape returns to the window, which a browser may not keep from the page.
-      if (!isBack(event) || ownsKeys(event)) return;
+      if (!isBackKey(event) || ownsKeys(event)) return;
       if (event.key === "Escape" && document.fullscreenElement) return;
       event.preventDefault();
       // A held key would otherwise go back once for every repeat.

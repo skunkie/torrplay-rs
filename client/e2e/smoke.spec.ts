@@ -933,7 +933,8 @@ test.describe("on the real server", () => {
     const preload = page.getByRole("button", { name: "Play now" });
     const video = page.locator("video");
     await preload.or(video).first().waitFor();
-    if (await preload.isVisible()) await preload.click();
+    // Preload can finish between finding the button and dispatching the click.
+    await preload.evaluateAll((buttons) => (buttons[0] as HTMLButtonElement | undefined)?.click());
     await expect(video).toBeVisible();
     return video;
   }
@@ -959,6 +960,7 @@ test.describe("on the real server", () => {
   for (const from of ["the chooser", "Play now after an episode"] as const) {
     test(`exits fullscreen before handing off from ${from}`, async ({ page }) => {
       const afterEpisode = from !== "the chooser";
+      if (!afterEpisode) await page.clock.install();
       const video = await openDesktopPlayback(page, afterEpisode);
       await page.keyboard.press("f");
       await expect
@@ -971,9 +973,30 @@ test.describe("on the real server", () => {
         });
         await page.getByRole("link", { name: "Play now" }).click();
       } else {
+        await expect
+          .poll(() => video.evaluate((element: HTMLMediaElement) => element.paused))
+          .toBe(false);
         await page.mouse.move(360, 180);
-        await page.getByRole("button", { name: "Choose player" }).click();
-        await page.getByRole("button", { name: "TorrPlay Player" }).click();
+        const chooser = page.getByRole("button", { name: "Choose player" });
+        const builtIn = page.getByRole("button", { name: "Built-in player", exact: true });
+        await chooser.click();
+        await expect(builtIn).toBeFocused();
+        await builtIn.dispatchEvent("keydown", { key: "GoBack" });
+        await expect(chooser).toBeFocused();
+        await expect(builtIn).toHaveCount(0);
+        await chooser.click();
+        await expect(builtIn).toBeFocused();
+        await page.keyboard.press("f");
+        await page.keyboard.press("ArrowDown");
+        const torrPlayer = page.getByRole("button", { name: "TorrPlayer", exact: true });
+        await expect(torrPlayer).toBeFocused();
+        await page.clock.fastForward(5_100);
+        await expect(torrPlayer).toBeFocused();
+        await expect
+          .poll(() => page.evaluate(() => document.fullscreenElement?.localName))
+          .toBe("media-container");
+        await expect(page.locator("media-controls")).toHaveAttribute("data-visible", "");
+        await torrPlayer.click();
       }
       await expect
         .poll(() => page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")))

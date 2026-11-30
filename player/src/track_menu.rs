@@ -2,18 +2,21 @@
 //
 // SPDX-License-Identifier: MIT
 
-use gpui::{ClickEvent, Context, Pixels, ScrollHandle, Window, div, prelude::*, px, rgb};
+use gpui::{ClickEvent, Context, Pixels, ScrollHandle, Window, div, prelude::*, px, rgb, rgba};
 use serde_json::{Value, json};
 
 use crate::playback_state::{Track, TrackKind};
-use crate::{CONTROLS_HEIGHT, ControlIcon, ControlTooltip, Player, control_icon};
+use crate::{
+    ACCENT_TEXT, ControlIcon, ControlTooltip, FOCUS, HERO_TEXT, Player, RAISED, SURFACE, TILE,
+    control_icon, title_bar,
+};
 
-pub const MENU_WIDTH: f32 = 320.0;
+pub const MENU_WIDTH: f32 = 300.0;
 pub const MENU_RIGHT: f32 = 16.0;
 pub const MENU_GAP: f32 = 8.0;
 
-const MENU_HEADER: f32 = 36.0;
-const MENU_ROW: f32 = 34.0;
+const MENU_PADDING: f32 = 16.0;
+const MENU_ROW: f32 = 44.0;
 const MENU_VISIBLE_ROWS: usize = 6;
 
 #[derive(Clone, Copy)]
@@ -36,19 +39,39 @@ impl Player {
         self.tracks.iter().filter(move |track| track.kind == kind)
     }
 
-    pub(crate) fn track_count(&self, kind: TrackKind) -> usize {
+    fn track_count(&self, kind: TrackKind) -> usize {
         self.tracks_of(kind).count()
+    }
+
+    pub(super) fn track_available(&self, kind: TrackKind) -> bool {
+        let index = match kind {
+            TrackKind::Audio => 1,
+            TrackKind::Subtitle => 0,
+        };
+        self.tracks_of(kind).nth(index).is_some()
+    }
+
+    pub(super) fn focused_track_button(&self, window: &Window) -> Option<TrackKind> {
+        [TrackKind::Audio, TrackKind::Subtitle]
+            .into_iter()
+            .find(|kind| self.track_buttons[kind.index()].is_focused(window))
     }
 
     fn menu_height(&self, menu: TrackMenu, window: &Window) -> Pixels {
         let rows = self.track_count(menu.kind) + usize::from(menu.kind == TrackKind::Subtitle);
-        let available = window.viewport_size().height - px(CONTROLS_HEIGHT + MENU_GAP);
-        px(MENU_HEADER + MENU_ROW * rows.min(MENU_VISIBLE_ROWS) as f32).min(available.max(px(0.0)))
+        let title_bar_height = if title_bar::visible(window) {
+            title_bar::HEIGHT
+        } else {
+            0.0
+        };
+        let available = window.viewport_size().height
+            - px(self.controls_height() + MENU_GAP + title_bar_height);
+        px(MENU_PADDING + MENU_ROW * rows.min(MENU_VISIBLE_ROWS) as f32).min(available.max(px(0.0)))
     }
 
     pub(crate) fn layout_video(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some(playback) = &self.playback
-            && let Err(error) = playback.surface.layout(window, self.track_menu.is_some())
+        if let Some(target) = &self.video_target
+            && let Err(error) = target.layout(window, self.track_menu.is_some())
         {
             eprintln!("could not lay out the video: {error:#}");
             self.finish(false, cx);
@@ -69,11 +92,12 @@ impl Player {
 
     pub(crate) fn close_track_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = self.track_menu.take() {
-            if self.track_count(menu.kind) == 0 {
-                self.focus.focus(window);
-            } else {
+            if self.track_available(menu.kind) {
                 self.track_buttons[menu.kind.index()].focus(window);
+            } else {
+                self.focus.focus(window);
             }
+            self.show_controls(cx);
             self.layout_video(window, cx);
             cx.notify();
         }
@@ -108,6 +132,7 @@ impl Player {
             let end = self.track_count(menu.kind) + usize::from(has_off) - 1;
             match key {
                 "escape" => self.close_track_menu(window, cx),
+                "left" | "right" => {}
                 "up" | "down" => {
                     let index = if key == "up" {
                         menu.cursor.map_or(end, |index| index.saturating_sub(1))
@@ -148,9 +173,7 @@ impl Player {
             return true;
         }
         if matches!(key, "enter" | "space")
-            && let Some(kind) = [TrackKind::Audio, TrackKind::Subtitle]
-                .into_iter()
-                .find(|kind| self.track_buttons[kind.index()].is_focused(window))
+            && let Some(kind) = self.focused_track_button(window)
         {
             self.toggle_track_menu(kind, window, cx);
             return true;
@@ -165,7 +188,12 @@ impl Player {
         }
     }
 
-    pub(crate) fn track_button(&self, kind: TrackKind, cx: &Context<Self>) -> impl IntoElement {
+    pub(crate) fn track_button(
+        &self,
+        kind: TrackKind,
+        wide: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let label = self.track_title(kind);
         let open = self.track_menu.is_some_and(|menu| menu.kind == kind);
         let icon = match kind {
@@ -178,15 +206,22 @@ impl Player {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(32.0))
+            .h(px(44.0))
+            .when_else(wide, |button| button.px_3(), |button| button.w(px(44.0)))
             .flex_shrink_0()
-            .rounded_md()
+            .rounded(px(12.0))
+            .text_size(px(14.0))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
             .cursor_pointer()
-            .when(open, |button| button.bg(rgb(0x344153)))
-            .hover(|style| style.bg(rgb(0x344153)))
-            .focus(|style| style.border_1().border_color(rgb(0x58bff7)))
+            .when(open, |button| button.bg(rgba((HERO_TEXT << 8) | 0x26)))
+            .hover(|style| style.bg(rgba((HERO_TEXT << 8) | 0x26)))
+            .focus(|style| style.border_1().border_color(rgb(FOCUS)))
             .tooltip(move |_, cx| cx.new(|_| ControlTooltip(label)).into())
-            .child(control_icon(icon))
+            .when_else(
+                wide,
+                |button| button.child(label),
+                |button| button.child(control_icon(icon, 20.0, HERO_TEXT)),
+            )
             .on_click(cx.listener(move |player, event: &ClickEvent, window, cx| {
                 // Keyboard activation is handled on key-down, since Enter can
                 // close the menu and restore the trigger's focus before key-up.
@@ -246,7 +281,7 @@ impl Player {
         }
         div()
             .absolute()
-            .bottom(px(CONTROLS_HEIGHT + MENU_GAP))
+            .bottom(px(self.controls_height() + MENU_GAP))
             .right(px(MENU_RIGHT))
             .w(px(MENU_WIDTH))
             .h(self.menu_height(menu, window))
@@ -254,21 +289,11 @@ impl Player {
             .flex_col()
             .overflow_hidden()
             .occlude()
-            .bg(rgb(0x222a36))
-            .text_color(rgb(0xf3f4f6))
-            .text_sm()
-            .child(
-                div()
-                    .h(px(MENU_HEADER))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(rgb(0x48505e))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(self.track_title(menu.kind)),
-            )
+            .rounded(px(20.0))
+            .p_2()
+            .bg(rgb(SURFACE))
+            .text_color(rgb(HERO_TEXT))
+            .text_size(px(14.0))
             .child(rows)
     }
 }
@@ -285,16 +310,26 @@ fn track_row(
         .id(index)
         .flex()
         .items_center()
-        .gap_2()
+        .gap(px(10.0))
         .h(px(MENU_ROW))
         .px_3()
+        .rounded(px(10.0))
         .cursor_pointer()
-        .when(menu.cursor == Some(index), |row| row.bg(rgb(0x344153)))
-        .hover(|style| style.bg(rgb(0x344153)))
-        .child(div().min_w_0().flex_1().truncate().child(label))
         .when(selected, |row| {
-            row.child(div().flex_shrink_0().text_color(rgb(0x58bff7)).child("✓"))
+            row.bg(rgb(RAISED)).font_weight(gpui::FontWeight::SEMIBOLD)
         })
+        .when(menu.cursor == Some(index), |row| {
+            row.border_1().border_color(rgb(FOCUS))
+        })
+        .hover(move |style| style.bg(rgb(if selected { RAISED } else { TILE })))
+        .child(
+            div()
+                .w(px(16.0))
+                .flex_shrink_0()
+                .text_color(rgb(ACCENT_TEXT))
+                .when(selected, |marker| marker.child("✓")),
+        )
+        .child(div().min_w_0().flex_1().truncate().child(label))
         .on_click(
             cx.listener(move |player, _, window, cx| {
                 player.select_track(menu.kind, id, window, cx)

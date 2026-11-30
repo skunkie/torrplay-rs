@@ -22,6 +22,17 @@ const DIRECTIONS: Readonly<Record<string, Direction>> = {
   ArrowRight: "right",
 };
 
+/** Back from a keyboard or a remote, including the unnamed LG and Samsung keys. */
+export function isBackKey(event: KeyboardEvent): boolean {
+  return (
+    event.key === "Escape" ||
+    event.key === "GoBack" ||
+    event.key === "BrowserBack" ||
+    event.keyCode === 461 ||
+    event.keyCode === 10009
+  );
+}
+
 /** What could take focus. Whether each one can is for {@link focusable}. */
 const CANDIDATES = "a[href],button,input,textarea,summary,[tabindex]";
 

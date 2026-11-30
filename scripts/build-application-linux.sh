@@ -11,7 +11,7 @@
 # from the repository root on x86_64 or aarch64 once the web client is built
 # (`pnpm build` in client), with the Tauri CLI, Python 3.11 or later,
 # Pandoc 3.12.1, patchelf,
-# cargo-about, mpv, and GStreamer's plugins installed. APT needs the
+# cargo-about, mpv, libmpv-dev, and GStreamer's plugins installed. APT needs the
 # distribution's source indexes for the installed mpv. DEB and APPIMAGE
 # are the packages to write:
 #
@@ -59,6 +59,11 @@ mkdir -p desktop/binaries
 cp target/release/torrplay "desktop/binaries/torrplay-$target"
 strip --strip-unneeded -o "desktop/binaries/torrplay-gpui-player-$target" \
   target/gpui-player/release/torrplay-gpui-player
+read -r -a mpv_cflags <<< "$(pkg-config --cflags mpv)"
+read -r -a mpv_libs <<< "$(pkg-config --libs mpv)"
+cc -std=c11 -O2 -Wall -Wextra -Werror "${mpv_cflags[@]}" player/mpv-surface.c \
+  "${mpv_libs[@]}" -lm -o "desktop/binaries/torrplay-mpv-surface-$target"
+strip --strip-unneeded "desktop/binaries/torrplay-mpv-surface-$target"
 
 # The bundler downloads the AppImage's tools into its cache unless they are
 # there already, without checking them, and the AppImage plugin from a
@@ -99,7 +104,7 @@ tar -cf "$work/mpv-source.tar" -C "$work/mpv-source" .
 cat >"$work/linux.json" <<'EOF'
 {
   "bundle": {
-    "externalBin": ["binaries/torrplay", "binaries/torrplay-gpui-player"],
+    "externalBin": ["binaries/torrplay", "binaries/torrplay-gpui-player", "binaries/torrplay-mpv-surface"],
     "linux": {
       "appimage": { "files": { "/usr/bin/mpv": "/usr/bin/mpv" } }
     }
@@ -196,7 +201,7 @@ control="$work/root/DEBIAN/control"
 mkdir "$work/debian"
 printf 'Source: torrplay\n\nPackage: torrplay\nArchitecture: any\n' >"$work/debian/control"
 depends=$(cd "$work" && dpkg-shlibdeps -O root/usr/bin/torrplay-desktop root/usr/bin/torrplay \
-  root/usr/bin/torrplay-gpui-player)
+  root/usr/bin/torrplay-gpui-player root/usr/bin/torrplay-mpv-surface)
 depends=${depends#shlibs:Depends=}
 [[ $depends == *libc6* ]] || {
   echo "dpkg-shlibdeps found no C library dependency: $depends" >&2

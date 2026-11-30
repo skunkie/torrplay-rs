@@ -82,10 +82,11 @@ pub(crate) struct FilePlayback {
     pub credential: Option<String>,
     pub start_at: Option<f64>,
     pub series: bool,
+    pub title: Option<String>,
 }
 
 #[derive(Default)]
-pub(crate) struct EpisodeOrder(Vec<String>);
+pub(crate) struct EpisodeOrder(Vec<((i32, i32), String)>);
 
 impl EpisodeOrder {
     pub async fn read(recovery: &ProgressRecovery, playback: &FilePlayback) -> Result<Self> {
@@ -117,23 +118,26 @@ impl EpisodeOrder {
     fn from_numbered(mut numbered: Vec<((i32, i32), String)>) -> Self {
         // Stable sort uses metadata order to break ties, just like the built-in player.
         numbered.sort_by_key(|(episode, _)| *episode);
-        Self(numbered.into_iter().map(|(_, id)| id).collect())
+        Self(numbered)
     }
 
     fn adjacent(&self, file: &str, direction: Direction) -> Option<&str> {
-        let index = self.0.iter().position(|id| id == file)?;
+        let index = self.0.iter().position(|(_, id)| id == file)?;
         let adjacent = match direction {
             Direction::Previous => index.checked_sub(1)?,
             Direction::Next => index + 1,
         };
-        self.0.get(adjacent).map(String::as_str)
+        self.0.get(adjacent).map(|(_, id)| id.as_str())
     }
 
     fn buttons(&self, file: &str) -> Option<EpisodeButtons> {
-        let index = self.0.iter().position(|id| id == file)?;
+        let index = self.0.iter().position(|(_, id)| id == file)?;
+        let (season, number) = self.0[index].0;
         Some(EpisodeButtons {
             previous: index > 0,
             next: index + 1 < self.0.len(),
+            season,
+            number,
         })
     }
 }
@@ -142,6 +146,8 @@ impl EpisodeOrder {
 struct EpisodeButtons {
     previous: bool,
     next: bool,
+    season: i32,
+    number: i32,
 }
 
 #[derive(Serialize)]
@@ -182,16 +188,21 @@ pub(crate) struct Companion {
 }
 
 impl Companion {
-    pub async fn start(path: &Path, url: &str, start_at: f64) -> Result<Self> {
+    pub async fn start(path: &Path, url: &str, start_at: f64, title: Option<&str>) -> Result<Self> {
         let mut child = Command::new(path)
             .arg("--desktop-session")
             .arg(start_at.to_string())
+            .env("TORRPLAY_PLAYBACK_TITLE", title.unwrap_or_default())
+            .env(
+                "TORRPLAY_TITLE_BAR_THEME",
+                crate::linux_title_bar::player_title_bar_theme(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .context("starting TorrPlay Player")?;
+            .context("starting TorrPlayer")?;
         let mut input = child.stdin.take().context("opening the player's input")?;
         let sent = timeout(CLOSE_TIMEOUT, async {
             input.write_all(url.as_bytes()).await?;
@@ -265,7 +276,7 @@ impl Companion {
             .and_then(Event::sample)
         else {
             self.reap().await?;
-            let _ = ready.send(Err(anyhow::anyhow!("TorrPlay Player did not start")));
+            let _ = ready.send(Err(anyhow::anyhow!("TorrPlayer did not start")));
             return Ok(());
         };
         if ready.send(Ok(())).is_err() {
@@ -487,7 +498,7 @@ impl Companion {
             result?;
         }
         if suspended {
-            bail!("TorrPlay Player could not confirm its last progress save");
+            bail!("TorrPlayer could not confirm its last progress save");
         }
         result
     }
@@ -530,7 +541,9 @@ mod tests {
             only.buttons("premiere"),
             Some(EpisodeButtons {
                 previous: false,
-                next: false
+                next: false,
+                season: 1,
+                number: 1,
             })
         );
     }

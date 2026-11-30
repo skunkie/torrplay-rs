@@ -375,7 +375,7 @@ impl NativePlayers {
                     self.generation.load(Ordering::Acquire) == generation,
                     "playback identity changed"
                 );
-                let path = configured_player().context("TorrPlay Player is unavailable")?;
+                let path = configured_player().context("TorrPlayer is unavailable")?;
                 let (action, mut stop) = watch::channel(SessionAction::Play);
                 let (focus, focus_requests) = mpsc::channel(1);
                 let (send, ready) = watch::channel(None);
@@ -436,7 +436,14 @@ impl NativePlayers {
                     {
                         return;
                     }
-                    let companion = match Companion::start(&path, url.as_str(), start_at).await {
+                    let companion = match Companion::start(
+                        &path,
+                        url.as_str(),
+                        start_at,
+                        playback.title.as_deref(),
+                    )
+                    .await
+                    {
                         Ok(companion) => companion,
                         Err(_) => {
                             let _ = send.send(Some(false));
@@ -463,7 +470,7 @@ impl NativePlayers {
                     );
                     if result.is_err() {
                         tracing::warn!(
-                            "TorrPlay Player stopped with an unconfirmed save or playback error"
+                            "TorrPlayer stopped with an unconfirmed save or playback error"
                         );
                     }
                 });
@@ -480,13 +487,13 @@ impl NativePlayers {
         };
         loop {
             if let Some(started) = *ready.borrow_and_update() {
-                ensure!(started, "TorrPlay Player did not start");
+                ensure!(started, "TorrPlayer did not start");
                 return Ok(());
             }
             ready
                 .changed()
                 .await
-                .context("TorrPlay Player launch was canceled")?;
+                .context("TorrPlayer launch was canceled")?;
         }
     }
 }
@@ -565,6 +572,13 @@ async fn file_playback(recovery: &ProgressRecovery, target: PlayTarget) -> Resul
         .context("torrent has no info hash")?;
     Ok(FilePlayback {
         series: torrent.kind == Some(TorrentKind::Series),
+        title: torrent.title.or(torrent.name).map(|title| {
+            title
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(512)
+                .collect()
+        }),
         key: ProgressKey {
             profile_id: target.profile_id,
             info_hash: hash.value,
