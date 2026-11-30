@@ -637,20 +637,21 @@ impl Playback {
         self.ipc.write_all(message.as_bytes())
     }
 
-    fn poll(&mut self) -> io::Result<Option<bool>> {
+    fn poll(&mut self) -> Result<Option<bool>> {
         if let Some((_, deadline)) = &self.pending_load {
-            if let Some(status) = self.child.try_wait()? {
-                return Ok(Some(status.success()));
+            let frames = self
+                .frames
+                .as_mut()
+                .context("missing libmpv frame reader")?;
+            if frames.poll_finished()? {
+                bail!("libmpv frame stream closed before playback started");
             }
-            if self.frames.as_ref().is_some_and(SurfaceFrames::is_ready) {
+            if self.child.try_wait()?.is_none() && frames.is_ready() {
                 if let Some((url, _)) = self.pending_load.take() {
                     self.load(&url)?;
                 }
             } else if Instant::now() >= *deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "libmpv renderer startup",
-                ));
+                bail!("libmpv renderer startup timed out");
             } else {
                 return Ok(None);
             }
@@ -661,15 +662,25 @@ impl Playback {
                 Ok(0) => break,
                 Ok(count) => self.events.receive(&buffer[..count]),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
         if let Some(reporter) = &self.reporter {
             reporter.sample(self.events.state)?;
         }
-        self.child
-            .try_wait()
-            .map(|status| status.map(|status| status.success()))
+        let status = self.child.try_wait()?;
+        if let Some(frames) = &mut self.frames {
+            // The helper can exit before the reader has validated the last frame.
+            if !frames.poll_finished()? {
+                return Ok(None);
+            }
+            if let Some(status) = status
+                && !status.success()
+            {
+                bail!("libmpv renderer exited with {status}");
+            }
+        }
+        Ok(status.map(|status| status.success()))
     }
 }
 
@@ -780,7 +791,7 @@ impl Player {
         let player = cx.entity().downgrade();
         let poll = window.spawn(cx, async move |cx| {
             loop {
-                // IPC, timeouts, and shutdown still need service while frames stop arriving.
+                // IPC, reader completion, and timeouts still need service without frames.
                 future::race(
                     async {
                         let _ = frame_notifications.recv().await;
@@ -922,7 +933,7 @@ impl Player {
                 self.finish(success, cx);
             }
             Err(error) => {
-                eprintln!("could not read playback status: {error}");
+                eprintln!("could not read playback status: {error:#}");
                 self.finish(false, cx);
             }
         }
@@ -2000,7 +2011,98 @@ impl Render for Player {
 
 #[cfg(test)]
 mod tests {
-    use super::TransportSizing;
+    use super::{
+        Duration, Instant, OwnedFd, Playback, PlaybackEvents, Stdio, SurfaceFrames,
+        TransportSizing, UnixStream, Url, channel,
+    };
+    use std::path::Path;
+    use std::process::Command;
+    use std::thread;
+
+    const LOAD_AND_SEND_FRAME: &str = r#"
+        printf 'R'
+        while IFS= read -r message; do
+            case "$message" in *'"loadfile"'*) break ;; esac
+        done
+        printf '\001\000\001\000\001\002\003\377'
+    "#;
+
+    fn run_renderer(script: &str) -> anyhow::Result<bool> {
+        let (ipc, child_ipc) = UnixStream::pair().unwrap();
+        ipc.set_nonblocking(true).unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::from(OwnedFd::from(child_ipc)))
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start synthetic renderer");
+        let pid = child.id();
+        let stdout = child.stdout.take().unwrap();
+        let (wake, _notifications) = channel::bounded(1);
+        let mut playback = Playback {
+            child,
+            ipc,
+            events: PlaybackEvents::default(),
+            frames: None,
+            pending_load: Some((
+                Url::parse("http://127.0.0.1/video.webm").unwrap(),
+                Instant::now() + Duration::from_secs(5),
+            )),
+            reporter: None,
+        };
+        playback.frames = Some(SurfaceFrames::start(stdout, wake).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let result = loop {
+            match playback.poll() {
+                Ok(None) => {
+                    assert!(Instant::now() < deadline, "renderer never finished");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                result => break result.map(|status| status.expect("terminal playback state")),
+            }
+        };
+        drop(playback);
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "helper was not reaped"
+        );
+        result
+    }
+
+    #[test]
+    fn renderer_exits_successfully_after_a_complete_frame() {
+        assert!(run_renderer(LOAD_AND_SEND_FRAME).expect("clean helper exit"));
+    }
+
+    #[test]
+    fn renderer_fails_before_readiness_even_with_zero_exit_status() {
+        for (script, expected) in [
+            ("exit 0", "read libmpv renderer readiness"),
+            (
+                "printf X; exit 0",
+                "invalid libmpv renderer readiness marker",
+            ),
+            (
+                "printf X; read -r message",
+                "invalid libmpv renderer readiness marker",
+            ),
+        ] {
+            let error = run_renderer(script).expect_err("missing or invalid readiness");
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn renderer_fails_on_a_truncated_frame_after_startup() {
+        for (partial, expected) in [
+            (r"\001\000", "read the rest of the libmpv frame header"),
+            (r"\001\000\001\000\001", "read libmpv frame pixels"),
+        ] {
+            let script = format!("{LOAD_AND_SEND_FRAME}\nprintf '{partial}'");
+            let error = run_renderer(&script).expect_err("truncated frame");
+            assert_eq!(error.to_string(), expected);
+        }
+    }
 
     #[test]
     fn transport_compacts_when_either_dimension_is_tight() {

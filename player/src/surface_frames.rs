@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use anyhow::{Context as _, Result, bail};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use smol::channel::Sender;
@@ -22,31 +23,39 @@ struct SurfaceFrame {
     pixels: Vec<u8>,
 }
 
-fn read_frame(pipe: &mut impl Read, mut pixels: Vec<u8>) -> io::Result<SurfaceFrame> {
+fn read_frame(pipe: &mut impl Read, mut pixels: Vec<u8>) -> Result<Option<SurfaceFrame>> {
     let mut dimensions = [0; 4];
-    pipe.read_exact(&mut dimensions)?;
+    let count = loop {
+        match pipe.read(&mut dimensions) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => break result.context("read libmpv frame header")?,
+        }
+    };
+    if count == 0 {
+        return Ok(None);
+    }
+    pipe.read_exact(&mut dimensions[count..])
+        .context("read the rest of the libmpv frame header")?;
     let width = u32::from(u16::from_le_bytes([dimensions[0], dimensions[1]]));
     let height = u32::from(u16::from_le_bytes([dimensions[2], dimensions[3]]));
     if width == 0 || height == 0 || width.max(height) > LONG_EDGE || width.min(height) > SHORT_EDGE
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid frame dimensions",
-        ));
+        bail!("invalid libmpv frame dimensions");
     }
     pixels.resize((width * height * 4) as usize, 0);
-    pipe.read_exact(&mut pixels)?;
-    Ok(SurfaceFrame {
+    pipe.read_exact(&mut pixels)
+        .context("read libmpv frame pixels")?;
+    Ok(Some(SurfaceFrame {
         width,
         height,
         pixels,
-    })
+    }))
 }
 
 pub(crate) struct SurfaceFrames {
     ready: Arc<AtomicBool>,
     latest: Arc<Mutex<Option<SurfaceFrame>>>,
-    reader: Option<JoinHandle<()>>,
+    reader: Option<JoinHandle<Result<()>>>,
 }
 
 impl SurfaceFrames {
@@ -69,6 +78,22 @@ impl SurfaceFrames {
         self.ready.load(Ordering::Acquire)
     }
 
+    pub(crate) fn poll_finished(&mut self) -> Result<bool> {
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| !reader.is_finished())
+        {
+            return Ok(false);
+        }
+        if let Some(reader) = self.reader.take() {
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("libmpv frame reader panicked"))??;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn take(&self) -> Option<Arc<RenderImage>> {
         let frame = self.latest.lock().ok()?.take()?;
         let image = RgbaImage::from_raw(frame.width, frame.height, frame.pixels)?;
@@ -82,22 +107,27 @@ fn receive_frames(
     ready: &AtomicBool,
     latest: &Mutex<Option<SurfaceFrame>>,
     frame_ready: &Sender<()>,
-) {
+) -> Result<()> {
     let mut marker = [0];
-    if pipe.read_exact(&mut marker).is_err() || marker != *b"R" {
-        return;
+    pipe.read_exact(&mut marker)
+        .context("read libmpv renderer readiness")?;
+    if marker != *b"R" {
+        bail!("invalid libmpv renderer readiness marker");
     }
     ready.store(true, Ordering::Release);
     let _ = frame_ready.try_send(());
     let mut buffer = Vec::new();
-    while let Ok(frame) = read_frame(&mut pipe, buffer) {
-        let Ok(mut latest) = latest.lock() else { break };
+    while let Some(frame) = read_frame(&mut pipe, buffer)? {
+        let mut latest = latest
+            .lock()
+            .map_err(|_| anyhow::anyhow!("libmpv frame buffer poisoned"))?;
         // Keep just the newest unread frame and coalesce pending notifications.
         let previous = latest.replace(frame);
         drop(latest);
         buffer = previous.map_or_else(Vec::new, |previous| previous.pixels);
         let _ = frame_ready.try_send(());
     }
+    Ok(())
 }
 
 impl Drop for SurfaceFrames {
@@ -162,7 +192,7 @@ mod tests {
                 _ => {}
             },
         };
-        receive_frames(stream, &ready, &latest, &wake);
+        receive_frames(stream, &ready, &latest, &wake).expect("clean end of the frame stream");
         assert_eq!(
             notifications.try_recv(),
             Ok(()),
@@ -178,10 +208,14 @@ mod tests {
         let mut pipe = &[
             2, 0, 1, 0, 1, 2, 3, 255, 4, 5, 6, 255, 1, 0, 1, 0, 7, 8, 9, 255,
         ][..];
-        let first = read_frame(&mut pipe, Vec::new()).expect("read the first frame");
+        let first = read_frame(&mut pipe, Vec::new())
+            .unwrap()
+            .expect("first frame");
         assert_eq!((first.width, first.height), (2, 1));
         assert_eq!(first.pixels, [1, 2, 3, 255, 4, 5, 6, 255]);
-        let second = read_frame(&mut pipe, first.pixels).expect("read the second frame");
+        let second = read_frame(&mut pipe, first.pixels)
+            .unwrap()
+            .expect("second frame");
         assert_eq!((second.width, second.height), (1, 1));
         assert_eq!(second.pixels, [7, 8, 9, 255]);
         assert!(pipe.is_empty());
@@ -192,8 +226,8 @@ mod tests {
         for mut header in [&[0, 0, 1, 0][..], &[1, 5, 1, 0], &[209, 2, 209, 2]] {
             let result = read_frame(&mut header, Vec::new());
             assert_eq!(
-                result.err().map(|error| error.kind()),
-                Some(io::ErrorKind::InvalidData)
+                result.err().map(|error| error.to_string()).as_deref(),
+                Some("invalid libmpv frame dimensions")
             );
         }
     }
