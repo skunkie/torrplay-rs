@@ -31,6 +31,23 @@ if rpm -q torrplay-service >/dev/null || rpm -q torrplay-client >/dev/null || ge
   fail "the guest must start with no TorrPlay packages or test user"
 fi
 [[ ! -e $settings && ! -L $settings ]] || fail "the guest already has startup settings"
+
+if [[ -f $scripts/use-prepared-workstation ]]; then
+  # Under emulation, cloud-init can finish its network stage before udev
+  # presents the network adapter to NetworkManager.
+  printf '\n== wait for Fedora repository access\n'
+  deadline=$((SECONDS + 120))
+  until [[ -n $(ip -4 route show default) ]] &&
+      timeout 5 getent ahostsv4 mirrors.fedoraproject.org >/dev/null; do
+    if (( SECONDS >= deadline )); then
+      ip -brief address
+      ip -4 route
+      fail "the guest could not reach Fedora repository DNS"
+    fi
+    sleep 1
+  done
+fi
+
 work=$(mktemp -d)
 chmod 0755 "$work"
 cleanup() {
