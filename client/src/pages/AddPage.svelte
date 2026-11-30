@@ -44,6 +44,7 @@ SPDX-License-Identifier: MIT
   let waitError = $state<string>();
   /** Counts what is being added, so a response for an earlier one is ignored. */
   let generation = 0;
+  let retryPreview = $state<number>();
   let stopWaiting: (() => void) | undefined;
   /** The temporary torrent a magnet URI runs in to get its files, and whether
    * this page created it, and so may delete it if it goes unused. */
@@ -206,6 +207,11 @@ SPDX-License-Identifier: MIT
       if (hash) await findExisting(hash, mine);
     } catch (failure) {
       if (mine !== generation) return;
+      if (failure instanceof ApiError && failure.type === "engine-unavailable") {
+        pollFailure(failure);
+        retryPreview = mine;
+        return;
+      }
       readError = refused(failure) ? t().add.fileInvalid : failureMessage(failure);
       clearAddition();
     }
@@ -215,6 +221,7 @@ SPDX-License-Identifier: MIT
     const source = addition.source;
     const mine = ++generation;
     untrack(() => {
+      retryPreview = undefined;
       stopWaiting?.();
       stopWaiting = undefined;
       abandon();
@@ -229,6 +236,16 @@ SPDX-License-Identifier: MIT
         readError = undefined;
         void read(source, mine);
       }
+    });
+  });
+
+  $effect(() => {
+    const mine = retryPreview;
+    if (mine === undefined || engine.status !== "ready") return;
+    untrack(() => {
+      retryPreview = undefined;
+      const source = addition.source;
+      if (source?.kind === "file" && mine === generation) void read(source, mine);
     });
   });
 

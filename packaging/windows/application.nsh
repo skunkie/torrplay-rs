@@ -443,4 +443,24 @@ FunctionEnd
   !insertmacro TorrPlayUninstallHelpShortcut "${TORRPLAY_HELP_SHORTCUT_RU}" $TorrPlayRussianHelpShortcutId $TorrPlayRussianHelpShortcutTarget $TorrPlayRussianHelpShortcutState
   DeleteRegKey /ifempty SHCTX "${TORRPLAY_HELP_SHORTCUT_KEY}"
   DeleteRegKey /ifempty SHCTX "Software\${BUNDLEID}"
+
+  ; Tauri attempts the executable deletion once. A scanner can still have the
+  ; newly installed file open after the application itself has stopped.
+  Push $R0
+  StrCpy $R0 0
+  ${While} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${If} $R0 >= 20
+      ${ExitWhile}
+    ${EndIf}
+    Sleep 500
+    Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+    IntOp $R0 $R0 + 1
+  ${EndWhile}
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    DetailPrint "Could not remove $INSTDIR\${MAINBINARYNAME}.exe"
+    SetErrorLevel 1
+  ${ElseIf} $R0 > 0
+    RMDir "$INSTDIR"
+  ${EndIf}
+  Pop $R0
 !macroend
