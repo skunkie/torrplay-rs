@@ -104,8 +104,9 @@ repository can be considered separately.
    with a changed settings template and an edited installed file.
    Verify the running, stopped, disabled, and masked cases, a manual
    unit collision, and erase and reinstall with the same UID, settings,
-   and data. Set a nondefault listen port and run the client as an ordinary
-   user after upgrade and reinstall to verify it reads the retained file.
+   and data. In the x86_64 desktop suite, set a nondefault listen port and
+   run the client as an ordinary user after upgrade and reinstall to verify
+   it reads the retained file.
    Separately verify signatures and checksums and install and upgrade
    the signed local RPM files with DNF using `localpkg_gpgcheck=1`.
    Verify that DNF rejects a well-formed RPM signed with an untrusted key
@@ -113,12 +114,14 @@ repository can be considered separately.
    the ephemeral key separate from release signing.
 5. Document local builds and package operations in the development guide.
    Verify release signatures and checksums before publishing.
-6. Move ARM64 Workstation image preparation outside pull request CI.
-   Publish a checksum-pinned image after the full desktop suite passes
-   from a disposable writable disk. Keep fresh signed TorrPlay RPM
-   installs and the same desktop checks in CI. Activation and hosted
-   verification of the faster path are pending. See the
-   [development guide](../development.md#preparing-the-fedora-arm64-workstation-image).
+6. Test a fresh signed RPM installation and service startup with SELinux
+   enforcing on the official Fedora ARM64 Workstation disk. Keep the
+   guest overlay disposable and download the official disk on each run.
+   Run the full desktop playback and Help suite on x86_64. Run the
+   service lifecycle and signed DNF transaction suites on both
+   architectures. See the [development guide][arm64-workstation-test].
+
+[arm64-workstation-test]: ../development.md#testing-signed-rpm-installation-on-fedora-arm64-workstation
 
 ## Consequences
 

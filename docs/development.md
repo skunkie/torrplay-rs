@@ -853,70 +853,54 @@ fixtures=target/fedora-dnf/fixtures
 
 ### Testing Fedora desktop playback and offline Help
 
-The desktop jobs boot Fedora 45 and install the signed service and client
-RPMs on a fresh writable disk backed by a read-only image. Each test boot
-receives its own seed with the current signed RPMs. Both architectures
-provision Fedora Workstation's DNF environment during the test until a
-verified aarch64 image is published and pinned. The x86_64 job continues to
-provision Workstation during the test after the aarch64 image is enabled.
+The x86_64 desktop job provisions Fedora 45 Workstation and installs the
+current signed service and client RPMs on a fresh writable disk. It uses
+an isolated X11 display and an ordinary user. After setup, the guest
+disconnects its external network. The installed client plays VP9/Opus
+WebM and H.264/AAC MP4 served by the installed service from a synthetic
+loopback swarm. The test verifies decoded video and records audio through
+the session's PipeWire monitor. The title-bar **Help** button and the
+installed applications-menu entry both open the local HTML through
+Fedora's HTML file handler, which renders the page in WebKitGTK.
 
-The jobs use an isolated X11 display and an ordinary user. After setup,
-the guest disconnects its external network. The installed client plays
-VP9/Opus WebM and H.264/AAC MP4 served by the installed service
-from a synthetic loopback swarm. The test verifies decoded video and records
-audio through the session's PipeWire monitor. The title-bar **Help** button
-and the installed applications-menu entry both open the local HTML through
-Fedora's HTML file handler, which renders the page in WebKitGTK during the
-test.
+The job validates the installed references and restarts the client after
+an upgrade and after a removal and reinstall. Each launch must discover
+the service's retained nondefault listen address from the installed settings
+file.
 
-The jobs also validate the installed references and restart the client after
-an upgrade and after a removal and reinstall. Each launch must discover the
-service's retained nondefault listen address from the installed settings file.
-
-Download `signed-dnf-fedora-aarch64` into `target/fedora-desktop/fixtures`
-and install the lifecycle VM tools and FFmpeg with its `libx264` encoder on
-the host. For x86_64, use the corresponding artifact and guest architecture.
+Download `signed-dnf-fedora-x86_64` into `target/fedora-desktop/fixtures`
+and install the lifecycle VM tools and FFmpeg with its `libx264` encoder
+on the host.
 
 ```sh
 fixtures=target/fedora-desktop/fixtures
 (cd "$fixtures" && sha256sum --check SHA256SUMS) &&
-    FEDORA_VM_ARCH=aarch64 bash scripts/run-fedora-service-vm.sh --desktop \
+    FEDORA_VM_ARCH=x86_64 bash scripts/run-fedora-service-vm.sh --desktop \
         "$fixtures" target/fedora-desktop/serial.log
 ```
 
-#### Preparing the Fedora ARM64 Workstation image
+### Testing signed RPM installation on Fedora ARM64 Workstation
 
-The faster ARM64 path is pending its first verified image and hosted CI
-run. Use the **Prepare Fedora Workstation ARM64 image** workflow on
-`main` and give it a successful **CI** run ID for the same commit. The
-preparation workflow builds the full Workstation environment from the
-checksum-pinned Fedora Cloud image. It runs the desktop suite with the
-signed RPM fixtures from that CI run on a disposable disk and verifies
-that the backing image's SHA-256 is unchanged before uploading it.
+CI downloads and verifies the official Fedora 45 ARM64 Workstation disk
+for each run. The test installs both signed TorrPlay RPMs from scratch,
+checks the installed settings, service account, service preset, and Help
+file, and starts the service with SELinux enforcing. It polls over loopback
+after disconnecting the guest's external network. Package lifecycle and
+signed DNF transaction checks also run on ARM64. Playback and graphical
+Help launch are covered by the x86_64 desktop job.
 
-After the preparation workflow succeeds, set the repository variable
-`FEDORA_45_WORKSTATION_IMAGE` to the run ID and SHA-256 printed in its
-summary, separated by one space. The ARM64 job downloads
-`workstation-aarch64.qcow2` from exactly that run and verifies the image
-against the pin before booting. Check that CI completes with the pinned
-image before treating the speedup as active. Dispatch a new preparation
-run and update the pin before the artifact expires or when changing the
-image recipe. A configured pin that fails to download or verify fails
-the job. With the pin unset, CI runs the full desktop suite directly
-from Fedora Cloud. Callers of reusable CI need `actions: read` for the
-cross-run artifact download.
+The test uses a disposable overlay, checks that the backing disk stays
+unchanged, and uploads the serial console. The extracted disk and
+overlay are removed when the script exits.
 
-To reuse the Workstation setup locally, prepare an image once and pass its
-path to subsequent desktop runs. Keep the guest architecture the same for
-both commands.
+Download `signed-dnf-fedora-aarch64` into
+`target/fedora-workstation/fixtures`. On the host, install the ARM64
+lifecycle VM tools plus `libguestfs-tools` and `xz-utils`.
+The guest setup uses `sudo virt-customize` to configure the overlay.
 
 ```sh
-image=target/fedora-desktop/workstation-aarch64.qcow2
-FEDORA_VM_ARCH=aarch64 bash scripts/run-fedora-service-vm.sh --prepare-workstation \
-    "$image" target/fedora-desktop/workstation-serial.log
-FEDORA_VM_ARCH=aarch64 FEDORA_WORKSTATION_IMAGE="$image" \
-    bash scripts/run-fedora-service-vm.sh --desktop \
-        target/fedora-desktop/fixtures target/fedora-desktop/serial.log
+FEDORA_VM_ARCH=aarch64 bash scripts/run-fedora-service-vm.sh --workstation-smoke \
+    target/fedora-workstation/fixtures target/fedora-workstation/serial.log
 ```
 
 ## Generating offline help
