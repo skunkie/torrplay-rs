@@ -97,13 +97,8 @@ dnf_checked install "$fixtures/repo/service.rpm" "$fixtures/repo/client.rpm"
 check_packages "$fixtures/repo/service.rpm" "$fixtures/repo/client.rpm"
 rpm -q webkit2gtk4.1 xdg-utils gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav
 
-if [[ -f $scripts/use-prepared-workstation ]]; then
-  stage "verify the prepared Fedora Workstation image"
-  [[ -f /var/lib/torrplay-ci/workstation-prepared ]] || fail "the Workstation image was not provisioned"
-else
-  stage "provision the Fedora Workstation environment and the desktop test tools"
-  bash "$scripts/provision-fedora-workstation.sh"
-fi
+stage "provision the Fedora Workstation environment and the desktop test tools"
+bash "$scripts/provision-fedora-workstation.sh"
 useradd --create-home --shell /bin/bash "$user"
 install -d -m 0700 -o "$user" "$work/runtime"
 check_references
