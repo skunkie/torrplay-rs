@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
+use smol::channel::Sender;
 
 // Each tightly packed BGRA frame starts with little-endian u16 dimensions.
 const LONG_EDGE: u32 = 1280;
@@ -49,28 +50,14 @@ pub(crate) struct SurfaceFrames {
 }
 
 impl SurfaceFrames {
-    pub(crate) fn start(mut pipe: ChildStdout) -> io::Result<Self> {
+    pub(crate) fn start(pipe: ChildStdout, frame_ready: Sender<()>) -> io::Result<Self> {
         let latest = Arc::new(Mutex::new(None));
         let ready = Arc::new(AtomicBool::new(false));
         let signal = ready.clone();
         let output = latest.clone();
         let reader = thread::Builder::new()
             .name("mpv-surface-frames".into())
-            .spawn(move || {
-                let mut marker = [0];
-                if pipe.read_exact(&mut marker).is_err() || marker != *b"R" {
-                    return;
-                }
-                signal.store(true, Ordering::Release);
-                let mut buffer = Vec::new();
-                while let Ok(frame) = read_frame(&mut pipe, buffer) {
-                    let Ok(mut output) = output.lock() else { break };
-                    // Keep one unread frame. If GPUI falls behind, drop the older frame.
-                    buffer = output
-                        .replace(frame)
-                        .map_or_else(Vec::new, |previous| previous.pixels);
-                }
-            })?;
+            .spawn(move || receive_frames(pipe, &signal, &output, &frame_ready))?;
         Ok(Self {
             ready,
             latest,
@@ -90,6 +77,29 @@ impl SurfaceFrames {
     }
 }
 
+fn receive_frames(
+    mut pipe: impl Read,
+    ready: &AtomicBool,
+    latest: &Mutex<Option<SurfaceFrame>>,
+    frame_ready: &Sender<()>,
+) {
+    let mut marker = [0];
+    if pipe.read_exact(&mut marker).is_err() || marker != *b"R" {
+        return;
+    }
+    ready.store(true, Ordering::Release);
+    let _ = frame_ready.try_send(());
+    let mut buffer = Vec::new();
+    while let Ok(frame) = read_frame(&mut pipe, buffer) {
+        let Ok(mut latest) = latest.lock() else { break };
+        // Keep just the newest unread frame and coalesce pending notifications.
+        let previous = latest.replace(frame);
+        drop(latest);
+        buffer = previous.map_or_else(Vec::new, |previous| previous.pixels);
+        let _ = frame_ready.try_send(());
+    }
+}
+
 impl Drop for SurfaceFrames {
     fn drop(&mut self) {
         // Playback reaps the helper before dropping this reader, so stdout is closed.
@@ -101,8 +111,67 @@ impl Drop for SurfaceFrames {
 
 #[cfg(test)]
 mod tests {
-    use super::read_frame;
+    use super::{SurfaceFrame, read_frame, receive_frames};
+    use smol::channel;
     use std::io;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn wakes_on_readiness_coalesces_frames_and_rearms_after_consumption() {
+        struct FrameStream<'a> {
+            bytes: io::Cursor<&'a [u8]>,
+            before_read: &'a dyn Fn(u64),
+        }
+
+        impl io::Read for FrameStream<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                // Let the consumer drain notifications at defined points in the stream.
+                (self.before_read)(self.bytes.position());
+                self.bytes.read(buffer)
+            }
+        }
+
+        const AFTER_READY: u64 = 1;
+        const AFTER_TWO_FRAMES: u64 = AFTER_READY + 2 * 8;
+        let ready = AtomicBool::new(false);
+        let latest = Mutex::new(None::<SurfaceFrame>);
+        let (wake, notifications) = channel::bounded(1);
+        let stream = FrameStream {
+            bytes: io::Cursor::new(&[
+                b'R', 1, 0, 1, 0, 1, 2, 3, 255, 1, 0, 1, 0, 4, 5, 6, 255, 1, 0, 1, 0, 7, 8, 9, 255,
+            ]),
+            before_read: &|offset| match offset {
+                AFTER_READY => {
+                    assert!(ready.load(Ordering::Acquire));
+                    assert!(latest.lock().unwrap().is_none());
+                    assert_eq!(
+                        notifications.try_recv(),
+                        Ok(()),
+                        "readiness wakes the player"
+                    );
+                }
+                AFTER_TWO_FRAMES => {
+                    assert_eq!(notifications.try_recv(), Ok(()), "frames wake the player");
+                    assert!(notifications.try_recv().is_err());
+                    let frame = latest.lock().unwrap().take().unwrap();
+                    assert_eq!(frame.pixels, [4, 5, 6, 255]);
+                }
+                _ => {}
+            },
+        };
+        receive_frames(stream, &ready, &latest, &wake);
+        assert_eq!(
+            notifications.try_recv(),
+            Ok(()),
+            "a later frame wakes the player again"
+        );
+        assert!(notifications.try_recv().is_err());
+        let frame = latest.into_inner().unwrap().unwrap();
+        assert_eq!(frame.pixels, [7, 8, 9, 255]);
+    }
 
     #[test]
     fn reads_each_frames_own_dimensions_and_pixels() {
