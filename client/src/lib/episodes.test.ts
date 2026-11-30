@@ -5,7 +5,14 @@
 import { expect, it } from "vitest";
 
 import { file, progress, torrent } from "../testing";
-import { firstVideo, nextEpisode, playables, resumeItem, seasons } from "./episodes";
+import {
+  episodeNeighbors,
+  firstVideo,
+  nextEpisode,
+  playables,
+  resumeItem,
+  seasons,
+} from "./episodes";
 
 const show = torrent(1, { kind: "series" });
 
@@ -57,6 +64,9 @@ it("follows an episode with the next in season order", () => {
   expect(nextEpisode(items, id("s01e02.mkv"))?.file.path.at(-1)).toBe("s02e01.mkv");
   expect(nextEpisode(items, id("s02e01.mkv"))).toBeUndefined();
   expect(nextEpisode(items, id("trailer.mkv"))).toBeUndefined();
+  expect(episodeNeighbors(items, id("s01e01.mkv"))?.previous).toBeUndefined();
+  expect(episodeNeighbors(items, id("s02e01.mkv"))?.previous?.file.id).toBe(id("s01e02.mkv"));
+  expect(episodeNeighbors(items, id("trailer.mkv"))).toBeUndefined();
 });
 
 it.each([

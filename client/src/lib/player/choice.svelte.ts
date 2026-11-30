@@ -139,7 +139,7 @@ export function explicitPlayback(
   path: string,
   player?: Player,
   start_at?: number,
-  release?: Promise<void>,
+  prepareExternal?: () => Promise<void>,
   invoke?: InvokeChoice,
 ): boolean {
   if (!playerChoice.supported) return false;
@@ -164,7 +164,7 @@ export function explicitPlayback(
       .then(() => {
         if (!sameIdentity()) return;
         if (!playerChoice.options) throw new Error("Player options are unavailable");
-        if (!explicitPlayback(path, player, start_at, release, authorized)) navigate(path);
+        if (!explicitPlayback(path, player, start_at, prepareExternal, authorized)) navigate(path);
       })
       .catch(() => {
         if (!sameIdentity()) return;
@@ -177,6 +177,7 @@ export function explicitPlayback(
   if (selected === "built_in" && !current.external) return false;
   const stopped_installed = current.installed_active && confirm(t().playerChoice.stopInstalled);
   if (current.installed_active && !stopped_installed) return true;
+  const release = selected === "built_in" ? undefined : prepareExternal?.();
   playerChoice.failed = false;
   playerChoice.pending = true;
   let timer: ReturnType<typeof setTimeout>;

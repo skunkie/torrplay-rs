@@ -870,6 +870,118 @@ test.describe("on the real server", () => {
     await expect.poll(scrollTop).toBeLessThan(scrolled);
   });
 
+  async function openDesktopPlayback(page: Page, afterEpisode = false): Promise<Locator> {
+    await page.addInitScript((useExternalDefault) => {
+      const options = {
+        player: useExternalDefault ? ("torrplay" as const) : ("built_in" as const),
+        torrplay: true,
+        installed: null,
+        installed_active: false,
+        external: false,
+        unconfirmed: false,
+      };
+      const invoke: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
+        async ({ action }: { action: string }, before?: Promise<void>) => {
+          await before;
+          if (action !== "launch")
+            return {
+              ...options,
+              unconfirmed: sessionStorage.getItem("progress-warning") === "on",
+            };
+          sessionStorage.setItem("fullscreen-at-launch", String(!!document.fullscreenElement));
+          return { ...options, external: true };
+        },
+        { playbackAction: () => undefined },
+      );
+      window.__TORRPLAY_PLAYER_CHOICE__ = invoke;
+    }, afterEpisode);
+    await page.goto("/add");
+    await page.locator('input[type="file"]').setInputFiles(environment("TORRPLAY_E2E_TORRENT"));
+    await page.getByRole("button", { name: "Add to library" }).click();
+    const path = await page.locator("a[data-playback][data-focus-start]").getAttribute("href");
+    if (!path) throw new Error("The title's playback action has no watch URL");
+    if (afterEpisode) {
+      const torrent = `/api/v1/torrents/${path.split("/")[2]}`;
+      await page.route(
+        (url) => url.pathname === torrent,
+        async (route) => {
+          const response = await route.fetch();
+          await route.fulfill({ response, json: { ...(await response.json()), kind: "series" } });
+        },
+      );
+      await page.route(
+        (url) => url.pathname === `${torrent}/files`,
+        async (route) => {
+          const response = await route.fetch();
+          const listed = (await response.json()) as { items: { id: string }[] };
+          const [first] = listed.items;
+          if (!first) throw new Error("The torrent has no file");
+          await route.fulfill({
+            response,
+            json: {
+              ...listed,
+              items: [
+                { ...first, episode: { season: 1, number: 1 } },
+                { ...first, id: "fil_test_next_episode", episode: { season: 1, number: 2 } },
+              ],
+            },
+          });
+        },
+      );
+    }
+    await page.goto(path);
+    const preload = page.getByRole("button", { name: "Play now" });
+    const video = page.locator("video");
+    await preload.or(video).first().waitFor();
+    if (await preload.isVisible()) await preload.click();
+    await expect(video).toBeVisible();
+    return video;
+  }
+
+  test("keeps the toolbar reachable when a desktop progress warning wraps", async ({ page }) => {
+    const video = await openDesktopPlayback(page);
+    await page.setViewportSize({ width: 360, height: 200 });
+    await video.evaluate((element: HTMLMediaElement) => element.pause());
+    await page.evaluate(() => sessionStorage.setItem("progress-warning", "on"));
+    const controls = page.locator("media-controls");
+    await expect(
+      controls.getByText("Some playback progress could not be confirmed."),
+    ).toBeVisible();
+    await page.mouse.move(180, 100);
+    await expect(controls).toHaveAttribute("data-visible", "");
+    await page.mouse.wheel(0, 120);
+    await expect.poll(() => controls.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    await expect(controls.getByRole("button", { name: "Enter fullscreen" })).toBeInViewport({
+      ratio: 1,
+    });
+  });
+
+  for (const from of ["the chooser", "Play now after an episode"] as const) {
+    test(`exits fullscreen before handing off from ${from}`, async ({ page }) => {
+      const afterEpisode = from !== "the chooser";
+      const video = await openDesktopPlayback(page, afterEpisode);
+      await page.keyboard.press("f");
+      await expect
+        .poll(() => page.evaluate(() => document.fullscreenElement?.localName))
+        .toBe("media-container");
+      if (afterEpisode) {
+        await video.evaluate((element: HTMLMediaElement) => {
+          element.pause();
+          element.dispatchEvent(new Event("ended"));
+        });
+        await page.getByRole("link", { name: "Play now" }).click();
+      } else {
+        await page.mouse.move(360, 180);
+        await page.getByRole("button", { name: "Choose player" }).click();
+        await page.getByRole("button", { name: "TorrPlay Player" }).click();
+      }
+      await expect
+        .poll(() => page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")))
+        .toBe("false");
+      await expect(page.getByRole("button", { name: "Play in built-in player" })).toBeVisible();
+    });
+  }
+
   test("shows a poster at once when it is replaced", async ({ page }) => {
     await page.goto("/add");
     await page.locator('input[type="file"]').setInputFiles(environment("TORRPLAY_E2E_TORRENT"));
@@ -1083,6 +1195,16 @@ test.describe("on the real server", () => {
       await expect(page.getByRole("button", { name: "Play now" })).toBeVisible();
       return page.locator("section[data-hero]");
     }
+
+    test("keeps the cursor visible on preload and error screens", async ({ page }) => {
+      await open(page, 900, 600);
+      const player = page.locator("media-container");
+      await expect(player).not.toHaveCSS("cursor", "none");
+
+      await page.goto("/demo/watch/trr_aaaaaaaaaaaaaaaaaaaaaaaaa1/fil_missing");
+      await expect(page.getByRole("alert")).toHaveText("This file is not in the torrent.");
+      await expect(player).not.toHaveCSS("cursor", "none");
+    });
 
     for (const [shape, width, height] of [
       ["tall", 360, 640],
@@ -2167,7 +2289,11 @@ test.describe("with only a remote's arrows and confirming key", () => {
     expect(await media((held) => held.currentTime < 5)).toBe(true);
     // Stays in the row rather than falling to the controls below.
     await page.keyboard.press("ArrowRight");
-    await expect(page.locator("media-seek-button").last()).toBeFocused();
+    const next = page.getByRole("button", { name: "Next episode" });
+    await expect(next).toBeFocused();
+    await page.keyboard.press("ArrowRight");
+    await expect(next).toBeFocused();
+    await page.keyboard.press("ArrowLeft");
     await page.keyboard.press("ArrowLeft");
     await page.keyboard.press("ArrowUp");
     await expect(page.getByRole("link", { name: "Back" })).toBeFocused();
@@ -2217,6 +2343,7 @@ test.describe("with only a remote's arrows and confirming key", () => {
     await rewind();
     await expect(bars).not.toHaveAttribute("data-held", /.*/, { timeout: 8_000 });
     await expect.poll(() => bars.evaluate((held) => getComputedStyle(held).opacity)).toBe("0");
+    await expect(page.locator("media-container")).toHaveCSS("cursor", "none");
     await rewind();
     await page.keyboard.press("ArrowRight");
     await expect.poll(() => media((held) => held.currentTime >= 9)).toBe(true);
@@ -2237,6 +2364,140 @@ test.describe("with only a remote's arrows and confirming key", () => {
     await page.getByRole("button", { name: "Play now" }).click();
     await expect(page.locator("video")).toBeVisible();
   }
+
+  test("scales the episode controls in narrow and short windows and keeps the seek row separate", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1024, height: 576 });
+    await openPlayer(page);
+    const controls = page.locator("media-controls");
+    await page.locator("video").evaluate((video: HTMLMediaElement) => video.pause());
+    const sideButtons = [
+      "Previous episode",
+      "Seek backward 10 seconds",
+      "Seek forward 10 seconds",
+      "Next episode",
+    ].map((name) => controls.getByRole("button", { name }));
+    const clocks = controls.locator("media-time");
+    await expect(clocks).toHaveCount(2);
+
+    async function bounds(control: Locator) {
+      const box = await control.boundingBox();
+      if (!box) throw new Error("A playback control has no bounds");
+      return box;
+    }
+
+    async function layout() {
+      const [player, back, play, seek, mute, fullscreen, elapsed, duration, sides] =
+        await Promise.all([
+          bounds(page.locator("media-container")),
+          bounds(controls.getByRole("link", { name: "Back" })),
+          bounds(controls.getByRole("button", { name: /^(Play|Pause)$/ })),
+          bounds(controls.locator("media-time-slider")),
+          bounds(controls.getByRole("button", { name: /^(Mute|Unmute)$/ })),
+          bounds(controls.getByRole("button", { name: "Enter fullscreen" })),
+          bounds(clocks.first()),
+          bounds(clocks.last()),
+          Promise.all(sideButtons.map(bounds)),
+        ]);
+      return {
+        playSize: play.width,
+        sideSizes: sides.map(({ width }) => width),
+        usable:
+          play.width >= 55.5 &&
+          play.width <= 72.5 &&
+          Math.abs(play.height - play.width) < 1 &&
+          sides.every(
+            ({ width, height }) =>
+              width >= 43.5 && width <= 56.5 && width < play.width && Math.abs(height - width) < 1,
+          ),
+        centered: Math.abs(play.x + play.width / 2 - (player.x + player.width / 2)) < 1,
+        clear:
+          back.y + back.height < play.y &&
+          play.y + play.height < seek.y &&
+          elapsed.x + elapsed.width < seek.x &&
+          seek.x + seek.width < duration.x &&
+          seek.y + seek.height < Math.min(mute.y, fullscreen.y) &&
+          Math.max(mute.y + mute.height, fullscreen.y + fullscreen.height) <=
+            player.y + player.height,
+      };
+    }
+
+    await expect.poll(layout).toMatchObject({ usable: true, centered: true, clear: true });
+    const wide = await layout();
+    for (const size of [
+      { width: 360, height: 576 },
+      { width: 1024, height: 270 },
+      { width: 1024, height: 200 },
+      { width: 360, height: 200 },
+    ]) {
+      await page.setViewportSize(size);
+      await expect
+        .poll(async () => {
+          const compact = await layout();
+          return {
+            usable: compact.usable,
+            centered: compact.centered,
+            clear: compact.clear,
+            shrank:
+              compact.playSize < wide.playSize &&
+              compact.sideSizes.every((width, index) => width < (wide.sideSizes[index] ?? 0)),
+          };
+        })
+        .toEqual({ usable: true, centered: true, clear: true, shrank: true });
+    }
+  });
+
+  test("keeps short-window controls visible while scrolling during playback", async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 180 });
+    await page.clock.install();
+    await openPlayer(page);
+    await expect
+      .poll(() => page.locator("video").evaluate((video: HTMLMediaElement) => video.paused))
+      .toBe(false);
+    const controls = page.locator("media-controls");
+    await page.mouse.move(500, 90);
+    await expect(controls).toHaveAttribute("data-visible", "");
+    await page.clock.fastForward(1_500);
+    await page.mouse.wheel(0, 120);
+    await expect.poll(() => controls.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    await expect
+      .poll(() =>
+        page.locator("media-fullscreen-button").evaluate((element) => {
+          const bounds = element.getBoundingClientRect();
+          return bounds.top >= 0 && bounds.bottom <= innerHeight;
+        }),
+      )
+      .toBe(true);
+
+    await page.clock.fastForward(800);
+    await expect(controls).toHaveAttribute("data-visible", "");
+    await page.mouse.wheel(0, -120);
+    await expect.poll(() => controls.evaluate((element) => element.scrollTop)).toBe(0);
+
+    await page.clock.fastForward(2_100);
+    await expect(controls).not.toHaveAttribute("data-visible", /.*/);
+  });
+
+  test("switches to the next episode and back without leaving fullscreen", async ({ page }) => {
+    await openPlayer(page);
+    const original = new URL(page.url()).pathname;
+    const fullscreen = () =>
+      page.evaluate(() => document.fullscreenElement?.localName === "media-container");
+    await page.keyboard.press("f");
+    await expect.poll(fullscreen).toBe(true);
+    await page.keyboard.press("ArrowUp");
+    await page.getByRole("button", { name: "Next episode" }).click();
+    await expect(page).not.toHaveURL(original);
+    await expect.poll(fullscreen).toBe(true);
+    const preload = page.getByRole("button", { name: "Play now" });
+    await preload.or(page.locator("media-play-button")).first().waitFor();
+    if (await preload.isVisible()) await preload.click();
+    await page.keyboard.press("ArrowUp");
+    await page.getByRole("button", { name: "Previous episode" }).click();
+    await expect(page).toHaveURL(original);
+    await expect.poll(fullscreen).toBe(true);
+  });
 
   test("keeps focus on Play now after the player was left by its Back link", async ({ page }) => {
     await openPlayer(page);

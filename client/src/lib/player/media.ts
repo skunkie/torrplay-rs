@@ -20,6 +20,74 @@ export function isPaused(media: HTMLMediaElement): boolean {
   return media.paused;
 }
 
+/** Exits fullscreen for this player before another player opens. */
+export async function exitPlayerFullscreen(
+  container: HTMLElement,
+  media: HTMLMediaElement | undefined,
+): Promise<void> {
+  const owner = container.ownerDocument as Document & {
+    webkitFullscreenElement?: Element | null;
+    webkitExitFullscreen?: () => void;
+  };
+  const video = media as
+    | (HTMLMediaElement & {
+        webkitPresentationMode?: string;
+        webkitSetPresentationMode?: (mode: "inline") => void;
+      })
+    | undefined;
+  const owns = (element: Element | null | undefined) =>
+    element != null && (element === container || element === video);
+  if (video?.webkitPresentationMode === "fullscreen" && video.webkitSetPresentationMode) {
+    const exit = video.webkitSetPresentationMode.bind(video);
+    await waitForFullscreenExit(
+      video,
+      "webkitpresentationmodechanged",
+      () => video.webkitPresentationMode !== "fullscreen",
+      () => exit("inline"),
+    );
+  } else if (owns(owner.fullscreenElement)) {
+    await owner.exitFullscreen();
+  } else if (owns(owner.webkitFullscreenElement) && owner.webkitExitFullscreen) {
+    await waitForFullscreenExit(
+      owner,
+      "webkitfullscreenchange",
+      () => !owns(owner.webkitFullscreenElement),
+      owner.webkitExitFullscreen.bind(owner),
+    );
+  }
+}
+
+/** WebKit's void exit methods report their result through a state-change event. */
+function waitForFullscreenExit(
+  target: EventTarget,
+  event: string,
+  exited: () => boolean,
+  exit: () => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("Fullscreen did not exit"));
+    }, 2_000);
+    const finish = () => {
+      if (!exited()) return;
+      clearTimeout(timer);
+      controller.abort();
+      resolve();
+    };
+    target.addEventListener(event, finish, { signal: controller.signal });
+    try {
+      exit();
+      finish();
+    } catch (error) {
+      clearTimeout(timer);
+      controller.abort();
+      reject(error);
+    }
+  });
+}
+
 /** Holds playback activity until the element pauses, ends, or is detached. */
 export function trackPlayback(
   media: HTMLMediaElement,

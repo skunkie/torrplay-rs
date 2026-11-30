@@ -73,15 +73,20 @@ arguments.
 ### Launch and recovery
 
 Explicit playback actions use the saved default. This includes **Play**
-and **Resume** on titles and files, episode actions, Home's **Up next**,
-**Play now** after adding a torrent, and the explicit play action at the
-end of an episode. Direct links to `/watch`, history navigation,
+and **Resume** on titles and files, episode actions on title pages, Home's
+**Up next**, **Play now** after adding a torrent, and the explicit play
+action at the end of an episode. Direct links to `/watch`, history navigation,
 reloads, and the built-in player's next-episode countdown use the
 built-in player and leave the saved default alone. If TorrPlay has a
 pending native launch, a GPUI session, or an outstanding installed-player
 handoff, passive navigation can open the watch page. Starting playback
 there requires an explicit **Play in built-in player** action and follows
 the switch rules below.
+
+Previous and next episode buttons inside a player stay in that player.
+They preserve fullscreen and leave the saved default alone. Switching
+from the built-in player to an external player exits built-in fullscreen
+before opening the other player.
 
 When multiple players are available, put **Choose player** beside the
 primary action on a title, file, or episode. Offer the same chooser on

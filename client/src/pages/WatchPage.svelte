@@ -11,7 +11,7 @@ SPDX-License-Identifier: MIT
   import type { PlaybackGrant, Progress, Torrent, TorrentFile } from "../lib/backend";
   import { useBackend } from "../lib/context";
   import { fileName, torrentTitle } from "../lib/describe";
-  import { nextEpisode, playables } from "../lib/episodes";
+  import { episodeNeighbors, playables } from "../lib/episodes";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
   import { goBack, navigate } from "../lib/navigation.svelte";
   import { namePage } from "../lib/page-title.svelte";
@@ -38,9 +38,10 @@ SPDX-License-Identifier: MIT
   interface Props {
     torrentId: string;
     fileId: string;
+    exitPlaybackFullscreen: (media: HTMLMediaElement | undefined) => Promise<void>;
   }
 
-  let { torrentId, fileId }: Props = $props();
+  let { torrentId, fileId, exitPlaybackFullscreen }: Props = $props();
 
   const backend = useBackend();
   const grants = playbackGrants(backend);
@@ -102,17 +103,22 @@ SPDX-License-Identifier: MIT
     }
   }
 
+  async function prepareExternal(sample = media && sampleOf(media)): Promise<void> {
+    if (sample) saver?.flush(sample, false);
+    held = true;
+    const outgoing = preload;
+    await Promise.all([exitPlaybackFullscreen(media), tick().then(() => outgoing?.release())]);
+  }
+
   function choosePlayer(player: Player) {
     if (player === "built_in") {
       if (held || blocked) void playBuiltIn();
       return;
     }
     const sample = media && sampleOf(media);
-    if (sample) saver?.flush(sample, false);
-    held = true;
-    const outgoing = preload;
-    const release = tick().then(() => outgoing?.release());
-    explicitPlayback(watchPath(torrentId, fileId), player, sample?.position, release);
+    explicitPlayback(watchPath(torrentId, fileId), player, sample?.position, () =>
+      prepareExternal(sample),
+    );
   }
 
   async function load(): Promise<void> {
@@ -292,17 +298,22 @@ SPDX-License-Identifier: MIT
 
   namePage(() => (torrent ? torrentTitle(torrent) : undefined));
 
-  const items = $derived(files ? playables(files, []) : []);
-  const next = $derived.by(() => {
-    if (torrent?.kind !== "series") return undefined;
-    const following = nextEpisode(items, fileId);
+  const episodeNavigation = $derived.by(() => {
+    if (torrent?.kind !== "series" || !files) return undefined;
+    const adjacent = episodeNeighbors(playables(files, []), fileId);
+    if (!adjacent) return undefined;
+    const following = adjacent.next;
     const episode = following?.file.episode;
-    return following && episode
-      ? {
-          href: watchPath(torrentId, following.file.id),
-          label: t().episodes.long(episode.season, episode.number),
-        }
-      : undefined;
+    return {
+      previous: adjacent.previous ? watchPath(torrentId, adjacent.previous.file.id) : undefined,
+      next:
+        following && episode
+          ? {
+              href: watchPath(torrentId, following.file.id),
+              label: t().episodes.long(episode.season, episode.number),
+            }
+          : undefined,
+    };
   });
 
   const subtitle = $derived.by(() => {
@@ -341,7 +352,7 @@ SPDX-License-Identifier: MIT
   {startAt}
   backHref={titlePath(torrentId)}
   addHref={playerChoice.supported && missingTorrent ? addPath : undefined}
-  {next}
+  {episodeNavigation}
   {playerControls}
   waitingForPlayer={held}
   poster={torrent && posterUrl(torrent, grant)}
@@ -377,6 +388,7 @@ SPDX-License-Identifier: MIT
   subtitlesFailed={subtitles?.failed ?? false}
   onsubtitles={(index) => subtitles?.select(subtitles.tracks[index]?.id ?? null)}
   onmedia={(element) => (media = element)}
-  onplaynext={navigate}
+  onwatchepisode={navigate}
+  onplaynext={(href) => explicitPlayback(href, undefined, undefined, prepareExternal)}
   onback={goBack}
 />

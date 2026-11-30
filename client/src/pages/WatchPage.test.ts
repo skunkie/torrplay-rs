@@ -123,7 +123,7 @@ async function video(duration = 3600): Promise<HTMLVideoElement> {
 // The app loads the player page on demand; loading it once here keeps that
 // out of each test's time limit.
 beforeAll(async () => {
-  await import("./WatchPage.svelte");
+  await import("./WatchSession.svelte");
 }, 60_000);
 
 beforeEach(() => {
