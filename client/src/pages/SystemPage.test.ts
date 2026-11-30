@@ -10,6 +10,7 @@ import type { Backend, LogQuery, LogRecord, LogRecordPage } from "../lib/backend
 import { backendContext } from "../lib/context";
 import {
   cacheStatistics,
+  chooseOption,
   fakeBackend,
   logRecord,
   logRecordPage,
@@ -193,9 +194,10 @@ it("filters by level at once and by text once typing pauses", async () => {
     expect.objectContaining({ pageSize: 100 }),
   );
 
-  await fireEvent.change(screen.getByLabelText("Lowest level shown"), {
-    target: { value: "warn" },
-  });
+  await chooseOption(
+    screen.getByRole("combobox", { name: "Lowest level shown" }),
+    "warn and above",
+  );
   await waitFor(() => {
     expect(list).toHaveBeenLastCalledWith({ minLevel: "warn" }, expect.anything());
   });
@@ -226,9 +228,10 @@ it("ignores the answer to a query that was replaced", async () => {
     expect(list).toHaveBeenCalled();
   });
 
-  await fireEvent.change(screen.getByLabelText("Lowest level shown"), {
-    target: { value: "warn" },
-  });
+  await chooseOption(
+    screen.getByRole("combobox", { name: "Lowest level shown" }),
+    "warn and above",
+  );
   await screen.findByText("only warnings");
   answerOld(logRecordPage([logRecord(1, { message: "from the old query" })]));
   await vi.advanceTimersByTimeAsync(0);
@@ -252,12 +255,12 @@ it("saves the log level at once, against the settings as they are then", async (
     }),
   });
   show(backend);
-  const select = await screen.findByLabelText<HTMLSelectElement>("Log level");
+  const select = await screen.findByRole<HTMLButtonElement>("combobox", { name: "Log level" });
   await waitFor(() => {
     expect(select.disabled).toBe(false);
   });
 
-  await fireEvent.change(select, { target: { value: "debug" } });
+  await chooseOption(select, "debug");
 
   await waitFor(() => {
     expect(update).toHaveBeenCalledWith({ log_level: "debug" }, '"fresh"');
@@ -274,18 +277,15 @@ it("shows the stored level again when saving fails", async () => {
       }),
     }),
   );
-  const select = await screen.findByLabelText<HTMLSelectElement>("Log level");
+  const select = await screen.findByRole<HTMLButtonElement>("combobox", { name: "Log level" });
   await waitFor(() => {
     expect(select.disabled).toBe(false);
   });
 
-  await fireEvent.change(select, { target: { value: "debug" } });
+  await chooseOption(select, "debug");
 
-  expect(await screen.findByRole("alert")).toBeTruthy();
-  await waitFor(() => {
-    expect(select.disabled).toBe(false);
-  });
-  expect(select.value).toBe("info");
+  await screen.findByRole("alert");
+  await waitFor(() => expect(select).toHaveTextContent(/^info$/));
 });
 
 it.each([
@@ -302,7 +302,7 @@ it.each([
   );
 
   expect(await screen.findByText(new RegExp(words.replaceAll("-", "\\-")))).toBeTruthy();
-  const select = screen.getByLabelText<HTMLSelectElement>("Log level");
+  const select = screen.getByRole<HTMLButtonElement>("combobox", { name: "Log level" });
   expect(select.disabled).toBe(true);
   expect(select.value).toBe(option);
 });
@@ -318,9 +318,10 @@ it("drops the last query's records when a new query fails, and tries again", asy
   show(fakeBackend({ listLogRecords: list }));
   await screen.findByText("info record");
 
-  await fireEvent.change(screen.getByLabelText("Lowest level shown"), {
-    target: { value: "warn" },
-  });
+  await chooseOption(
+    screen.getByRole("combobox", { name: "Lowest level shown" }),
+    "warn and above",
+  );
   await screen.findByRole("alert");
   expect(screen.queryByText("info record")).toBeNull();
 
@@ -374,19 +375,56 @@ it("saves quick level changes in turn, ending on the last one chosen", async () 
     }),
   });
   show(backend);
-  const select = await screen.findByLabelText<HTMLSelectElement>("Log level");
+  const select = await screen.findByRole<HTMLButtonElement>("combobox", { name: "Log level" });
   await waitFor(() => {
     expect(select.disabled).toBe(false);
   });
 
-  await fireEvent.change(select, { target: { value: "warn" } });
-  await fireEvent.change(select, { target: { value: "error" } });
+  await chooseOption(select, "warn");
+  expect(select.value).toBe("warn");
+  await chooseOption(select, "info");
 
   await waitFor(() => {
-    expect(stored.log_level).toBe("error");
-    expect(select.value).toBe("error");
+    expect(version).toBe(2);
+    expect(stored.log_level).toBe("info");
+    expect(select.value).toBe("info");
   });
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("saves a choice made while reading back the previous log level", async () => {
+  let finishRefresh = () => {};
+  const refresh = new Promise<void>((resolve) => {
+    finishRefresh = resolve;
+  });
+  let stored = settings();
+  let held = false;
+  show(
+    fakeBackend({
+      getSettings: vi.fn(async () => {
+        if (stored.log_level === "debug" && !held) {
+          held = true;
+          await refresh;
+        }
+        return { data: stored, etag: '"s"' };
+      }),
+      updateSettings: vi.fn(async (patch) => {
+        stored = settings(patch as object);
+      }),
+    }),
+  );
+  const select = await screen.findByRole<HTMLButtonElement>("combobox", { name: "Log level" });
+  await waitFor(() => expect(select).toBeEnabled());
+  await chooseOption(select, "debug");
+  try {
+    await waitFor(() => expect(held).toBe(true));
+    await chooseOption(select, "warn");
+  } finally {
+    finishRefresh();
+  }
+
+  await waitFor(() => expect(stored.log_level).toBe("warn"));
+  expect(select.value).toBe("warn");
 });
 
 it("widens the list when the log level is raised past its filter", async () => {
@@ -401,17 +439,17 @@ it("widens the list when the log level is raised past its filter", async () => {
       }),
     }),
   );
-  const select = await screen.findByLabelText<HTMLSelectElement>("Log level");
+  const select = await screen.findByRole<HTMLButtonElement>("combobox", { name: "Log level" });
   await waitFor(() => {
     expect(select.disabled).toBe(false);
   });
 
-  await fireEvent.change(select, { target: { value: "debug" } });
+  await chooseOption(select, "debug");
   await waitFor(() => {
     expect(list).toHaveBeenLastCalledWith({ minLevel: "debug" }, expect.anything());
   });
 
-  await fireEvent.change(select, { target: { value: "warn" } });
+  await chooseOption(select, "warn");
   await waitFor(() => {
     expect(stored.log_level).toBe("warn");
   });
@@ -428,15 +466,17 @@ it("leaves the filter alone when the level cannot be saved", async () => {
       }),
     }),
   );
-  const select = await screen.findByLabelText<HTMLSelectElement>("Log level");
+  const select = await screen.findByRole<HTMLButtonElement>("combobox", { name: "Log level" });
   await waitFor(() => {
     expect(select.disabled).toBe(false);
   });
 
-  await fireEvent.change(select, { target: { value: "debug" } });
+  await chooseOption(select, "debug");
   await screen.findByRole("alert");
 
-  expect(screen.getByLabelText<HTMLSelectElement>("Lowest level shown").value).toBe("info");
+  expect(
+    screen.getByRole<HTMLButtonElement>("combobox", { name: "Lowest level shown" }).value,
+  ).toBe("info");
 });
 
 it("keeps older records in place when too many new ones arrive, until asked", async () => {

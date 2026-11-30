@@ -15,7 +15,7 @@ const KEY = "torrplay.theme";
 const LIGHT_QUERY = "(prefers-color-scheme: light)";
 
 /** Whether `value` names one of the themes. */
-export function isTheme(value: string | null): value is Theme {
+function isTheme(value: string | null): value is Theme {
   return themes.some((theme) => theme === value);
 }
 

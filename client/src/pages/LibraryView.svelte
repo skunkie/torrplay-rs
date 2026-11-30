@@ -7,6 +7,7 @@ SPDX-License-Identifier: MIT
   import Dotted from "../components/Dotted.svelte";
   import Poster from "../components/Poster.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
+  import SelectField from "../components/SelectField.svelte";
   import type { Schemas } from "../lib/api/http";
   import type { Torrent, TorrentKind, TorrentQuery } from "../lib/backend";
   import { stateLabel, torrentDetails, torrentTitle } from "../lib/describe";
@@ -109,44 +110,52 @@ SPDX-License-Identifier: MIT
     </div>
 
     {#if facets && (query.category || query.uncategorized || facets.categories.length > 0 || facets.uncategorized > 0)}
-      <label class="flex max-w-full items-center gap-2 text-sm">
-        <span class="text-text-muted">{t().library.category}</span>
-        <select
+      <div class="flex max-w-full items-center gap-2 text-sm">
+        <label for="library-category" class="text-text-muted">{t().library.category}</label>
+        <SelectField
+          id="library-category"
+          label={t().library.category}
           value={query.uncategorized ? UNCATEGORIZED : (query.category ?? "")}
-          onchange={(event) => category(event.currentTarget.value)}
-          class="field min-w-0"
-        >
-          <option value="">{t().library.allCount(facets.total_count)}</option>
-          {#each facets.categories as label (label.name)}
-            <option value={label.name}>{label.name} ({label.count})</option>
-          {/each}
-          {#if query.category && !facets.categories.some((label) => label.name === query.category)}
-            <option value={query.category}>{query.category}</option>
-          {/if}
-          {#if facets.uncategorized > 0 || query.uncategorized}
-            <option value={UNCATEGORIZED}>{t().library.uncategorized(facets.uncategorized)}</option>
-          {/if}
-        </select>
-      </label>
+          options={[
+            { value: "", label: t().library.allCount(facets.total_count) },
+            ...facets.categories.map(({ name, count }) => ({
+              value: name,
+              label: `${name} (${count})`,
+            })),
+            ...(query.category && !facets.categories.some(({ name }) => name === query.category)
+              ? [{ value: query.category, label: query.category }]
+              : []),
+            ...(facets.uncategorized > 0 || query.uncategorized
+              ? [{ value: UNCATEGORIZED, label: t().library.uncategorized(facets.uncategorized) }]
+              : []),
+          ]}
+          onchange={category}
+          class="field"
+        />
+      </div>
     {/if}
 
     {#if facets && (query.genre || facets.genres.length > 0)}
-      <label class="flex max-w-full items-center gap-2 text-sm">
-        <span class="text-text-muted">{t().library.genre}</span>
-        <select
+      <div class="flex max-w-full items-center gap-2 text-sm">
+        <label for="library-genre" class="text-text-muted">{t().library.genre}</label>
+        <SelectField
+          id="library-genre"
+          label={t().library.genre}
           value={query.genre ?? ""}
-          onchange={(event) => genre(event.currentTarget.value)}
-          class="field min-w-0"
-        >
-          <option value="">{t().library.all}</option>
-          {#each facets.genres as label (label.name)}
-            <option value={label.name}>{label.name} ({label.count})</option>
-          {/each}
-          {#if query.genre && !facets.genres.some((label) => label.name === query.genre)}
-            <option value={query.genre}>{query.genre}</option>
-          {/if}
-        </select>
-      </label>
+          options={[
+            { value: "", label: t().library.all },
+            ...facets.genres.map(({ name, count }) => ({
+              value: name,
+              label: `${name} (${count})`,
+            })),
+            ...(query.genre && !facets.genres.some(({ name }) => name === query.genre)
+              ? [{ value: query.genre, label: query.genre }]
+              : []),
+          ]}
+          onchange={genre}
+          class="field"
+        />
+      </div>
     {/if}
   </div>
 

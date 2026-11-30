@@ -25,6 +25,11 @@ const test = base.extend<{ clean: undefined }>({
   ],
 });
 
+async function chooseOption(page: Page, trigger: Locator, name: string) {
+  await trigger.click();
+  await page.getByRole("option", { name, exact: true }).click();
+}
+
 // The tests share one application, so what a failed test left must not fail
 // the next one.
 test.beforeEach(async ({ request }) => {
@@ -370,7 +375,7 @@ test.describe("on a device whose system prefers dark", () => {
     await expect(root).toHaveAttribute("data-theme", "dark");
 
     await page.getByRole("button", { name: /^(Menu|Profile)/ }).click();
-    await page.getByLabel("Theme").selectOption({ label: "Light" });
+    await chooseOption(page, page.getByRole("combobox", { name: "Theme" }), "Light");
     await expect(root).toHaveAttribute("data-theme", "light");
     await expect(page.locator("body")).toHaveCSS("background-color", "rgb(248, 250, 252)");
 
@@ -462,26 +467,30 @@ test.describe("system", () => {
     await expect(records.first()).toContainText("the API is listening");
 
     // Responses that succeed are debug messages, so only this level shows them.
-    const level = page.getByLabel("Log level", { exact: true });
-    await expect(level).toHaveValue("info");
-    await level.selectOption("debug");
-    await page.getByLabel("Lowest level shown").selectOption("debug");
+    const level = page.getByRole("combobox", { name: "Log level", exact: true });
+    await expect(level).toHaveText("info");
+    await chooseOption(page, level, "debug");
+    await chooseOption(
+      page,
+      page.getByRole("combobox", { name: "Lowest level shown" }),
+      "debug and above",
+    );
     await page.getByLabel("Search the log").fill("/api/v1/log-records");
     // The next poll's requests are logged at the new level at the latest.
     await expect(records.first()).toContainText("response", { timeout: 15_000 });
 
     await page.reload();
-    await expect(level).toHaveValue("debug");
+    await expect(level).toHaveText("debug");
 
     // The tests share one application.
     const saved = page.waitForResponse(
       (response) =>
         response.url().endsWith("/api/v1/settings") && response.request().method() === "PATCH",
     );
-    await level.selectOption("info");
+    await chooseOption(page, level, "info");
     await saved;
     await page.reload();
-    await expect(level).toHaveValue("info");
+    await expect(level).toHaveText("info");
   });
 });
 
@@ -582,6 +591,66 @@ function avatarLoaded(page: Page, name: string): Promise<boolean> {
 }
 
 test.describe("profiles", () => {
+  test("keeps the latest dropdown profile during a desktop handoff", async ({ page, request }) => {
+    const profiles = await request.get("/api/v1/profiles");
+    const { items } = (await profiles.json()) as {
+      items: { id: string; kind: string }[];
+    };
+    const original = items.find((profile) => profile.kind === "person");
+    if (!original) throw new Error("the application has a default person profile");
+    const name = "Test alternate viewer";
+    const added = await request.post("/api/v1/profiles", { data: { name } });
+    expect(added.ok()).toBe(true);
+    const location = added.headers().location;
+    if (!location) throw new Error("the new profile has a location");
+
+    let releaseHandoff = () => {};
+    const held = new Promise<void>((resolve) => {
+      releaseHandoff = resolve;
+    });
+    let handoffs = 0;
+    try {
+      await page.route("**/test-profile-handoff", async (route) => {
+        handoffs++;
+        await held;
+        await route.fulfill({ status: 204 });
+      });
+      await page.addInitScript((id) => {
+        localStorage.setItem("torrplay.profile", id);
+        const invoke: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
+          async ({ action }: { action: string }) => {
+            if (action === "invalidate") await fetch("/test-profile-handoff");
+            return {
+              player: "built_in" as const,
+              torrplay: false,
+              installed: null,
+              installed_active: false,
+              external: false,
+              unconfirmed: false,
+            };
+          },
+          { playbackAction: () => undefined },
+        );
+        window.__TORRPLAY_PLAYER_CHOICE__ = invoke;
+      }, original.id);
+      await page.goto("/library");
+      const header = page.getByRole("button", { name: "Profile: Default" });
+      await header.click();
+      const profile = page.getByRole("combobox", { name: "Profile", exact: true });
+      await chooseOption(page, profile, name);
+      await expect.poll(() => handoffs).toBe(1);
+      await expect(profile).toHaveText(name);
+      await chooseOption(page, profile, "Default");
+      releaseHandoff();
+      await expect.poll(() => handoffs).toBeGreaterThanOrEqual(3);
+      await expect(header).toBeVisible();
+      await expect(profile).toHaveText("Default");
+    } finally {
+      releaseHandoff();
+      expect((await request.delete(location)).ok()).toBe(true);
+    }
+  });
+
   test("adds a person with an avatar, and deletes them", async ({ page }) => {
     await page.goto("/settings/profiles");
     await page.getByLabel("New profile").fill("Cleo");
@@ -665,7 +734,7 @@ test.describe("security", () => {
       await page.getByRole("button", { name: "New token" }).click();
       await page.getByLabel("Name", { exact: true }).fill("Scraper");
       await page.getByLabel("Password", { exact: true }).fill(FIRST);
-      await page.getByLabel("Scope").selectOption("metrics");
+      await chooseOption(page, page.getByRole("combobox", { name: "Scope" }), "Metrics only");
       await page.getByRole("button", { name: "Create" }).click();
       const secret = await page.getByLabel("The new token").inputValue();
       const headers = { Authorization: `Bearer ${secret}` };
@@ -736,6 +805,71 @@ test.describe("backup", () => {
 });
 
 test.describe("on the real server", () => {
+  test("keeps an open category dropdown on screen when Library facets refresh", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 375, height: 600 });
+    await page.clock.install();
+    const newCategories = Array.from({ length: 16 }, (_, index) => ({
+      name: `A substantially wider category name ${index}`,
+      count: 1,
+    }));
+    let categories = [{ name: "One", count: 1 }];
+    await page.route("**/api/v1/torrents?*", (route) =>
+      route.fulfill({
+        headers: { etag: `"${categories.length}"` },
+        json: {
+          items: [],
+          total_count: categories.length,
+          facets: { categories, genres: [], uncategorized: 0, total_count: categories.length },
+          links: {},
+        },
+      }),
+    );
+    await page.goto("/library");
+    const trigger = page.getByRole("combobox", { name: "Category" });
+    // Place the trigger near the lower-right corner so the list opens above it.
+    await trigger.evaluate((button: HTMLButtonElement) => {
+      Object.assign(button.style, { position: "fixed", right: "8px", bottom: "75px" });
+    });
+    await trigger.click();
+    const list = page.getByRole("listbox", { name: "Category" });
+    await expect(list.getByRole("option", { name: "One (1)" })).toBeVisible();
+
+    const fitsAboveTrigger = () =>
+      list.evaluate((popup) => {
+        const bounds = popup.getBoundingClientRect();
+        const trigger = document.getElementById("library-category")?.getBoundingClientRect();
+        return (
+          !!trigger &&
+          bounds.top >= 0 &&
+          bounds.bottom <= trigger.top &&
+          bounds.left >= 0 &&
+          bounds.right <= document.documentElement.clientWidth
+        );
+      });
+    await expect.poll(fitsAboveTrigger).toBe(true);
+
+    categories = [...categories, ...newCategories];
+    await page.clock.fastForward(5_000);
+    await expect(
+      list.getByRole("option", { name: "A substantially wider category name 15 (1)" }),
+    ).toBeAttached();
+    await expect.poll(fitsAboveTrigger).toBe(true);
+
+    await list.hover();
+    await page.mouse.wheel(0, 120);
+    const scrollTop = () => list.evaluate((popup) => popup.scrollTop);
+    await expect.poll(scrollTop).toBeGreaterThan(40);
+    const scrolled = await scrollTop();
+    categories = [...categories, { name: "New category", count: 1 }];
+    await page.clock.fastForward(5_000);
+    await expect(list.getByRole("option", { name: "New category (1)" })).toBeAttached();
+    await expect.poll(scrollTop).toBe(scrolled);
+    await page.keyboard.press("Home");
+    await expect.poll(scrollTop).toBeLessThan(scrolled);
+  });
+
   test("shows a poster at once when it is replaced", async ({ page }) => {
     await page.goto("/add");
     await page.locator('input[type="file"]').setInputFiles(environment("TORRPLAY_E2E_TORRENT"));
@@ -1630,7 +1764,11 @@ test.describe("the demo", () => {
 
     await page.goto("/demo");
     await page.getByRole("button", { name: "Profile: Anna" }).click();
-    await page.locator("#app-menu").getByLabel("Profile").selectOption({ label: "Ben" });
+    await chooseOption(
+      page,
+      page.locator("#app-menu").getByRole("combobox", { name: "Profile" }),
+      "Ben",
+    );
     await expect(page.getByRole("button", { name: "Profile: Ben" })).toBeVisible();
 
     const kept = await page.evaluate(() => [
@@ -1695,7 +1833,7 @@ test.describe("with only a remote's arrows and confirming key", () => {
         const total = await page.evaluate(() => {
           const all = [
             ...document.querySelectorAll<HTMLElement>(
-              "a[href],button,input,select,textarea,summary,[tabindex]",
+              "a[href],button,input,textarea,summary,[tabindex]",
             ),
           ].filter((element) => {
             const box = element.getBoundingClientRect();
@@ -1879,12 +2017,12 @@ test.describe("with only a remote's arrows and confirming key", () => {
     await button.focus();
     await page.keyboard.press("Enter");
     const menu = page.locator("#app-menu");
-    await expect(menu.locator("select").first()).toBeFocused();
-    const language = await menu.getByLabel("Language").inputValue();
+    await expect(menu.getByRole("combobox").first()).toBeFocused();
+    const language = await menu.getByRole("combobox", { name: "Language" }).textContent();
     await page.keyboard.press("ArrowDown");
-    await expect(menu.getByLabel("Language")).toBeFocused();
+    await expect(menu.getByRole("combobox", { name: "Language" })).toBeFocused();
     await page.keyboard.press("ArrowDown");
-    await expect(menu.getByLabel("Language")).toHaveValue(language);
+    await expect(menu.getByRole("combobox", { name: "Language" })).toHaveText(language ?? "");
     for (let press = 0; press < 8; press++) await page.keyboard.press("ArrowDown");
     expect(await menu.evaluate((held) => held.contains(document.activeElement))).toBe(true);
     await page.keyboard.press("Escape");
@@ -1896,7 +2034,7 @@ test.describe("with only a remote's arrows and confirming key", () => {
     const select = page.getByRole("combobox", { name: "Category" });
     await select.focus();
     await page.keyboard.press("ArrowDown");
-    await expect(select).toHaveValue("");
+    await expect(select).toContainText(/^All/);
     await expect(select).not.toBeFocused();
     await expect(page).toHaveURL("/demo/library");
   });
@@ -1907,10 +2045,66 @@ test.describe("with only a remote's arrows and confirming key", () => {
     await select.focus();
     await page.keyboard.press("Enter");
     await page.keyboard.press("ArrowDown");
-    await page.keyboard.press("Enter");
-    await expect(select).toHaveValue("Family");
+    await page.keyboard.down("Enter");
+    await expect(select).toContainText(/^Family/);
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    await expect(select).toHaveAttribute("aria-expanded", "false");
     await expect(page).toHaveURL("/demo/library?category=Family");
     await expect(select).toBeFocused();
+  });
+
+  test("keeps keyboard focus after a click inside dropdown padding", async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: 280 });
+    await page.goto("/demo/library");
+    const category = page.getByRole("combobox", { name: "Category" });
+    await category.click();
+    const options = page.getByRole("listbox", { name: "Category" });
+    await options.click({ position: { x: 4, y: 4 } });
+    await expect(options).toBeVisible();
+    await expect(category).toBeFocused();
+
+    await page.mouse.wheel(0, 60);
+    await expect.poll(() => options.evaluate((list) => list.scrollTop)).toBeGreaterThan(0);
+    await page.keyboard.press("ArrowDown");
+    await expect(options.getByRole("option", { name: /^Family/ })).toHaveAttribute(
+      "data-highlighted",
+    );
+    await page.getByRole("heading", { name: "Library", exact: true }).click();
+    await expect(options).toBeHidden();
+  });
+
+  test("shows a dropdown over the app menu and dismisses only the dropdown", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 640 });
+    await page.goto("/demo/library");
+    await page.getByRole("button", { name: /^Profile/ }).click();
+    const theme = page.getByRole("combobox", { name: "Theme" });
+    await theme.click();
+    const options = page.getByRole("listbox", { name: "Theme" });
+    await expect(options).toBeVisible();
+    await expect(theme).toBeFocused();
+    await expect(options.getByRole("option", { name: "System" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const bounds = await options.boundingBox();
+    expect(bounds?.x).toBeGreaterThanOrEqual(0);
+    expect((bounds?.x ?? 0) + (bounds?.width ?? 0)).toBeLessThanOrEqual(375);
+    await page.keyboard.press("l");
+    await expect(options.getByRole("option", { name: "Light" })).toHaveAttribute(
+      "data-highlighted",
+    );
+    await page.keyboard.press("End");
+    await expect(options.getByRole("option", { name: "Dark" })).toHaveAttribute("data-highlighted");
+    await page.keyboard.press("Escape");
+    await expect(options).toBeHidden();
+    await expect(theme).toBeFocused();
+    await expect(page.locator("#app-menu")).toBeVisible();
+    await expect(theme).toHaveText("System");
+    await theme.click();
+    await page.keyboard.press("Tab");
+    await expect(options).toBeHidden();
+    await expect(page.locator("#app-menu").getByRole("link", { name: "Settings" })).toBeFocused();
   });
 
   test("moves between a confirmation's buttons and stays in it", async ({ page }) => {

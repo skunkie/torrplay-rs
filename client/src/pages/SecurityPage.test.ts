@@ -10,7 +10,7 @@ import type { AccessToken, Backend, CreatedAccessToken, Password } from "../lib/
 import { backendContext } from "../lib/context";
 import { loadProfiles, profiles, resetProfiles } from "../lib/profile.svelte";
 import { session, signIn, signOut } from "../lib/session.svelte";
-import { fakeBackend, profile } from "../testing";
+import { chooseOption, fakeBackend, profile } from "../testing";
 import SecurityPage from "./SecurityPage.svelte";
 
 const NEW_PASSWORD = "a new and longer passphrase";
@@ -239,8 +239,8 @@ it("creates a token with the password and shows its secret once", async () => {
   await fireEvent.click(await screen.findByRole("button", { name: "New token" }));
   await fill("Name", " Grafana ");
   await fill("Password", "the passphrase");
-  await fireEvent.change(screen.getByLabelText("Scope"), { target: { value: "metrics" } });
-  await fireEvent.change(screen.getByLabelText("Lasts"), { target: { value: "year" } });
+  await chooseOption(screen.getByRole("combobox", { name: "Scope" }), "Metrics only");
+  await chooseOption(screen.getByRole("combobox", { name: "Lasts" }), /1\s+year/);
   await fireEvent.click(screen.getByRole("button", { name: "Create" }));
 
   const secret = (await screen.findByLabelText("The new token")) as HTMLInputElement;

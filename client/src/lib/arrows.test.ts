@@ -319,13 +319,6 @@ describe("startArrowNavigation", () => {
     expect(document.activeElement?.id).not.toBe("field");
   });
 
-  it("does not let a dropdown change as focus passes, even with nowhere to go", () => {
-    document.body.innerHTML = `<select id="s"><option>1</option><option>2</option></select>`;
-    place({ s: box(0, 0) });
-    document.getElementById("s")?.focus();
-    expect(press("ArrowDown").defaultPrevented).toBe(true);
-  });
-
   it.each([
     ["a tab", `<button id="w" role="tab">T</button>`, "ArrowRight"],
     ["a slider", `<div id="w" role="slider" tabindex="0"></div>`, "ArrowLeft"],

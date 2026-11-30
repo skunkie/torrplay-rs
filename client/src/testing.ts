@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+import { fireEvent, within } from "@testing-library/svelte";
 import { vi } from "vitest";
 
 import type {
@@ -22,6 +23,15 @@ import type {
   UpNextEntry,
 } from "./lib/backend";
 import { settingsFixture } from "./lib/demo/fixtures";
+
+/** Picks an option from an app dropdown using the control's accessible option labels. */
+export async function chooseOption(trigger: HTMLElement, name: string | RegExp) {
+  trigger.closest<HTMLElement>("[popover]")?.showPopover();
+  await fireEvent.click(trigger);
+  const popup = document.getElementById(trigger.getAttribute("aria-controls") ?? "");
+  if (!popup) throw new Error("The dropdown did not render its option list");
+  await fireEvent.click(within(popup).getByRole("option", { name }));
+}
 
 /** A backend whose operations are mocks, with `members` replacing them. */
 export function fakeBackend(members: Partial<Backend> = {}): Backend {

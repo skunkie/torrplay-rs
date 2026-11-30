@@ -8,7 +8,7 @@ import { expect, it, vi } from "vitest";
 import { ApiError } from "../lib/api/http";
 import type { AccessToken, Backend, Password } from "../lib/backend";
 import { backendContext } from "../lib/context";
-import { fakeBackend, system } from "../testing";
+import { chooseOption, fakeBackend, system } from "../testing";
 import StremioPage from "./StremioPage.svelte";
 
 const LAN = "http://192.168.1.10:8642";
@@ -72,9 +72,10 @@ it("changes the link with the address chosen", async () => {
   show(fakeBackend({ getSystem: vi.fn(async () => system({ urls: [LAN, other] })) }));
   await field();
 
-  await fireEvent.change(screen.getByLabelText("Address other devices use"), {
-    target: { value: other },
-  });
+  await chooseOption(
+    screen.getByRole("combobox", { name: "Address other devices use" }),
+    /100\.84\.7\.2/,
+  );
 
   expect((await field()).value).toBe(`${other}/stremio/manifest.json`);
 });

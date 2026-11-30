@@ -12,8 +12,9 @@ SPDX-License-Identifier: MIT
   import { chooseProfile, profiles, resetProfiles } from "../lib/profile.svelte";
   import { demo, homePath, settingsPath, signInPath } from "../lib/routes";
   import { session, signOut } from "../lib/session.svelte";
-  import { chooseTheme, isTheme, theme, themes } from "../lib/theme.svelte";
+  import { chooseTheme, theme, themes } from "../lib/theme.svelte";
   import ProfileAvatar from "./ProfileAvatar.svelte";
+  import SelectField from "./SelectField.svelte";
 
   interface Props {
     /** Whether the button sits on a hero, which is dark in both themes. */
@@ -28,6 +29,23 @@ SPDX-License-Identifier: MIT
   const backend = useBackend();
 
   const name = $derived(profiles.current ? profileName(profiles.current) : undefined);
+  let requestedProfile = $state.raw<{ id: string }>();
+  const displayedProfile = $derived(
+    profiles.people?.find((profile) => profile.id === requestedProfile?.id) ?? profiles.current,
+  );
+
+  function selectProfile(id: string) {
+    const request = { id };
+    requestedProfile = request;
+    void changePlaybackIdentity(async () => {
+      const chosen = profiles.people?.find((profile) => profile.id === id);
+      if (chosen) chooseProfile(chosen);
+    })
+      .catch(() => {})
+      .finally(() => {
+        if (requestedProfile === request) requestedProfile = undefined;
+      });
+  }
 
   /** Revokes this device's access token, whose secret would otherwise go on
    * working, and forgets it even if the server cannot be told, without waiting long
@@ -77,60 +95,54 @@ SPDX-License-Identifier: MIT
   ontoggle={(event) => {
     // Into the menu, for a remote, whose arrows stay among what an open menu holds.
     if (event.newState === "open")
-      event.currentTarget.querySelector<HTMLElement>("select, a, button")?.focus();
+      event.currentTarget.querySelector<HTMLElement>("a, button")?.focus();
   }}
   class="inset-auto top-18 right-4 m-0 w-64 max-w-[calc(100vw-2rem)] flex-col gap-3 rounded-panel bg-tile p-4 text-text open:flex md:right-10"
 >
   {#if profiles.current && profiles.people && profiles.people.length > 1}
-    <label class="flex flex-col gap-1.5 text-meta font-semibold">
-      {t().nav.profile}
-      <select
-        value={profiles.current.id}
-        onchange={(event) => {
-          const id = event.currentTarget.value;
-          const chosen = profiles.people?.find((profile) => profile.id === id);
-          if (chosen) {
-            void changePlaybackIdentity(async () => chooseProfile(chosen)).catch(() => {});
-          }
-        }}
+    <div class="flex flex-col gap-1.5 text-meta font-semibold">
+      <label for="app-menu-profile">{t().nav.profile}</label>
+      <SelectField
+        id="app-menu-profile"
+        label={t().nav.profile}
+        value={displayedProfile?.id}
+        options={profiles.people.map((profile) => ({
+          value: profile.id,
+          label: profileName(profile),
+        }))}
+        onchange={selectProfile}
         class="field bg-surface font-normal"
-      >
-        {#each profiles.people as profile (profile.id)}
-          <option value={profile.id}>{profileName(profile)}</option>
-        {/each}
-      </select>
-    </label>
+      />
+    </div>
   {/if}
-  <label class="flex flex-col gap-1.5 text-meta font-semibold">
-    {t().nav.language}
-    <select
+  <div class="flex flex-col gap-1.5 text-meta font-semibold">
+    <label for="app-menu-language">{t().nav.language}</label>
+    <SelectField
+      id="app-menu-language"
+      label={t().nav.language}
       value={i18n.locale}
-      onchange={(event) => {
-        const chosen = event.currentTarget.value;
+      options={Object.entries(locales).map(([value, { name }]) => ({
+        value,
+        label: name,
+        lang: value,
+      }))}
+      onchange={(chosen) => {
         if (isLocale(chosen)) chooseLocale(chosen);
       }}
       class="field bg-surface font-normal"
-    >
-      {#each Object.entries(locales) as [locale, { name: language }] (locale)}
-        <option value={locale} lang={locale}>{language}</option>
-      {/each}
-    </select>
-  </label>
-  <label class="flex flex-col gap-1.5 text-meta font-semibold">
-    {t().nav.theme}
-    <select
+    />
+  </div>
+  <div class="flex flex-col gap-1.5 text-meta font-semibold">
+    <label for="app-menu-theme">{t().nav.theme}</label>
+    <SelectField
+      id="app-menu-theme"
+      label={t().nav.theme}
       value={theme.choice}
-      onchange={(event) => {
-        const chosen = event.currentTarget.value;
-        if (isTheme(chosen)) chooseTheme(chosen);
-      }}
+      options={themes.map((value) => ({ value, label: t().themes[value] }))}
+      onchange={chooseTheme}
       class="field bg-surface font-normal"
-    >
-      {#each themes as value (value)}
-        <option {value}>{t().themes[value]}</option>
-      {/each}
-    </select>
-  </label>
+    />
+  </div>
   <a
     href={settingsPath()}
     class="btn btn-secondary"

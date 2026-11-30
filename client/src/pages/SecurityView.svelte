@@ -9,6 +9,7 @@ SPDX-License-Identifier: MIT
   import ConfirmDialog from "../components/ConfirmDialog.svelte";
   import InlineError from "../components/InlineError.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
+  import SelectField from "../components/SelectField.svelte";
   import SettingsShell from "../components/SettingsShell.svelte";
   import type { AccessToken, AccessTokenCreation, Password } from "../lib/backend";
   import { canCopy, copyText } from "../lib/clipboard";
@@ -329,22 +330,32 @@ SPDX-License-Identifier: MIT
                   class="field bg-surface font-normal"
                 />
               </label>
-              <label class="flex flex-col gap-1.5 text-meta font-semibold">
-                {t().security.scope}
-                <select bind:value={tokenScope} class="field bg-surface font-normal">
-                  {#each SCOPES as scope (scope)}
-                    <option value={scope}>{t().security.scopes[scope]}</option>
-                  {/each}
-                </select>
-              </label>
-              <label class="flex flex-col gap-1.5 text-meta font-semibold">
-                {t().security.lasts}
-                <select bind:value={tokenLifetime} class="field bg-surface font-normal">
-                  <option value="revoked">{t().security.lifetimes.revoked}</option>
-                  <option value="month">{t().security.lifetimes.month}</option>
-                  <option value="year">{t().security.lifetimes.year}</option>
-                </select>
-              </label>
+              <div class="flex flex-col gap-1.5 text-meta font-semibold">
+                <label for="token-scope">{t().security.scope}</label>
+                <SelectField
+                  id="token-scope"
+                  label={t().security.scope}
+                  value={tokenScope}
+                  options={SCOPES.map((value) => ({ value, label: t().security.scopes[value] }))}
+                  onchange={(value) => (tokenScope = value)}
+                  class="field bg-surface font-normal"
+                />
+              </div>
+              <div class="flex flex-col gap-1.5 text-meta font-semibold">
+                <label for="token-lifetime">{t().security.lasts}</label>
+                <SelectField
+                  id="token-lifetime"
+                  label={t().security.lasts}
+                  value={tokenLifetime}
+                  options={[
+                    { value: "revoked", label: t().security.lifetimes.revoked },
+                    { value: "month", label: t().security.lifetimes.month },
+                    { value: "year", label: t().security.lifetimes.year },
+                  ] as const}
+                  onchange={(value) => (tokenLifetime = value)}
+                  class="field bg-surface font-normal"
+                />
+              </div>
             </div>
             {#if nameBlank}
               <InlineError message={t().common.nameRequired} />

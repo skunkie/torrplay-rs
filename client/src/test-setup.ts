@@ -30,8 +30,19 @@ HTMLCanvasElement.prototype.getContext = (() => null) as never;
 // jsdom has no layout to scroll.
 window.scrollTo = vi.fn();
 
-// jsdom does not implement popovers.
-HTMLElement.prototype.hidePopover = vi.fn();
+// jsdom does not implement the popover lifecycle.
+function togglePopover(element: HTMLElement, newState: "open" | "closed") {
+  element.dispatchEvent(Object.assign(new Event("beforetoggle"), { newState }));
+  element.style.display = newState === "open" ? "block" : "none";
+}
+
+HTMLElement.prototype.showPopover = function (this: HTMLElement) {
+  togglePopover(this, "open");
+};
+
+HTMLElement.prototype.hidePopover = function (this: HTMLElement) {
+  togglePopover(this, "closed");
+};
 
 // jsdom does not implement modal dialogs.
 HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) {

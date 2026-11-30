@@ -8,7 +8,19 @@ SPDX-License-Identifier: MIT
 
   interface Props {
     /** The icons several places use. */
-    name: "back" | "drive" | "file" | "film" | "moon" | "play" | "search" | "sun" | "system" | "tv";
+    name:
+      | "back"
+      | "check"
+      | "chevron-down"
+      | "drive"
+      | "file"
+      | "film"
+      | "moon"
+      | "play"
+      | "search"
+      | "sun"
+      | "system"
+      | "tv";
     /** The icon's size, and anything else about it. */
     class?: string;
   }
@@ -24,6 +36,17 @@ SPDX-License-Identifier: MIT
     stroke="currentColor"
     stroke-width="2.2"
     aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg
+  >
+{:else if name === "check" || name === "chevron-down"}
+  <svg
+    class={classes}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"><path d={name === "check" ? "M5 12l5 5 9-10" : "m6 9 6 6 6-6"} /></svg
   >
 {:else if name === "play"}
   <svg class={classes} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"
