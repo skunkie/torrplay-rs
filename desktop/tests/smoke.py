@@ -261,6 +261,8 @@ raise SystemExit("could not activate TorrPlay's native Help button")
 def bencode(value):
     if isinstance(value, int):
         return b"i%de" % value
+    if isinstance(value, list):
+        return b"l" + b"".join(map(bencode, value)) + b"e"
     if isinstance(value, str):
         value = value.encode()
     if isinstance(value, bytes):
@@ -747,7 +749,7 @@ class PlayerTests(unittest.TestCase):
         os.chmod(player, stat.S_IRWXU)
         self.environment.variables["TORRPLAY_GPUI_PLAYER"] = player
 
-    def upload_video(self, credential=None):
+    def upload_video(self, credential=None, episode_names=None):
         def ready():
             try:
                 with urllib.request.urlopen(ORIGIN + "/readyz", timeout=5) as response:
@@ -758,9 +760,20 @@ class PlayerTests(unittest.TestCase):
                 return False
 
         wait_until(ready, READY_SECONDS, "the standalone server to be ready")
-        path = write_torrent(self.environment.root, "Invented Player.mkv")
-        with open(path, "rb") as source:
-            metainfo = source.read()
+        if episode_names:
+            metainfo = bencode({
+                "announce": "http://127.0.0.1:1/announce",
+                "info": {
+                    "name": "Invented Series",
+                    "files": [{"length": 16384, "path": [name]} for name in episode_names],
+                    "piece length": 16384,
+                    "pieces": b"".join(hashlib.sha1(name.encode()).digest() for name in episode_names),
+                },
+            })
+        else:
+            path = write_torrent(self.environment.root, "Invented Player.mkv")
+            with open(path, "rb") as source:
+                metainfo = source.read()
         boundary = "torrplay-player-test"
         form = (
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"metainfo\"; "
@@ -776,6 +789,174 @@ class PlayerTests(unittest.TestCase):
         )
         with urllib.request.urlopen(request, timeout=10) as response:
             return json.load(response)
+
+    def test_switching_episodes_saves_and_resumes_each_file(self):
+        root = self.environment.root
+        player = self.environment.variables["TORRPLAY_GPUI_PLAYER"]
+        with open(player, "w", encoding="utf-8") as output:
+            # The fixture uses the system Python even when the desktop was
+            # started with the AppImage's private libraries.
+            output.write(
+                "#!/bin/sh\n"
+                "unset LD_LIBRARY_PATH LD_PRELOAD\n"
+                'exec /usr/bin/python3 -I "$0.py" 2>"$0.stderr"\n'
+            )
+        with open(player + ".py", "w", encoding="utf-8") as output:
+            output.write(f"""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+root = Path({root!r})
+pipe = sys.stdin.buffer
+
+def event(kind, sequence, position, **fields):
+    print(json.dumps(dict(event=kind, sequence=sequence, position=position,
+                          duration=100, **fields)), flush=True)
+
+def read(command):
+    actual = pipe.read(1)
+    if actual != command:
+        raise ValueError(f"expected {{command!r}}, received {{actual!r}}")
+    if command in (b'b', b'l'):
+        return json.loads(pipe.readline())
+
+def record(name, load):
+    load["url"], separator, query = load["url"].partition("?")
+    assert separator and query.startswith("token=")
+    (root / name).write_text(json.dumps(load))
+
+pipe.readline()
+event('position', 0, 1)
+assert read(b'b') == dict(previous=False, next=True)
+event('switch', 0, 11, direction='previous')
+read(b'r')
+event('switch', 0, 12, direction='next')
+incoming = read(b'l')
+record('incoming.json', incoming)
+# A stale completion and a duplicate switch must never apply to the new file.
+event('completed', 0, 100)
+event('switch', 0, 95, direction='next')
+event('position', 1, 22)
+while not (root / 'go-back').exists():
+    time.sleep(0.05)
+event('switch', 1, 25, direction='previous')
+previous = read(b'l')
+(root / 'switching-player').write_text(str(os.getpid()))
+record('previous.json', previous)
+# The returning episode only reports completion after sign-out closes stdin.
+pipe.read()
+event('completed', 2, 100)
+""")
+
+        credential = None
+
+        def request(path, payload=None, method="GET"):
+            headers = {"Content-Type": "application/json"}
+            if credential:
+                headers["Authorization"] = f"Bearer {credential}"
+            req = urllib.request.Request(
+                ORIGIN + path,
+                data=None if payload is None else json.dumps(payload).encode(),
+                method=method,
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=10) as response:
+                return json.load(response)
+
+        driver = Driver(self.environment)
+        try:
+            password = "a synthetic episode test password"
+            request("/api/v1/password", {"password": password, "revoke_access_tokens": True}, "PUT")
+            credential = request(
+                "/api/v1/access-tokens",
+                {"password": password, "name": "episode observer", "scope": "api"},
+                "POST",
+            )["secret"]
+            driver.go("/sign-in")
+            wait_until(
+                lambda: driver.script("return !!document.querySelector('input[type=password]')"),
+                20,
+                "the sign-in form",
+            )
+            driver.script(
+                "const input = document.querySelector('input[type=password]');"
+                "input.value = arguments[0];"
+                "input.dispatchEvent(new Event('input', {bubbles:true}));",
+                password,
+            )
+            driver.click("//button[normalize-space()='Sign in']")
+            wait_until(
+                lambda: driver.script("return location.pathname !== '/sign-in'"),
+                20,
+                "the signed-in desktop",
+            )
+            torrent = self.upload_video(
+                credential, episode_names=["S02E01.mkv", "Trailer.mkv", "S01E02.mkv"]
+            )
+            files = f"/api/v1/torrents/{torrent['id']}/files"
+            by_name = {item["path"][-1]: item["id"] for item in request(files)["items"]}
+            first, second = by_name["S01E02.mkv"], by_name["S02E01.mkv"]
+            profile = next(
+                profile for profile in request("/api/v1/profiles")["items"]
+                if profile["kind"] == "person"
+            )
+            progress = f"/api/v1/profiles/{profile['id']}/torrents/{torrent['id']}/progress/"
+            request(progress + second, dict(position_seconds=22, duration_seconds=100, viewed=False), "PUT")
+            driver.go(f"/titles/{torrent['id']}")
+            driver.click("//button[@id='season-tab-1']")
+            driver.click(
+                f"//li[a[@href='/watch/{torrent['id']}/{first}']]"
+                "//button[normalize-space()='Choose player']"
+            )
+            driver.click("//button[normalize-space()='TorrPlay Player']")
+
+            def command(name):
+                try:
+                    with open(os.path.join(root, name), encoding="utf-8") as held:
+                        return json.load(held)
+                except (FileNotFoundError, json.JSONDecodeError):
+                    return None
+
+            try:
+                incoming = wait_until(lambda: command("incoming.json"), 20, "the next episode command")
+            except AssertionError as error:
+                try:
+                    with open(player + ".stderr", encoding="utf-8") as held:
+                        diagnostic = held.read().strip()
+                except FileNotFoundError:
+                    diagnostic = "The fixture did not start."
+                raise AssertionError(f"{error}\n{diagnostic}") from error
+            self.assertTrue(incoming["url"].endswith(f"/{second}/content"))
+            self.assertEqual(incoming["start_at"], 22)
+            self.assertEqual(incoming["buttons"], {"previous": True, "next": False})
+            self.assertEqual(request(progress + first)["position_seconds"], 12)
+            with open(os.path.join(root, "go-back"), "w", encoding="utf-8"):
+                pass
+            previous = wait_until(lambda: command("previous.json"), 20, "the previous episode command")
+            self.assertTrue(previous["url"].endswith(f"/{first}/content"))
+            self.assertEqual(previous["start_at"], 12)
+            saved = request(progress + second)
+            self.assertFalse(saved["viewed"])
+            self.assertEqual(saved["position_seconds"], 25)
+
+            with open(os.path.join(root, "switching-player"), encoding="utf-8") as held:
+                player_pid = int(held.read())
+            driver.click("//button[@popovertarget='app-menu']")
+            driver.click("//button[normalize-space()='Sign out']")
+            wait_until(
+                lambda: driver.script("return location.pathname === '/sign-in'"),
+                10,
+                "sign-out after canceling the switch",
+            )
+            self.assertFalse(os.path.exists(f"/proc/{player_pid}"))
+            saved = request(progress + first)
+            self.assertFalse(saved["viewed"])
+            self.assertEqual(saved["position_seconds"], 12)
+        finally:
+            driver.stop()
 
     def test_sign_out_reaps_a_player_that_has_not_reported_ready(self):
         self.assert_player_closes_on_identity_change("sign-out")

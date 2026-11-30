@@ -106,6 +106,7 @@ English message.
 | Up next | Продолжить просмотр | The row and its entries; resuming and next episodes both belong to it |
 | Viewed | Просмотрено | Status of a file |
 | Next episode | Следующая серия | |
+| Previous episode | Предыдущая серия | |
 | Progress | Прогресс просмотра; often omitted | `Осталось 26 мин` says it without the noun |
 | Dismissal | Убрать из раздела «Продолжить просмотр» | The action; the noun is rarely shown |
 | Profile | Профиль | The chooser's heading is `Выберите профиль`; not `Кто смотрит?`, a calque, nor `Кто будет смотреть?` |
