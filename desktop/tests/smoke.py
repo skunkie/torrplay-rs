@@ -1095,7 +1095,9 @@ event('completed', 2, 100)
                         "the signed-out desktop",
                     )
                 else:
-                    driver.click("//div[@id='app-menu']//option[normalize-space()='Other viewer']")
+                    driver.click("//button[@id='app-menu-profile']")
+                    driver.click("//*[@role='listbox' and @aria-label='Profile']"
+                                 "//*[@role='option' and normalize-space()='Other viewer']")
                     wait_until(
                         lambda: driver.script(
                             "return document.querySelector('[popovertarget=app-menu]')"
@@ -1117,7 +1119,8 @@ event('completed', 2, 100)
         driver = Driver(self.environment)
         try:
             driver.go("/settings/playback")
-            driver.click("//select[@id='default-player']/option[@value='torrplay']")
+            driver.click("//button[@id='default-player']")
+            driver.click("//*[@role='option' and normalize-space()='TorrPlay Player']")
             wait_until(
                 lambda: driver.script(
                     "return document.querySelector('#default-player')?.value === 'torrplay'"

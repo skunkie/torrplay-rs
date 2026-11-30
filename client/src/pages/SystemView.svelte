@@ -6,6 +6,7 @@ SPDX-License-Identifier: MIT
 <script lang="ts">
   import Dotted from "../components/Dotted.svelte";
   import InlineError from "../components/InlineError.svelte";
+  import SelectField from "../components/SelectField.svelte";
   import SettingsShell from "../components/SettingsShell.svelte";
   import type {
     CacheStatistics,
@@ -222,26 +223,23 @@ SPDX-License-Identifier: MIT
           <InlineError message={levelError} />
         {/if}
       </div>
-      <select
+      <SelectField
         id="log-level"
-        aria-describedby="log-level-hint"
+        label={t().system.logLevel}
+        describedBy="log-level-hint"
         class="field shrink-0 self-start bg-surface md:self-auto"
         value={logLevelOverride ?? logLevel}
         disabled={logLevel === undefined || logLevelOverride !== undefined}
-        onchange={async ({ currentTarget }) => {
-          await onloglevel(currentTarget.value as LogLevel);
-          // A level that was refused leaves the stored one's value unchanged,
-          // so nothing else moves the control back.
-          if (logLevel) currentTarget.value = logLevel;
+        options={[
+          ...LOG_LEVELS.map((value) => ({ value, label: value })),
+          ...(logLevelOverride === "custom"
+            ? [{ value: "custom" as const, label: t().system.logLevelCustom, disabled: true }]
+            : []),
+        ]}
+        onchange={(value) => {
+          if (value !== "custom") void onloglevel(value);
         }}
-      >
-        {#each LOG_LEVELS as level (level)}
-          <option value={level}>{level}</option>
-        {/each}
-        {#if logLevelOverride === "custom"}
-          <option value="custom">{t().system.logLevelCustom}</option>
-        {/if}
-      </select>
+      />
     </div>
 
     <div class="flex flex-wrap items-center gap-2.5">
@@ -254,16 +252,13 @@ SPDX-License-Identifier: MIT
         value={search}
         oninput={(event) => onsearch(event.currentTarget.value)}
       />
-      <select
-        aria-label={t().system.logFilter}
+      <SelectField
+        label={t().system.logFilter}
         class="field"
         value={minLevel}
-        onchange={(event) => onminlevel(event.currentTarget.value as LogLevel)}
-      >
-        {#each LOG_LEVELS as level (level)}
-          <option value={level}>{t().system.logFilters[level]}</option>
-        {/each}
-      </select>
+        options={LOG_LEVELS.map((value) => ({ value, label: t().system.logFilters[value] }))}
+        onchange={onminlevel}
+      />
     </div>
 
     {#if logError}

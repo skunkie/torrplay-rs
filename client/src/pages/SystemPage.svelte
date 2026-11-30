@@ -57,6 +57,7 @@ SPDX-License-Identifier: MIT
 
   let settings = $state.raw<Settings>();
   let levelError = $state<string>();
+  let chosenLevel = $state<LogLevel>();
   /** The level to save next, if any: saves run one at a time, since each needs
    * the ETag the one before it leaves. */
   let wantedLevel: LogLevel | undefined;
@@ -177,29 +178,36 @@ SPDX-License-Identifier: MIT
   /** Saves each level wanted until none is left, then shows what is stored. */
   async function saveLevels(): Promise<void> {
     levelError = undefined;
-    while (wantedLevel) {
-      const level = wantedLevel;
-      wantedLevel = undefined;
-      try {
-        // A page stays open for long: what else changed meanwhile is not at stake.
-        const { etag } = await backend.getSettings();
-        await backend.updateSettings({ log_level: level }, etag);
-        // Otherwise what this level adds to the log would stay out of sight.
-        if (LOG_LEVELS.indexOf(level) > LOG_LEVELS.indexOf(minLevel)) minLevel = level;
-      } catch (failure) {
-        levelError = failureMessage(failure);
+    do {
+      while (wantedLevel) {
+        const level = wantedLevel;
+        wantedLevel = undefined;
+        try {
+          // A page stays open for long: what else changed meanwhile is not at stake.
+          const { etag } = await backend.getSettings();
+          await backend.updateSettings({ log_level: level }, etag);
+          // Otherwise what this level adds to the log would stay out of sight.
+          if (LOG_LEVELS.indexOf(level) > LOG_LEVELS.indexOf(minLevel)) minLevel = level;
+        } catch (failure) {
+          levelError = failureMessage(failure);
+        }
       }
-    }
-    try {
-      settings = (await backend.getSettings()).data;
-    } catch (failure) {
-      levelError ??= failureMessage(failure);
-    }
+      try {
+        settings = (await backend.getSettings()).data;
+      } catch (failure) {
+        levelError ??= failureMessage(failure);
+      }
+      // The dropdown also accepts a choice while the saved value is being read back.
+    } while (wantedLevel);
   }
 
   function chooseLevel(level: LogLevel): Promise<void> {
+    chosenLevel = level;
     wantedLevel = level;
-    savingLevels ??= saveLevels().finally(() => (savingLevels = undefined));
+    savingLevels ??= saveLevels().finally(() => {
+      chosenLevel = undefined;
+      savingLevels = undefined;
+    });
     return savingLevels;
   }
 
@@ -249,7 +257,7 @@ SPDX-License-Identifier: MIT
   {logError}
   {minLevel}
   {search}
-  logLevel={settings?.log_level}
+  logLevel={chosenLevel ?? settings?.log_level}
   logLevelOverride={settings?.overrides.log_level}
   {levelError}
   onminlevel={(level) => (minLevel = level)}

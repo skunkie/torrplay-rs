@@ -11,7 +11,7 @@ import type { Backend, Profile, UpNextEntry, UpNextPage } from "../lib/backend";
 import { location, navigate } from "../lib/navigation.svelte";
 import { loadProfiles, resetProfiles } from "../lib/profile.svelte";
 import { titlePath } from "../lib/routes";
-import { fakeBackend, profile, torrent, upNext } from "../testing";
+import { chooseOption, fakeBackend, profile, torrent, upNext } from "../testing";
 
 const ana = profile(1, "Ana");
 const ben = profile(2, "Ben");
@@ -146,9 +146,7 @@ it("switches profiles from the header", async () => {
   const fake = backend([ana, ben], (id) => [upNext(torrent(id === ana.id ? 5 : 6), 0.5)]);
   render(App, { backend: fake });
   expect(await screen.findByText("Title 5")).toBeInTheDocument();
-  await fireEvent.change(screen.getByRole("combobox", { name: "Profile", hidden: true }), {
-    target: { value: ben.id },
-  });
+  await chooseOption(screen.getByRole("combobox", { name: "Profile", hidden: true }), "Ben");
   expect(await screen.findByText("Title 6")).toBeInTheDocument();
   expect(screen.queryByText("Title 5")).not.toBeInTheDocument();
   expect(localStorage.getItem("torrplay.profile")).toBe(ben.id);
@@ -235,9 +233,7 @@ it("switches to Russian from the header and remembers it", async () => {
   ]);
   render(App, { backend: fake });
   expect(await screen.findByRole("heading", { name: "Up next" })).toBeInTheDocument();
-  await fireEvent.change(screen.getByRole("combobox", { name: "Language", hidden: true }), {
-    target: { value: "ru" },
-  });
+  await chooseOption(screen.getByRole("combobox", { name: "Language", hidden: true }), "Русский");
   expect(await screen.findByRole("heading", { name: "Продолжить просмотр" })).toBeInTheDocument();
   expect(screen.getByText("С1 Е2")).toBeInTheDocument();
   expect(screen.getByText("Следующая серия")).toBeInTheDocument();

@@ -10,6 +10,7 @@ SPDX-License-Identifier: MIT
   import Dotted from "../components/Dotted.svelte";
   import InlineError from "../components/InlineError.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
+  import SelectField from "../components/SelectField.svelte";
   import SettingsShell from "../components/SettingsShell.svelte";
   import type { AccessToken } from "../lib/backend";
   import { canCopy, copyText } from "../lib/clipboard";
@@ -110,18 +111,17 @@ SPDX-License-Identifier: MIT
     <p class="text-sm">{t().stremio[note]}</p>
   {/if}
   {#if addresses.length > 1}
-    <label class="flex flex-col gap-1.5 text-meta font-semibold">
-      {t().stremio.address}
-      <select
+    <div class="flex flex-col gap-1.5 text-meta font-semibold">
+      <label for="stremio-address">{t().stremio.address}</label>
+      <SelectField
+        id="stremio-address"
+        label={t().stremio.address}
         class="field bg-surface font-mono font-normal md:max-w-85"
         value={address}
-        onchange={(event) => (chosen = event.currentTarget.value)}
-      >
-        {#each addresses as option (option)}
-          <option value={option}>{addressLabel(option)}</option>
-        {/each}
-      </select>
-    </label>
+        options={addresses.map((value) => ({ value, label: addressLabel(value) }))}
+        onchange={(value) => (chosen = value)}
+      />
+    </div>
   {/if}
   <div class="flex flex-col gap-2 md:flex-row md:items-center">
     <!-- Wraps, since a link shown once should be seen whole. -->

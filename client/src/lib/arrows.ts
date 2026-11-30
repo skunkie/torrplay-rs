@@ -23,7 +23,7 @@ const DIRECTIONS: Readonly<Record<string, Direction>> = {
 };
 
 /** What could take focus. Whether each one can is for {@link focusable}. */
-const CANDIDATES = "a[href],button,input,select,textarea,summary,[tabindex]";
+const CANDIDATES = "a[href],button,input,textarea,summary,[tabindex]";
 
 /** How much distance across the direction counts against an element when crossing
  * to another column, compared with distance along it. */
@@ -262,17 +262,9 @@ function moveFocus(event: KeyboardEvent): void {
   const active = document.activeElement;
 
   if (!direction) {
-    // The confirming key of a remote, on a page where nothing has focus yet. In a
-    // dropdown, it opens the list, which on some systems it would not by itself.
+    // The confirming key of a remote starts navigation when nothing has focus.
     if (event.key !== "Enter") return;
-    if (active instanceof HTMLSelectElement) {
-      try {
-        active.showPicker();
-        event.preventDefault();
-      } catch {
-        // Not there on older browsers, whose own handling of the key stands.
-      }
-    } else if (nothingFocused(active) && !document.querySelector("[data-arrows-taken]")) {
+    if (nothingFocused(active) && !document.querySelector("[data-arrows-taken]")) {
       const first = start();
       if (first) {
         event.preventDefault();
@@ -301,15 +293,15 @@ function moveFocus(event: KeyboardEvent): void {
     : verticallyFrom(active, direction, all);
   // With nowhere to go, the browser's own handling scrolls the page.
   if (target) target.focus();
-  // A slider or dropdown would otherwise change as focus passes through it.
-  if (target || active instanceof HTMLSelectElement || active.getAttribute("role") === "slider") {
+  // A slider would otherwise change as focus passes through it.
+  if (target || active.getAttribute("role") === "slider") {
     event.preventDefault();
     event.stopPropagation();
   }
 }
 
 /** Moves focus with the arrow keys from now on, until the returned function is
- * called. Listens first, so a slider or dropdown has no turn at a key used for this. */
+ * called. Listens first so a control won't act on a key used to move focus. */
 export function startArrowNavigation(): () => void {
   const pressed = (event: KeyboardEvent) => {
     if (
