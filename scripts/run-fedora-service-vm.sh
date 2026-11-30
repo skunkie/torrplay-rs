@@ -17,6 +17,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 memory=2048
 disk_size=()
 discard=
+image_format=qcow2
+reboot_option=(-no-reboot)
 instance=torrplay-fedora-test
 prepared_image=
 image_tmp=
@@ -85,6 +87,11 @@ if [[ $1 == --desktop && -n ${FEDORA_WORKSTATION_IMAGE:-} ]]; then
   image=$(realpath -e -- "$FEDORA_WORKSTATION_IMAGE")
   disk_size=()
   vm_timeout=45m
+  if [[ ${FEDORA_WORKSTATION_RELEASE_PROBE:-} == 1 ]]; then
+    image_format=raw
+    # The release disk reboots after its first-boot SELinux relabel.
+    reboot_option=()
+  fi
   echo "Using prepared Fedora Workstation image $image"
 elif [[ ! -f "$image" ]] || ! verify_image "$image"; then
   url=https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/$arch/images/$image_name
@@ -110,6 +117,10 @@ case "$1" in
     cp "$root/client/e2e/fixtures/test-pattern.webm" "$work/seed"
     if [[ -n ${FEDORA_WORKSTATION_IMAGE:-} ]]; then
       touch "$work/seed/use-prepared-workstation"
+      if [[ $image_format == raw ]]; then
+        touch "$work/seed/use-release-workstation"
+        cp "$root/scripts/provision-fedora-workstation.sh" "$work/seed"
+      fi
     else
       cp "$root/scripts/provision-fedora-workstation.sh" "$work/seed"
     fi
@@ -148,7 +159,16 @@ if [[ -f /mnt/prepare-workstation ]]; then
 elif [[ -f /mnt/test-fedora-dnf.sh ]]; then
   bash /mnt/test-fedora-dnf.sh /mnt/fixtures
 elif [[ -f /mnt/test-fedora-desktop.sh ]]; then
+  if [[ -f /mnt/use-release-workstation ]]; then
+    printf 'SELinux mode: %s\n' "$(getenforce)"
+    id -Z
+    trap 'ausearch -m AVC,USER_AVC -ts boot --interpret || :' ERR
+  fi
   bash /mnt/test-fedora-desktop.sh /mnt/fixtures
+  [[ $(getenforce) == Enforcing ]]
+  if [[ -f /mnt/use-release-workstation ]]; then
+    printf 'SELinux mode after desktop checks: %s\n' "$(getenforce)"
+  fi
 else
   dnf -y install firewalld-filesystem
   printf '\n'
@@ -157,7 +177,34 @@ fi
 echo TORRPLAY_FEDORA_VM_CHECKS_COMPLETE
 GUEST
 genisoimage -quiet -volid cidata -rock -joliet -output "$work/seed.iso" "$work/seed"
-qemu-img create -f qcow2 -F qcow2 -b "$image" "$work/guest.qcow2" "${disk_size[@]}"
+qemu-img create -f qcow2 -F "$image_format" -b "$image" "$work/guest.qcow2" "${disk_size[@]}"
+if [[ $image_format == raw ]]; then
+  sed -i 's@>/dev/console@>/dev/ttyAMA0@' "$work/seed/user-data"
+  cat > "$work/torrplay-workstation-smoke.service" <<'UNIT'
+[Unit]
+Description=Test TorrPlay on Fedora Workstation
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /usr/local/libexec/torrplay-workstation-smoke
+UNIT
+  # The libguestfs first-boot service runs in virtd_t, which cannot run RPM scriptlets.
+  sudo env LIBGUESTFS_BACKEND=direct virt-customize --format qcow2 -a "$work/guest.qcow2" --no-network \
+    --mkdir /etc/systemd/system.conf.d \
+    --write $'/etc/systemd/system.conf.d/90-torrplay-ci.conf:[Manager]\nDefaultDeviceTimeoutSec=180s\n' \
+    --link /usr/lib/systemd/system/multi-user.target:/etc/systemd/system/default.target \
+    --link /dev/null:/etc/systemd/system/serial-getty@ttyAMA0.service \
+    --mkdir /etc/NetworkManager/system-connections \
+    --write $'/etc/NetworkManager/system-connections/torrplay-ci.nmconnection:[connection]\nid=torrplay-ci\nuuid=9175feb5-b3c7-4a0e-938f-0b1d95e4dccc\ntype=ethernet\nautoconnect=true\n[ipv4]\nmethod=auto\n[ipv6]\nmethod=disabled\n' \
+    --chmod 0600:/etc/NetworkManager/system-connections/torrplay-ci.nmconnection \
+    --mkdir /usr/local/libexec \
+    --upload "$work/seed/user-data:/usr/local/libexec/torrplay-workstation-smoke" \
+    --upload "$work/torrplay-workstation-smoke.service:/etc/systemd/system/torrplay-workstation-smoke.service" \
+    --mkdir /etc/systemd/system/multi-user.target.wants \
+    --link /etc/systemd/system/torrplay-workstation-smoke.service:/etc/systemd/system/multi-user.target.wants/torrplay-workstation-smoke.service
+fi
 
 if [[ $host_arch == "$arch" && -r /dev/kvm && -w /dev/kvm ]]; then
   accel=kvm
@@ -173,7 +220,7 @@ fi
 "qemu-system-$arch" --version
 echo "Booting Fedora $arch on $host_arch using $accel and CPU $cpu"
 if ! timeout "$vm_timeout" "qemu-system-$arch" -machine "$machine,accel=$accel" -cpu "$cpu" -smp 2 -m "$memory" \
-    "${firmware[@]}" -display none -serial stdio -monitor none -no-reboot \
+    "${firmware[@]}" -display none -serial stdio -monitor none "${reboot_option[@]}" \
     -drive "if=virtio,format=qcow2$discard,file=$work/guest.qcow2" \
     -drive "if=virtio,format=raw,readonly=on,file=$work/seed.iso" \
     -nic user,model=virtio-net-pci > "$serial" 2>&1 ||

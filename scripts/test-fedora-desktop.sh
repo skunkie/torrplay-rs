@@ -50,11 +50,16 @@ fi
 
 work=$(mktemp -d)
 chmod 0755 "$work"
+desktop_uid=
 cleanup() {
   local status=$?
   if (( status != 0 )); then
     journalctl -u "$unit" --no-pager -n 80 || :
     tail -n 60 "/home/$user/.local/share/org.torrplay.client/logs/client.log" || :
+  fi
+  if [[ -n $desktop_uid ]]; then
+    loginctl disable-linger "$user" || :
+    systemctl stop "user@$desktop_uid.service" || :
   fi
   systemctl stop "$unit" || :
   rm -r -- "$work"
@@ -100,11 +105,23 @@ check_client() {
     sleep 1
   done
   runuser -u "$user" -- test -r "$settings" || fail "an ordinary user cannot read the settings"
-  runuser -u "$user" -- env -u TORRPLAY_LISTEN -u TORRPLAY_SETTINGS_FILE \
-    HOME="/home/$user" XDG_RUNTIME_DIR="$work/runtime" XDG_CURRENT_DESKTOP=GNOME \
-    GDK_BACKEND=x11 LC_ALL=C.UTF-8 LIBGL_ALWAYS_SOFTWARE=1 \
-    dbus-run-session -- xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24 -nolisten tcp" \
-    python3 "$scripts/fedora_desktop_smoke.py" "$address" "$mode"
+  if [[ -n $desktop_uid ]]; then
+    local desktop_unit="torrplay-ci-desktop@$mode.service" status=0
+    runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$desktop_uid" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$desktop_uid/bus" \
+      systemctl --user start "$desktop_unit" || status=$?
+    journalctl --no-pager --output=cat "_UID=$desktop_uid" "_SYSTEMD_USER_UNIT=$desktop_unit"
+    if (( status != 0 )); then
+      journalctl --no-pager --lines=30 --unit "user@$desktop_uid.service"
+    fi
+    return "$status"
+  else
+    runuser -u "$user" -- env -u TORRPLAY_LISTEN -u TORRPLAY_SETTINGS_FILE \
+      HOME="/home/$user" XDG_RUNTIME_DIR="$work/runtime" XDG_CURRENT_DESKTOP=GNOME \
+      GDK_BACKEND=x11 LC_ALL=C.UTF-8 LIBGL_ALWAYS_SOFTWARE=1 \
+      dbus-run-session -- xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24 -nolisten tcp" \
+      python3 "$scripts/fedora_desktop_smoke.py" "$address" "$mode"
+  fi
 }
 
 stage "install the signed Fedora service and client with their recommended playback packages"
@@ -114,7 +131,11 @@ dnf_checked install "$fixtures/repo/service.rpm" "$fixtures/repo/client.rpm"
 check_packages "$fixtures/repo/service.rpm" "$fixtures/repo/client.rpm"
 rpm -q webkit2gtk4.1 xdg-utils gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav
 
-if [[ -f $scripts/use-prepared-workstation ]]; then
+if [[ -f $scripts/use-release-workstation ]]; then
+  stage "install only the test tools on the official Fedora Workstation image"
+  df -h /
+  bash "$scripts/provision-fedora-workstation.sh" --tools-only
+elif [[ -f $scripts/use-prepared-workstation ]]; then
   stage "verify the prepared Fedora Workstation image"
   [[ -f /var/lib/torrplay-ci/workstation-prepared ]] || fail "the Workstation image was not provisioned"
 else
@@ -122,7 +143,34 @@ else
   bash "$scripts/provision-fedora-workstation.sh"
 fi
 useradd --create-home --shell /bin/bash "$user"
-install -d -m 0700 -o "$user" "$work/runtime"
+if [[ -f $scripts/use-release-workstation ]]; then
+  # Use Fedora's user session bus so it can activate AT-SPI in the login context.
+  mkdir -p /etc/systemd/user
+  cat > /etc/systemd/user/torrplay-ci-desktop@.service <<UNIT
+[Unit]
+Requires=dbus.socket
+After=dbus.socket
+
+[Service]
+Type=oneshot
+TimeoutStartSec=12min
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus XDG_CURRENT_DESKTOP=GNOME GDK_BACKEND=x11 LC_ALL=C.UTF-8 LIBGL_ALWAYS_SOFTWARE=1 GST_DEBUG=2
+UnsetEnvironment=TORRPLAY_LISTEN TORRPLAY_SETTINGS_FILE
+ExecStart=/usr/bin/xvfb-run --auto-servernum "--server-args=-screen 0 1280x800x24 -nolisten tcp" /usr/bin/bash -c "/usr/bin/dbus-update-activation-environment --systemd DISPLAY XAUTHORITY && exec /usr/bin/python3 $scripts/fedora_desktop_smoke.py $address %i"
+UNIT
+  # The smoke test owns the PipeWire processes and their sockets.
+  user_units="/home/$user/.config/systemd/user"
+  install -d -m 0700 -o "$user" "/home/$user/.config" "/home/$user/.config/systemd" "$user_units"
+  for audio_unit in pipewire.socket pipewire.service pipewire-pulse.socket pipewire-pulse.service wireplumber.service; do
+    ln -s /dev/null "$user_units/$audio_unit"
+  done
+  restorecon -R "/home/$user/.config"
+  desktop_uid=$(id -u "$user")
+  loginctl enable-linger "$user"
+  systemctl start "user@$desktop_uid.service"
+else
+  install -d -m 0700 -o "$user" "$work/runtime"
+fi
 check_references
 
 stage "play local media and open Help through both desktop entry points while offline"

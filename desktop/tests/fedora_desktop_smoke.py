@@ -26,7 +26,7 @@ CLIENT = "/usr/bin/torrplay-client"
 HELP = Path("/usr/share/doc/torrplay-client/help/index.html").as_uri()
 HELP_TITLE = "TorrPlay Client Help"
 HELP_HANDLER = "org.torrplay.test.Help.desktop"
-SEED_PORT = 18644
+MEDIA_SEEDS = (("test-pattern.webm", 18644), ("test-pattern.mp4", 18645))
 AUDIO_SINK = "torrplay_test"
 FIXTURES = Path(__file__).resolve().parent
 
@@ -139,7 +139,7 @@ class Tracker(http.server.BaseHTTPRequestHandler):
         if self.path.partition("?")[0] != "/announce":
             self.send_error(404)
             return
-        peer = socket.inet_aton("127.0.0.1") + struct.pack(">H", SEED_PORT)
+        peer = socket.inet_aton("127.0.0.1") + struct.pack(">H", self.server.peer_port)
         body = b"d8:intervali10e5:peers6:" + peer + b"e"
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -151,8 +151,9 @@ class Tracker(http.server.BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def local_tracker():
+def local_tracker(peer_port):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tracker) as server:
+        server.peer_port = peer_port
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
@@ -193,34 +194,41 @@ def watch_path(address, torrent_file):
     return f"/watch/{torrent['id']}/{files[0]['id']}"
 
 
-def play(driver, address, work, media, announce):
+def play(driver, address, work, media, announce, peer_port):
     print(f"== play {media.name} from the installed service", flush=True)
     torrent_file = work / f"{media.name}.torrent"
     torrent_file.write_bytes(torrent_for(media, announce))
     # aria2 verifies the synthetic file already present in its download directory.
     (work / media.name).write_bytes(media.read_bytes())
     seeder = subprocess.Popen([
-        "aria2c", f"--dir={work}", f"--listen-port={SEED_PORT}", "--check-integrity=true",
+        "aria2c", f"--dir={work}", f"--listen-port={peer_port}", "--check-integrity=true",
         "--seed-ratio=0.0", "--enable-dht=false", "--enable-dht6=false",
         "--enable-peer-exchange=false", "--bt-enable-lpd=false", "--summary-interval=0",
         "--console-log-level=warn", "--show-console-readout=false", str(torrent_file),
     ])
     try:
         driver.go(watch_path(address, torrent_file))
+        state = None
 
         def position():
+            nonlocal state
             if seeder.poll() is not None:
                 raise AssertionError(f"the local seeder stopped with status {seeder.returncode}")
             state = driver.script(
                 "const media = document.querySelector('video');"
                 "return media && {time: media.currentTime, width: media.videoWidth,"
+                "  ready: media.readyState, network: media.networkState, paused: media.paused,"
+                "  source: media.currentSrc,"
                 "  error: media.error?.message ?? null};"
             )
             if state and state["error"]:
                 raise AssertionError(f"{media.name} failed to play: {state['error']}")
             return state["time"] if state and state["width"] else 0
 
-        smoke.wait_until(lambda: position() >= 1, 120, f"decoded {media.name} to play")
+        try:
+            smoke.wait_until(lambda: position() >= 1, 120, f"decoded {media.name} to play")
+        except AssertionError as error:
+            raise AssertionError(f"{error}. Last browser media state: {state!r}") from error
         verify_audio(work, media)
         driver.go("/")
     finally:
@@ -319,9 +327,9 @@ def main(address, mode):
             with packaged_client(address):
                 return
         with audio_output(), packaged_client(address) as driver:
-            with local_tracker() as announce:
-                for name in ("test-pattern.webm", "test-pattern.mp4"):
-                    play(driver, address, work, FIXTURES / name, announce)
+            for name, peer_port in MEDIA_SEEDS:
+                with local_tracker(peer_port) as announce:
+                    play(driver, address, work, FIXTURES / name, announce, peer_port)
             check_help(work)
 
 
