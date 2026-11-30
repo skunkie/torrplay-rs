@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Run as root in a disposable Fedora 45 guest with firewalld-filesystem.
+# Run as root in a disposable Fedora 45 Server guest with firewalld-filesystem.
 set -euo pipefail
 export LC_ALL=C
 
@@ -28,7 +28,9 @@ address=http://127.0.0.1:18642
 systemd-detect-virt --vm >/dev/null || fail "the test needs a disposable VM"
 # shellcheck source=/dev/null
 source /etc/os-release
-[[ $ID == fedora && $VERSION_ID == 45 ]] || fail "the guest must be Fedora 45"
+[[ $ID == fedora && $VERSION_ID == 45 && ${VARIANT_ID:-} == server ]] ||
+  fail "the guest must be Fedora 45 Server"
+rpm -q firewalld-filesystem >/dev/null || fail "the Server image must provide firewalld-filesystem"
 [[ $(getenforce) == Enforcing ]] || fail "SELinux must be enforcing"
 systemctl is-active --quiet auditd || fail "auditd must be running"
 [[ -r /var/log/audit/audit.log ]] || fail "the SELinux audit log is unavailable"
@@ -241,16 +243,22 @@ assert_stopped
 assert_retained
 
 echo "== a hand-installed unit is rejected and preserved"
-printf '[Service]\nExecStart=/usr/local/bin/torrplay --data-dir /var/lib/torrplay\n' > "$manual_unit"
-cp "$manual_unit" "$work/manual.service"
-if install_service "$upgrade" > "$work/collision.log" 2>&1; then
-  fail "installation accepted a shadowing hand-installed unit"
-fi
-grep -F 'shadows the packaged unit' "$work/collision.log"
-cmp "$manual_unit" "$work/manual.service"
-if rpm -q torrplay-service >/dev/null; then
-  fail "the rejected RPM was registered"
-fi
+for exec_start in \
+    'ExecStart=/usr/local/bin/torrplay --data-dir /var/lib/torrplay' \
+    'ExecStart=/usr/local/bin/torrplay' \
+    '  ExecStart = "/usr/local/bin/torrplay"'; do
+  printf '[Service]\n%s\n' "$exec_start" > "$work/manual.service"
+  cp "$work/manual.service" "$manual_unit"
+  if install_service "$upgrade" > "$work/collision.log" 2>&1; then
+    fail "installation accepted a shadowing hand-installed unit with $exec_start"
+  fi
+  grep -F 'shadows the packaged unit' "$work/collision.log"
+  cmp "$manual_unit" "$work/manual.service"
+  if rpm -q torrplay-service >/dev/null; then
+    fail "the rejected RPM was registered"
+  fi
+  assert_retained
+done
 rm "$manual_unit"
 
 echo "== reinstall reuses the retained state and applies the preset"

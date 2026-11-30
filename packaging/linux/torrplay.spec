@@ -89,8 +89,11 @@ desktop-file-validate "%{buildroot}%{_datadir}"/applications/org.torrplay.client
 
 %pre -n torrplay-service
 unit=%{_sysconfdir}/systemd/system/torrplay.service
-if [ -f "$unit" ] && grep -q '^ExecStart=/usr/local/bin/torrplay ' "$unit"; then
-    echo "torrplay-service: $unit shadows the packaged unit. Remove the hand installation first." >&2
+if [ -f "$unit" ] && grep -Eq \
+    "^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*[-+!:@|]*(/usr/local/bin/torrplay|\"/usr/local/bin/torrplay\"|'/usr/local/bin/torrplay')([[:space:]]|$)" "$unit"; then
+    printf '%s\n' "torrplay-service: $unit shadows the packaged unit." \
+        "Stop and move the hand-installed unit aside. Keep /etc/torrplay and the systemd drop-ins." \
+        "See %{url}/blob/main/docs/development.md#migrating-a-hand-installation-to-the-fedora-rpm" >&2
     exit 1
 fi
 
