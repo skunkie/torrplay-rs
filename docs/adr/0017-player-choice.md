@@ -445,7 +445,6 @@ the newer position.
 Verify direct external launches avoid built-in readers and preloads. Cover
 temporary expiration and re-adding the same torrent. Verify that pending
 progress recovery follows the same file across re-add and promotion.
-Confirm that an installed player launch preserves saved progress.
 
 Switch episodes in both directions across a season boundary. Check
 duplicate episode numbers, disabled buttons at each end, and rapid
@@ -454,19 +453,19 @@ switch leaves usable controls, and that signing out cancels a switch.
 
 Before enabling the GPUI surface renderer in a release, verify the
 overlay layout and interactions against the built-in player on Linux
-X11 and XWayland. Resize through narrow and short windows independently,
-then enter and leave fullscreen at standard and high-DPI scaling. Check
-that the transport buttons remain centered, reach their compact and
-wide sizes, and clear both overlays. Cover 10-second seeks, the separate
-progress row, and long or missing title and episode metadata. Check
-mouse, keyboard, and remote navigation, including reveal, focus,
-auto-hide, and seek drags. Verify that the overlays stay visible while
-navigating track menus and that selecting a track closes the menu,
-restores focus, and restarts the auto-hide timer. Verify that playback
-shortcuts still work when switching to an episode with a different set
-of tracks. Exercise volume and mute, and confirm that switching episodes
-updates the label using TorrPlay metadata and uses a fresh playback URL
-when required.
+X11 and XWayland on a hardware-accelerated desktop. Resize through narrow
+and short windows independently, then enter and leave fullscreen at
+standard and high-DPI scaling. Check that the transport buttons remain
+centered, reach their compact and wide sizes, and clear both overlays.
+Cover 10-second seeks, the separate progress row, and long or missing
+title and episode metadata. Check mouse, keyboard, and remote navigation,
+including reveal, focus, auto-hide, and seek drags. Verify that the
+overlays stay visible while navigating track menus and that selecting a
+track closes the menu, restores focus, and restarts the auto-hide timer.
+Verify that playback shortcuts still work when switching to an episode
+with a different set of tracks. Exercise volume and mute, and confirm
+that switching episodes updates the label using TorrPlay metadata and
+uses a fresh playback URL when required.
 
 Test representative resolutions, frame rates, and aspect ratios,
 including sustained playback and seeking with audio and subtitles.
@@ -476,14 +475,32 @@ renderer startup or a rendering error, and verify helper cleanup on
 episode switches and window close. Verify playback, dependencies, and
 applicable notices in the `.deb` and AppImage.
 
-On GNOME and KDE Plasma, test Settings and the chooser with an actual
-installed media player from both standalone Linux packages, including
-the packaged TorrPlay AppImage. Verify that the selected app plays the
-stream with authentication enabled and that Settings can replace an app
-that becomes unavailable. Check companion discovery and mpv resolution
-from both packages.
+### Installed-player acceptance on Linux
 
-For future Windows and macOS ports, run native builds and verify video
+Both standalone ARM64 packages passed the installed-player checks in
+Debian 13 VMs. The [Linux package CI job][linux-vm-ci] built these
+packages from commit [`8bcd54a`][linux-vm-commit].
+
+| Desktop | `.deb` | AppImage |
+| --- | --- | --- |
+| GNOME 48 | Passed on Wayland | Passed on Wayland |
+| KDE Plasma 6.3 | Passed on Wayland | Passed on XWayland |
+
+Each case rejected an unauthenticated request to the media endpoint with
+HTTP 401. Settings let the user replace an unavailable application, and
+**Choose player** launched the distribution's mpv. The player decoded
+the authorized stream, playback advanced, and TorrPlay preserved the saved
+position. The AppImage ran with the TorrPlay `.deb` absent.
+
+Repeat these checks with the release packages. Check TorrPlayer discovery
+and the companion's mpv and libmpv resolution separately in both packages.
+
+[linux-vm-ci]: https://github.com/skunkie/torrplay-rs/actions/runs/46461965965/job/142000745882
+[linux-vm-commit]: https://github.com/skunkie/torrplay-rs/commit/8bcd54a38f34f4db939b46d95f6620b6239c7d56
+
+### Future desktop ports
+
+On Windows and macOS, run native builds and verify video
 presentation, mpv IPC, and shutdown with the packaged playback runtime.
 Run the quiet-upgrade fixture on Windows. When the Windows port is
 introduced, test fresh installs with and without the optional player
