@@ -158,6 +158,10 @@ SPDX-License-Identifier: MIT
               aria-current={player === (selected ?? playerChoice.options?.player)
                 ? "true"
                 : undefined}
+              onmousedown={(event) => {
+                // Keep WebKit from moving focus outside the popover before click.
+                if (event.button === 0) event.preventDefault();
+              }}
               onclick={() => choose(player)}
             >
               {playerLabel(player)}

@@ -928,14 +928,17 @@ test.describe("on the real server", () => {
     await chooser.click();
     const builtIn = page.getByRole("button", { name: "Built-in player", exact: true });
     await expect(builtIn).toBeFocused();
-    // WebKit can blur the focused option before delivering a pointer click
-    // on a different button, leaving the focusout target unset.
-    await builtIn.evaluate((option) => option.blur());
     await page.getByRole("button", { name: "Test Media App", exact: true }).click();
     await expect(hero.getByRole("link", { name: "Play", exact: true })).toBeVisible();
     expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
     await chooser.click();
-    await page.getByRole("button", { name: "TorrPlayer", exact: true }).click();
+    await expect(builtIn).toBeFocused();
+    const torrPlayer = page.getByRole("button", { name: "TorrPlayer", exact: true });
+    await torrPlayer.hover();
+    await page.mouse.down();
+    // Focus must stay inside the open chooser until the click is delivered.
+    await expect(builtIn).toBeFocused();
+    await page.mouse.up();
     await expect(chooser).toContainText("TorrPlayer");
     await expect(chooser).toBeFocused();
     expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
