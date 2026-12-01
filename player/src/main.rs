@@ -82,6 +82,18 @@ fn main() -> ExitCode {
     }
 }
 
+fn surface_helper(executable: &std::path::Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let contents = executable.parent()?.parent()?;
+        Some(contents.join("Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(executable.with_file_name("torrplay-mpv-surface"))
+    }
+}
+
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
@@ -98,7 +110,7 @@ fn run() -> Result<()> {
     }
     let helper = std::env::current_exe()
         .ok()
-        .map(|path| path.with_file_name("torrplay-mpv-surface"))
+        .and_then(|executable| surface_helper(&executable))
         .filter(|path| path.is_file());
     if mode.as_deref() == Some(std::ffi::OsStr::new("--surface-version")) {
         let status = Command::new(helper.context("find the libmpv renderer")?)
@@ -1356,6 +1368,7 @@ impl Player {
             .rounded(px(12.0))
             .when(center, |button| {
                 button
+                    .on_mouse_down(MouseButton::Left, stop_video_double_click)
                     .rounded(px(if primary { 20.0 } else { 16.0 }))
                     .bg(if primary {
                         rgb(ACCENT)
@@ -1612,6 +1625,12 @@ fn overlay_gradient(angle: f32, alpha: u32) -> gpui::Background {
     )
 }
 
+fn stop_video_double_click(event: &gpui::MouseDownEvent, _: &mut Window, cx: &mut App) {
+    if event.click_count == 2 {
+        cx.stop_propagation();
+    }
+}
+
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = window.is_fullscreen();
@@ -1666,6 +1685,7 @@ impl Render for Player {
             .bg(rgb(SURFACE))
             .when(surface, |bar| {
                 bar.absolute()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .left_0()
                     .bottom_0()
                     .w_full()
@@ -1808,6 +1828,18 @@ impl Render for Player {
                     .as_ref()
                     .map(|frame| img(frame.clone()).absolute().inset_0().size_full()),
             )
+            .when(surface && self.status.is_none(), |video| {
+                video.child(div().absolute().inset_0().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|player, event: &gpui::MouseDownEvent, window, cx| {
+                        player.close_track_menu(window, cx);
+                        if event.click_count == 2 {
+                            window.toggle_fullscreen();
+                            player.show_controls(cx);
+                        }
+                    }),
+                ))
+            })
             .when(surface && show_overlays && self.status.is_none(), |video| {
                 let sizing = TransportSizing::new(f32::from(viewport.width), video_height);
                 // On short windows shift the transport just enough to clear the footer.
@@ -1925,7 +1957,7 @@ impl Render for Player {
             .when(title_bar_visible, |root| {
                 root.child(title_bar::render(window, self.light_title_bar))
             })
-            .child(video.when(menu_panel.is_some(), |video| {
+            .child(video.when(!surface && menu_panel.is_some(), |video| {
                 video.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|player, _, window, cx| {

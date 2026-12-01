@@ -44,9 +44,9 @@ if [[ -n "$companion" ]]; then
     exit 1
   }
   codesign --verify --deep --strict "$companion"
-  for binary in torrplay-gpui-player torrplay-mpv-surface; do
-    lipo "$companion/Contents/MacOS/$binary" -verify_arch arm64
-  done
+  lipo "$companion/Contents/MacOS/torrplay-gpui-player" -verify_arch arm64
+  lipo "$companion/Contents/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface" \
+    -verify_arch arm64
   macos_target=aarch64-apple-darwin
   macos_version=26.0
   build_targets=("$macos_target")

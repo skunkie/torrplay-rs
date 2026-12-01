@@ -34,12 +34,16 @@ trap 'rm -rf "$staging"' EXIT
 app="$staging/TorrPlayer.app"
 contents="$app/Contents"
 executables="$contents/MacOS"
-mkdir -p "$executables"
+renderer_app="$contents/Helpers/TorrPlayerRenderer.app"
+renderer="$renderer_app/Contents/MacOS/torrplay-mpv-surface"
+mkdir -p "$executables" "$renderer_app/Contents/MacOS" "$contents/Resources"
+cp player/macos-renderer.plist "$renderer_app/Contents/Info.plist"
+cp desktop/icons/torrplayer.icns "$contents/Resources/TorrPlayer.icns"
 
 xcrun clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror \
     -I "$mpv_includedir" player/mpv-surface.c -L "$mpv_libdir" -lmpv \
     -Wl,-headerpad_max_install_names "-Wl,-rpath,$mpv_libdir" \
-    -o "$executables/torrplay-mpv-surface"
+    -o "$renderer"
 install -m 755 "$target_dir/aarch64-apple-darwin/release/torrplay-gpui-player" \
     "$executables/torrplay-gpui-player"
 
@@ -53,6 +57,8 @@ cat > "$contents/Info.plist" <<'EOF'
     <string>torrplay-gpui-player</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.skunkie.torrplay.player.spike</string>
+    <key>CFBundleIconFile</key>
+    <string>TorrPlayer.icns</string>
     <key>CFBundleName</key>
     <string>TorrPlayer</string>
     <key>CFBundlePackageType</key>
@@ -62,7 +68,7 @@ cat > "$contents/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
-plutil -lint "$contents/Info.plist"
+plutil -lint "$contents/Info.plist" "$renderer_app/Contents/Info.plist"
 bundle_args=("$contents")
 if [[ ${1:-} == --record-homebrew-kegs ]]; then
     bundle_args+=("$(brew --cellar)" "$staging/homebrew-kegs.txt")
@@ -70,9 +76,10 @@ fi
 python3 scripts/bundle-macos-player-libraries.py "${bundle_args[@]}"
 
 # Sign inside-out after install_name_tool has finished rewriting paths.
-for image in "$contents"/Frameworks/*.dylib "$executables/torrplay-mpv-surface"; do
+for image in "$contents"/Frameworks/*.dylib; do
     codesign --force --sign - --timestamp=none "$image"
 done
+codesign --force --sign - --timestamp=none "$renderer_app"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
 env -i PATH=/usr/bin:/bin "$executables/torrplay-gpui-player" --surface-version

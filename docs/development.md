@@ -1326,9 +1326,10 @@ The preview is ad hoc signed and follows the runner's macOS version.
 ```sh
 brew install mpv ffmpeg
 bash scripts/build-torrplayer-macos-spike.sh
-player=target/torrplayer-macos-spike/TorrPlayer.app/Contents/MacOS
-env -i PATH=/usr/bin:/bin "$player/torrplay-gpui-player" --surface-version
-python3 scripts/check-mpv-surface.py "$player/torrplay-mpv-surface"
+player=target/torrplayer-macos-spike/TorrPlayer.app/Contents
+renderer="$player/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"
+env -i PATH=/usr/bin:/bin "$player/MacOS/torrplay-gpui-player" --surface-version
+python3 scripts/check-mpv-surface.py "$renderer"
 ```
 
 The fixture checks use FFmpeg. For the interactive check, serve the
@@ -1434,6 +1435,8 @@ an actual torrent ready to play. Test the following.
 1. On the title page, select **Choose player → TorrPlayer**, then press
    **Play** or **Resume**. Verify the video starts in TorrPlayer after
    pressing the playback button and shows the expected title and controls.
+   Check that only one TorrPlayer icon is in the Dock. Double-click the
+   video background to enter and exit fullscreen.
 2. Seek to a recognizable position, close TorrPlayer, then use **Resume**.
    Select TorrPlayer as the default under **Settings → Playback** and
    verify that **Resume** opens it at the saved position.

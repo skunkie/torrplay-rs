@@ -4,6 +4,7 @@
 
 """Relocate the Apple Silicon player's linked libraries into its app bundle."""
 
+from os.path import relpath
 from pathlib import Path
 import re
 import shutil
@@ -70,7 +71,7 @@ def bundle(contents):
     frameworks.mkdir()
     copies = {}
     visited = set()
-    private = "@executable_path/../Frameworks/"
+    private = "@loader_path/"
 
     def visit(source, destination, executable, inherited=()):
         if destination in visited:
@@ -94,14 +95,17 @@ def bundle(contents):
                 if library not in copies:
                     copies[library] = original
                     shutil.copyfile(original, library)
-                changes.extend(("-change", name, private + library.name))
+                changes.extend(("-change", name, private + relpath(library, destination.parent)))
                 visit(dependency, library, executable, search)
         for path in dict.fromkeys(rpaths):
             changes.extend(("-delete_rpath", path))
         if changes:
             xcrun("install_name_tool", *changes, destination)
 
-    binaries = [executables / "torrplay-gpui-player", executables / "torrplay-mpv-surface"]
+    binaries = [
+        executables / "torrplay-gpui-player",
+        contents / "Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface",
+    ]
     for executable in binaries:
         visit(executable, executable, executable)
     if not any(library.name.startswith("libmpv.") for library in copies):
@@ -111,7 +115,7 @@ def bundle(contents):
             if command == "LC_RPATH":
                 raise ValueError(f"Unexpected run path {name!r} in {image}")
             if command in DYLIB_COMMANDS and not system_library(name):
-                target = frameworks / name.removeprefix(private)
+                target = (image.parent / name.removeprefix(private)).resolve()
                 if not name.startswith(private) or target not in copies:
                     raise ValueError(f"Unbundled library {name!r} in {image}")
     return copies.values()

@@ -12,6 +12,7 @@ on:
       - .github/workflows/torrplayer-macos-spike.yml
       - player/**
       - desktop/**
+      - scripts/render-logo.py
       - client/**
       - scripts/build-application-macos.sh
       - rust-toolchain.toml
@@ -77,8 +78,9 @@ jobs:
       - name: Build and check the player
         run: |
           bash scripts/build-torrplayer-macos-spike.sh --record-homebrew-kegs
-          player=target/torrplayer-macos-spike/TorrPlayer.app/Contents/MacOS
-          python3 scripts/check-mpv-surface.py "$player/torrplay-mpv-surface"
+          player=target/torrplayer-macos-spike/TorrPlayer.app/Contents
+          renderer="$player/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"
+          python3 scripts/check-mpv-surface.py "$renderer"
       - name: Archive the player and bundled runtime sources
         run: |
           out=target/torrplayer-macos-spike
@@ -160,8 +162,12 @@ jobs:
           python3 tests/check_macos_dmg_layout.py "$mount"
           app="$mount/TorrPlay.app"
           codesign --verify --deep --strict "$app"
-          player="$app/Contents/Helpers/TorrPlayer.app/Contents/MacOS"
-          env -i PATH=/usr/bin:/bin "$player/torrplay-gpui-player" --surface-version
+          player="$app/Contents/Helpers/TorrPlayer.app/Contents"
+          renderer="$player/Helpers/TorrPlayerRenderer.app/Contents"
+          [[ $(/usr/libexec/PlistBuddy -c 'Print :LSBackgroundOnly' "$renderer/Info.plist") == true ]]
+          icon=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$player/Info.plist")
+          cmp "desktop/icons/torrplayer.icns" "$player/Resources/$icon"
+          env -i PATH=/usr/bin:/bin "$player/MacOS/torrplay-gpui-player" --surface-version
       - name: Upload the integrated TorrPlay preview
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

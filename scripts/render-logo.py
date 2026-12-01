@@ -25,6 +25,8 @@ also draws the installation artwork:
 - desktop/icons/icon.icns, the light tile inside the margin and shadow of
   Apple's 1024-point icon grid, so the Dock shows it at the size of other
   icons, where the full-bleed icon.png looks larger;
+- desktop/icons/torrplayer.icns, TorrPlayer's playback mark on the dark
+  TorrPlay tile, sized to the same macOS icon grid;
 - desktop/icons/icon.icon, an Icon Composer icon for macOS 26 and later,
   which the Tauri bundler compiles with Xcode's actool into the bundle's
   Assets.car: the pieces as one layer, light or dark with the system's
@@ -224,9 +226,33 @@ def mac_dmg_artwork():
     )
 
 
-def mac_icon():
-    """The light tile on Apple's grid, with its shadow."""
-    tile = bitmap(MAC_TILE, rounded=True, palette=LIGHT, supersample=MAC_SUPERSAMPLE)
+def player_tile():
+    """The play triangle and arriving piece on the dark TorrPlay tile."""
+    size = MAC_TILE * MAC_SUPERSAMPLE
+    scale = size / TILE
+    image = Image.new("RGBA", (size, size))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=TILE_RADIUS * scale, fill=DARK["tile"])
+    triangle = [(x * scale, y * scale) for x, y in ((44, 33), (85, 60), (44, 87))]
+    draw.polygon(triangle, fill=DARK["downloaded"])
+    stroke = round(5 * scale)
+    draw.line(triangle + triangle[:1], fill=DARK["downloaded"], width=stroke)
+    radius = stroke / 2
+    for x, y in triangle:
+        draw.ellipse(
+            (x - radius, y - radius, x + radius, y + radius),
+            fill=DARK["downloaded"],
+        )
+    draw.rounded_rectangle(
+        (87 * scale, 23 * scale, 100 * scale, 36 * scale),
+        radius=3 * scale,
+        fill=DARK["arriving"],
+    )
+    return image.resize((MAC_TILE, MAC_TILE), Image.Resampling.LANCZOS)
+
+
+def mac_icon(tile):
+    """Center a tile and its shadow on Apple's icon grid."""
     inset = (MAC_CANVAS - MAC_TILE) // 2
     shadow = Image.new("RGBA", (MAC_CANVAS, MAC_CANVAS), (0, 0, 0, 0))
     alpha = tile.getchannel("A").point(lambda value: round(value * MAC_SHADOW_ALPHA))
@@ -292,7 +318,10 @@ def main():
     windows_wizard_artwork()
     MAC_PACKAGING.mkdir(parents=True, exist_ok=True)
     mac_dmg_artwork()
-    mac_icon().save(DESKTOP / "icon.icns")
+    mac_icon(bitmap(MAC_TILE, rounded=True, palette=LIGHT, supersample=MAC_SUPERSAMPLE)).save(
+        DESKTOP / "icon.icns"
+    )
+    mac_icon(player_tile()).save(DESKTOP / "torrplayer.icns")
     assets = DESKTOP / "icon.icon" / "Assets"
     assets.mkdir(parents=True, exist_ok=True)
     (assets / "light.svg").write_text(glyph(LIGHT), encoding="utf-8")

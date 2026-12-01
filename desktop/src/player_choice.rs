@@ -670,10 +670,11 @@ fn bundled_player(launcher: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    let player = contents.join("Helpers/TorrPlayer.app/Contents/MacOS");
-    let companion = player.join("torrplay-gpui-player");
-    (executable(&companion) && executable(&player.join("torrplay-mpv-surface")))
-        .then_some(companion)
+    let player = contents.join("Helpers/TorrPlayer.app/Contents");
+    let companion = player.join("MacOS/torrplay-gpui-player");
+    let renderer =
+        player.join("Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface");
+    (executable(&companion) && executable(&renderer)).then_some(companion)
 }
 
 #[cfg(target_os = "linux")]
@@ -865,10 +866,17 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let contents = directory.path().join("Moved TorrPlay.app/Contents");
         let launcher = contents.join("MacOS/torrplay-desktop");
-        let helper_directory = contents.join("Helpers/TorrPlayer.app/Contents/MacOS");
-        fs::create_dir_all(&helper_directory)?;
-        let companion = helper_directory.join("torrplay-gpui-player");
-        let renderer = helper_directory.join("torrplay-mpv-surface");
+        let helper_directory = contents.join("Helpers/TorrPlayer.app/Contents");
+        let companion = helper_directory.join("MacOS/torrplay-gpui-player");
+        let renderer = helper_directory
+            .join("Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface");
+        for binary in [&companion, &renderer] {
+            fs::create_dir_all(
+                binary
+                    .parent()
+                    .context("locating the executable directory")?,
+            )?;
+        }
 
         fs::write(&companion, [])?;
         fs::set_permissions(&companion, fs::Permissions::from_mode(0o755))?;

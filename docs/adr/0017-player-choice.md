@@ -126,7 +126,9 @@ the switch rules below.
 Previous and next episode buttons inside a player stay in that player.
 They preserve fullscreen and leave the saved default alone. Switching
 from the built-in player to an external player exits built-in fullscreen
-before opening the other player.
+before opening the other player. Double-clicking the video background in
+TorrPlayer enters or exits fullscreen when the renderer draws into the
+player's surface.
 
 When multiple players are available, put **Choose player** beside the
 title's primary **Play** or **Resume** action, including the featured
@@ -538,6 +540,8 @@ stream to verify visible video and overlays, renderer readiness and mpv
 IPC, seeking, playback from a supplied start position, and cleanup after
 close or startup failure. This check can run separately from Linux hardware
 acceptance and desktop integration.
+The Apple Silicon preview gives TorrPlayer its own Dock icon and
+packages the libmpv renderer as a background-only helper.
 
 Before enabling TorrPlayer in the macOS desktop app, verify the trusted
 chooser handoff, authentication, progress recovery, and shutdown.
