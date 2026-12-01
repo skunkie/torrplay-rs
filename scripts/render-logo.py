@@ -56,10 +56,6 @@ LIGHT = {"tile": "#F1F5F9", "empty": "#CBD5E1", "downloaded": "#0284C7", "arrivi
 DOWNLOADED_CELLS = {(0, 0), (0, 1), (1, 1), (2, 1)}
 ARRIVING_CELL = (0, 2)
 
-PLAYER_GRID_INSET = 12
-PLAYER_CELL = 30
-PLAYER_CELL_GAP = 3
-PLAYER_CELL_RADIUS = 5
 PLAYER_PLAY_POINTS = ((37, 29), (89, 60), (37, 91))
 PLAYER_PLAY_STROKE = 4
 
@@ -231,31 +227,16 @@ def mac_dmg_artwork():
     )
 
 
-def player_grid(palette):
-    step = PLAYER_CELL + PLAYER_CELL_GAP
-    for row in range(3):
-        for column in range(3):
-            x = PLAYER_GRID_INSET + column * step
-            y = PLAYER_GRID_INSET + row * step
-            role = "arriving" if (row, column) == ARRIVING_CELL else "empty"
-            yield x, y, palette[role]
+def player_grid_palette(palette):
+    return {**palette, "downloaded": palette["empty"]}
 
 
 def player_tile(palette):
     """The play mark over the TorrPlay grid on a transparent icon tile."""
     size = MAC_TILE * MAC_SUPERSAMPLE
     scale = size / TILE
-    image = Image.new("RGBA", (size, size))
+    image = bitmap(size, rounded=True, palette=player_grid_palette(palette), supersample=1)
     draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle(
-        (0, 0, size - 1, size - 1), radius=TILE_RADIUS * scale, fill=palette["tile"]
-    )
-    for x, y, color in player_grid(palette):
-        draw.rounded_rectangle(
-            (x * scale, y * scale, (x + PLAYER_CELL) * scale, (y + PLAYER_CELL) * scale),
-            radius=PLAYER_CELL_RADIUS * scale,
-            fill=color,
-        )
     triangle = [(x * scale, y * scale) for x, y in PLAYER_PLAY_POINTS]
     stroke = round(PLAYER_PLAY_STROKE * scale)
     color = palette["downloaded"]
@@ -292,19 +273,16 @@ def glyph(palette):
 
 def player_glyph(palette):
     """The grid and play mark as a single layer over the system tile."""
-    side = 3 * PLAYER_CELL + 2 * PLAYER_CELL_GAP
+    side = 3 * CELL + 2 * GAP
     points = side * MAC_CANVAS / TILE
-    cells = "\n".join(
-        f'  <rect x="{x}" y="{y}" width="{PLAYER_CELL}" height="{PLAYER_CELL}" '
-        f'rx="{PLAYER_CELL_RADIUS}" fill="{color}"/>'
-        for x, y, color in player_grid(palette)
-    )
-    triangle = " ".join(f"{x},{y}" for x, y in PLAYER_PLAY_POINTS)
+    grid = player_grid_palette(palette)
+    pieces = rects(lambda role: f'fill="{grid[role]}"', origin=ORIGIN)
+    triangle = " ".join(f"{x - ORIGIN},{y - ORIGIN}" for x, y in PLAYER_PLAY_POINTS)
     color = palette["downloaded"]
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{points:g}" height="{points:g}" '
-        f'viewBox="{PLAYER_GRID_INSET} {PLAYER_GRID_INSET} {side} {side}">\n'
-        f'{cells}\n'
+        f'viewBox="0 0 {side} {side}">\n'
+        f'{pieces}\n'
         f'  <polygon points="{triangle}" fill="{color}" stroke="{color}" '
         f'stroke-width="{PLAYER_PLAY_STROKE}" stroke-linejoin="round"/>\n'
         '</svg>\n'
