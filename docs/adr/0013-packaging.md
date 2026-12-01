@@ -66,10 +66,12 @@ restart backoff needs, and WebKitGTK 4.1, which Tauri 2 needs. Windows and
 macOS are the versions their vendors still release security updates for,
 at this writing; support follows theirs, so a version leaves when its
 updates end. [ADR 16](0016-rpm-packaging.md) adds Fedora 45 service and client
-RPMs on x86_64 and aarch64. CI exercises the headless service lifecycle,
-signed DNF transactions, desktop playback, and offline Help on both
-architectures. Other distributions and architectures may build from source
-and lack package coverage.
+RPMs on x86_64 and aarch64. CI exercises the headless service lifecycle and
+signed DNF transactions on both architectures. The x86_64 desktop suite
+checks playback and graphical offline Help. On aarch64, CI verifies a fresh
+signed RPM installation and service startup on the official Fedora Workstation
+image with SELinux enforcing. Other distributions and architectures may build
+from source and lack package coverage.
 
 Packages for each architecture build on GitHub's runners of that
 architecture. The `.deb` and AppImage packages build on Ubuntu 24.04, the

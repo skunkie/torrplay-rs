@@ -806,31 +806,50 @@ The client includes its man page and opens
 `/usr/share/doc/torrplay-client/help/index.html` through the title-bar
 **Help** button or the **TorrPlay Client Help** applications-menu entry.
 
+### Migrating a hand installation to the Fedora RPM
+
+Before switching from a hand installation to the RPM, stop and disable the
+service with `sudo systemctl disable --now torrplay`. Move
+`/etc/systemd/system/torrplay.service` to a backup location outside systemd's
+unit search paths, then run `sudo systemctl daemon-reload`. Leave
+`/etc/torrplay`, the `torrplay.service.d` drop-ins, and the data directory
+in place. If you used `scripts/linux-service.sh install`, also move
+`/usr/local/bin/torrplay` and `/etc/sysusers.d/torrplay.conf` to the backup
+location. After installing the RPM, review retained drop-ins before starting
+the service. Any `ExecStart=` override should point to the packaged
+`/usr/bin/torrplay`.
+
 ### Testing the Fedora service lifecycle
 
-The lifecycle CI jobs boot a checksum-pinned Fedora 45 Cloud image on
-x86_64 and aarch64 with its stock SELinux policy enforcing. The aarch64
-guest runs under QEMU on an x86_64 runner using RPMs built on aarch64.
+The lifecycle CI jobs boot the checksum-pinned Fedora 45 Server guest image
+on x86_64 and aarch64 with its stock SELinux policy enforcing. Each run
+downloads the official disk, uses a disposable overlay, and verifies that
+the backing disk is unchanged. The aarch64 guest runs under QEMU on an
+x86_64 runner using RPMs built on aarch64.
 Each job installs two service RPM releases with different settings templates.
 It checks the systemd preset, active and stopped upgrades, disabled and
 masked units, refusal of a hand-installed unit, and retained settings,
 service account, and data after erase and reinstall.
 
-To reproduce a job, download its `lifecycle-fedora-<arch>` artifact into
-`target/fedora-lifecycle/fixtures`. Install the guest architecture's QEMU
-emulator, qemu-img, genisoimage, and OVMF firmware for x86_64 or AAVMF
-firmware for aarch64. Set `FEDORA_VM_ARCH` to the architecture of the
-downloaded RPMs. It defaults to the host architecture.
+All Fedora VM tests use the guest architecture's QEMU emulator, qemu-img,
+genisoimage, and firmware (OVMF for x86_64 and AAVMF for aarch64). Set
+`FEDORA_VM_ARCH` to the architecture of the RPMs. It defaults to the host
+architecture.
+
+To reproduce a lifecycle job, download its `lifecycle-fedora-<arch>`
+artifact into `target/fedora-lifecycle/fixtures`. Install libguestfs-tools
+in addition to the shared VM tools. The guest setup uses
+`sudo virt-customize` to configure the overlay.
 
 ```sh
 fixtures=target/fedora-lifecycle/fixtures
-(cd "$fixtures" && sha256sum --check SHA256SUMS)
-FEDORA_VM_ARCH=aarch64 bash scripts/run-fedora-service-vm.sh \
-    "$fixtures/base.rpm" "$fixtures/upgrade.rpm" \
-    target/fedora-lifecycle/serial.log
+(cd "$fixtures" && sha256sum --check SHA256SUMS) &&
+    FEDORA_VM_ARCH=aarch64 bash scripts/run-fedora-service-vm.sh \
+        "$fixtures/base.rpm" "$fixtures/upgrade.rpm" \
+        target/fedora-lifecycle/serial.log
 ```
 
-The guest disconnects its network after installing the Fedora prerequisite.
+The guest disconnects its external network before the lifecycle checks.
 The fixture uses a nondefault loopback API port and adds a synthetic disk
 torrent to make the packaged service create a file under `/srv`. For a
 custom local download path, give the `torrplay` account write access, add
@@ -853,9 +872,9 @@ dependencies, that installing the client from the test repository
 resolves the matching service version and installs the playback dependencies,
 and that DNF upgrades the pair together from signed local RPMs.
 
-Download `signed-dnf-fedora-aarch64` into `target/fedora-dnf/fixtures`
-and use the same VM tools as for the lifecycle tests. For x86_64, use
-the corresponding artifact and set `FEDORA_VM_ARCH=x86_64`.
+The signed DNF test boots Fedora Cloud using the shared VM tools.
+Download `signed-dnf-fedora-aarch64` into `target/fedora-dnf/fixtures`.
+For x86_64, use the corresponding artifact and set `FEDORA_VM_ARCH=x86_64`.
 
 ```sh
 fixtures=target/fedora-dnf/fixtures
@@ -866,9 +885,10 @@ fixtures=target/fedora-dnf/fixtures
 
 ### Testing Fedora desktop playback and offline Help
 
-The x86_64 desktop job provisions Fedora 45 Workstation and installs the
-current signed service and client RPMs on a fresh writable disk. It uses
-an isolated X11 display and an ordinary user. After setup, the guest
+The x86_64 desktop job boots Fedora 45 Cloud on a fresh writable disk.
+It installs the current signed service and client RPMs and verifies their
+playback dependencies before provisioning the Workstation environment.
+The tests run as an ordinary user on an isolated X11 display after the guest
 disconnects its external network. The installed client plays VP9/Opus
 WebM and H.264/AAC MP4 served by the installed service from a synthetic
 loopback swarm. The test verifies decoded video and records audio through
@@ -882,7 +902,7 @@ the service's retained nondefault listen address from the installed settings
 file.
 
 Download `signed-dnf-fedora-x86_64` into `target/fedora-desktop/fixtures`
-and install the lifecycle VM tools and FFmpeg with its `libx264` encoder
+and install the shared VM tools and FFmpeg with its `libx264` encoder
 on the host.
 
 ```sh
@@ -907,8 +927,8 @@ unchanged, and uploads the serial console. The extracted disk and
 overlay are removed when the script exits.
 
 Download `signed-dnf-fedora-aarch64` into
-`target/fedora-workstation/fixtures`. On the host, install the ARM64
-lifecycle VM tools plus `libguestfs-tools` and `xz-utils`.
+`target/fedora-workstation/fixtures`. On the host, install the shared
+ARM64 VM tools, libguestfs-tools, and `xz-utils`.
 The guest setup uses `sudo virt-customize` to configure the overlay.
 
 ```sh

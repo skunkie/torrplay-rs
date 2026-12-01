@@ -437,10 +437,10 @@ jobs:
             suite: workstation
         include:
           - suite: lifecycle
-            name: service lifecycle
+            name: Server service lifecycle
             artifact: lifecycle
             console: fedora-console
-            timeout: 45
+            timeout: 55
           - suite: dnf
             name: signed DNF transactions
             artifact: signed-dnf
@@ -455,7 +455,7 @@ jobs:
             name: Workstation package smoke
             artifact: signed-dnf
             console: fedora-workstation-console
-            timeout: 65
+            timeout: 75
           - os: ubuntu-24.04
             arch: x86_64
             qemu: qemu-system-x86 ovmf
@@ -473,11 +473,11 @@ jobs:
           FEDORA_VM_SUITE: ${{ matrix.suite }}
         run: |
           read -ra qemu_packages <<< "$QEMU_PACKAGES"
-          if [[ "$FEDORA_VM_SUITE" == desktop ]]; then
-            qemu_packages+=(ffmpeg)
-          elif [[ "$FEDORA_VM_SUITE" == workstation ]]; then
-            qemu_packages+=(libguestfs-tools xz-utils)
-          fi
+          case "$FEDORA_VM_SUITE" in
+            desktop) qemu_packages+=(ffmpeg) ;;
+            lifecycle) qemu_packages+=(libguestfs-tools) ;;
+            workstation) qemu_packages+=(libguestfs-tools xz-utils) ;;
+          esac
           sudo apt-get update
           sudo apt-get install -y genisoimage qemu-utils "${qemu_packages[@]}"
       - name: Download the Fedora test fixtures
