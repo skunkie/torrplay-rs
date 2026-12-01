@@ -1546,7 +1546,13 @@ class PackagedPlayerTests(unittest.TestCase):
                     error.close()
                     return 0
 
-            wait_until(lambda: saved_position() >= 1, 30, "TorrPlayer to play and save progress")
+            def resume_checkpoint():
+                position = saved_position()
+                return position if position >= 3 else None
+
+            checkpoint = wait_until(
+                resume_checkpoint, 30, "TorrPlayer to save a position of at least three seconds",
+            )
             driver.go(f"/watch/{torrent['id']}/{media_file['id']}")
             switch = "//button[normalize-space()='Play in built-in player']"
             wait_until(lambda: driver._find(switch), 15, "the built-in playback action")
@@ -1554,19 +1560,68 @@ class PackagedPlayerTests(unittest.TestCase):
                 player_running(),
                 "TorrPlayer and its renderer must still be running before the switch",
             )
-            driver.click(switch)
-            wait_until(
-                lambda: all(not Path(f"/proc/{pid}").exists() for pid, _ in processes),
-                15, "TorrPlayer and the renderer to exit after switching back",
-            )
 
             def built_in_position():
                 return driver.script(
                     "const video = document.querySelector('video');"
-                    "return video && video.videoWidth && !video.paused ? video.currentTime : 0;"
+                    "return video && video.videoWidth && !video.paused && !video.seeking"
+                    " ? video.currentTime : 0;"
                 )
 
-            position = wait_until(built_in_position, 20, "decoded video in the built-in player")
+            # The video mounts after TorrPlayer's final save. Read the row at
+            # insertion, before the browser can dispatch a playback progress event.
+            driver.script(
+                """
+                const [path, token] = arguments;
+                const probe = window.resumeProbe = {};
+                const observer = new MutationObserver(() => {
+                    const video = document.querySelector('video');
+                    if (!video) return;
+                    observer.disconnect();
+                    try {
+                        const read = new XMLHttpRequest();
+                        read.open('GET', path, false);
+                        read.setRequestHeader('Authorization', 'Bearer ' + token);
+                        read.send();
+                        if (read.status !== 200) {
+                            probe.error = 'progress read returned HTTP ' + read.status;
+                            return;
+                        }
+                        probe.saved = JSON.parse(read.responseText).position_seconds;
+                    } catch {
+                        probe.error = 'could not read saved progress before playback';
+                        return;
+                    }
+                    const capture = () => {
+                        if (!video.videoWidth || video.paused || video.seeking
+                            || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+                        probe.start = video.currentTime;
+                        video.removeEventListener('timeupdate', capture);
+                        video.removeEventListener('playing', capture);
+                    };
+                    video.addEventListener('timeupdate', capture);
+                    video.addEventListener('playing', capture);
+                });
+                observer.observe(document.body, {childList: true, subtree: true});
+                """,
+                progress, credential,
+            )
+            driver.click(switch)
+
+            def resume_sample():
+                probe = driver.script("return window.resumeProbe;")
+                if "error" in probe:
+                    self.fail(probe["error"])
+                return probe if "start" in probe else None
+
+            sample = wait_until(resume_sample, 20, "the first decoded built-in playback sample")
+            position, saved = sample["start"], sample["saved"]
+            self.assertGreaterEqual(saved, checkpoint, "the switch must preserve saved progress")
+            self.assertAlmostEqual(position, saved, delta=1, msg="built-in playback must resume")
+            wait_until(
+                lambda: all(not Path(f"/proc/{pid}").exists() for pid, _ in processes),
+                15, "TorrPlayer and the renderer to exit after switching back",
+            )
             wait_until(
                 lambda: built_in_position() > position, 10, "built-in playback to advance",
             )
