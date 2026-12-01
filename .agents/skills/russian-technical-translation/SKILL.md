@@ -1,6 +1,6 @@
 ---
 name: russian-technical-translation
-description: Guidelines for writing and reviewing the web client's Russian UI strings so they read as natural, idiomatic Russian rather than a translation from English. Use this skill whenever adding, changing, translating, or reviewing a Russian message of the client, or an English message that has a Russian counterpart.
+description: Write and review natural Russian for TorrPlay's client and packaged offline Help, including viewer controls and native recovery dialogs. Use for Russian text and its American English counterpart.
 ---
 
 <!--
@@ -11,9 +11,11 @@ SPDX-License-Identifier: MIT
 
 # Russian Technical Translation
 
-This skill covers the client's user interface in Russian. The client ships in
-American English and Russian; English is the source, and every message exists
-in both. The project's documentation stays in English only.
+The client and packaged offline Help ship in American English and Russian.
+Use American English as the source for both, and keep messages and Help topics
+available in both languages. Apply the guidelines to the Help prose, viewer
+controls, screenshot alt text, and native recovery dialogs. Other project
+documentation stays in English.
 
 ## Core Objective
 
