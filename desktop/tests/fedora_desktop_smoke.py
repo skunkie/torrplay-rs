@@ -6,8 +6,6 @@
 """Exercise the installed Fedora client from an unprivileged graphical session."""
 
 import contextlib
-import hashlib
-import http.server
 import json
 import os
 from pathlib import Path
@@ -16,7 +14,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 from types import SimpleNamespace
 import urllib.request
 
@@ -132,54 +129,6 @@ def packaged_client(address):
         )
 
 
-class Tracker(http.server.BaseHTTPRequestHandler):
-    """Announce the single local seeder in compact BitTorrent form."""
-
-    def do_GET(self):
-        if self.path.partition("?")[0] != "/announce":
-            self.send_error(404)
-            return
-        peer = socket.inet_aton("127.0.0.1") + struct.pack(">H", SEED_PORT)
-        body = b"d8:intervali10e5:peers6:" + peer + b"e"
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *_):
-        pass
-
-
-@contextlib.contextmanager
-def local_tracker():
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tracker) as server:
-        worker = threading.Thread(target=server.serve_forever)
-        worker.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}/announce".encode()
-        finally:
-            server.shutdown()
-            worker.join(timeout=10)
-            if worker.is_alive():
-                raise AssertionError("the local tracker did not exit")
-
-
-def torrent_for(media, announce):
-    payload = media.read_bytes()
-    piece_length = 16384
-    pieces = b"".join(
-        hashlib.sha1(payload[start:start + piece_length]).digest()
-        for start in range(0, len(payload), piece_length)
-    )
-    name = media.name.encode("ascii")
-    return (
-        b"d8:announce%d:" % len(announce) + announce
-        + b"4:infod6:lengthi%de4:name%d:" % (len(payload), len(name)) + name
-        + b"12:piece lengthi%de6:pieces%d:" % (piece_length, len(pieces)) + pieces
-        + b"7:privatei1eee"
-    )
-
-
 def watch_path(address, torrent_file):
     torrent = json.loads(subprocess.check_output(
         ["curl", "--silent", "--show-error", "--fail", "--max-time", "30",
@@ -196,7 +145,7 @@ def watch_path(address, torrent_file):
 def play(driver, address, work, media, announce):
     print(f"== play {media.name} from the installed service", flush=True)
     torrent_file = work / f"{media.name}.torrent"
-    torrent_file.write_bytes(torrent_for(media, announce))
+    torrent_file.write_bytes(smoke.torrent_for(media, announce))
     # aria2 verifies the synthetic file already present in its download directory.
     (work / media.name).write_bytes(media.read_bytes())
     seeder = subprocess.Popen([
@@ -319,7 +268,7 @@ def main(address, mode):
             with packaged_client(address):
                 return
         with audio_output(), packaged_client(address) as driver:
-            with local_tracker() as announce:
+            with smoke.local_tracker(SEED_PORT) as announce:
                 for name in ("test-pattern.webm", "test-pattern.mp4"):
                     play(driver, address, work, FIXTURES / name, announce)
             check_help(work)
