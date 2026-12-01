@@ -98,12 +98,15 @@ the standard and Retina Finder backgrounds in `packaging/macos/`.
 For macOS it draws `desktop/icons/icon.icns`, the light tile inside the
 margin and shadow of Apple's icon grid, which the Dock shows at the size of
 other applications' icons, and `desktop/icons/icon.icon`, an Icon Composer
-icon whose pieces follow the system's light or dark appearance on macOS 26
-and later. The Tauri bundler compiles that one into the `.app`'s `Assets.car`
-with Xcode 26's `actool`, keeping the `.icns` for earlier macOS, and skips
-it, with an error in its log, where Xcode is older; a build run outside a
-bundle shows the `.icns`. The macOS application packaging job runs
-`scripts/check-macos-icon.sh` on the application inside the disk image.
+icon that explicitly selects system backgrounds and matching foreground
+artwork for the default and dark variants on macOS 26 and later. The Tauri
+bundler uses Xcode 26's `actool` to compile the icon into the app's
+`Assets.car`. The `.icns` serves as the fallback on earlier macOS versions
+and outside an app bundle. With an older version of `actool`, the bundler
+logs an error and skips asset catalog compilation. The macOS application
+packaging job runs `scripts/check-macos-icon.sh` on the bundled app to
+verify its fallback icon and the foreground layers in both compiled
+appearances.
 The same generator draws the open-book Help icon. The standalone HTML favicon
 and the Help viewer use `desktop/icons/help.png`. Windows Help shortcuts use
 `desktop/icons/help.ico`, and the Debian and Fedora Help launchers use the PNG.
@@ -119,6 +122,16 @@ python3 -m venv target/logo-venv
 target/logo-venv/bin/pip install pillow==11.3.0
 target/logo-venv/bin/python scripts/render-logo.py
 ```
+
+### Verify the macOS Dock icon
+
+On macOS 26 or later, mount the disk image and copy `TorrPlay.app` to an
+empty test folder. Quit any running copy of TorrPlay and open the copied
+app in Finder. In **System Settings → Appearance**, set **Icon & widget
+style** to **Default** and check that the running app's Dock icon has a
+light background. Switch to **Dark → Always** while the app is running and
+check for a dark background. When investigating an appearance regression,
+repeat both checks with the earlier disk image on the same Mac.
 
 ## Third-party notices
 
