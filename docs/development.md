@@ -1318,6 +1318,12 @@ renderer loads the DLL beside it. The script uses the Windows SDK's
 `mt.exe` to embed and verify the player's PerMonitorV2 manifest. It also
 checks that the player can start the renderer and read its libmpv version.
 
+The Windows spike workflow also uploads `torrplayer-windows-x64`.
+Extract it, open PowerShell 7 in that directory, and run
+`./setup-runtime.ps1 -InstallRuntime` once to install the checked upstream
+DLL beside the player. Use the extracted player path in the playback
+check below.
+
 Serve the synthetic file over loopback with byte-range support, for
 example with `caddy file-server --listen 127.0.0.1:8765 --root
 client/e2e/fixtures`. In another PowerShell terminal, start a managed

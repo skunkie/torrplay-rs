@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+name: TorrPlayer spike (Windows x64)
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/torrplayer-windows-spike.yml
+      - player/**
+      - rust-toolchain.toml
+      - scripts/build-torrplayer-windows-spike.ps1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      VSCMD_SKIP_SENDTELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          build-warnings: warn
+          cache-workspaces: player -> ../target/gpui-player
+      - name: Build and check the player in the x64 developer shell
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) {
+            throw 'Visual Studio x64 build tools are missing.'
+          }
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          & './scripts/build-torrplayer-windows-spike.ps1'
+      - name: Stage the player and its runtime setup script
+        shell: pwsh
+        run: |
+          $build = 'target/torrplayer-windows-spike'
+          $preview = 'target/torrplayer-windows-x64'
+          New-Item -ItemType Directory -Path $preview | Out-Null
+          Copy-Item -LiteralPath "$build/torrplay-gpui-player.exe", "$build/torrplay-mpv-surface.exe" -Destination $preview
+          Copy-Item -LiteralPath 'scripts/build-torrplayer-windows-spike.ps1' -Destination "$preview/setup-runtime.ps1"
+      - name: Upload the Windows x64 player
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: torrplayer-windows-x64
+          path: target/torrplayer-windows-x64/
+          if-no-files-found: error
+          retention-days: 14

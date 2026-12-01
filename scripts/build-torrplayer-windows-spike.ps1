@@ -1,7 +1,45 @@
 # SPDX-FileCopyrightText: 2026 TorrPlay
 # SPDX-License-Identifier: MIT
 
+param([switch] $InstallRuntime)
+
 $ErrorActionPreference = 'Stop'
+
+$asset = 'libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip'
+$checksum = '8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce'
+
+function Confirm-MpvArchive {
+    param([string] $Path)
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $checksum) {
+        throw "The libmpv archive has the wrong SHA-256 checksum. Remove $Path and retry."
+    }
+}
+
+function Save-MpvArchive {
+    param([string] $Path)
+    Invoke-WebRequest -Uri "https://github.com/mpv-player/mpv/releases/download/v0.42.0/$asset" -OutFile $Path
+    Confirm-MpvArchive $Path
+}
+
+function Copy-MpvRuntime {
+    param([string] $Sdk, [string] $Destination)
+    Copy-Item -LiteralPath (Join-Path $Sdk 'libmpv-2.dll'), (Join-Path $Sdk 'LICENSE.LGPL') -Destination $Destination
+}
+
+if ($InstallRuntime) {
+    $downloadDir = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $downloadDir | Out-Null
+    try {
+        $download = Join-Path $downloadDir $asset
+        $sdk = Join-Path $downloadDir 'sdk'
+        Save-MpvArchive $download
+        Expand-Archive -LiteralPath $download -DestinationPath $sdk
+        Copy-MpvRuntime $sdk $PSScriptRoot
+    } finally {
+        Remove-Item -LiteralPath $downloadDir -Recurse -Force
+    }
+    return
+}
 
 if (-not $IsWindows -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
     throw 'Use PowerShell 7 in an x64 Visual Studio developer environment.'
@@ -18,8 +56,6 @@ function Invoke-Checked {
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root 'target/gpui-player'
 $output = Join-Path $root 'target/torrplayer-windows-spike'
-$asset = 'libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip'
-$checksum = '8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce'
 $cache = Join-Path $target $asset
 $stage = Join-Path $target ([Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
@@ -27,15 +63,10 @@ Push-Location $root
 try {
     if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) {
         $download = Join-Path $stage $asset
-        Invoke-WebRequest -Uri "https://github.com/mpv-player/mpv/releases/download/v0.42.0/$asset" -OutFile $download
-        if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $checksum) {
-            throw 'The downloaded libmpv archive has the wrong SHA-256 checksum.'
-        }
+        Save-MpvArchive $download
         Move-Item -LiteralPath $download -Destination $cache -Force
     }
-    if ((Get-FileHash -LiteralPath $cache -Algorithm SHA256).Hash -ne $checksum) {
-        throw "The cached libmpv archive has the wrong SHA-256 checksum. Remove $cache and retry."
-    }
+    Confirm-MpvArchive $cache
     $sdk = Join-Path $stage 'sdk'
     Expand-Archive -LiteralPath $cache -DestinationPath $sdk
 
@@ -73,7 +104,7 @@ EXPORTS
         '/D_CRT_SECURE_NO_WARNINGS', "/I$sdk/include", "/Fo$object",
         "/Fe$renderer", 'player/mpv-surface.c', $library)
     Copy-Item -LiteralPath (Join-Path $target 'x86_64-pc-windows-msvc/release/torrplay-gpui-player.exe') -Destination $app
-    Copy-Item -LiteralPath (Join-Path $sdk 'libmpv-2.dll'), (Join-Path $sdk 'LICENSE.LGPL') -Destination $app
+    Copy-MpvRuntime $sdk $app
     $player = Join-Path $app 'torrplay-gpui-player.exe'
     $manifest = Join-Path $root 'player/torrplayer-windows.manifest'
     $embeddedManifest = Join-Path $stage 'embedded-player.manifest'
