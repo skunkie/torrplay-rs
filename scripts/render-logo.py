@@ -25,13 +25,11 @@ also draws the installation artwork:
 - desktop/icons/icon.icns, the light tile inside the margin and shadow of
   Apple's 1024-point icon grid, so the Dock shows it at the size of other
   icons, where the full-bleed icon.png looks larger;
-- desktop/icons/torrplayer.icns, TorrPlayer's playback mark on the dark
-  TorrPlay tile, sized to the same macOS icon grid;
-- desktop/icons/icon.icon, an Icon Composer icon for macOS 26 and later,
-  which the Tauri bundler compiles with Xcode's actool into the bundle's
-  Assets.car: the pieces as one layer, light or dark with the system's
-  appearance, on the system's own tile, which macOS shapes, sizes, and
-  tints.
+- desktop/icons/torrplayer.icns, the light grid and play mark sized to
+  the same macOS icon grid;
+- desktop/icons/icon.icon and desktop/icons/torrplayer.icon, layered
+  light and dark icons for macOS 26 and later. Xcode's actool compiles
+  each into its app's Assets.car.
 
 Run it from the repository root with Pillow 11.3.0:
     python3 scripts/render-logo.py
@@ -57,6 +55,13 @@ LIGHT = {"tile": "#F1F5F9", "empty": "#CBD5E1", "downloaded": "#0284C7", "arrivi
 # (row, column) of each piece that is not empty.
 DOWNLOADED_CELLS = {(0, 0), (0, 1), (1, 1), (2, 1)}
 ARRIVING_CELL = (0, 2)
+
+PLAYER_GRID_INSET = 26
+PLAYER_CELL = 20
+PLAYER_CELL_GAP = 4
+PLAYER_CELL_RADIUS = 4
+PLAYER_PLAY_POINTS = ((44, 36), (82, 60), (44, 84))
+PLAYER_PLAY_STROKE = 4
 
 # Bitmaps are drawn this many times larger, then reduced, for smooth edges;
 # the macOS icon, already large, needs fewer.
@@ -226,28 +231,36 @@ def mac_dmg_artwork():
     )
 
 
-def player_tile():
-    """The play triangle and arriving piece on the dark TorrPlay tile."""
+def player_grid():
+    step = PLAYER_CELL + PLAYER_CELL_GAP
+    for row in range(3):
+        for column in range(3):
+            yield PLAYER_GRID_INSET + column * step, PLAYER_GRID_INSET + row * step
+
+
+def player_tile(palette):
+    """The play mark over the TorrPlay grid on a transparent icon tile."""
     size = MAC_TILE * MAC_SUPERSAMPLE
     scale = size / TILE
     image = Image.new("RGBA", (size, size))
     draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=TILE_RADIUS * scale, fill=DARK["tile"])
-    triangle = [(x * scale, y * scale) for x, y in ((44, 33), (85, 60), (44, 87))]
-    draw.polygon(triangle, fill=DARK["downloaded"])
-    stroke = round(5 * scale)
-    draw.line(triangle + triangle[:1], fill=DARK["downloaded"], width=stroke)
+    draw.rounded_rectangle(
+        (0, 0, size - 1, size - 1), radius=TILE_RADIUS * scale, fill=palette["tile"]
+    )
+    for x, y in player_grid():
+        draw.rounded_rectangle(
+            (x * scale, y * scale, (x + PLAYER_CELL) * scale, (y + PLAYER_CELL) * scale),
+            radius=PLAYER_CELL_RADIUS * scale,
+            fill=palette["empty"],
+        )
+    triangle = [(x * scale, y * scale) for x, y in PLAYER_PLAY_POINTS]
+    stroke = round(PLAYER_PLAY_STROKE * scale)
+    color = palette["downloaded"]
+    draw.polygon(triangle, fill=color)
+    draw.line(triangle + triangle[:1], fill=color, width=stroke)
     radius = stroke / 2
     for x, y in triangle:
-        draw.ellipse(
-            (x - radius, y - radius, x + radius, y + radius),
-            fill=DARK["downloaded"],
-        )
-    draw.rounded_rectangle(
-        (87 * scale, 23 * scale, 100 * scale, 36 * scale),
-        radius=3 * scale,
-        fill=DARK["arriving"],
-    )
+        draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=color)
     return image.resize((MAC_TILE, MAC_TILE), Image.Resampling.LANCZOS)
 
 
@@ -274,7 +287,28 @@ def glyph(palette):
     )
 
 
-def icon_composer():
+def player_glyph(palette):
+    """The grid and play mark as a single layer over the system tile."""
+    side = 3 * PLAYER_CELL + 2 * PLAYER_CELL_GAP
+    points = side * MAC_CANVAS / TILE
+    cells = "\n".join(
+        f'  <rect x="{x}" y="{y}" width="{PLAYER_CELL}" height="{PLAYER_CELL}" '
+        f'rx="{PLAYER_CELL_RADIUS}" fill="{palette["empty"]}"/>'
+        for x, y in player_grid()
+    )
+    triangle = " ".join(f"{x},{y}" for x, y in PLAYER_PLAY_POINTS)
+    color = palette["downloaded"]
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{points:g}" height="{points:g}" '
+        f'viewBox="{PLAYER_GRID_INSET} {PLAYER_GRID_INSET} {side} {side}">\n'
+        f'{cells}\n'
+        f'  <polygon points="{triangle}" fill="{color}" stroke="{color}" '
+        f'stroke-width="{PLAYER_PLAY_STROKE}" stroke-linejoin="round"/>\n'
+        '</svg>\n'
+    )
+
+
+def icon_composer(layer_name):
     """The icon.json, in the form Icon Composer writes: a system-colored tile
     and one glass layer whose image follows the appearance, opaque, so the
     pale empty pieces stay visible on the light tile."""
@@ -289,7 +323,7 @@ def icon_composer():
                             {"value": "light.svg"},
                             {"appearance": "dark", "value": "dark.svg"},
                         ],
-                        "name": "pieces",
+                        "name": layer_name,
                     }
                 ],
                 "shadow": {"kind": "layer-color", "opacity": 0.5},
@@ -299,6 +333,16 @@ def icon_composer():
         ],
         "supported-platforms": {"squares": "shared"},
     }
+
+
+def write_icon_composer(bundle, artwork, layer_name):
+    assets = bundle / "Assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    (assets / "light.svg").write_text(artwork(LIGHT), encoding="utf-8")
+    (assets / "dark.svg").write_text(artwork(DARK), encoding="utf-8")
+    (bundle / "icon.json").write_text(
+        json.dumps(icon_composer(layer_name), indent=2) + "\n", encoding="utf-8"
+    )
 
 
 def main():
@@ -321,14 +365,9 @@ def main():
     mac_icon(bitmap(MAC_TILE, rounded=True, palette=LIGHT, supersample=MAC_SUPERSAMPLE)).save(
         DESKTOP / "icon.icns"
     )
-    mac_icon(player_tile()).save(DESKTOP / "torrplayer.icns")
-    assets = DESKTOP / "icon.icon" / "Assets"
-    assets.mkdir(parents=True, exist_ok=True)
-    (assets / "light.svg").write_text(glyph(LIGHT), encoding="utf-8")
-    (assets / "dark.svg").write_text(glyph(DARK), encoding="utf-8")
-    (DESKTOP / "icon.icon" / "icon.json").write_text(
-        json.dumps(icon_composer(), indent=2) + "\n", encoding="utf-8"
-    )
+    mac_icon(player_tile(LIGHT)).save(DESKTOP / "torrplayer.icns")
+    write_icon_composer(DESKTOP / "icon.icon", glyph, "pieces")
+    write_icon_composer(DESKTOP / "torrplayer.icon", player_glyph, "grid and play")
 
 
 if __name__ == "__main__":

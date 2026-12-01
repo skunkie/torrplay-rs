@@ -540,8 +540,9 @@ stream to verify visible video and overlays, renderer readiness and mpv
 IPC, seeking, playback from a supplied start position, and cleanup after
 close or startup failure. This check can run separately from Linux hardware
 acceptance and desktop integration.
-The Apple Silicon preview gives TorrPlayer its own Dock icon and
-packages the libmpv renderer as a background-only helper.
+The Apple Silicon preview gives TorrPlayer a grid-and-play Dock icon
+with light and dark appearances on macOS 26 and packages the libmpv
+renderer as a background-only helper.
 
 Before enabling TorrPlayer in the macOS desktop app, verify the trusted
 chooser handoff, authentication, progress recovery, and shutdown.

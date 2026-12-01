@@ -1311,7 +1311,7 @@ stopped.
 
 ### Apple Silicon TorrPlayer spike
 
-Build on an Apple Silicon Mac running macOS 15 or newer with Xcode, the
+Build on an Apple Silicon Mac with Xcode 26 or later and its
 Metal toolchain, Rust via rustup, Python 3.9 or newer, and Homebrew's
 libmpv. The build creates an
 ad hoc-signed `TorrPlayer.app` with the renderer helper and its private
@@ -1435,8 +1435,9 @@ an actual torrent ready to play. Test the following.
 1. On the title page, select **Choose player → TorrPlayer**, then press
    **Play** or **Resume**. Verify the video starts in TorrPlayer after
    pressing the playback button and shows the expected title and controls.
-   Check that only one TorrPlayer icon is in the Dock. Double-click the
-   video background to enter and exit fullscreen.
+   Check that the Dock shows one TorrPlayer icon and that the grid and
+   play mark appear in both light and dark styles on macOS 26. Double-click
+   the video background to enter and exit fullscreen.
 2. Seek to a recognizable position, close TorrPlayer, then use **Resume**.
    Select TorrPlayer as the default under **Settings → Playback** and
    verify that **Resume** opens it at the saved position.

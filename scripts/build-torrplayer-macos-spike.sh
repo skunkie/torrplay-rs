@@ -14,6 +14,7 @@ cd "$repo"
 
 xcrun --find metal >/dev/null
 xcrun --find metallib >/dev/null
+xcrun --find actool >/dev/null
 mpv_prefix=$(brew --prefix mpv)
 mpv_includedir="$mpv_prefix/include"
 mpv_libdir="$mpv_prefix/lib"
@@ -68,7 +69,29 @@ cat > "$contents/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
+# Use the catalog name the standard TorrPlay bundler uses.
+cp -R desktop/icons/torrplayer.icon "$staging/Icon.icon"
+catalog="$staging/catalog"
+mkdir "$catalog"
+xcrun actool "$staging/Icon.icon" --compile "$catalog" \
+    --output-format human-readable-text --notices --warnings \
+    --output-partial-info-plist "$catalog/Info.plist" \
+    --app-icon Icon --include-all-app-icons --accent-color AccentColor \
+    --enable-on-demand-resources NO --development-region en \
+    --target-device mac --minimum-deployment-target 26.0 --platform macosx
+icon_name=$(assetutil --info "$catalog/Assets.car" | python3 -c '
+import json, sys
+for asset in json.load(sys.stdin):
+    if asset.get("AssetType") == "Icon Image" and asset.get("Name"):
+        print(asset["Name"])
+        break
+else:
+    sys.exit("the TorrPlayer catalog has no app icon")
+')
+cp "$catalog/Assets.car" "$contents/Resources/"
+plutil -insert CFBundleIconName -string "$icon_name" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist" "$renderer_app/Contents/Info.plist"
+bash scripts/check-macos-icon.sh "$app" desktop/icons/torrplayer.icns
 bundle_args=("$contents")
 if [[ ${1:-} == --record-homebrew-kegs ]]; then
     bundle_args+=("$(brew --cellar)" "$staging/homebrew-kegs.txt")

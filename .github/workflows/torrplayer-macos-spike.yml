@@ -13,6 +13,7 @@ on:
       - player/**
       - desktop/**
       - scripts/render-logo.py
+      - scripts/check-macos-icon.sh
       - client/**
       - scripts/build-application-macos.sh
       - rust-toolchain.toml
@@ -162,11 +163,11 @@ jobs:
           python3 tests/check_macos_dmg_layout.py "$mount"
           app="$mount/TorrPlay.app"
           codesign --verify --deep --strict "$app"
-          player="$app/Contents/Helpers/TorrPlayer.app/Contents"
+          companion="$app/Contents/Helpers/TorrPlayer.app"
+          player="$companion/Contents"
           renderer="$player/Helpers/TorrPlayerRenderer.app/Contents"
           [[ $(/usr/libexec/PlistBuddy -c 'Print :LSBackgroundOnly' "$renderer/Info.plist") == true ]]
-          icon=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$player/Info.plist")
-          cmp "desktop/icons/torrplayer.icns" "$player/Resources/$icon"
+          bash scripts/check-macos-icon.sh "$companion" desktop/icons/torrplayer.icns
           env -i PATH=/usr/bin:/bin "$player/MacOS/torrplay-gpui-player" --surface-version
       - name: Upload the integrated TorrPlay preview
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
