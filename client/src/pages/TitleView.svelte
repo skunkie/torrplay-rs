@@ -26,6 +26,7 @@ SPDX-License-Identifier: MIT
   import { type Playable, resumeItem, seasons } from "../lib/episodes";
   import { formatBytes } from "../lib/format";
   import { t } from "../lib/i18n/index.svelte";
+  import { selectedPlaybackPlayer, selectPlaybackPlayer } from "../lib/player/choice.svelte";
   import { editPath, libraryPath, watchPath } from "../lib/routes";
 
   interface Props {
@@ -168,9 +169,6 @@ SPDX-License-Identifier: MIT
         <span class="shrink-0 text-right text-xs text-text-muted">{status}</span>
       {/if}
     </a>
-    {#if torrent}
-      <PlayerChooser path={watchPath(torrent.id, item.file.id)} />
-    {/if}
   </li>
 {/snippet}
 
@@ -223,19 +221,27 @@ SPDX-License-Identifier: MIT
       <div class="mt-1 flex flex-wrap gap-2.5 empty:hidden">
         {#if resume}
           {@const episode = resume.file.episode}
+          {@const playback = watchPath(torrent.id, resume.file.id)}
+          {@const selected = selectedPlaybackPlayer(playback)}
+          {@const resumes = selected === undefined ? canResume : selected !== "installed"}
           <a
-            href={watchPath(torrent.id, resume.file.id)}
+            href={playback}
             data-playback
+            data-playback-choice
             data-focus-start
             class="btn btn-hero"
           >
             <Icon name="play" class="size-4" />
-            {started && canResume ? t().progress.resume : t().common.play}
+            {started && resumes ? t().progress.resume : t().common.play}
             {#if torrent.kind === "series" && episode}
               {t().episodes.short(episode.season, episode.number)}
             {/if}
           </a>
-          <PlayerChooser path={watchPath(torrent.id, resume.file.id)} appearance="hero" />
+          <PlayerChooser
+            appearance="hero"
+            {selected}
+            onselect={(player) => selectPlaybackPlayer(playback, player)}
+          />
         {/if}
         {#if torrent.retention !== "temporary"}
           <a href={editPath(torrent.id)} class="btn h-12 rounded-button btn-glass px-5">

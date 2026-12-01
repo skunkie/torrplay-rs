@@ -884,7 +884,7 @@ test.describe("on the real server", () => {
     await expect.poll(scrollTop).toBeLessThan(scrolled);
   });
 
-  test("launches the title's one-time player choice after focus is lost", async ({ page }) => {
+  test("selects a player without launching until Resume is pressed", async ({ page, request }) => {
     await page.addInitScript(() => {
       type Bridge = NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>;
       window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
@@ -894,7 +894,7 @@ test.describe("on the real server", () => {
           return {
             player: "built_in" as const,
             torrplay: true,
-            installed: null,
+            installed: "Test Media App",
             can_pick_application: false,
             installed_active: false,
             external: choice.action === "launch",
@@ -907,18 +907,45 @@ test.describe("on the real server", () => {
     await page.goto("/add");
     await page.locator('input[type="file"]').setInputFiles(environment("TORRPLAY_E2E_TORRENT"));
     await page.getByRole("button", { name: "Add to library" }).click();
-    const chooser = page.locator("[data-hero]").getByRole("button", { name: "Choose player" });
+    const hero = page.locator("[data-hero]");
+    const watch = await hero.locator("a[data-playback-choice]").getAttribute("href");
+    const [, , torrent, file] = watch?.split("/") ?? [];
+    if (!torrent || !file) throw new Error("The title has no playable file");
+    const profiles = await request.get("/api/v1/profiles");
+    const { items } = (await profiles.json()) as { items: { id: string; kind: string }[] };
+    const profile = items.find(({ kind }) => kind === "person");
+    if (!profile) throw new Error("The test profile is missing");
+    const progress = await request.put(
+      `/api/v1/profiles/${profile.id}/torrents/${torrent}/progress/${file}`,
+      { data: { position_seconds: 8, duration_seconds: 20, viewed: false } },
+    );
+    expect(progress.ok()).toBe(true);
+    await page.reload();
+    const resume = hero.getByRole("link", { name: "Resume", exact: true });
+    await expect(resume).toBeVisible();
+
+    const chooser = hero.getByRole("button", { name: "Choose player" });
     await chooser.click();
     const builtIn = page.getByRole("button", { name: "Built-in player", exact: true });
     await expect(builtIn).toBeFocused();
     // WebKit can blur the focused option before delivering a pointer click
     // on a different button, leaving the focusout target unset.
     await builtIn.evaluate((option) => option.blur());
+    await page.getByRole("button", { name: "Test Media App", exact: true }).click();
+    await expect(hero.getByRole("link", { name: "Play", exact: true })).toBeVisible();
+    expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
+    await chooser.click();
     await page.getByRole("button", { name: "TorrPlayer", exact: true }).click();
+    await expect(chooser).toContainText("TorrPlayer");
+    await expect(chooser).toBeFocused();
+    expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
+    await expect(page).toHaveURL(/\/titles\/[^/]+$/);
+
+    await resume.click();
     await expect
       .poll(() => page.evaluate(() => sessionStorage.getItem("selected-player")))
       .toBe("torrplay");
-    await expect(chooser).toBeFocused();
+    await expect(chooser).not.toContainText("TorrPlayer");
     expect(await page.evaluate(() => sessionStorage.getItem("default-player-changed"))).toBeNull();
     await expect(page).toHaveURL(/\/titles\/[^/]+$/);
   });
@@ -1051,6 +1078,13 @@ test.describe("on the real server", () => {
           .toBe("media-container");
         await expect(page.locator("media-controls")).toHaveAttribute("data-visible", "");
         await torrPlayer.click();
+        expect(
+          await page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")),
+        ).toBeNull();
+        await page
+          .locator("media-controls")
+          .getByRole("button", { name: "Resume", exact: true })
+          .click();
       }
       await expect
         .poll(() => page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")))

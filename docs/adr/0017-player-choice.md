@@ -111,7 +111,8 @@ arguments.
 
 ### Launch and recovery
 
-Explicit playback actions use the saved default. This includes **Play**
+Explicit playback actions use the saved default unless there is a
+one-time choice for that action. This includes **Play**
 and **Resume** on titles and files, episode actions on title pages, Home's
 **Up next**, **Play now** after adding a torrent, and the explicit play
 action at the end of an episode. Direct links to `/watch`, history navigation,
@@ -128,15 +129,16 @@ from the built-in player to an external player exits built-in fullscreen
 before opening the other player.
 
 When multiple players are available, put **Choose player** beside the
-primary action on a title, file, or episode. Offer the same chooser on
-the watch page during built-in playback and after a built-in playback
-error. Each selection applies to that file for one launch. Replace the
-spike's **Open in GPUI** button and remove its fragment-based launch
-route. Route watch-page selections through the same desktop launch and
-progress handoff as other playback actions. Escape, Back on a remote,
-or a selection closes the chooser and restores focus to its trigger.
-The chooser uses the client's English and Russian labels and follows
-its keyboard and remote navigation conventions.
+title's primary **Play** or **Resume** action, including the featured
+title on Home. Selecting a player updates the chooser label and waits
+for **Play** or **Resume**. The next activation of that action uses the
+choice once. Individual episode and file rows use the saved default.
+On the watch page, selecting a player reveals a separate playback action
+when a handoff is needed. That action follows the same desktop launch
+and progress handoff rules. Escape, Back on a remote, or a selection
+closes the chooser and restores focus to its trigger. The chooser uses
+the client's English and Russian labels and follows its keyboard and
+remote navigation conventions.
 
 The desktop shell records a pending native launch before starting the
 handoff or dispatching the launch. Repeated activation of the same

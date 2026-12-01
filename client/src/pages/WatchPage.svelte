@@ -20,9 +20,10 @@ SPDX-License-Identifier: MIT
   import { AudioTracks } from "../lib/player/audio-tracks.svelte";
   import {
     explicitPlayback,
-    type Player,
     playerChoice,
     saveBuiltIn,
+    selectedPlaybackPlayer,
+    selectPlaybackPlayer,
     updateChoice,
   } from "../lib/player/choice.svelte";
   import { feedOf, sampleOf, subtitleHost, trackPlayback } from "../lib/player/media";
@@ -77,6 +78,8 @@ SPDX-License-Identifier: MIT
         playerChoice.options.external),
   );
   let held = $state(false);
+  const choiceKey = $derived(`watch:${watchPath(torrentId, fileId)}`);
+  const selected = $derived(selectedPlaybackPlayer(choiceKey));
 
   $effect(() => {
     if (
@@ -110,7 +113,10 @@ SPDX-License-Identifier: MIT
     await Promise.all([exitPlaybackFullscreen(media), tick().then(() => outgoing?.release())]);
   }
 
-  function choosePlayer(player: Player) {
+  function playSelectedPlayer() {
+    const player = selected;
+    if (!player || playerChoice.pending || playerChoice.changingIdentity) return;
+    selectPlaybackPlayer(choiceKey, undefined);
     if (player === "built_in") {
       if (held || blocked) void playBuiltIn();
       return;
@@ -327,10 +333,20 @@ SPDX-License-Identifier: MIT
   {#if playerChoice.supported && file}
     <div class="flex min-w-0 flex-wrap items-center gap-2">
       <PlayerChooser
-        path={watchPath(torrentId, fileId)}
         appearance="player"
-        onselect={choosePlayer}
+        {selected}
+        onselect={(player) => selectPlaybackPlayer(choiceKey, player)}
       />
+      {#if selected && (selected !== "built_in" || held || blocked)}
+        <button
+          type="button"
+          class="btn btn-glass"
+          disabled={playerChoice.pending || playerChoice.changingIdentity}
+          onclick={playSelectedPlayer}
+        >
+          {selected !== "installed" && (media || startAt) ? t().progress.resume : t().common.play}
+        </button>
+      {/if}
       {#if playerChoice.pending}
         <p role="status" class="text-meta text-hero-muted">{t().playerChoice.launching}</p>
       {/if}

@@ -9,22 +9,20 @@ SPDX-License-Identifier: MIT
 
   import { isBackKey } from "../lib/arrows";
   import { t } from "../lib/i18n/index.svelte";
-  import { navigate } from "../lib/navigation.svelte";
   import {
     availablePlayers,
-    explicitPlayback,
     type Player,
     playerChoice,
     playerLabel,
   } from "../lib/player/choice.svelte";
 
   interface Props {
-    path: string;
-    appearance?: "hero" | "surface" | "player";
-    onselect?: (player: Player) => void;
+    selected?: Player | undefined;
+    appearance: "hero" | "player";
+    onselect: (player: Player) => void;
   }
 
-  let { path, appearance = "surface", onselect }: Props = $props();
+  let { selected, appearance, onselect }: Props = $props();
   const popupId = $props.id();
   let open = $state(false);
   let trigger: HTMLButtonElement | undefined = $state();
@@ -84,8 +82,7 @@ SPDX-License-Identifier: MIT
   }
 
   function choose(player: Player) {
-    if (onselect) onselect(player);
-    else if (!explicitPlayback(path, player)) navigate(path);
+    onselect(player);
     closeAndRestoreFocus();
   }
 </script>
@@ -130,15 +127,20 @@ SPDX-License-Identifier: MIT
       class={[
         "btn",
         appearance === "hero" && "h-12 rounded-button btn-glass px-5 max-md:px-3",
-        appearance === "surface" && "btn-secondary",
         appearance === "player" && "btn-glass",
       ]}
       aria-expanded={open}
       aria-controls={popupId}
       popovertarget={popupId}
       bind:this={trigger}
-      disabled={playerChoice.pending}>{t().playerChoice.choose}</button
+      disabled={playerChoice.pending}
     >
+      {t().playerChoice.choose}
+      {#if selected}
+        <span aria-hidden="true">·</span>
+        <span>{playerLabel(selected)}</span>
+      {/if}
+    </button>
     <ul
       id={popupId}
       popover
@@ -153,6 +155,9 @@ SPDX-License-Identifier: MIT
             <button
               type="button"
               class="player-menu-item w-full text-start hover:bg-tile"
+              aria-current={player === (selected ?? playerChoice.options?.player)
+                ? "true"
+                : undefined}
               onclick={() => choose(player)}
             >
               {playerLabel(player)}

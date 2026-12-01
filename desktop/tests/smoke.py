@@ -935,6 +935,7 @@ class PlayerTests(unittest.TestCase):
             )
             driver.click(trigger)
             driver.click("//button[normalize-space()='TorrPlayer']")
+            driver.click("//a[@data-playback-choice]")
             wait_until(
                 lambda: os.path.isfile(self.player_started),
                 10,
@@ -1044,13 +1045,17 @@ event('completed', 2, 100)
             )
             progress = f"/api/v1/profiles/{profile['id']}/torrents/{torrent['id']}/progress/"
             request(progress + second, dict(position_seconds=22, duration_seconds=100, viewed=False), "PUT")
+            driver.go("/settings/playback")
+            driver.click("//*[@id='default-player']")
+            driver.click("//*[@role='option' and normalize-space()='TorrPlayer']")
+            wait_until(
+                lambda: driver.script("return document.querySelector('#default-player')?.value === 'torrplay'"),
+                15,
+                "the saved player choice",
+            )
             driver.go(f"/titles/{torrent['id']}")
             driver.click("//button[@id='season-tab-1']")
-            driver.click(
-                f"//li[a[@href='/watch/{torrent['id']}/{first}']]"
-                "//button[normalize-space()='Choose player']"
-            )
-            driver.click("//button[normalize-space()='TorrPlayer']")
+            driver.click(f"//li/a[@href='/watch/{torrent['id']}/{first}']")
 
             def command(name):
                 try:
@@ -1186,6 +1191,7 @@ event('completed', 2, 100)
             driver.go(f"/titles/{torrent['id']}")
             driver.click("(//button[normalize-space()='Choose player'])[1]")
             driver.click("//button[normalize-space()='TorrPlayer']")
+            driver.click("//a[@data-playback-choice]")
             wait_until(lambda: os.path.exists(started), 10, "the starting companion")
             with open(started, encoding="utf-8") as source:
                 pid = int(source.read())
@@ -1355,6 +1361,7 @@ event('completed', 2, 100)
             driver.go(f"/titles/{torrent['id']}")
             driver.click("(//button[normalize-space()='Choose player'])[1]")
             driver.click("//button[normalize-space()='TorrPlayer']")
+            driver.click("//a[@data-playback-choice]")
 
             def started_pids():
                 if not os.path.isfile(self.player_started):
@@ -1421,6 +1428,7 @@ event('completed', 2, 100)
             driver.go("/titles/" + torrent["id"])
             driver.click("(//button[normalize-space()='Choose player'])[1]")
             driver.click("//button[normalize-space()='Sample Media App']")
+            driver.click("//a[@data-playback-choice]")
             wait_until(lambda: os.path.getsize(capture_path) if os.path.exists(capture_path) else
                        0, 15, "the installed app to receive the media URI")
             with open(capture_path, encoding="utf-8") as received:
@@ -1569,6 +1577,7 @@ class PackagedPlayerTests(unittest.TestCase):
             driver.go(f"/titles/{torrent['id']}")
             driver.click("(//button[normalize-space()='Choose player'])[1]")
             driver.click("//button[normalize-space()='TorrPlayer']")
+            driver.click("//a[@data-playback-choice]")
             player = wait_until(
                 lambda: self.child(desktop, player_binary), 10, "the packaged TorrPlayer process",
             )

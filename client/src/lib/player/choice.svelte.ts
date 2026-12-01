@@ -136,6 +136,24 @@ export function playerLabel(player: Player): string {
   }
 }
 
+let selection = $state<{ path: string; player: Player }>();
+
+export function selectedPlaybackPlayer(path: string): Player | undefined {
+  return selection?.path === path && availablePlayers().includes(selection.player)
+    ? selection.player
+    : undefined;
+}
+
+export function selectPlaybackPlayer(path: string, player: Player | undefined): void {
+  selection = player ? { path, player } : undefined;
+}
+
+export function followPlaybackAction(path: string, useSelection: boolean): boolean {
+  const selected = useSelection ? selectedPlaybackPlayer(path) : undefined;
+  if (selected && !playerChoice.pending && !playerChoice.changingIdentity) selection = undefined;
+  return explicitPlayback(path, selected);
+}
+
 export function explicitPlayback(
   path: string,
   player?: Player,
@@ -217,6 +235,7 @@ export function explicitPlayback(
 /** Stop playback under the old identity before mutating credentials. */
 export async function changePlaybackIdentity<T>(change: () => Promise<T>): Promise<T> {
   if (!playerChoice.supported) return change();
+  selection = undefined;
   playerChoice.changingIdentity = true;
   const next = identityChanges.then(async () => {
     await updateChoice({ action: "invalidate" });

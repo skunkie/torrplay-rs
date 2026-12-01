@@ -1431,8 +1431,9 @@ scripts/build-application-macos.sh target/dmg/TorrPlay-with-TorrPlayer.dmg \
 Run the preview on an Apple Silicon Mac with authentication enabled and
 an actual torrent ready to play. Test the following.
 
-1. Use **Choose player → TorrPlayer** from the torrent or episode. Verify
-   that the companion plays and shows the expected title and controls.
+1. On the title page, select **Choose player → TorrPlayer**, then press
+   **Play** or **Resume**. Verify the video starts in TorrPlayer after
+   pressing the playback button and shows the expected title and controls.
 2. Seek to a recognizable position, close TorrPlayer, then use **Resume**.
    Select TorrPlayer as the default under **Settings → Playback** and
    verify that **Resume** opens it at the saved position.
