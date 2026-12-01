@@ -63,7 +63,11 @@ cat > "$contents/Info.plist" <<'EOF'
 </plist>
 EOF
 plutil -lint "$contents/Info.plist"
-python3 scripts/bundle-macos-player-libraries.py "$contents"
+bundle_args=("$contents")
+if [[ ${1:-} == --record-homebrew-kegs ]]; then
+    bundle_args+=("$(brew --cellar)" "$staging/homebrew-kegs.txt")
+fi
+python3 scripts/bundle-macos-player-libraries.py "${bundle_args[@]}"
 
 # Sign inside-out after install_name_tool has finished rewriting paths.
 for image in "$contents"/Frameworks/*.dylib "$executables/torrplay-mpv-surface"; do
@@ -75,4 +79,7 @@ env -i PATH=/usr/bin:/bin "$executables/torrplay-gpui-player" --surface-version
 
 rm -rf -- "$out/TorrPlayer.app"
 mv -- "$app" "$out/TorrPlayer.app"
+if [[ ${1:-} == --record-homebrew-kegs ]]; then
+    mv -- "$staging/homebrew-kegs.txt" "$out/homebrew-kegs.txt"
+fi
 printf '%s\n' "$out/TorrPlayer.app"

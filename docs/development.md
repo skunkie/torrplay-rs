@@ -1310,6 +1310,11 @@ ad hoc-signed `TorrPlayer.app` with the renderer helper and its private
 libmpv libraries. Homebrew supplies the libraries at build time. Use the
 same macOS version on the build and test Macs for the spike.
 
+The Apple Silicon spike workflow uploads `torrplayer-macos-arm64.zip`
+and a separate archive of the bundled runtime's sources and notices.
+Extract the ZIP and use its `TorrPlayer.app` in the playback check below.
+The preview is ad hoc signed and follows the runner's macOS version.
+
 ```sh
 brew install pkgconf mpv ffmpeg
 bash scripts/build-torrplayer-macos-spike.sh
