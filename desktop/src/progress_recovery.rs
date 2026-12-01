@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -16,6 +17,39 @@ use serde::{Deserialize, Serialize};
 use torrplay_api::{Progress, ProgressUpdate, ProgressWritePermit};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+pub(crate) struct ProgressIdentity(Arc<Mutex<u64>>);
+
+pub(crate) struct ProgressAuthority {
+    identity: Arc<Mutex<u64>>,
+    generation: Option<u64>,
+}
+
+impl ProgressIdentity {
+    pub fn authority(&self) -> ProgressAuthority {
+        ProgressAuthority {
+            identity: self.0.clone(),
+            generation: self.0.lock().ok().map(|value| *value),
+        }
+    }
+
+    pub fn invalidate(&self) {
+        if let Ok(mut generation) = self.0.lock() {
+            *generation += 1;
+        }
+    }
+}
+
+impl ProgressAuthority {
+    /// Admission and invalidation share a lock. Once admitted, a submission
+    /// must settle through its journal even if the identity changes.
+    pub fn admits_write(&self) -> bool {
+        self.identity
+            .lock()
+            .is_ok_and(|generation| self.generation == Some(*generation))
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct ProgressKey {
@@ -206,13 +240,15 @@ impl ProgressRecovery {
 
     /// Fences a request whose outcome is unknown. A terminal save is retried
     /// only when no save took place since the original permit was issued.
-    pub async fn recover(
+    pub async fn recover_while(
         &mut self,
         key: &ProgressKey,
         torrent_id: &str,
         credential: Option<&str>,
+        may_submit: impl Fn() -> bool,
     ) -> Result<Option<Progress>> {
         let mut journal = self.read().await?;
+        ensure!(may_submit(), "progress recovery was canceled");
         let current = self.issue(key, torrent_id, credential).await?;
         let mut revision = current.revision.clone();
         let Some(entry) = journal.pending.iter_mut().find(|entry| entry.key == *key) else {
@@ -233,6 +269,9 @@ impl ProgressRecovery {
             entry.sample.viewed = current.progress.is_some_and(|saved| saved.viewed);
             let entry = entry.clone();
             self.persist(&journal).await?;
+            // Cancellation can arrive while the permit request or journal
+            // write is in flight. Leave the entry recoverable, without a PUT.
+            ensure!(may_submit(), "progress recovery was canceled");
             revision.clone_from(&entry.permit);
             Some(self.submit(&entry, credential).await?)
         } else {
@@ -251,6 +290,7 @@ impl ProgressRecovery {
         &mut self,
         profile_id: &str,
         credential: Option<&str>,
+        may_submit: impl Fn() -> bool,
     ) -> Result<Vec<ProgressKey>> {
         let journal = self.read().await?;
         let mut unresolved = Vec::new();
@@ -259,15 +299,64 @@ impl ProgressRecovery {
             .into_iter()
             .filter(|entry| entry.key.profile_id == profile_id)
         {
+            ensure!(may_submit(), "progress recovery was canceled");
             if self
-                .recover(&entry.key, &entry.torrent_id, credential)
+                .recover_while(&entry.key, &entry.torrent_id, credential, &may_submit)
                 .await
                 .is_err()
             {
                 unresolved.push(entry.key);
             }
         }
+        ensure!(may_submit(), "progress recovery was canceled");
         Ok(unresolved)
+    }
+
+    /// Recovery for another file must preserve the active file's revision
+    /// in case its next completion arrives while the server is unreachable.
+    pub async fn recover_outgoing(
+        &mut self,
+        key: &ProgressKey,
+        torrent_id: &str,
+        credential: Option<&str>,
+        completed: bool,
+        may_submit: impl Fn() -> bool,
+    ) -> Result<()> {
+        let active_revision = self.confirmed.take();
+        let result = if completed {
+            self.recover_completion(key, torrent_id, credential, may_submit)
+                .await
+                .map(|_| ())
+        } else {
+            self.recover_while(key, torrent_id, credential, may_submit)
+                .await
+                .map(|_| ())
+        };
+        self.confirmed = active_revision;
+        result
+    }
+
+    /// An empty journal cannot confirm a completion that failed before its
+    /// sample was recorded. Keep reporting an unconfirmed save in that case.
+    pub async fn recover_completion(
+        &mut self,
+        key: &ProgressKey,
+        torrent_id: &str,
+        credential: Option<&str>,
+        may_submit: impl Fn() -> bool,
+    ) -> Result<Option<Progress>> {
+        ensure!(
+            self.has_retained_completion(key).await?,
+            "the unconfirmed completion was not retained"
+        );
+        self.recover_while(key, torrent_id, credential, may_submit)
+            .await
+    }
+
+    pub async fn has_retained_completion(&self, key: &ProgressKey) -> Result<bool> {
+        Ok(self.read().await?.pending.iter().any(|entry| {
+            entry.key == *key && (entry.terminal || entry.following_completion.is_some())
+        }))
     }
 
     pub async fn recover_if_pending(
@@ -275,6 +364,7 @@ impl ProgressRecovery {
         key: &ProgressKey,
         torrent_id: &str,
         credential: Option<&str>,
+        may_submit: impl Fn() -> bool,
     ) -> Result<()> {
         if self
             .read()
@@ -283,7 +373,8 @@ impl ProgressRecovery {
             .iter()
             .any(|entry| entry.key == *key)
         {
-            self.recover(key, torrent_id, credential).await?;
+            self.recover_while(key, torrent_id, credential, may_submit)
+                .await?;
         }
         Ok(())
     }
@@ -295,8 +386,10 @@ impl ProgressRecovery {
         credential: Option<&str>,
         mut sample: ProgressUpdate,
         terminal: bool,
+        may_submit: impl Fn() -> bool,
     ) -> Result<Progress> {
         let mut journal = self.read().await?;
+        ensure!(may_submit(), "progress save was canceled");
         if let Some(previous) = journal.pending.iter_mut().find(|entry| entry.key == *key) {
             if terminal && !previous.terminal {
                 previous.following_completion = Some(sample);
@@ -342,6 +435,7 @@ impl ProgressRecovery {
         };
         journal.pending.push(pending.clone());
         self.persist(&journal).await?;
+        ensure!(may_submit(), "progress save was canceled");
         let progress = self.submit(&pending, credential).await?;
         self.confirmed = Some((key.clone(), pending.permit));
         journal.remove(key);
@@ -354,10 +448,13 @@ impl ProgressRecovery {
 mod tests {
     use std::io::{BufRead, Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
 
     use serde_json::{Value, json};
 
     use super::*;
+
+    type MockRequest = (String, String, Value);
 
     fn pending(terminal: bool) -> PendingSave {
         PendingSave {
@@ -408,7 +505,7 @@ mod tests {
         Ok(())
     }
 
-    fn request_on(connection: &mut TcpStream) -> Result<(String, String, Value)> {
+    fn request_on(connection: &mut TcpStream) -> Result<MockRequest> {
         connection.set_read_timeout(Some(REQUEST_TIMEOUT))?;
         let mut reader = BufReader::new(connection);
         let mut start = String::new();
@@ -438,6 +535,24 @@ mod tests {
         Ok((start, permit, body))
     }
 
+    fn next_request(listener: &TcpListener, deadline: Instant) -> Result<(TcpStream, MockRequest)> {
+        loop {
+            match listener.accept() {
+                Ok((mut connection, _)) => {
+                    connection.set_nonblocking(false)?;
+                    let request = request_on(&mut connection)?;
+                    return Ok((connection, request));
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => return Err(error).context("waiting for a progress request"),
+            }
+        }
+    }
+
     fn reply(connection: &mut TcpStream, value: Value) -> Result<()> {
         let body = serde_json::to_vec(&value)?;
         write!(
@@ -450,10 +565,291 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_open_companion_retries_a_dropped_completion_without_more_samples() -> Result<()> {
+        check_open_companion_retry(false).await
+    }
+
+    #[tokio::test]
+    async fn a_companion_retries_an_outgoing_completion_after_switching_episodes() -> Result<()> {
+        check_open_companion_retry(true).await
+    }
+
+    #[tokio::test]
+    async fn graceful_finish_saves_the_close_position_after_a_pending_save() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use tokio::sync::{mpsc, oneshot, watch};
+
+        use crate::player_session::{
+            Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let player = directory.path().join("player");
+        fs::write(
+            &player,
+            concat!(
+                "#!/bin/sh\n",
+                "read -r url\n",
+                "printf '%s\\n' '{\"event\":\"position\",\"position\":1,\"duration\":100}'\n",
+                "sleep 11\n",
+                "printf '%s\\n' '{\"event\":\"position\",\"position\":20,\"duration\":100}'\n",
+                "read -r rest || :\n",
+                "printf '%s\\n' '{\"event\":\"closed\",\"position\":42,\"duration\":100}'\n",
+            ),
+        )?;
+        fs::set_permissions(&player, fs::Permissions::from_mode(0o700))?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let origin: Url = format!("http://{}/", listener.local_addr()?).parse()?;
+        let (action, stop) = watch::channel(SessionAction::Play);
+        let request_finish = action.clone();
+        let server = tokio::task::spawn_blocking(move || -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(17);
+            let next = || next_request(&listener, deadline);
+            let mut revision = "original";
+            for (permit, position) in [("periodic", 20.0), ("closing", 42.0)] {
+                let (mut issue, (line, _, _)) = next()?;
+                assert!(line.starts_with("POST "));
+                if permit == "periodic" {
+                    request_finish.send(SessionAction::Finish)?;
+                }
+                reply(
+                    &mut issue,
+                    json!({"permit": permit, "revision": revision, "progress": null}),
+                )?;
+                drop(issue);
+                let (mut save, (line, supplied_permit, sample)) = next()?;
+                assert!(line.starts_with("PUT "));
+                assert_eq!(supplied_permit, permit);
+                assert_eq!(sample["position_seconds"], position);
+                reply(
+                    &mut save,
+                    json!({
+                        "file_id": "episode", "position_seconds": position, "duration_seconds": 100.0,
+                        "completion_ratio": position / 100.0, "viewed": false, "viewed_at": null,
+                        "updated_at": "2026-10-19T20:15:00Z",
+                        "links": {"self": "/", "profile": "/", "torrent": "/", "file": "/", "content": "/"}
+                    }),
+                )?;
+                revision = permit;
+            }
+            Ok(())
+        });
+        let fixture = pending(false);
+        let playback = FilePlayback {
+            key: fixture.key,
+            torrent_id: fixture.torrent_id,
+            credential: None,
+            start_at: None,
+            title: None,
+            series: false,
+        };
+        let companion = Companion::start(&player, origin.as_str(), 0.0, None).await?;
+        let (_focus, focus) = mpsc::channel(1);
+        let (ready, started) = oneshot::channel();
+        let (file, _current) = watch::channel(playback.key.file_id.clone());
+        let mut recovery = ProgressRecovery::new(origin.clone(), directory.path())?;
+        let session = companion.run(
+            &mut recovery,
+            playback,
+            EpisodeNavigation::new(EpisodeOrder::default(), origin, file),
+            SessionControl {
+                action: stop,
+                focus,
+                ready,
+                unconfirmed: Arc::default(),
+                authority: ProgressIdentity::default().authority(),
+            },
+        );
+        let observe = async {
+            let result = async {
+                started.await??;
+                server.await??;
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            let _ = action.send(SessionAction::Finish);
+            result
+        };
+        let (session, observed) = tokio::join!(session, observe);
+        observed?;
+        session?;
+        assert!(recovery.read().await?.pending.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_empty_journal_does_not_confirm_a_lost_completion() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut recovery =
+            ProgressRecovery::new("http://127.0.0.1:12345/".parse()?, directory.path())?;
+        let fixture = pending(true);
+        let result = recovery
+            .recover_completion(&fixture.key, &fixture.torrent_id, None, || true)
+            .await;
+        match result {
+            Err(error) => assert_eq!(
+                error.to_string(),
+                "the unconfirmed completion was not retained"
+            ),
+            Ok(_) => anyhow::bail!("an empty journal confirmed a completion"),
+        }
+        Ok(())
+    }
+
+    async fn check_open_companion_retry(switch_episodes: bool) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use tokio::sync::{mpsc, oneshot, watch};
+
+        use crate::player_session::{
+            Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let player = directory.path().join("player");
+        let mut script = String::from(concat!(
+            "#!/bin/sh\n",
+            "read -r url\n",
+            "printf '%s\\n' ",
+            "'{\"event\":\"position\",\"position\":20,\"duration\":100}' ",
+            "'{\"event\":\"completed\",\"position\":100,\"duration\":100}'\n",
+        ));
+        if switch_episodes {
+            script.push_str(concat!(
+                "read -r buttons\n",
+                "printf '%s\\n' '{\"event\":\"switch\",\"direction\":\"next\"}'\n",
+                "read -r episode\n",
+            ));
+        }
+        script.push_str("read -r rest || :\n");
+        fs::write(&player, script)?;
+        fs::set_permissions(&player, fs::Permissions::from_mode(0o700))?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let origin: Url = format!("http://{}/", listener.local_addr()?).parse()?;
+        let server = tokio::task::spawn_blocking(move || -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(16);
+            let next = || next_request(&listener, deadline);
+            let (mut issue, (line, _, _)) = next()?;
+            assert!(line.starts_with("POST "));
+            reply(
+                &mut issue,
+                json!({"permit": "first", "revision": "before", "progress": null}),
+            )?;
+            drop(issue);
+            let (save, (line, permit, sample)) = next()?;
+            assert!(line.starts_with("PUT "));
+            assert_eq!(permit, "first");
+            assert_eq!(sample["position_seconds"], 100.0);
+            drop(save);
+            if switch_episodes {
+                let (mut grant, (line, _, _)) = next()?;
+                assert!(line.starts_with("POST /api/v1/playback-tokens "));
+                grant.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
+                drop(grant);
+                let (unavailable, (line, _, _)) = next()?;
+                assert!(line.starts_with("POST ") && line.contains("/progress/episode/"));
+                drop(unavailable);
+                let (mut incoming, (line, _, _)) = next()?;
+                assert!(line.starts_with("POST ") && line.contains("/progress/next-episode/"));
+                reply(
+                    &mut incoming,
+                    json!({"permit": "incoming", "revision": "incoming-revision", "progress": null}),
+                )?;
+            }
+            let (mut reissue, (line, _, _)) = next()?;
+            assert!(line.starts_with("POST ") && line.contains("/progress/episode/"));
+            reply(
+                &mut reissue,
+                json!({"permit": "second", "revision": "before", "progress": null}),
+            )?;
+            drop(reissue);
+            let (mut retry, (line, permit, sample)) = next()?;
+            assert!(line.starts_with("PUT "));
+            assert_eq!(permit, "second");
+            assert_eq!(sample["position_seconds"], 100.0);
+            reply(
+                &mut retry,
+                json!({
+                    "file_id": "episode", "position_seconds": 0.0, "duration_seconds": 100.0,
+                    "completion_ratio": 1.0, "viewed": true, "viewed_at": null,
+                    "updated_at": "2026-10-19T20:15:00Z",
+                    "links": {"self": "/", "profile": "/", "torrent": "/", "file": "/", "content": "/"}
+                }),
+            )?;
+            Ok(())
+        });
+        let fixture = pending(true);
+        let playback = FilePlayback {
+            key: fixture.key,
+            torrent_id: fixture.torrent_id,
+            credential: None,
+            start_at: None,
+            title: None,
+            series: false,
+        };
+        let companion = Companion::start(&player, origin.as_str(), 0.0, None).await?;
+        let (action, stop) = watch::channel(SessionAction::Play);
+        let (_focus, focus) = mpsc::channel(1);
+        let (ready, started) = oneshot::channel();
+        let (file, _current) = watch::channel(playback.key.file_id.clone());
+        let mut recovery = ProgressRecovery::new(origin.clone(), directory.path())?;
+        let order = if switch_episodes {
+            EpisodeOrder::from_numbered(vec![
+                ((1, 1), playback.key.file_id.clone()),
+                ((1, 2), "next-episode".into()),
+            ])
+        } else {
+            EpisodeOrder::default()
+        };
+        let unconfirmed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let control = SessionControl {
+            action: stop,
+            focus,
+            ready,
+            unconfirmed,
+            authority: ProgressIdentity::default().authority(),
+        };
+        let session = companion.run(
+            &mut recovery,
+            playback,
+            EpisodeNavigation::new(order, origin, file),
+            control,
+        );
+        let observe = async {
+            let result = async {
+                started.await??;
+                server.await??;
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            let _ = action.send(SessionAction::Finish);
+            result
+        };
+        let (session, observed) = tokio::join!(session, observe);
+        observed?;
+        session?;
+        assert!(recovery.read().await?.pending.is_empty());
+        if switch_episodes {
+            let (key, revision) = recovery
+                .confirmed
+                .context("the active episode's revision")?;
+            assert_eq!(key.file_id, "next-episode");
+            assert_eq!(revision, "incoming-revision");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn recovery_retries_only_a_completion_whose_first_attempt_did_not_commit() -> Result<()> {
-        for (lost_after_commit, subsequent_completion) in
-            [(true, false), (false, false), (true, true)]
-        {
+        for (lost_after_commit, subsequent_completion, cancel) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
             let directory = tempfile::tempdir()?;
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let origin: Url = format!("http://{}/", listener.local_addr()?).parse()?;
@@ -463,6 +859,8 @@ mod tests {
                 "updated_at": "2026-10-19T20:15:00Z",
                 "links": {"self": "/", "profile": "/", "torrent": "/", "file": "/", "content": "/"}
             });
+            let identity = Arc::new(ProgressIdentity::default());
+            let authority = identity.authority();
             let server = std::thread::spawn(move || -> Result<()> {
                 let mut connections = listener.incoming();
                 let mut next = || -> Result<TcpStream> {
@@ -500,12 +898,15 @@ mod tests {
                 } else {
                     ("before", Value::Null)
                 };
+                if cancel {
+                    identity.invalidate();
+                }
                 reply(
                     &mut recovery,
                     json!({"permit": "second", "revision": revision, "progress": progress}),
                 )?;
                 drop(recovery);
-                if !lost_after_commit || subsequent_completion {
+                if !cancel && (!lost_after_commit || subsequent_completion) {
                     let mut retry = next()?;
                     let (line, permit, sample) = request_on(&mut retry)?;
                     assert!(line.starts_with("PUT ") && line.contains("/old-torrent/progress/"));
@@ -528,7 +929,8 @@ mod tests {
                         &file.torrent_id,
                         None,
                         initial,
-                        !subsequent_completion
+                        !subsequent_completion,
+                        || true,
                     )
                     .await
                     .is_err()
@@ -536,7 +938,9 @@ mod tests {
             if subsequent_completion {
                 assert!(
                     first
-                        .save(&file.key, &file.torrent_id, None, file.sample, true)
+                        .save(&file.key, &file.torrent_id, None, file.sample, true, || {
+                            true
+                        })
                         .await
                         .is_err()
                 );
@@ -544,13 +948,29 @@ mod tests {
             assert_eq!(first.read().await?.pending.len(), 1);
             drop(first);
             let mut reopened = ProgressRecovery::new(origin, directory.path())?;
-            assert!(
-                reopened
-                    .recover_pending(&file.key.profile_id, None)
-                    .await?
-                    .is_empty()
-            );
-            assert!(reopened.read().await?.pending.is_empty());
+            if cancel {
+                let result = reopened
+                    .recover_while(&file.key, &file.torrent_id, None, || {
+                        authority.admits_write()
+                    })
+                    .await;
+                match result {
+                    Err(error) => assert_eq!(error.to_string(), "progress recovery was canceled"),
+                    Ok(_) => anyhow::bail!("recovery submitted after cancellation"),
+                }
+                let journal = reopened.read().await?;
+                assert_eq!(journal.pending.len(), 1);
+                assert_eq!(journal.pending[0].permit, "second");
+                assert!(journal.pending[0].terminal);
+            } else {
+                assert!(
+                    reopened
+                        .recover_pending(&file.key.profile_id, None, || true)
+                        .await?
+                        .is_empty()
+                );
+                assert!(reopened.read().await?.pending.is_empty());
+            }
             server
                 .join()
                 .map_err(|_| anyhow::anyhow!("mock server failed"))??;

@@ -46,7 +46,18 @@ fn serve(
         let torrplay::StopRequests { shutdown, hurry } = torrplay::termination_or(async {
             let _ = stop.await;
         });
-        torrplay::run_server(
+        #[cfg(target_os = "linux")]
+        let (force, forced) = tokio::sync::watch::channel(false);
+        #[cfg(target_os = "linux")]
+        let mut force_player_wait = forced.clone();
+        #[cfg(target_os = "linux")]
+        let server_hurry = async move {
+            let mut forced = forced;
+            let _ = forced.wait_for(|forced| *forced).await;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let server_hurry = hurry;
+        let server = torrplay::run_server(
             config,
             startup,
             move |listening| {
@@ -76,11 +87,36 @@ fn serve(
                 shutdown: async {
                     shutdown.await;
                     stopping.state::<Shell>().advance(Stage::Stopping);
+                    #[cfg(target_os = "linux")]
+                    if let Some(players) =
+                        stopping.try_state::<crate::player_choice::NativePlayers>()
+                        && let Err(error) = players
+                            .shutdown(async {
+                                let _ = force_player_wait.wait_for(|forced| *forced).await;
+                            })
+                            .await
+                    {
+                        tracing::warn!(%error, "TorrPlayer did not shut down cleanly");
+                    }
                 },
-                hurry,
+                hurry: server_hurry,
             },
-        )
-        .await
+        );
+        #[cfg(target_os = "linux")]
+        {
+            // A second signal can arrive while a native launch is still
+            // holding up the first stop request, before server drain starts.
+            tokio::pin!(server);
+            tokio::select! {
+                result = &mut server => result,
+                () = hurry => {
+                    force.send_replace(true);
+                    server.await
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        server.await
     });
     runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN);
     log.flush();
@@ -509,20 +545,7 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
             // The last window closed: the server shuts down in order first, and
             // ends the application with a code when it has.
             api.prevent_exit();
-            #[cfg(not(target_os = "linux"))]
             app.state::<Shell>().request_stop();
-            #[cfg(target_os = "linux")]
-            {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Some(players) = app.try_state::<crate::player_choice::NativePlayers>() {
-                        let _ = players
-                            .stop(crate::player_session::SessionAction::Finish)
-                            .await;
-                    }
-                    app.state::<Shell>().request_stop();
-                });
-            }
         }
         // The new run starts here, once the single instance's lock is let go, which Tauri
         // does only on cleaning up after this event.

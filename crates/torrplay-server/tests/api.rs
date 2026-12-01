@@ -6861,6 +6861,12 @@ mod scenario {
             50.0,
             "kept until the retention passes"
         );
+        let issued = server
+            .send(empty(Method::POST, &format!("{item}/write-permit")))
+            .await;
+        assert_eq!(issued.status, StatusCode::OK);
+        let issued = issued.json();
+        assert_eq!(issued["progress"]["position_seconds"], 50.0);
         assert_eq!(
             server.send(empty(Method::DELETE, &path)).await.status,
             StatusCode::NO_CONTENT
@@ -6869,6 +6875,23 @@ mod scenario {
         server.app.expire_temporaries().await;
         let (path, _, item) = add_temporary(&server, &spec, &profile).await;
         assert_problem(&server.get(&item).await, StatusCode::NOT_FOUND, "not-found");
+        let mut late = put_progress(&item, 90.0, 100.0, false);
+        late.headers_mut().insert(
+            "progress-write-permit",
+            issued["permit"].as_str().unwrap().parse().unwrap(),
+        );
+        assert_problem(
+            &server.send(late).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        let recovered = server
+            .send(empty(Method::POST, &format!("{item}/write-permit")))
+            .await;
+        assert_eq!(recovered.status, StatusCode::OK);
+        let recovered = recovered.json();
+        assert_ne!(recovered["revision"], issued["revision"]);
+        assert!(recovered["progress"].is_null());
         assert_eq!(
             server.send(empty(Method::DELETE, &path)).await.status,
             StatusCode::NO_CONTENT

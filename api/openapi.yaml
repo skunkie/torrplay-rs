@@ -2522,7 +2522,8 @@ paths:
       description: >-
         Invalidates the previous permit and returns current progress and its revision in one
         operation. A save made with a permit consumes the permit and sets the revision to that
-        permit's ID. Other progress changes invalidate the permit and assign a new revision.
+        permit's ID. Other progress changes, including expiration of temporary progress,
+        invalidate the permit and assign a new revision.
         Recovery after an uncertain response issues a new permit and compares the revision to
         the old permit ID and to the revision seen when that permit was issued. An equal old
         permit ID confirms the save. An equal original revision means the save did not commit

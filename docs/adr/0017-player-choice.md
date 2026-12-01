@@ -57,9 +57,9 @@ player choice and recovery control:
   keep the selected application's name next to it. The picker and native
   installer follow the platform's appearance.
 - Use the watch page's status, alert, and secondary action styles for
-  launch, recovery, and progress messages. Keep the same chooser and
-  focus behavior in the watch header and playback error dialog. Use the
-  same native confirmation as other navigation guards when a viewer
+  launch, recovery, and progress messages. Keep the watch header's
+  chooser and focus behavior when the watch page shows a playback error.
+  Use the same native confirmation as other navigation guards when a viewer
   must stop an installed player before starting built-in playback.
 - Keep the player's dark surfaces, scrims, and accent colors. In both
   players, put Back 10 Seconds and Forward 10 Seconds immediately beside
@@ -85,10 +85,10 @@ player choice and recovery control:
 In Settings, offer the application picker whenever the desktop supports
 picking and launching an app. Users can open it before selecting their
 first app or after the saved app becomes unavailable. Save the selected
-application identifier locally. Offer **Installed player** in the playback
-chooser only when the saved app can launch with a media URL. Launch it
-explicitly with the stream URL so the choice works independently of the
-system's default handler for web links.
+application identifier locally. The playback chooser offers the
+**Installed player** choice under the saved application's name when the
+app can launch with a media URL. Launch that app explicitly so the choice
+works independently of the system's default handler for web links.
 
 ### Availability
 
@@ -204,11 +204,11 @@ desktop shutdown.
 A direct external launch uses the selected file's content URL without
 starting a built-in media element or preload. When authentication is
 required, issue a torrent-scoped playback token for that launch with
-a lifetime of at most 24 hours, as in the existing client. Keep the API
-access token in TorrPlay. Keep the playback URL and its token out of
+a lifetime of at most 24 hours. The web client requests a library-wide
+grant with the same 24-hour lifetime. Keep the API access token in
+TorrPlay. Keep the playback URL and its token out of
 TorrPlay's logs and persisted settings. When the user retries after
-expiry, issue a fresh token. GPUI starts from its last confirmed
-position, and the generic installed player starts from the beginning.
+expiry, issue a fresh token.
 
 GPUI resumes at the profile's saved position, or at the current
 position when switching from the watch page. Bind the playback session
@@ -266,17 +266,24 @@ that progress could not be confirmed and let the viewer continue
 playback with saving suspended for that server, profile, and file.
 Resume saving only when TorrPlay receives a definitive outcome or the
 server guarantees that the earlier request can no longer commit.
-Reading back a position cannot establish that guarantee under the
-current last-write-wins contract. Before enabling GPUI progress saves,
-define a server-backed recovery mechanism in the API contract and
-implement it. With the server reachable again, the desktop must be able to
-resolve each unresolved record after a restart, even if the request
-never reached the server or the response was lost. The mechanism must
-return the definitive outcome or prevent the earlier request from
-committing after saving resumes. Resolve any retained completion sample
-as described above before clearing its record. Apply this requirement to
-every GPUI launch that saves profile progress, including a one-launch
-override.
+A plain position read cannot fence an earlier write. The desktop uses
+the API's single-use progress write permit (`issueProgressWritePermit`
+in [OpenAPI][progress-permit]). Issuing a replacement permit fences the
+old permit and returns the last committed revision and progress.
+Recovery compares that revision with the old permit ID and the revision
+recorded before the save. The old permit ID confirms that specific
+write. The original revision allows a retry with the new permit. The
+desktop uses that authority to retry retained completions. A completion
+queued behind an earlier save can still need a write when either
+revision matches. Any other revision supersedes the retained sample.
+Deleting an idle temporary torrent preserves the recovery state for a
+re-add. [Expiration of saved temporary progress](../lifecycle.md#retention)
+advances the revision and invalidates its permit, superseding the prior
+sample. Resolve retained completions before clearing their records. Use
+this protocol for every TorrPlayer launch that saves profile progress,
+including a one-launch override.
+
+[progress-permit]: ../../api/openapi.yaml
 
 Release the outgoing built-in reader and preload before starting
 external playback. A failed launch leaves the watch page available for
@@ -284,25 +291,29 @@ recovery. Ignore playback events from superseded sessions or sessions
 whose originating authentication is no longer current.
 A later profile selection never retargets an existing session's saves.
 
-External launches follow the server's existing temporary-torrent
-retention rules. An open player window or pending handoff gives no
-extra retention while no response is streaming. When GPUI reports that
-the torrent expired, or TorrPlay finds it unavailable on retry, offer to
-add it again if the original source is still available. Otherwise,
+Direct desktop launches follow the server's standard temporary-torrent
+retention rules. An open player window or pending handoff gives no extra
+retention while no response is streaming. An unread
+[application viewing](../lifecycle.md#viewings) can hold a temporary
+torrent for up to an hour after its last stream ends. When GPUI reports
+that the torrent expired, or TorrPlay finds it unavailable on retry,
+offer to add it again if the original source is still available. Otherwise,
 return to Add. A successful re-add makes the chooser and built-in player
 available again. The next external launch uses the new content URL and,
 when required, a fresh playback grant.
 
 The generic desktop installed player receives the file's content URL
-with the scoped playback token when required. It starts from the
-beginning and preserves TorrPlay's previously saved progress.
+with the scoped playback token when required. TorrPlay sends no resume
+position and preserves its previously saved progress. The installed app
+controls where playback starts.
 Applications may reuse a running process, so TorrPlay can
 reliably observe neither playback position nor the end of that playback
 session. Desktop generic launches therefore leave application viewings
 and estimated progress to integrations with a reliable return signal.
-The Android handoff in [ADR 11](0011-web-client.md) continues
-to use an application viewing. Settings explains the desktop behavior,
-and the primary action says **Play** when this choice is the default.
+The planned Android handoff in [ADR 11](0011-web-client.md#flows) uses the
+existing [application-viewing API](../lifecycle.md#viewings). Settings
+explains the desktop behavior, and the primary action says **Play** when
+this choice is the default.
 
 ### Linux packages
 
@@ -311,13 +322,14 @@ The Debian package installs the GPUI companion and its video surface
 helper next to TorrPlay and depends on the distribution's mpv and libmpv2.
 The AppImage carries both runtimes, the helper, and the applicable
 notices. Publish the matching mpv source archive alongside the AppImage.
-The desktop shell discovers the companion at startup. The companion uses
-the helper beside it to render the video and overlays in one window.
+The desktop shell checks for the companion when reporting player
+availability and before launching it. The companion uses the helper
+beside it to render the video and overlays in one window.
 Local development builds without a helper can still use the X11 child
 window renderer and the adjacent or system mpv executable.
 The surface helper preserves the video's display aspect ratio and
-rotation before compositing subtitles. Software frames have a maximum long edge of
-1280 pixels and a maximum short edge of 720 pixels.
+rotation before compositing subtitles. Software frames have a maximum
+long edge of 1280 pixels and a maximum short edge of 720 pixels.
 These additions apply to the standalone application's Debian package
 and AppImage.
 
@@ -384,12 +396,11 @@ spike worktree.
   a different system HTTP handler, and detected when the saved app
   disappeared. The same probe ran from a minimal AppImage using the
   host GTK/GIO libraries and a synthetic app.
-- **Windows and macOS.** Both NSIS fixture versions compiled using
-  placeholder companion and runtime files. Quiet-upgrade behavior still
-  needs a Windows run. The Windows GPUI cross-check stopped at a missing
-  compiler and the macOS check stopped at a missing Rust target. The
-  existing renderer uses an X11 child window and the spike uses a Unix
-  socket for mpv control.
+- **Original Windows and macOS spikes.** Both NSIS fixture versions
+  compiled using placeholder companion and runtime files. Quiet-upgrade
+  behavior still needs a Windows run. The Windows GPUI cross-check
+  stopped at a missing compiler and the macOS check stopped at a missing
+  Rust target.
 
 ## Verification
 
@@ -451,10 +462,10 @@ duplicate episode numbers, disabled buttons at each end, and rapid
 clicks. Verify that both episodes resume independently, that a failed
 switch leaves usable controls, and that signing out cancels a switch.
 
-Before enabling the GPUI surface renderer in a release, verify the
-overlay layout and interactions against the built-in player on Linux
-X11 and XWayland on a hardware-accelerated desktop. Resize through narrow
-and short windows independently, then enter and leave fullscreen at
+Before shipping the Linux packages, verify the overlay layout and
+interactions against the built-in player on hardware-accelerated Linux
+desktops under X11 and XWayland. Resize through narrow and short windows
+independently, then enter and leave fullscreen at
 standard and high-DPI scaling. Check that the transport buttons remain
 centered, reach their compact and wide sizes, and clear both overlays.
 Cover 10-second seeks, the separate progress row, and long or missing
@@ -499,13 +510,46 @@ resolution](../development.md#linux-application-packages) for both packages.
 [linux-vm-ci]: https://github.com/skunkie/torrplay-rs/actions/runs/46461965965/job/142000745882
 [linux-vm-commit]: https://github.com/skunkie/torrplay-rs/commit/8bcd54a38f34f4db939b46d95f6620b6239c7d56
 
+### Desktop implementation gaps
+
+The desktop launch reservation still needs to start before the client's
+built-in handoff so it survives a page reload. Installed-player dispatch
+still needs to share the result for duplicate requests and settle within
+a bounded interval, including when the OS has already accepted the
+launch. A stalled OS launch can delay the first shutdown request. A
+second termination signal can hurry shutdown while that result is
+unknown. Invalidate the launch when identity changes before dispatch,
+including changes during OS application lookup. Verify reload, identity
+change, and shutdown against a controllable launcher before enabling the
+desktop integration on another platform.
+
+The standalone watch page already links to Add when the torrent lookup
+returns `404`. External playback still needs a specific expiration
+outcome and a recovery action that reuses the original source when
+available. Verify that this flow also offers Add when the source is
+unavailable and obtains a fresh playback grant when re-add requires one.
+
 ### Future desktop ports
 
-On Windows and macOS, run native builds and verify video
-presentation, mpv IPC, and shutdown with the packaged playback runtime.
-Run the quiet-upgrade fixture on Windows. When the Windows port is
-introduced, test fresh installs with and without the optional player
-component, adding and removing it through the interactive installer,
-and quiet upgrades with the component installed or omitted. Verify that
-the companion and its private runtime follow the component selection and
-that the chooser reflects availability after each change.
+Start macOS with a standalone Apple Silicon build. Use a local synthetic
+stream to verify visible video and overlays, renderer readiness and mpv
+IPC, seeking, playback from a supplied start position, and cleanup after
+close or startup failure. This check can run separately from Linux hardware
+acceptance and desktop integration.
+
+Before enabling TorrPlayer in the macOS desktop app, verify the trusted
+chooser handoff, authentication, progress recovery, and shutdown.
+Verify the companion and its bundled runtime on a clean Mac without
+Homebrew. Test a DMG containing the ad hoc-signed app under
+[ADR 13's signing policy](0013-packaging.md#signing). Determine how the
+companion and its runtime fit into the
+[universal macOS 15+ package](0013-packaging.md#platforms), including
+whether and how to offer the companion on Intel.
+
+On Windows, run a native build and verify video presentation, mpv IPC,
+and shutdown with the packaged runtime. Test fresh installs with and
+without the optional player component. Add and remove it through the
+interactive installer. Run quiet upgrades with the component installed
+and with it omitted, and verify that each upgrade preserves that state.
+Verify that the companion and its private runtime follow the component
+selection and that the chooser reflects availability after each change.

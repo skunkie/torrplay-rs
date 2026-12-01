@@ -404,8 +404,10 @@ temporary`; every other torrent is persisted.
   outlives it: adding the same torrent again, temporary, finds the
   progress again. Each file's progress is deleted
   `temporary_progress_seconds` after it was last saved, and the
-  application looks for such progress every 10 seconds. Up next and the
-  DLNA media server leave temporary torrents out, and the device profile
+  application looks for such progress every 10 seconds. Expiration also
+  invalidates any outstanding write permit and advances the progress
+  revision. Up next and the DLNA media server leave temporary torrents
+  out, and the device profile
   infers nothing for them. Background downloads, which apply to disk
   storage, never fetch its pieces.
 - It is deleted once it has gone `temporary_idle_seconds` unwatched: with

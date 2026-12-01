@@ -111,17 +111,29 @@ SPDX-License-Identifier: MIT
 
   let lastPlaybackIdentity: string | undefined;
   $effect(() => {
-    if (!playerChoice.supported) return;
+    if (!playerChoice.supported || playerChoice.changingIdentity) return;
     const profile_id = profiles.current?.id;
     const credential = session.token;
     const identity = profile_id && `${profile_id}:${credential ?? ""}`;
     const changed = lastPlaybackIdentity !== undefined && identity !== lastPlaybackIdentity;
     lastPlaybackIdentity = identity;
+    let live = true;
+    const isCurrent = () =>
+      live &&
+      !playerChoice.changingIdentity &&
+      profiles.current?.id === profile_id &&
+      session.token === credential;
     void (async () => {
       if (changed) await updateChoice({ action: "invalidate" });
+      if (!isCurrent()) return;
       if (profile_id) await updateChoice({ action: "recover", profile_id, credential });
-      playerChoice.unconfirmed = false;
-    })().catch(() => (playerChoice.unconfirmed = true));
+      if (isCurrent()) playerChoice.unconfirmed = false;
+    })().catch(() => {
+      if (isCurrent()) playerChoice.unconfirmed = true;
+    });
+    return () => {
+      live = false;
+    };
   });
 
   $effect(() => {

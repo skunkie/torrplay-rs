@@ -1336,6 +1336,65 @@ event('completed', 2, 100)
         finally:
             driver.stop()
 
+    def test_sigterm_reaps_the_companion_and_saves_its_last_position(self):
+        player = self.environment.variables["TORRPLAY_GPUI_PLAYER"]
+        with open(player, "w", encoding="utf-8") as output:
+            output.write(
+                "#!/bin/sh\n"
+                "IFS= read -r url\n"
+                f'printf "%s %s\\n" "$PPID" "$$" > "{self.player_started}"\n'
+                "printf '%s\\n' '{\"event\":\"position\",\"position\":1,\"duration\":100}'\n"
+                "cat >/dev/null\n"
+                "printf '%s\\n' '{\"event\":\"closed\",\"position\":42,\"duration\":100}'\n"
+            )
+        driver = Driver(self.environment)
+        try:
+            torrent = self.upload_video()
+            with urllib.request.urlopen(ORIGIN + "/api/v1/profiles", timeout=10) as response:
+                profile = next(item for item in json.load(response)["items"] if item["kind"] == "person")
+            driver.go(f"/titles/{torrent['id']}")
+            driver.click("(//button[normalize-space()='Choose player'])[1]")
+            driver.click("//button[normalize-space()='TorrPlayer']")
+
+            def started_pids():
+                if not os.path.isfile(self.player_started):
+                    return None
+                with open(self.player_started, encoding="utf-8") as source:
+                    parts = source.read().split()
+                return tuple(map(int, parts)) if len(parts) == 2 else None
+
+            desktop_pid, player_pid = wait_until(started_pids, 10, "the companion process")
+            wait_until(
+                lambda: driver.script("return !document.body.innerText.includes('Opening player…')"),
+                10,
+                "the companion to report ready",
+            )
+            os.kill(desktop_pid, signal.SIGTERM)
+            wait_until(lambda: not listening(), STOP_SECONDS, "the server to stop")
+            self.assertFalse(os.path.exists(f"/proc/{player_pid}"), "shutdown reaped the companion")
+        finally:
+            driver.stop()
+
+        next_run = self.environment.start()
+        try:
+            wait_until(listening, READY_SECONDS, "the restarted server to listen")
+            url = f"{ORIGIN}/api/v1/profiles/{profile['id']}/torrents/{torrent['id']}/progress"
+
+            def saved_position():
+                try:
+                    with urllib.request.urlopen(url, timeout=5) as response:
+                        return next(iter(json.load(response)["items"]), None)
+                except urllib.error.HTTPError as error:
+                    if error.code in (404, 503):
+                        return None
+                    raise
+
+            saved = wait_until(saved_position, 10, "the close sample in the restarted server")
+            self.assertEqual(saved["position_seconds"], 42)
+        finally:
+            next_run.send_signal(signal.SIGTERM)
+            next_run.wait(STOP_SECONDS)
+
     def test_a_one_launch_choice_uses_the_saved_installed_app(self):
         environment = self.environment
         application_id = "org.torrplay.TestPlayer.desktop"
