@@ -190,18 +190,46 @@ function Assert-OfflineHelp([string] $Directory, [string] $Version, [string] $Wo
     }
 }
 
-function Invoke-Uninstaller([string] $Directory, [scriptblock] $AfterStart) {
+function Invoke-StagedUninstaller([string] $Directory, [scriptblock] $AfterStart) {
     $remove = Join-Path $Directory 'uninstall.exe'
-    # Wait for the copied uninstaller too, without blocking the test on a hang.
+    $staging = [IO.Directory]::CreateTempSubdirectory('torrplay-uninstall-').FullName
+    $process = $null
+    try {
+        # NSIS normally relaunches from a temporary copy and reports only
+        # whether that copy started. Run the copy ourselves to get its result.
+        $copy = Join-Path $staging 'uninstall.exe'
+        Copy-Item -LiteralPath $remove -Destination $copy
+        # NSIS requires _?= last and takes the directory literally.
+        $process = Start-Process -FilePath $copy -ArgumentList "/S _?=$Directory" -WorkingDirectory $staging -PassThru
+        if ($AfterStart) { & $AfterStart $process }
+        if (-not $process.WaitForExit(60000)) { Fail "the uninstaller at $remove did not exit" }
+        if ($process.ExitCode -ne 0) { Fail "the uninstaller at $remove exited with $($process.ExitCode)" }
+    } finally {
+        if ($process) {
+            try {
+                if (-not $process.HasExited) {
+                    Stop-Process -InputObject $process -ErrorAction SilentlyContinue
+                    [void] $process.WaitForExit(5000)
+                }
+            } finally {
+                $process.Dispose()
+            }
+        }
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-Uninstaller([string] $Directory) {
+    $remove = Join-Path $Directory 'uninstall.exe'
+    # Wait for the copied uninstaller too. The returned code is the launcher's.
     $job = Start-Job -ArgumentList $remove -ScriptBlock {
         $ErrorActionPreference = 'Stop'
         (Start-Process -FilePath $args[0] -ArgumentList '/S' -Wait -PassThru).ExitCode
     }
     try {
-        if ($AfterStart) { & $AfterStart }
         if (-not (Wait-Job -Job $job -Timeout 60)) { Fail "the uninstaller at $remove did not exit" }
         $exitCode = Receive-Job -Job $job
-        if ($exitCode -ne 0) { Fail "the uninstaller at $remove exited with $exitCode" }
+        if ($exitCode -ne 0) { Fail "the uninstaller launcher at $remove exited with $exitCode" }
     } finally {
         Remove-Job -Job $job -Force
     }
@@ -213,9 +241,28 @@ function Uninstall-TestApplication(
     [scriptblock] $AfterStart
 ) {
     $executable = Join-Path $Directory 'torrplay-desktop.exe'
-    Invoke-Uninstaller $Directory $AfterStart
+    if ($AfterStart) {
+        Invoke-StagedUninstaller $Directory $AfterStart
+    } else {
+        Invoke-Uninstaller $Directory
+    }
     if (-not (Wait-Until { -not (Test-Path -Path $uninstallKey) -and -not (Test-Path -LiteralPath $executable) } 60)) {
-        Fail "uninstall of $Directory left registration=$(Test-Path -Path $uninstallKey), desktop executable=$(Test-Path -LiteralPath $executable)"
+        $registered = Test-Path -Path $uninstallKey
+        $executableExists = Test-Path -LiteralPath $executable
+        $failure = "uninstall of $Directory left registration=$registered, desktop executable=$executableExists"
+        $remove = Join-Path $Directory 'uninstall.exe'
+        if (-not $AfterStart -and $registered -and $executableExists -and
+            (Test-Path -LiteralPath $remove -PathType Leaf) -and
+            (Get-ItemPropertyValue -LiteralPath $uninstallKey -Name InstallLocation -ErrorAction SilentlyContinue) -eq ('"{0}"' -f $Directory)) {
+            # Diagnose the apparent no-op uninstall without passing the original test.
+            try {
+                Invoke-StagedUninstaller $Directory
+                $failure += ". Staged uninstaller exited with 0 and left registration=$(Test-Path -Path $uninstallKey), desktop executable=$(Test-Path -LiteralPath $executable)"
+            } catch {
+                $failure += ". Staged uninstaller diagnostic: $($_.Exception.Message)"
+            }
+        }
+        Fail $failure
     }
     $removedShortcuts = $sharedHelpShortcuts
     if (-not $KeepHelpShortcuts) { $removedShortcuts += $helpShortcuts }
@@ -588,9 +635,14 @@ try {
         (Get-Item -LiteralPath $executable).IsReadOnly = $true
         Set-Acl -LiteralPath $executable -AclObject $executableAcl
         Uninstall-TestApplication $customDirectory -AfterStart {
+            param($uninstallerProcess)
+
             # Tauri deletes the executable before it removes its registration.
-            if (-not (Wait-Until { -not (Test-Path -Path $uninstallKey) } 30)) {
+            if (-not (Wait-Until { $uninstallerProcess.HasExited -or -not (Test-Path -Path $uninstallKey) } 30)) {
                 Fail 'the uninstaller did not reach executable cleanup'
+            }
+            if ($uninstallerProcess.HasExited) {
+                Fail "the uninstaller exited with $($uninstallerProcess.ExitCode) before the test released protection"
             }
             & $restoreAttributeWrites
         }
