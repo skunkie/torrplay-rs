@@ -98,35 +98,53 @@ def verify_audio(work, media):
             stop(recorder)
 
 
+class PackagedClientDriver(smoke.Driver):
+    """Stop the WebDriver session while the packaged API service stays up."""
+
+    def stop(self):
+        self._stop_processes()
+
+
 @contextlib.contextmanager
 def packaged_client(address):
-    environment = SimpleNamespace(binary=CLIENT, arguments=[], variables=os.environ.copy())
+    uid = str(os.getuid())
+
+    def wait_for_client_exit():
+        def no_running_clients():
+            processes = subprocess.check_output(
+                ["ps", "-u", uid, "-o", "stat=,comm="],
+                text=True, timeout=3,
+            )
+            # WebDriver can leave an exited child in the process table until it reaps it.
+            return not any(
+                command == "torrplay-client" and not state.startswith("Z")
+                for state, command in (line.split(maxsplit=1) for line in processes.splitlines())
+            )
+
+        smoke.wait_until(no_running_clients, 20, "the client process to exit")
+
+    def clean_up_client():
+        # This user is dedicated to the test. Also clean up a client that left WebDriver's group.
+        subprocess.run(["pkill", "-KILL", "-u", uid, "-x", "torrplay-client"], check=False, timeout=3)
+        wait_for_client_exit()
+
+    environment = SimpleNamespace(
+        binary=CLIENT, arguments=[], variables=os.environ.copy(), kill_processes=clean_up_client,
+    )
     smoke.ORIGIN = address
-    # Keep a handle even if WebDriver starts but cannot create a session.
-    driver = smoke.Driver.__new__(smoke.Driver)
+    driver = PackagedClientDriver(environment, isolate_process_group=True)
     try:
-        driver.__init__(environment)
-        smoke.wait_until(
-            lambda: driver.script("return location.origin") == address,
-            60,
-            "the installed client to discover the nondefault service address",
-        )
         yield driver
-    finally:
-        process = getattr(driver, "process", None)
-        if process is not None:
-            try:
-                if getattr(driver, "session", None):
-                    driver._call("DELETE", driver.session, timeout=20)
-            finally:
-                stop(process)
-        smoke.wait_until(
-            lambda: subprocess.run(
-                ["pgrep", "-u", str(os.getuid()), "-x", "torrplay-client"], check=False
-            ).returncode == 1,
-            20,
-            "the client process to exit",
-        )
+        driver._call("DELETE", driver.session, timeout=20)
+        wait_for_client_exit()
+    except BaseException as failure:
+        try:
+            driver.stop()
+        except Exception as cleanup_error:
+            failure.add_note(f"WebDriver cleanup failed: {cleanup_error}")
+        raise
+    else:
+        driver.stop()
 
 
 def watch_path(address, torrent_file):

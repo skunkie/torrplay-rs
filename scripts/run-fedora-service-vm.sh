@@ -25,7 +25,7 @@ case "$1" in
     ;;
   --desktop)
     fixtures=$(realpath -e -- "$2")
-    # Installing the Workstation environment takes longer under ARM emulation.
+    # Leave time for dependency installation and playback under software emulation.
     vm_timeout=90m
     memory=4096
     disk_size=(24G)
@@ -131,7 +131,6 @@ case "$1" in
     cp "$root/scripts/"{check-reference.py,reference_versions.py,test-fedora-desktop.sh} "$work/seed"
     cp "$root/desktop/tests/"{fedora_desktop_smoke.py,smoke.py} "$work/seed"
     cp "$root/client/e2e/fixtures/test-pattern.webm" "$work/seed"
-    cp "$root/scripts/provision-fedora-workstation.sh" "$work/seed"
     ffmpeg -nostdin -hide_banner -loglevel error -i "$work/seed/test-pattern.webm" \
       -c:v libx264 -preset ultrafast -profile:v baseline -pix_fmt yuv420p \
       -c:a aac -movflags +faststart "$work/seed/test-pattern.mp4"
@@ -139,6 +138,20 @@ case "$1" in
   --workstation-smoke)
     cp -r -- "$fixtures" "$work/seed/fixtures"
     cp "$root/scripts/test-fedora-workstation.sh" "$work/seed"
+    cat > "$work/seed/workstation-label-paths" <<LABELS
+dir /etc/systemd/system.conf.d
+file /etc/systemd/system.conf.d/90-torrplay-ci.conf
+lnk_file /etc/systemd/system/default.target
+lnk_file /etc/systemd/system/serial-getty@$serial_device.service
+dir /etc/NetworkManager/system-connections
+file /etc/NetworkManager/system-connections/torrplay-ci.nmconnection
+dir /usr/local/libexec
+file /usr/local/libexec/torrplay-package-test
+file /etc/systemd/system/torrplay-package-test.service
+dir /etc/systemd/system/multi-user.target.wants
+lnk_file /etc/systemd/system/multi-user.target.wants/torrplay-package-test.service
+file /var/lib/random-seed
+LABELS
     ;;
   *)
     cp -- "$base" "$work/seed/base.rpm"
@@ -158,6 +171,11 @@ trap 'systemctl --no-block poweroff' EXIT
 mount -o ro LABEL=cidata /mnt
 if [[ -f /mnt/test-fedora-workstation.sh ]]; then
   trap 'ausearch -m AVC,USER_AVC -ts boot --interpret || :' ERR
+  label_paths=()
+  while read -r _ path; do
+    label_paths+=("$path")
+  done < /mnt/workstation-label-paths
+  matchpathcon -V "${label_paths[@]}"
   bash /mnt/test-fedora-workstation.sh /mnt/fixtures
 elif [[ -f /mnt/test-fedora-dnf.sh ]]; then
   bash /mnt/test-fedora-dnf.sh /mnt/fixtures
@@ -186,7 +204,9 @@ ExecStart=/usr/bin/bash /usr/local/libexec/torrplay-package-test /dev/$serial_de
 UNIT
   # The libguestfs first-boot service runs in virtd_t, which cannot run RPM scriptlets.
   setup_options=()
-  if [[ $edition == Server ]]; then
+  if [[ $edition == Workstation ]]; then
+    setup_options=(--no-selinux-relabel)
+  elif [[ $edition == Server ]]; then
     # The Server guest ships an interactive setup wizard for first boot.
     setup_options=(--link /dev/null:/etc/systemd/system/initial-setup.service)
   fi
@@ -204,27 +224,80 @@ UNIT
     --upload "$work/torrplay-package-test.service:/etc/systemd/system/torrplay-package-test.service" \
     --mkdir /etc/systemd/system/multi-user.target.wants \
     --link /etc/systemd/system/torrplay-package-test.service:/etc/systemd/system/multi-user.target.wants/torrplay-package-test.service
+  if [[ $edition == Workstation ]]; then
+    # Label the changed paths with the stock policy to avoid a full relabel at boot.
+    echo "Label the files and links created for the smoke test"
+    mkdir "$work/policy"
+    sudo env LIBGUESTFS_BACKEND=direct guestfish --ro --format="$image_format" -a "$image" -i \
+      tar-out /etc/selinux/targeted/contexts/files - |
+      tar --extract --no-same-owner --no-same-permissions --directory "$work/policy"
+    # Compile the policy's text rules on the host architecture.
+    rm -f -- "$work/policy/"*.bin
+    while read -r kind path; do
+      context=$(matchpathcon -N -n -m "$kind" -f "$work/policy/file_contexts" "$path")
+      if [[ $context != system_u:object_r:* ]]; then
+        printf 'Unexpected SELinux context for %s: %s\n' "$path" "$context" >&2
+        exit 1
+      fi
+      printf 'lsetxattr security.selinux %s %s %s\n' "$context" "${#context}" "$path"
+    done < "$work/seed/workstation-label-paths" > "$work/labels"
+    # shellcheck disable=SC2024
+    sudo env LIBGUESTFS_BACKEND=direct guestfish --rw --format=qcow2 -a "$work/guest.qcow2" -i < "$work/labels"
+  fi
 fi
 
-if [[ $host_arch == "$arch" && -r /dev/kvm && -w /dev/kvm ]]; then
-  accel=kvm
-  cpu=host
-elif [[ $arch == aarch64 ]]; then
+accel=tcg
+if [[ $arch == aarch64 ]]; then
   # Keep the emulated CPU independent of QEMU's evolving max model.
-  accel=tcg
-  cpu=cortex-a72
+  emulated_cpu=cortex-a72
 else
-  accel=tcg
-  cpu=max
+  emulated_cpu=max
 fi
-"qemu-system-$arch" --version
-echo "Booting Fedora $arch on $host_arch using $accel and CPU $cpu"
-if ! timeout --kill-after=30s "$vm_timeout" "qemu-system-$arch" -machine "$machine,accel=$accel" -cpu "$cpu" -smp 2 -m "$memory" \
+cpu=$emulated_cpu
+if [[ $host_arch == "$arch" && -c /dev/kvm ]]; then
+  # Grant access after any libguestfs disk preparation, just before booting QEMU.
+  if [[ ${FEDORA_VM_GRANT_KVM:-0} == 1 && ( ! -r /dev/kvm || ! -w /dev/kvm ) ]] &&
+      ! sudo setfacl -m "u:$(id -u):rw" /dev/kvm; then
+    echo "Could not grant access to /dev/kvm. QEMU will use software emulation." >&2
+  fi
+  if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    accel=kvm
+    cpu=host
+  fi
+fi
+
+boot_guest() {
+  local acceleration=$1 processor=$2
+  echo "Booting Fedora $arch on $host_arch using $acceleration and CPU $processor"
+  timeout --kill-after=30s "$vm_timeout" "qemu-system-$arch" -machine "$machine,accel=$acceleration" \
+    -cpu "$processor" -smp 2 -m "$memory" \
     "${firmware[@]}" -display none -serial stdio -monitor none "${reboot_option[@]}" \
     -drive "if=virtio,format=qcow2,file=$work/guest.qcow2" \
     -drive "if=virtio,format=raw,readonly=on,file=$work/seed.iso" \
-    -nic user,model=virtio-net-pci > "$serial" 2>&1 ||
-    ! grep -qE $'^TORRPLAY_FEDORA_VM_CHECKS_COMPLETE\r?$' "$serial"; then
+    -nic user,model=virtio-net-pci > "$serial" 2> "$work/qemu-$acceleration.stderr"
+}
+
+"qemu-system-$arch" --version
+vm_status=0
+boot_guest "$accel" "$cpu" || vm_status=$?
+if (( vm_status != 0 )) && [[ $accel == kvm ]] &&
+    grep -qE '^qemu-system-[^:]+: failed to initialize kvm:' "$work/qemu-kvm.stderr"; then
+  cat "$work/qemu-kvm.stderr" >&2
+  echo "KVM initialization failed. Retrying the Fedora guest with software emulation." >&2
+  vm_status=0
+  boot_guest tcg "$emulated_cpu" || vm_status=$?
+fi
+guest_complete=false
+if (( vm_status == 0 )) && grep -qE $'^TORRPLAY_FEDORA_VM_CHECKS_COMPLETE\r?$' "$serial"; then
+  guest_complete=true
+fi
+for diagnostics in "$work"/qemu-*.stderr; do
+  if [[ -s $diagnostics ]]; then
+    printf '\n--- %s ---\n' "${diagnostics##*/}"
+    cat -- "$diagnostics"
+  fi
+done >> "$serial"
+if [[ $guest_complete == false ]]; then
   tail -n 150 "$serial" >&2
   exit 1
 fi
