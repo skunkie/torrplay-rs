@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 TorrPlay
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
+    echo "Build this TorrPlayer spike on an Apple Silicon Mac." >&2
+    exit 1
+fi
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$repo"
+
+xcrun --find metal >/dev/null
+xcrun --find metallib >/dev/null
+if ! pkg-config --exists 'mpv >= 0.37'; then
+    echo "Install pkg-config and libmpv 0.37 or newer (brew install pkgconf mpv)." >&2
+    exit 1
+fi
+
+mpv_includedir=$(pkg-config --variable=includedir mpv)
+mpv_libdir=$(pkg-config --variable=libdir mpv)
+target_dir="$repo/target/gpui-player"
+out="$repo/target/torrplayer-macos-spike"
+export MACOSX_DEPLOYMENT_TARGET=15.0
+
+cargo build --locked --release --manifest-path player/Cargo.toml \
+    --target aarch64-apple-darwin --target-dir "$target_dir"
+
+mkdir -p "$out"
+staging=$(mktemp -d "$out/.bundle.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+app="$staging/TorrPlayer.app"
+contents="$app/Contents"
+executables="$contents/MacOS"
+mkdir -p "$executables"
+
+xcrun clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror \
+    -I "$mpv_includedir" player/mpv-surface.c -L "$mpv_libdir" -lmpv \
+    -Wl,-headerpad_max_install_names "-Wl,-rpath,$mpv_libdir" \
+    -o "$executables/torrplay-mpv-surface"
+install -m 755 "$target_dir/aarch64-apple-darwin/release/torrplay-gpui-player" \
+    "$executables/torrplay-gpui-player"
+
+cat > "$contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>torrplay-gpui-player</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.skunkie.torrplay.player.spike</string>
+    <key>CFBundleName</key>
+    <string>TorrPlayer</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+</dict>
+</plist>
+EOF
+plutil -lint "$contents/Info.plist"
+python3 scripts/bundle-macos-player-libraries.py "$contents"
+
+# Sign inside-out after install_name_tool has finished rewriting paths.
+for image in "$contents"/Frameworks/*.dylib "$executables/torrplay-mpv-surface"; do
+    codesign --force --sign - --timestamp=none "$image"
+done
+codesign --force --sign - --timestamp=none "$app"
+codesign --verify --deep --strict "$app"
+env -i PATH=/usr/bin:/bin "$executables/torrplay-gpui-player" --surface-version
+
+rm -rf -- "$out/TorrPlayer.app"
+mv -- "$app" "$out/TorrPlayer.app"
+printf '%s\n' "$out/TorrPlayer.app"
