@@ -1301,6 +1301,75 @@ stopped.
    Sign in as a standard user who did not run the installer and open
    **TorrPlay Service Help** from Start. Verify that the reference opens offline.
 
+### Windows x64 TorrPlayer spike
+
+On Windows 11, use PowerShell 7 in an x64 Visual Studio developer
+environment with the C++ build tools, Windows SDK, and Rust's
+`x86_64-pc-windows-msvc` target. From the repository root, run
+
+```powershell
+& './scripts/build-torrplayer-windows-spike.ps1'
+```
+
+The script verifies the SHA-256 of the pinned [upstream libmpv
+SDK](https://github.com/mpv-player/mpv/releases/tag/v0.42.0), then builds
+the development bundle in `target/torrplayer-windows-spike`. The
+renderer loads the DLL beside it. The script uses the Windows SDK's
+`mt.exe` to embed and verify the player's PerMonitorV2 manifest. It also
+checks that the player can start the renderer and read its libmpv version.
+
+Serve the synthetic file over loopback with byte-range support, for
+example with `caddy file-server --listen 127.0.0.1:8765 --root
+client/e2e/fixtures`. In another PowerShell terminal, start a managed
+session at eight seconds.
+
+```powershell
+$streamUrl = 'http://127.0.0.1:8765/test-pattern.webm'
+$closeOwner = $false
+$info = [System.Diagnostics.ProcessStartInfo]::new()
+$info.FileName = (Resolve-Path 'target/torrplayer-windows-spike/torrplay-gpui-player.exe').Path
+$info.UseShellExecute = $false
+$info.RedirectStandardInput = $true
+$info.RedirectStandardOutput = $true
+$info.ArgumentList.Add('--desktop-session')
+$info.ArgumentList.Add('8')
+$session = [System.Diagnostics.Process]::Start($info)
+Write-Output "TorrPlayer PID: $($session.Id)"
+$session.StandardInput.WriteLine($streamUrl)
+$session.StandardInput.Flush()
+$started = $false
+while ($null -ne ($line = $session.StandardOutput.ReadLine())) {
+    Write-Output $line
+    if (-not $started -and ($line | ConvertFrom-Json).event -eq 'position') {
+        $started = $true
+        Get-CimInstance Win32_Process -Filter "ParentProcessId = $($session.Id)" |
+            Where-Object Name -eq 'torrplay-mpv-surface.exe' |
+            Select-Object Name, ProcessId
+        if ($closeOwner) {
+            $session.StandardInput.Close()
+        }
+    }
+}
+$session.WaitForExit()
+$session.ExitCode
+```
+
+Verify video, text, overlays, fullscreen, and seeking. Move the window
+between monitors at different scaling settings and check that the video
+and controls scale with the window. The first `position` should be near
+eight seconds. Close the window and confirm
+one `closed` event, exit status zero, and renderer exit. Repeat with
+`$closeOwner = $true` to simulate the desktop closing its control pipe
+after the first position. Start another session with `$closeOwner = $false`.
+After the player prints the renderer PID, use a second terminal to
+force-stop the reported TorrPlayer PID with `Stop-Process -Id $playerPid
+-Force`. Poll `Get-Process -Id $rendererPid -ErrorAction SilentlyContinue`
+with the reported renderer PID and confirm the renderer exits within
+three seconds. With an unavailable fixture URL, close the error window and confirm a nonzero exit status and renderer
+cleanup. The spike covers synthetic playback. Authenticated desktop
+handoff, Windows ARM64, and the optional NSIS component need separate
+validation.
+
 ### Apple Silicon TorrPlayer spike
 
 Build on an Apple Silicon Mac running macOS 15 or newer with Xcode, the
