@@ -11,7 +11,9 @@ pub(crate) const TITLE: &str = "TorrPlayer";
 pub(crate) const HEIGHT: f32 = 32.0;
 
 pub(crate) fn visible(window: &Window) -> bool {
-    !window.is_fullscreen() && matches!(window.window_decorations(), Decorations::Client { .. })
+    cfg!(target_os = "linux")
+        && !window.is_fullscreen()
+        && matches!(window.window_decorations(), Decorations::Client { .. })
 }
 
 pub(crate) fn render(window: &Window, light: bool) -> Div {

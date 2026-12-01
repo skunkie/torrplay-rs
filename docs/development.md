@@ -1309,6 +1309,103 @@ stopped.
    Sign in as a standard user who did not run the installer and open
    **TorrPlay Service Help** from Start. Verify that the reference opens offline.
 
+### Apple Silicon TorrPlayer spike
+
+Build on an Apple Silicon Mac running macOS 15 or newer with Xcode, the
+Metal toolchain, Rust via rustup, Python 3.9 or newer, and Homebrew's
+libmpv. The build creates an
+ad hoc-signed `TorrPlayer.app` with the renderer helper and its private
+libmpv libraries. Homebrew supplies the libraries at build time. Use the
+same macOS version on the build and test Macs for the spike.
+
+```sh
+brew install pkgconf mpv ffmpeg
+bash scripts/build-torrplayer-macos-spike.sh
+player=target/torrplayer-macos-spike/TorrPlayer.app/Contents/MacOS
+env -i PATH=/usr/bin:/bin "$player/torrplay-gpui-player" --surface-version
+python3 scripts/check-mpv-surface.py "$player/torrplay-mpv-surface"
+```
+
+The fixture checks use FFmpeg. For the interactive check, serve the
+tracked synthetic video over loopback with byte-range support.
+[Caddy's file server](https://caddyserver.com/docs/command-line#caddy-file-server)
+can serve the fixture directory.
+
+```sh
+brew install caddy
+fixtures=target/torrplayer-macos-spike/fixtures
+mkdir -p "$fixtures"
+cp client/e2e/fixtures/test-pattern.webm "$fixtures/"
+printf '1\n00:00:08,000 --> 00:00:18,000\nTorrPlayer subtitle check\n' > "$fixtures/caption.srt"
+ffmpeg -y -i "$fixtures/test-pattern.webm" -i "$fixtures/caption.srt" \
+  -map 0:v:0 -map 0:a:0 -map 0:a:0 -map 1:s:0 -c copy \
+  -metadata:s:a:0 title=Main -metadata:s:a:1 title=Alternate \
+  -metadata:s:s:0 title=Captions "$fixtures/tracks.mkv"
+caddy file-server --listen 127.0.0.1:8765 --root "$fixtures"
+```
+
+In another terminal, launch the bundled player with the stream URL on
+standard input.
+
+```sh
+printf '%s\n' 'http://127.0.0.1:8765/test-pattern.webm' |
+  target/torrplayer-macos-spike/TorrPlayer.app/Contents/MacOS/torrplay-gpui-player
+```
+
+Verify video playback, seeking, fullscreen, overlay visibility, and window
+close. For a supplied start position and track selection, launch the
+named-track fixture in desktop session mode. Keep the control pipe open
+until the window closes for the first run.
+
+```sh
+python3 - <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+player = "target/torrplayer-macos-spike/TorrPlayer.app/Contents/MacOS/torrplay-gpui-player"
+with subprocess.Popen(
+    [player, "--desktop-session", "8"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    text=True,
+) as player:
+    print(f"TorrPlayer PID: {player.pid}", file=sys.stderr, flush=True)
+    url = os.environ.get("TORRPLAYER_TEST_URL", "http://127.0.0.1:8765/tracks.mkv")
+    player.stdin.write(url + "\n")
+    player.stdin.flush()
+    first_position = True
+    for line in player.stdout:
+        print(line, end="", flush=True)
+        if first_position and json.loads(line)["event"] == "position":
+            first_position = False
+            print("Renderer PID:", flush=True)
+            subprocess.run(["pgrep", "-P", str(player.pid), "-f", "torrplay-mpv-surface"], check=True)
+            if os.environ.get("TORRPLAYER_TEST_CLOSE_STDIN") == "1":
+                player.stdin.close()
+    raise SystemExit(player.wait())
+PY
+```
+
+Verify that video starts near eight seconds and the first `position`
+event confirms it. Check that timecodes and the **Main**, **Alternate**,
+and **Captions** track names are readable. Close the window and check
+for exactly one final `closed` event, exit status zero, and no remaining
+renderer with the reported PID. Repeat using the TorrPlayer Dock icon's
+**Quit** action. Then repeat with `TORRPLAYER_TEST_CLOSE_STDIN=1` to
+exercise the desktop owner closing its control pipe during playback.
+
+For startup failure, run the same Python command with
+`TORRPLAYER_TEST_URL=http://127.0.0.1:8765/missing.webm`. Close the window
+when it shows the playback error. Verify a nonzero exit status, no
+`closed` event, and no new `torrplay-mpv-surface` process left over.
+
+Repeat playback after moving the bundle to another directory on a test
+Mac without Homebrew. Desktop player selection, authenticated handoff,
+profile-based resume, and a distributable DMG with runtime notices and
+source need separate work.
+
 ### macOS unnotarized updates
 
 This test requires the built-in updater and two consecutive ad hoc signed,

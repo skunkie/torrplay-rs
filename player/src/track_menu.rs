@@ -69,6 +69,7 @@ impl Player {
         px(MENU_PADDING + MENU_ROW * rows.min(MENU_VISIBLE_ROWS) as f32).min(available.max(px(0.0)))
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn layout_video(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(target) = &self.video_target
             && let Err(error) = target.layout(window, self.track_menu.is_some())
@@ -85,6 +86,7 @@ impl Player {
             self.track_buttons[kind.index()].focus(window);
             self.track_scroll = ScrollHandle::new();
             self.track_menu = Some(TrackMenu { kind, cursor: None });
+            #[cfg(target_os = "linux")]
             self.layout_video(window, cx);
             cx.notify();
         }
@@ -98,6 +100,7 @@ impl Player {
                 self.focus.focus(window);
             }
             self.show_controls(cx);
+            #[cfg(target_os = "linux")]
             self.layout_video(window, cx);
             cx.notify();
         }
