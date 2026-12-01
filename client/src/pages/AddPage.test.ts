@@ -195,6 +195,33 @@ it("returns to choosing when a torrent file cannot be read", async () => {
   expect(screen.getByLabelText("Magnet link")).toBeInTheDocument();
 });
 
+it("previews a torrent opened at startup once the engine is ready", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  let ready = false;
+  const previewTorrent = vi.fn(async () => {
+    if (ready) return PREVIEW;
+    throw new ApiError(503, {
+      type: "tag:skunkie.github.io,2026:torrplay/problems/engine-unavailable",
+      title: "Engine unavailable",
+      status: 503,
+    });
+  });
+  const fake = backend({ getReadiness: async () => ready, previewTorrent });
+  window.torrplayInbox = [{ kind: "file", name: torrentFile.name, contents: btoa("d8:announcee") }];
+  navigate("/");
+  render(App, { backend: fake });
+
+  await waitFor(() => expect(previewTorrent).toHaveBeenCalledTimes(1));
+  expect(location.path).toBe("/add");
+  expect(screen.queryByLabelText("Choose a file")).not.toBeInTheDocument();
+
+  ready = true;
+  await vi.advanceTimersByTimeAsync(2000);
+
+  expect(await screen.findByRole("heading", { level: 1, name: "Harbor.Lights.S01" })).toBeVisible();
+  expect(previewTorrent).toHaveBeenCalledTimes(2);
+});
+
 describe("a magnet link", () => {
   const retrieving = { ...created, observed_state: "retrieving_metadata" as const };
   const episode = file(created, "e1.mkv", { season: 1, number: 1 });

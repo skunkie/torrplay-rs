@@ -181,7 +181,8 @@ class Windows:
         return found
 
     def close_all(self):
-        for window in self.closable():
+        windows = self.closable()
+        for window in windows:
             event = XEvent(
                 type=self.CLIENT_MESSAGE,
                 window=window,
@@ -191,6 +192,7 @@ class Windows:
             event.data[0] = self.delete
             self.x11.XSendEvent(self.display, window, 0, 0, ctypes.byref(event))
         self.x11.XSync(self.display, 0)
+        return len(windows)
 
 
 # The other side of a real file drop: a small window that offers a file by dragging.
@@ -1411,8 +1413,14 @@ pending.replace(result)
 
     def test_closing_the_window_stops_cleanly(self):
         process = self.start_and_open()
-        self.windows.close_all()
-        self.assertEqual(process.wait(STOP_SECONDS), 0)
+        # GTK may advertise the protocol on a window it is still realizing.
+        # Keep sending the window-manager request until the window closes.
+        try:
+            wait_until(lambda: not self.windows.close_all(), 10, "the window to close")
+            self.assertEqual(process.wait(STOP_SECONDS), 0)
+        except (AssertionError, subprocess.TimeoutExpired) as error:
+            error.add_note(f"Recent application log messages: {self.environment.log_messages()[-8:]}")
+            raise
         self.assert_stopped_cleanly()
 
     def test_a_termination_signal_stops_cleanly_and_the_next_run_trusts_it(self):

@@ -190,7 +190,7 @@ function Assert-OfflineHelp([string] $Directory, [string] $Version, [string] $Wo
     }
 }
 
-function Invoke-Uninstaller([string] $Directory) {
+function Invoke-Uninstaller([string] $Directory, [scriptblock] $AfterStart) {
     $remove = Join-Path $Directory 'uninstall.exe'
     # Wait for the copied uninstaller too, without blocking the test on a hang.
     $job = Start-Job -ArgumentList $remove -ScriptBlock {
@@ -198,6 +198,7 @@ function Invoke-Uninstaller([string] $Directory) {
         (Start-Process -FilePath $args[0] -ArgumentList '/S' -Wait -PassThru).ExitCode
     }
     try {
+        if ($AfterStart) { & $AfterStart }
         if (-not (Wait-Job -Job $job -Timeout 60)) { Fail "the uninstaller at $remove did not exit" }
         $exitCode = Receive-Job -Job $job
         if ($exitCode -ne 0) { Fail "the uninstaller at $remove exited with $exitCode" }
@@ -206,9 +207,13 @@ function Invoke-Uninstaller([string] $Directory) {
     }
 }
 
-function Uninstall-TestApplication([string] $Directory = $installDirectory, [switch] $KeepHelpShortcuts) {
+function Uninstall-TestApplication(
+    [string] $Directory = $installDirectory,
+    [switch] $KeepHelpShortcuts,
+    [scriptblock] $AfterStart
+) {
     $executable = Join-Path $Directory 'torrplay-desktop.exe'
-    Invoke-Uninstaller $Directory
+    Invoke-Uninstaller $Directory $AfterStart
     if (-not (Wait-Until { -not (Test-Path -Path $uninstallKey) -and -not (Test-Path -LiteralPath $executable) } 60)) {
         Fail "uninstall of $Directory left registration=$(Test-Path -Path $uninstallKey), desktop executable=$(Test-Path -LiteralPath $executable)"
     }
@@ -564,6 +569,37 @@ try {
         $lockedLink.Dispose()
     }
     Uninstall-TestApplication $customDirectory
+
+    Write-Host '== retry removal of an executable that was temporarily protected from deletion'
+    $code = Invoke-Setup $customDirectory
+    if ($code -ne 0) { Fail "the install for the protected executable test exited with $code" }
+    $executable = Join-Path $customDirectory 'torrplay-desktop.exe'
+    $executableAcl = Get-Acl -LiteralPath $executable
+    $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $denyAttributeWrites = [System.Security.AccessControl.FileSystemAccessRule]::new($owner, 'WriteAttributes', 'Deny')
+    $executableAcl.AddAccessRule($denyAttributeWrites)
+    $restoreAttributeWrites = {
+        $executableAcl.RemoveAccessRuleSpecific($denyAttributeWrites)
+        Set-Acl -LiteralPath $executable -AclObject $executableAcl
+    }
+    try {
+        # A handle would make Restart Manager shut down the test process.
+        # NSIS deletes read-only files by clearing the attribute first.
+        (Get-Item -LiteralPath $executable).IsReadOnly = $true
+        Set-Acl -LiteralPath $executable -AclObject $executableAcl
+        Uninstall-TestApplication $customDirectory -AfterStart {
+            # Tauri deletes the executable before it removes its registration.
+            if (-not (Wait-Until { -not (Test-Path -Path $uninstallKey) } 30)) {
+                Fail 'the uninstaller did not reach executable cleanup'
+            }
+            & $restoreAttributeWrites
+        }
+    } finally {
+        if (Test-Path -LiteralPath $executable) {
+            & $restoreAttributeWrites
+            (Get-Item -LiteralPath $executable).IsReadOnly = $false
+        }
+    }
 
     Write-Host 'all installer tests passed'
 } finally {
