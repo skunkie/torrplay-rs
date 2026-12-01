@@ -835,7 +835,9 @@ service account, and data after erase and reinstall.
 All Fedora VM tests use the guest architecture's QEMU emulator, qemu-img,
 genisoimage, and firmware (OVMF for x86_64 and AAVMF for aarch64). Set
 `FEDORA_VM_ARCH` to the architecture of the RPMs. It defaults to the host
-architecture.
+architecture. QEMU uses KVM on matching hosts with access to `/dev/kvm`
+and uses software emulation if KVM is unavailable or fails to initialize.
+In CI, each architecture's VM checks start after its own RPM job completes.
 
 To reproduce a lifecycle job, download its `lifecycle-fedora-<arch>`
 artifact into `target/fedora-lifecycle/fixtures`. Install libguestfs-tools
@@ -886,16 +888,20 @@ fixtures=target/fedora-dnf/fixtures
 
 ### Testing Fedora desktop playback and offline Help
 
-The x86_64 desktop job boots Fedora 45 Cloud on a fresh writable disk.
+The x86_64 desktop job boots the Fedora 45 Cloud image with a disposable
+writable overlay.
 It installs the current signed service and client RPMs and verifies their
-playback dependencies before provisioning the Workstation environment.
+playback dependencies before installing the tools for the isolated desktop
+session, including the OpenH264 plugin that Workstation provides for H.264
+playback. Each stage logs the time elapsed since the guest test script
+started.
 The tests run as an ordinary user on an isolated X11 display after the guest
 disconnects its external network. The installed client plays VP9/Opus
 WebM and H.264/AAC MP4 served by the installed service from a synthetic
 loopback swarm. The test verifies decoded video and records audio through
 the session's PipeWire monitor. The title-bar **Help** button and the
-installed applications-menu entry both open the local HTML through
-Fedora's HTML file handler, which renders the page in WebKitGTK.
+installed applications-menu entry both open the local HTML through the test
+user's configured HTML handler, which renders the page in WebKitGTK.
 
 The job validates the installed references and restarts the client after
 an upgrade and after a removal and reinstall. Each launch must discover
@@ -923,13 +929,15 @@ after disconnecting the guest's external network. Package lifecycle and
 signed DNF transaction checks also run on ARM64. Playback and graphical
 Help launch are covered by the x86_64 desktop job.
 
-The test uses a disposable overlay, checks that the backing disk stays
-unchanged, and uploads the serial console. The extracted disk and
-overlay are removed when the script exits.
+The test applies the image's SELinux file contexts to the paths changed on
+the disposable overlay and verifies the labels in the guest before installing
+the RPMs. It checks that the backing disk stays unchanged and uploads the
+serial console. The extracted disk and overlay are removed on exit.
 
 Download `signed-dnf-fedora-aarch64` into
 `target/fedora-workstation/fixtures`. On the host, install the shared
-ARM64 VM tools, libguestfs-tools, and `xz-utils`.
+ARM64 VM tools, libguestfs-tools, `matchpathcon` (`selinux-utils` on Ubuntu),
+and `xz-utils`.
 The guest setup uses `sudo virt-customize` to configure the overlay.
 
 ```sh

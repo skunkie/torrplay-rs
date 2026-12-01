@@ -30,8 +30,9 @@ third-party notices in both packages.
 
 Start with the DNF-managed Fedora Linux 45 Workstation and Server editions
 on x86_64 and aarch64. Build each architecture in a Fedora 45 environment
-and exercise it on the matching architecture. Use Workstation to test
-the client and local service together and Server for headless installs.
+and exercise it on the matching architecture. Test the client and local
+service together in an isolated Fedora desktop session, and use Server
+for headless lifecycle checks.
 Report support for the targets that pass CI. Atomic editions require
 their own installation plan. Check the Fedora support window again
 before publishing.
@@ -115,13 +116,16 @@ repository can be considered separately.
 5. Document local builds and package operations in the development guide.
    Verify release signatures and checksums before publishing.
 6. Test a fresh signed RPM installation and service startup with SELinux
-   enforcing on the official Fedora ARM64 Workstation disk. Keep the
-   guest overlay disposable and download the official disk on each run.
-   Run the full desktop playback and Help suite on x86_64. Run the
-   service lifecycle and signed DNF transaction suites on both
-   architectures. See the [development guide][arm64-workstation-test].
+   enforcing on the official Fedora ARM64 Workstation disk. The
+   [Workstation smoke test][arm64-workstation-test] downloads the official
+   disk on each run and uses a disposable overlay. Run the full [desktop
+   playback and Help suite][fedora-desktop-test] on x86_64 in Fedora Cloud
+   with the desktop tools needed by the test.
+   Run the service lifecycle and signed DNF transaction suites on both
+   architectures.
 
 [arm64-workstation-test]: ../development.md#testing-signed-rpm-installation-on-fedora-arm64-workstation
+[fedora-desktop-test]: ../development.md#testing-fedora-desktop-playback-and-offline-help
 
 ## Consequences
 

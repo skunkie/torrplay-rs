@@ -45,7 +45,7 @@ cleanup() {
 trap cleanup EXIT
 
 stage() {
-  printf '\n== %s\n' "$1"
+  printf '\n== [%ds] %s\n' "$SECONDS" "$1"
 }
 
 dnf_checked() {
@@ -97,8 +97,11 @@ dnf_checked install "$fixtures/repo/service.rpm" "$fixtures/repo/client.rpm"
 check_packages "$fixtures/repo/service.rpm" "$fixtures/repo/client.rpm"
 rpm -q webkit2gtk4.1 xdg-utils gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav
 
-stage "provision the Fedora Workstation environment and the desktop test tools"
-bash "$scripts/provision-fedora-workstation.sh"
+stage "install the desktop test tools"
+# The Workstation environment supplied OpenH264 for the MP4 fixture.
+dnf_checked install aria2 at-spi2-core desktop-file-utils groff-base gstreamer1-plugin-openh264 pipewire-pulseaudio \
+  pulseaudio-utils python3-gobject python3-pyatspi wireplumber xorg-x11-xauth \
+  /usr/bin/{dbus-run-session,gdbus,gtk-launch,WebKitWebDriver} xorg-x11-server-Xvfb
 useradd --create-home --shell /bin/bash "$user"
 install -d -m 0700 -o "$user" "$work/runtime"
 check_references
@@ -131,4 +134,5 @@ check_references
 check_client connection
 systemctl stop "$unit"
 
+stage "desktop checks complete"
 printf '\nFedora desktop playback and offline Help checks passed.\n'
