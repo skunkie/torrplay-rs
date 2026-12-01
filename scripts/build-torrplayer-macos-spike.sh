@@ -14,13 +14,13 @@ cd "$repo"
 
 xcrun --find metal >/dev/null
 xcrun --find metallib >/dev/null
-if ! pkg-config --exists 'mpv >= 0.37'; then
-    echo "Install pkg-config and libmpv 0.37 or newer (brew install pkgconf mpv)." >&2
+mpv_prefix=$(brew --prefix mpv)
+mpv_includedir="$mpv_prefix/include"
+mpv_libdir="$mpv_prefix/lib"
+if [[ ! -f "$mpv_includedir/mpv/render.h" || ! -f "$mpv_libdir/libmpv.dylib" ]]; then
+    echo "Install the Homebrew mpv formula (brew install mpv)." >&2
     exit 1
 fi
-
-mpv_includedir=$(pkg-config --variable=includedir mpv)
-mpv_libdir=$(pkg-config --variable=libdir mpv)
 target_dir="$repo/target/gpui-player"
 out="$repo/target/torrplayer-macos-spike"
 export MACOSX_DEPLOYMENT_TARGET=15.0
