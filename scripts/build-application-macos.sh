@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Builds a disk image containing the universal macOS application and CLI.
+# Builds a disk image containing the macOS application and CLI.
 # Run from the repository root with Xcode 26, both Rust macOS targets,
 # the Tauri CLI, cargo-about, dmgbuild, the built web client, and
 # staged offline help.
@@ -12,11 +12,12 @@
 
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "usage: $0 DMG" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "usage: $0 DMG [TorrPlayer.app]" >&2
   exit 2
 fi
 out=$1
+companion=${2:-}
 [[ ! -d $out ]] || {
   echo "the DMG output path is a directory: $out" >&2
   exit 2
@@ -34,31 +35,55 @@ python3 scripts/check-reference.py --macos-help target/reference/macos/help/inde
 # Sharing the target directory lets Cargo reuse the engine and server built
 # for the CLI when it builds the application.
 export CARGO_TARGET_DIR="$PWD/target"
-export MACOSX_DEPLOYMENT_TARGET=15.0
+macos_target=universal-apple-darwin
+macos_version=15.0
+build_targets=(aarch64-apple-darwin x86_64-apple-darwin)
+if [[ -n "$companion" ]]; then
+  [[ $(uname -m) == arm64 && -d "$companion" ]] || {
+    echo "build the player preview on Apple Silicon and pass the path to TorrPlayer.app" >&2
+    exit 1
+  }
+  codesign --verify --deep --strict "$companion"
+  for binary in torrplay-gpui-player torrplay-mpv-surface; do
+    lipo "$companion/Contents/MacOS/$binary" -verify_arch arm64
+  done
+  macos_target=aarch64-apple-darwin
+  macos_version=26.0
+  build_targets=("$macos_target")
+fi
+export MACOSX_DEPLOYMENT_TARGET="$macos_version"
 mkdir -p desktop/binaries
-for target in aarch64-apple-darwin x86_64-apple-darwin; do
+for target in "${build_targets[@]}"; do
   cargo build --release --locked -p torrplay --target "$target"
   cp "target/$target/release/torrplay" "desktop/binaries/torrplay-$target"
 done
-# Tauri builds the application for each target, then bundles for the universal
-# target. The sidecar is needed under all three names.
-lipo -create desktop/binaries/torrplay-{aarch64,x86_64}-apple-darwin \
-  -output desktop/binaries/torrplay-universal-apple-darwin
+if [[ "$macos_target" == universal-apple-darwin ]]; then
+  # Tauri builds each target before bundling, so it needs all three names.
+  lipo -create desktop/binaries/torrplay-{aarch64,x86_64}-apple-darwin \
+    -output desktop/binaries/torrplay-universal-apple-darwin
+fi
 python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt
 
-(cd desktop && cargo tauri build --target universal-apple-darwin --bundles app \
+(cd desktop && cargo tauri build --target "$macos_target" --bundles app \
   --config tauri.bundle.conf.json \
   --config tauri.notices.conf.json \
-  --config '{"bundle":{
-    "resources":{"../target/reference/macos/help/index.html":"help/index.html"},
-    "macOS":{"minimumSystemVersion":"15.0","signingIdentity":"-"}
-  }}' \
+  --config "{\"bundle\":{
+    \"resources\":{\"../target/reference/macos/help/index.html\":\"help/index.html\"},
+    \"macOS\":{\"minimumSystemVersion\":\"$macos_version\",\"signingIdentity\":\"-\"}
+  }}" \
   -- --locked)
-app=target/universal-apple-darwin/release/bundle/macos/TorrPlay.app
+app="target/$macos_target/release/bundle/macos/TorrPlay.app"
 [[ -d $app ]] || {
   echo "the bundler did not make $app" >&2
   exit 1
 }
+if [[ -n "$companion" ]]; then
+  helpers="$app/Contents/Helpers"
+  mkdir -p "$helpers"
+  ditto "$companion" "$helpers/TorrPlayer.app"
+  codesign --force --sign - --timestamp=none --preserve-metadata=identifier,entitlements,flags "$app"
+  codesign --verify --deep --strict "$app"
+fi
 mkdir -p "$(dirname "$out")"
 staging=$(mktemp -d "$(dirname "$out")/.torrplay-dmg.XXXXXX")
 trap 'rm -rf "$staging"' EXIT

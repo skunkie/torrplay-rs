@@ -41,6 +41,7 @@ it("closes the old player before a credential mutation and blocks a new launch m
         torrplay: true,
         installed: null,
         external: false,
+        can_pick_application: true,
         installed_active: false,
         unconfirmed: false,
       };
@@ -67,6 +68,7 @@ it("dispatches the external player after both the outgoing save and preload rele
     torrplay: true,
     installed: null,
     external: false,
+    can_pick_application: true,
     installed_active: false,
     unconfirmed: false,
   };
@@ -106,6 +108,7 @@ it("retains a temporary torrent when a deferred Play action dispatches externall
     torrplay: true,
     installed: null,
     external: false,
+    can_pick_application: true,
     installed_active: false,
     unconfirmed: false,
   };
@@ -133,6 +136,7 @@ it("honors the first Play click while the saved default is still loading", async
     torrplay: true,
     installed: null,
     external: false,
+    can_pick_application: true,
     installed_active: false,
     unconfirmed: false,
   };

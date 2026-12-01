@@ -15,6 +15,7 @@ interface Options {
   player: Player;
   torrplay: boolean;
   installed: string | null;
+  can_pick_application: boolean;
   installed_active: boolean;
   external: boolean;
   unconfirmed: boolean;

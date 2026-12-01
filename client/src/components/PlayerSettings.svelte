@@ -62,19 +62,21 @@ SPDX-License-Identifier: MIT
         onchange={(player) => update({ action: "set", player })}
       />
     </div>
-    <div class="flex flex-wrap items-center gap-2">
-      <button
-        type="button"
-        class="btn btn-secondary"
-        disabled={busy}
-        onclick={() => update({ action: "pick_application" })}
-      >
-        {t().playerChoice.chooseApplication}
-      </button>
-      {#if options.installed}
-        <span class="min-w-0 text-meta wrap-break-word text-text-muted">{options.installed}</span>
-      {/if}
-    </div>
+    {#if options.can_pick_application}
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="btn btn-secondary"
+          disabled={busy}
+          onclick={() => update({ action: "pick_application" })}
+        >
+          {t().playerChoice.chooseApplication}
+        </button>
+        {#if options.installed}
+          <span class="min-w-0 text-meta wrap-break-word text-text-muted">{options.installed}</span>
+        {/if}
+      </div>
+    {/if}
     {#if failed}
       <p role="alert" class="alert text-arriving-text">{t().playerChoice.settingsFailed}</p>
     {/if}

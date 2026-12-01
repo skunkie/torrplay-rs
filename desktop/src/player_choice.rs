@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Playback preferences and native application selection in standalone Linux.
+//! Playback preferences and native application selection in the standalone application.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(target_os = "linux")]
 use gtk::{gio, prelude::*};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,7 @@ pub(crate) struct Options {
     player: Player,
     torrplay: bool,
     installed: Option<String>,
+    can_pick_application: bool,
     external: bool,
     installed_active: bool,
     unconfirmed: bool,
@@ -129,6 +131,10 @@ pub(crate) struct NativePlayers {
 
 impl NativePlayers {
     pub fn attach(app: &AppHandle, origin: Url, data_dir: &Path) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if configured_player().is_none() {
+            return Ok(());
+        }
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
         let capability_key = URL_SAFE_NO_PAD.encode(secret);
@@ -140,7 +146,7 @@ impl NativePlayers {
         };
         app.add_capability(
             serde_json::json!({
-                "identifier": "standalone-linux-player",
+                "identifier": "standalone-native-player",
                 "local": false,
                 "remote": { "urls": [format!("{}/*", origin.origin().ascii_serialization())] },
                 "windows": [crate::window::MAIN_WINDOW],
@@ -234,11 +240,15 @@ impl NativePlayers {
         Options {
             player: preferences.player,
             torrplay: configured_player().is_some(),
+            #[cfg(target_os = "linux")]
             installed: preferences
                 .application_id
                 .as_deref()
                 .and_then(installed_player)
                 .map(|app| app.display_name().to_string()),
+            #[cfg(target_os = "macos")]
+            installed: None,
+            can_pick_application: cfg!(target_os = "linux"),
             installed_active,
             unconfirmed: self.unconfirmed.load(Ordering::Acquire),
             external,
@@ -262,6 +272,7 @@ impl NativePlayers {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     async fn launch_installed(&self, target: PlayTarget, stopped_installed: bool) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
         let mut active = self
@@ -627,6 +638,7 @@ fn executable(path: &Path) -> bool {
             .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
+#[cfg(target_os = "linux")]
 fn configured_player() -> Option<PathBuf> {
     if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
         return None;
@@ -640,10 +652,36 @@ fn configured_player() -> Option<PathBuf> {
     executable(&path).then_some(path)
 }
 
+#[cfg(target_os = "macos")]
+fn configured_player() -> Option<PathBuf> {
+    if cfg!(target_arch = "aarch64") {
+        return bundled_player(&std::env::current_exe().ok()?);
+    }
+    None
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn bundled_player(launcher: &Path) -> Option<PathBuf> {
+    let macos = launcher.parent()?;
+    let contents = macos.parent()?;
+    if macos.file_name()? != "MacOS"
+        || contents.file_name()? != "Contents"
+        || contents.parent()?.extension()? != "app"
+    {
+        return None;
+    }
+    let player = contents.join("Helpers/TorrPlayer.app/Contents/MacOS");
+    let companion = player.join("torrplay-gpui-player");
+    (executable(&companion) && executable(&player.join("torrplay-mpv-surface")))
+        .then_some(companion)
+}
+
+#[cfg(target_os = "linux")]
 fn installed_player(id: &str) -> Option<gio::DesktopAppInfo> {
     gio::DesktopAppInfo::new(id).filter(|application| application.supports_uris())
 }
 
+#[cfg(target_os = "linux")]
 async fn pick_application(window: &WebviewWindow) -> Result<Option<String>> {
     let parent = window.clone();
     let (send, receive) = oneshot::channel();
@@ -693,8 +731,11 @@ pub(crate) async fn player_choice(
                 && window.url()?.origin() == state.origin.origin(),
             "player choices require the standalone window"
         );
-        let picked = match choice {
+        let picked: Option<String> = match choice {
+            #[cfg(target_os = "linux")]
             Choice::PickApplication => pick_application(&window).await?,
+            #[cfg(target_os = "macos")]
+            Choice::PickApplication => bail!("the application picker is unavailable"),
             Choice::Stop { stopped_installed } => {
                 state.switch_to_built_in(stopped_installed).await?;
                 None
@@ -767,6 +808,9 @@ pub(crate) async fn player_choice(
             } => {
                 match player {
                     Player::Torrplay => state.launch(target.clone(), stopped_installed).await?,
+                    #[cfg(target_os = "macos")]
+                    Player::Installed => bail!("the installed player is unavailable"),
+                    #[cfg(target_os = "linux")]
                     Player::Installed => {
                         state
                             .launch_installed(target.clone(), stopped_installed)
@@ -813,6 +857,35 @@ pub(crate) async fn player_choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_only_the_complete_executable_companion_in_the_app_bundle() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()?;
+        let contents = directory.path().join("Moved TorrPlay.app/Contents");
+        let launcher = contents.join("MacOS/torrplay-desktop");
+        let helper_directory = contents.join("Helpers/TorrPlayer.app/Contents/MacOS");
+        fs::create_dir_all(&helper_directory)?;
+        let companion = helper_directory.join("torrplay-gpui-player");
+        let renderer = helper_directory.join("torrplay-mpv-surface");
+
+        fs::write(&companion, [])?;
+        fs::set_permissions(&companion, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(bundled_player(&launcher), None);
+
+        fs::write(&renderer, [])?;
+        fs::set_permissions(&renderer, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(bundled_player(&launcher), None);
+
+        fs::set_permissions(&renderer, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(bundled_player(&launcher), Some(companion));
+        assert_eq!(
+            bundled_player(&directory.path().join("torrplay-desktop")),
+            None
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_second_stop_can_hurry_shutdown_while_an_installed_launch_is_pending() -> Result<()> {

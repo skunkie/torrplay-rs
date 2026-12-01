@@ -82,6 +82,7 @@ it("skips recovery for a profile superseded during native invalidation", async (
     player: "built_in" as const,
     torrplay: true,
     installed: null,
+    can_pick_application: true,
     installed_active: false,
     external: false,
     unconfirmed: false,

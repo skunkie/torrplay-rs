@@ -1411,6 +1411,42 @@ Mac without Homebrew. Desktop player selection, authenticated handoff,
 profile-based resume, and a distributable DMG with runtime notices and
 source need separate work.
 
+### Integrated Apple Silicon TorrPlay preview
+
+The Apple Silicon preview workflow also builds
+`torrplay-with-torrplayer-macos-arm64.dmg` for macOS 26. It places the
+signed companion and private libmpv runtime inside `TorrPlay.app`.
+The same run publishes the runtime sources and notices.
+
+For a local build, prepare the web client, macOS help, and DMG tools as
+for the normal package, then pass the signed player bundle to the
+packaging script.
+
+```sh
+bash scripts/build-torrplayer-macos-spike.sh
+scripts/build-application-macos.sh target/dmg/TorrPlay-with-TorrPlayer.dmg \
+  target/torrplayer-macos-spike/TorrPlayer.app
+```
+
+Run the preview on an Apple Silicon Mac with authentication enabled and
+an actual torrent ready to play. Test the following.
+
+1. Use **Choose player → TorrPlayer** from the torrent or episode. Verify
+   that the companion plays and shows the expected title and controls.
+2. Seek to a recognizable position, close TorrPlayer, then use **Resume**.
+   Select TorrPlayer as the default under **Settings → Playback** and
+   verify that **Resume** opens it at the saved position.
+3. Quit TorrPlay while TorrPlayer is active, reopen it, and verify the
+   final position was saved to the same profile. Repeat with a profile
+   change and verify the outgoing player closes without writing to the
+   incoming profile.
+4. Confirm that a browser session shows no native player chooser.
+
+The preview offers **Built-in player** and **TorrPlayer**. The system
+application picker remains available on Linux. The regular macOS package
+continues to build for both architectures, and distribution packaging
+for the companion remains a separate step.
+
 ### macOS unnotarized updates
 
 This test requires the built-in updater and two consecutive ad hoc signed,

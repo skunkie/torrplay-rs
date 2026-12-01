@@ -57,14 +57,16 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [target.'cfg(windows)'.dependencies]
 windows-service = { version = "0.8", optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 getrandom = { version = "0.3", optional = true }
-gtk = { version = "0.18", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
+torrplay-api = { path = "../crates/torrplay-api", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
 tauri-plugin-shell = { version = "2.6", optional = true }
 tempfile = { version = "3", optional = true }
-torrplay-api = { path = "../crates/torrplay-api", optional = true }
 webkit2gtk = { version = "2", features = ["v2_40"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

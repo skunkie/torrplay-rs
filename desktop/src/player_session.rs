@@ -190,14 +190,17 @@ pub(crate) struct Companion {
 
 impl Companion {
     pub async fn start(path: &Path, url: &str, start_at: f64, title: Option<&str>) -> Result<Self> {
-        let mut child = Command::new(path)
+        let mut command = Command::new(path);
+        command
             .arg("--desktop-session")
             .arg(start_at.to_string())
-            .env("TORRPLAY_PLAYBACK_TITLE", title.unwrap_or_default())
-            .env(
-                "TORRPLAY_TITLE_BAR_THEME",
-                crate::linux_title_bar::player_title_bar_theme(),
-            )
+            .env("TORRPLAY_PLAYBACK_TITLE", title.unwrap_or_default());
+        #[cfg(target_os = "linux")]
+        command.env(
+            "TORRPLAY_TITLE_BAR_THEME",
+            crate::linux_title_bar::player_title_bar_theme(),
+        );
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

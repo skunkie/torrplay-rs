@@ -2,13 +2,18 @@
 #
 # SPDX-License-Identifier: MIT
 
-name: TorrPlayer spike (Apple Silicon)
+name: TorrPlayer preview (Apple Silicon)
 
 on:
+  push:
+    branches: [feat/macos-player-integration]
   pull_request:
     paths:
       - .github/workflows/torrplayer-macos-spike.yml
       - player/**
+      - desktop/**
+      - client/**
+      - scripts/build-application-macos.sh
       - rust-toolchain.toml
       - scripts/build-torrplayer-macos-spike.sh
       - scripts/bundle-macos-player-libraries.py
@@ -23,11 +28,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PANDOC_VERSION: 3.12.1
+      PANDOC_SHA256: d0c90410e90204c9ca83b8539fac5c7aed01fd537207e4585849f8abc5df20b8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Pandoc
+        run: scripts/install-pandoc.sh "${PANDOC_VERSION}" "${PANDOC_SHA256}" "${RUNNER_TEMP}" >> "$GITHUB_PATH"
+      - name: Render the macOS application help
+        run: python3 scripts/build-reference.py html --platform macos --edition application target/reference/macos
+      - name: Keep macOS application help
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: torrplayer-preview-macos-reference
+          path: target/reference/macos/help/index.html
+          if-no-files-found: error
+          retention-days: 1
   build:
+    needs: reference
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
+      CARGO_ABOUT_VERSION: 0.9.2
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,7 +64,9 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           build-warnings: warn
-          cache-workspaces: player -> ../target/gpui-player
+          cache-workspaces: |
+            . -> target
+            player -> ../target/gpui-player
       - name: Prepare the native toolchain
         run: |
           rustup target add aarch64-apple-darwin
@@ -87,6 +118,54 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: target/torrplayer-macos-spike/torrplayer-macos-arm64.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: client/.node-version
+      - name: Build the web client
+        working-directory: client
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm check
+          pnpm lint
+          pnpm build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: torrplayer-preview-macos-reference
+          path: target/reference/macos/help
+      - name: Install packaging tools
+        run: |
+          python3 scripts/install-tauri-cli.py
+          cargo install cargo-about --version "$CARGO_ABOUT_VERSION" --locked --features cli
+          python3 -m venv "$RUNNER_TEMP/dmgbuild"
+          "$RUNNER_TEMP/dmgbuild/bin/python" -m pip install --require-hashes --only-binary=:all: \
+            -r packaging/macos/dmg-requirements.txt
+          echo "$RUNNER_TEMP/dmgbuild/bin" >> "$GITHUB_PATH"
+      - name: Run the native desktop tests
+        run: cargo test --locked --manifest-path desktop/Cargo.toml --target-dir target --target aarch64-apple-darwin
+      - name: Build the integrated TorrPlay preview
+        run: |
+          bash scripts/build-application-macos.sh target/dmg/torrplay-with-torrplayer-macos-arm64.dmg \
+            target/torrplayer-macos-spike/TorrPlayer.app
+      - name: Check the integrated disk image
+        run: |
+          mount=$(mktemp -d "$RUNNER_TEMP/torrplay-preview.XXXXXX")
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" \
+            target/dmg/torrplay-with-torrplayer-macos-arm64.dmg <<< Y
+          trap 'hdiutil detach "$mount"' EXIT
+          python3 tests/check_macos_dmg_layout.py "$mount"
+          app="$mount/TorrPlay.app"
+          codesign --verify --deep --strict "$app"
+          player="$app/Contents/Helpers/TorrPlayer.app/Contents/MacOS"
+          env -i PATH=/usr/bin:/bin "$player/torrplay-gpui-player" --surface-version
+      - name: Upload the integrated TorrPlay preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/dmg/torrplay-with-torrplayer-macos-arm64.dmg
           archive: false
           if-no-files-found: error
           retention-days: 14
