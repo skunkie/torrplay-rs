@@ -90,9 +90,10 @@ For macOS it draws `desktop/icons/icon.icns`, the light tile inside the
 margin and shadow of Apple's icon grid, which the Dock shows at the size of
 other applications' icons, and `desktop/icons/icon.icon`, an Icon Composer
 icon with default and dark variants for the tile and pieces. On macOS 26
-and later, test both by choosing Default and Dark under **Icon & widget
-style** in **System Settings → Appearance**. The Tauri bundler uses Xcode
-26's `actool` to compile the icon into the app's `Assets.car`. The `.icns`
+and later, go to **System Settings → Appearance** and test both variants
+under **Icon & widget style**. Choose **Default** for the light icon and
+**Dark → Always** for the dark icon. The Tauri bundler uses Xcode 26's
+`actool` to compile the icon into the app's `Assets.car`. The `.icns`
 serves as the fallback on earlier macOS versions and outside an app bundle.
 With an older version of `actool`, the bundler logs an error and skips asset
 catalog compilation. The macOS packaging job checks the source background
