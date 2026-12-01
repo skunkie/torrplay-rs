@@ -253,7 +253,10 @@ def icon_composer():
     and one glass layer whose image follows the appearance, opaque, so the
     pale empty pieces stay visible on the light tile."""
     return {
-        "fill": "system-light",
+        "fill-specializations": [
+            {"value": "system-light"},
+            {"appearance": "dark", "value": "system-dark"},
+        ],
         "groups": [
             {
                 "layers": [
