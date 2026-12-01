@@ -84,9 +84,9 @@ SPDX-License-Identifier: MIT
   }
 
   function choose(player: Player) {
-    closeAndRestoreFocus();
     if (onselect) onselect(player);
     else if (!explicitPlayback(path, player)) navigate(path);
+    closeAndRestoreFocus();
   }
 </script>
 
@@ -96,7 +96,13 @@ SPDX-License-Identifier: MIT
   <div
     data-player-chooser-open={open || undefined}
     onfocusout={(event) => {
-      if (open && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      // In WebKit a pointer can blur the focused option without focusing the
+      // clicked button. The popover handles outside pointer dismissal itself.
+      if (
+        open &&
+        event.relatedTarget &&
+        !event.currentTarget.contains(event.relatedTarget as Node)
+      ) {
         popup?.hidePopover();
       }
     }}

@@ -884,6 +884,45 @@ test.describe("on the real server", () => {
     await expect.poll(scrollTop).toBeLessThan(scrolled);
   });
 
+  test("launches the title's one-time player choice after focus is lost", async ({ page }) => {
+    await page.addInitScript(() => {
+      type Bridge = NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>;
+      window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+        async (choice: Parameters<Bridge>[0]) => {
+          if (choice.action === "launch") sessionStorage.setItem("selected-player", choice.player);
+          if (choice.action === "set") sessionStorage.setItem("default-player-changed", "yes");
+          return {
+            player: "built_in" as const,
+            torrplay: true,
+            installed: null,
+            can_pick_application: false,
+            installed_active: false,
+            external: choice.action === "launch",
+            unconfirmed: false,
+          };
+        },
+        { playbackAction: () => undefined },
+      );
+    });
+    await page.goto("/add");
+    await page.locator('input[type="file"]').setInputFiles(environment("TORRPLAY_E2E_TORRENT"));
+    await page.getByRole("button", { name: "Add to library" }).click();
+    const chooser = page.locator("[data-hero]").getByRole("button", { name: "Choose player" });
+    await chooser.click();
+    const builtIn = page.getByRole("button", { name: "Built-in player", exact: true });
+    await expect(builtIn).toBeFocused();
+    // WebKit can blur the focused option before delivering a pointer click
+    // on a different button, leaving the focusout target unset.
+    await builtIn.evaluate((option) => option.blur());
+    await page.getByRole("button", { name: "TorrPlayer", exact: true }).click();
+    await expect
+      .poll(() => page.evaluate(() => sessionStorage.getItem("selected-player")))
+      .toBe("torrplay");
+    await expect(chooser).toBeFocused();
+    expect(await page.evaluate(() => sessionStorage.getItem("default-player-changed"))).toBeNull();
+    await expect(page).toHaveURL(/\/titles\/[^/]+$/);
+  });
+
   async function openDesktopPlayback(page: Page, afterEpisode = false): Promise<Locator> {
     await page.addInitScript((useExternalDefault) => {
       const options = {
