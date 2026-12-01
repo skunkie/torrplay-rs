@@ -89,8 +89,8 @@ the standard and Retina Finder backgrounds in `packaging/macos/`.
 For macOS it draws `desktop/icons/icon.icns`, the light tile inside the
 margin and shadow of Apple's icon grid, which the Dock shows at the size of
 other applications' icons, and `desktop/icons/icon.icon`, an Icon Composer
-icon whose tile and pieces follow the system's light or dark appearance
-on macOS 26 and later. The Tauri bundler compiles that one into the `.app`'s `Assets.car`
+icon whose pieces follow the system's light or dark appearance on macOS 26
+and later. The Tauri bundler compiles that one into the `.app`'s `Assets.car`
 with Xcode 26's `actool`, keeping the `.icns` for earlier macOS, and skips
 it, with an error in its log, where Xcode is older; a build run outside a
 bundle shows the `.icns`. The macOS application packaging job runs

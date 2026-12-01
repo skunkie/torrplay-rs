@@ -1,13 +1,5 @@
 {
-  "fill-specializations": [
-    {
-      "value": "system-light"
-    },
-    {
-      "appearance": "dark",
-      "value": "system-dark"
-    }
-  ],
+  "fill": "system-light",
   "groups": [
     {
       "layers": [
