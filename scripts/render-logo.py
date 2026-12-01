@@ -56,11 +56,11 @@ LIGHT = {"tile": "#F1F5F9", "empty": "#CBD5E1", "downloaded": "#0284C7", "arrivi
 DOWNLOADED_CELLS = {(0, 0), (0, 1), (1, 1), (2, 1)}
 ARRIVING_CELL = (0, 2)
 
-PLAYER_GRID_INSET = 26
-PLAYER_CELL = 20
-PLAYER_CELL_GAP = 4
-PLAYER_CELL_RADIUS = 4
-PLAYER_PLAY_POINTS = ((44, 36), (82, 60), (44, 84))
+PLAYER_GRID_INSET = 12
+PLAYER_CELL = 30
+PLAYER_CELL_GAP = 3
+PLAYER_CELL_RADIUS = 5
+PLAYER_PLAY_POINTS = ((37, 29), (89, 60), (37, 91))
 PLAYER_PLAY_STROKE = 4
 
 # Bitmaps are drawn this many times larger, then reduced, for smooth edges;
@@ -231,11 +231,14 @@ def mac_dmg_artwork():
     )
 
 
-def player_grid():
+def player_grid(palette):
     step = PLAYER_CELL + PLAYER_CELL_GAP
     for row in range(3):
         for column in range(3):
-            yield PLAYER_GRID_INSET + column * step, PLAYER_GRID_INSET + row * step
+            x = PLAYER_GRID_INSET + column * step
+            y = PLAYER_GRID_INSET + row * step
+            role = "arriving" if (row, column) == ARRIVING_CELL else "empty"
+            yield x, y, palette[role]
 
 
 def player_tile(palette):
@@ -247,11 +250,11 @@ def player_tile(palette):
     draw.rounded_rectangle(
         (0, 0, size - 1, size - 1), radius=TILE_RADIUS * scale, fill=palette["tile"]
     )
-    for x, y in player_grid():
+    for x, y, color in player_grid(palette):
         draw.rounded_rectangle(
             (x * scale, y * scale, (x + PLAYER_CELL) * scale, (y + PLAYER_CELL) * scale),
             radius=PLAYER_CELL_RADIUS * scale,
-            fill=palette["empty"],
+            fill=color,
         )
     triangle = [(x * scale, y * scale) for x, y in PLAYER_PLAY_POINTS]
     stroke = round(PLAYER_PLAY_STROKE * scale)
@@ -293,8 +296,8 @@ def player_glyph(palette):
     points = side * MAC_CANVAS / TILE
     cells = "\n".join(
         f'  <rect x="{x}" y="{y}" width="{PLAYER_CELL}" height="{PLAYER_CELL}" '
-        f'rx="{PLAYER_CELL_RADIUS}" fill="{palette["empty"]}"/>'
-        for x, y in player_grid()
+        f'rx="{PLAYER_CELL_RADIUS}" fill="{color}"/>'
+        for x, y, color in player_grid(palette)
     )
     triangle = " ".join(f"{x},{y}" for x, y in PLAYER_PLAY_POINTS)
     color = palette["downloaded"]
@@ -313,7 +316,10 @@ def icon_composer(layer_name):
     and one glass layer whose image follows the appearance, opaque, so the
     pale empty pieces stay visible on the light tile."""
     return {
-        "fill": "system-light",
+        "fill-specializations": [
+            {"value": "system-light"},
+            {"appearance": "dark", "value": "system-dark"},
+        ],
         "groups": [
             {
                 "layers": [

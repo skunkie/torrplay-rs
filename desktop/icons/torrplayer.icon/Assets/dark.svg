@@ -1,12 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="580.267" height="580.267" viewBox="26 26 68 68">
-  <rect x="26" y="26" width="20" height="20" rx="4" fill="#334155"/>
-  <rect x="50" y="26" width="20" height="20" rx="4" fill="#334155"/>
-  <rect x="74" y="26" width="20" height="20" rx="4" fill="#334155"/>
-  <rect x="26" y="50" width="20" height="20" rx="4" fill="#334155"/>
-  <rect x="50" y="50" width="20" height="20" rx="4" fill="#334155"/>
-  <rect x="74" y="50" width="20" height="20" rx="4" fill="#334155"/>
-  <rect x="26" y="74" width="20" height="20" rx="4" fill="#334155"/>
-  <rect x="50" y="74" width="20" height="20" rx="4" fill="#334155"/>
-  <rect x="74" y="74" width="20" height="20" rx="4" fill="#334155"/>
-  <polygon points="44,36 82,60 44,84" fill="#38BDF8" stroke="#38BDF8" stroke-width="4" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="819.2" height="819.2" viewBox="12 12 96 96">
+  <rect x="12" y="12" width="30" height="30" rx="5" fill="#334155"/>
+  <rect x="45" y="12" width="30" height="30" rx="5" fill="#334155"/>
+  <rect x="78" y="12" width="30" height="30" rx="5" fill="#F472B6"/>
+  <rect x="12" y="45" width="30" height="30" rx="5" fill="#334155"/>
+  <rect x="45" y="45" width="30" height="30" rx="5" fill="#334155"/>
+  <rect x="78" y="45" width="30" height="30" rx="5" fill="#334155"/>
+  <rect x="12" y="78" width="30" height="30" rx="5" fill="#334155"/>
+  <rect x="45" y="78" width="30" height="30" rx="5" fill="#334155"/>
+  <rect x="78" y="78" width="30" height="30" rx="5" fill="#334155"/>
+  <polygon points="37,29 89,60 37,91" fill="#38BDF8" stroke="#38BDF8" stroke-width="4" stroke-linejoin="round"/>
 </svg>

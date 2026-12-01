@@ -163,6 +163,7 @@ jobs:
           python3 tests/check_macos_dmg_layout.py "$mount"
           app="$mount/TorrPlay.app"
           codesign --verify --deep --strict "$app"
+          bash scripts/check-macos-icon.sh "$app"
           companion="$app/Contents/Helpers/TorrPlayer.app"
           player="$companion/Contents"
           renderer="$player/Helpers/TorrPlayerRenderer.app/Contents"
