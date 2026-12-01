@@ -116,13 +116,13 @@ EXPORTS
     if ($embedded.SelectSingleNode('//dpi:dpiAwareness', $namespaces).InnerText -cne 'PerMonitorV2') {
         throw 'The staged TorrPlayer executable is missing its PerMonitorV2 DPI manifest.'
     }
-    try {
-        Invoke-Checked $player @('--surface-version')
-    } catch {
-        dumpbin.exe /imports $player
-        dumpbin.exe /dependents $renderer
-        throw
+    $namespaces.AddNamespace('asm', 'urn:schemas-microsoft-com:asm.v1')
+    $controls = $embedded.SelectSingleNode(
+        '//asm:dependentAssembly/asm:assemblyIdentity[@name="Microsoft.Windows.Common-Controls"]', $namespaces)
+    if ($controls.version -ne '6.0.0.0') {
+        throw 'The staged TorrPlayer executable is missing the Common Controls v6 dependency.'
     }
+    Invoke-Checked $player @('--surface-version')
 
     if (Test-Path -LiteralPath $output) {
         Remove-Item -LiteralPath $output -Recurse -Force
