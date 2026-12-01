@@ -609,17 +609,25 @@ test.describe("profiles", () => {
       releaseHandoff = resolve;
     });
     let handoffs = 0;
+    const recoveredProfiles: string[] = [];
     try {
       await page.route("**/test-profile-handoff", async (route) => {
         handoffs++;
         await held;
         await route.fulfill({ status: 204 });
       });
+      await page.route("**/test-profile-recovery", async (route) => {
+        recoveredProfiles.push(route.request().postData() ?? "");
+        await route.fulfill({ status: 204 });
+      });
       await page.addInitScript((id) => {
         localStorage.setItem("torrplay.profile", id);
         const invoke: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
-          async ({ action }: { action: string }) => {
-            if (action === "invalidate") await fetch("/test-profile-handoff");
+          async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+            if (choice.action === "invalidate") await fetch("/test-profile-handoff");
+            if (choice.action === "recover") {
+              await fetch("/test-profile-recovery", { method: "POST", body: choice.profile_id });
+            }
             return {
               player: "built_in" as const,
               torrplay: false,
@@ -635,6 +643,8 @@ test.describe("profiles", () => {
       }, original.id);
       await page.goto("/library");
       const header = page.getByRole("button", { name: "Profile: Default" });
+      await expect.poll(() => recoveredProfiles).toContain(original.id);
+      const recoveriesBeforeHandoff = recoveredProfiles.length;
       await header.click();
       const profile = page.getByRole("combobox", { name: "Profile", exact: true });
       await chooseOption(page, profile, name);
@@ -642,7 +652,10 @@ test.describe("profiles", () => {
       await expect(profile).toHaveText(name);
       await chooseOption(page, profile, "Default");
       releaseHandoff();
-      await expect.poll(() => handoffs).toBeGreaterThanOrEqual(3);
+      await expect
+        .poll(() => recoveredProfiles.slice(recoveriesBeforeHandoff))
+        .toEqual([original.id]);
+      expect(handoffs).toBe(2);
       await expect(header).toBeVisible();
       await expect(profile).toHaveText("Default");
     } finally {

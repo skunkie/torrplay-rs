@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{
@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use torrplay_api::{ProgressUpdate, TorrentFilePage};
 
 use crate::player_choice::playback_url;
-use crate::progress_recovery::{ProgressKey, ProgressRecovery};
+use crate::progress_recovery::{ProgressAuthority, ProgressKey, ProgressRecovery};
 
 const START_TIMEOUT: Duration = Duration::from_secs(12);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -115,7 +115,7 @@ impl EpisodeOrder {
         .await?
     }
 
-    fn from_numbered(mut numbered: Vec<((i32, i32), String)>) -> Self {
+    pub(super) fn from_numbered(mut numbered: Vec<((i32, i32), String)>) -> Self {
         // Stable sort uses metadata order to break ties, just like the built-in player.
         numbered.sort_by_key(|(episode, _)| *episode);
         Self(numbered)
@@ -179,6 +179,7 @@ pub(crate) struct SessionControl {
     pub focus: mpsc::Receiver<()>,
     pub ready: oneshot::Sender<Result<()>>,
     pub unconfirmed: Arc<AtomicBool>,
+    pub authority: ProgressAuthority,
 }
 
 pub(crate) struct Companion {
@@ -264,6 +265,7 @@ impl Companion {
             mut focus,
             ready,
             unconfirmed,
+            authority,
         } = control;
         let first = tokio::select! {
             biased;
@@ -288,10 +290,17 @@ impl Companion {
         let mut sequence = 0;
         let buttons = navigation.order.buttons(&playback.key.file_id);
         let mut next_save = Instant::now() + SAVE_INTERVAL;
+        let mut next_retry = next_save;
         let mut completed = false;
         let mut suspended = unconfirmed.load(Ordering::Acquire);
         let mut changed = false;
-        let mut outgoing_unconfirmed = HashSet::new();
+        let mut outgoing_unconfirmed = VecDeque::new();
+        let lifecycle = action.clone();
+        let playing = || *lifecycle.borrow() == SessionAction::Play && authority.admits_write();
+        // A save already in preparation may settle during a graceful close.
+        // An identity change still prevents it from proceeding to submission.
+        let may_finish =
+            || *lifecycle.borrow() != SessionAction::Cancel && authority.admits_write();
         let result = async {
             if let Some(buttons) = buttons {
                 self.send_command(b'b', buttons).await?;
@@ -302,6 +311,46 @@ impl Companion {
                     _ = action.changed() => break,
                     Some(()) = focus.recv() => {
                         self.send(b"f").await?;
+                        continue;
+                    }
+                    () = tokio::time::sleep_until(next_retry.into()),
+                        if (completed && suspended) || !outgoing_unconfirmed.is_empty() =>
+                    {
+                        // At EOF the player stops sending samples. A switch can
+                        // also leave a journal entry behind for the outgoing file.
+                        if completed && suspended {
+                            suspended = recovery
+                                .recover_completion(&playback.key, &playback.torrent_id, credential, playing)
+                                .await
+                                .is_err();
+                            if !suspended {
+                                outgoing_unconfirmed.retain(|(key, _)| key != &playback.key);
+                            }
+                        }
+                        if *action.borrow() == SessionAction::Play
+                            && let Some((key, terminal)) = outgoing_unconfirmed.pop_front()
+                        {
+                            let failed = if key == playback.key {
+                                suspended = recovery
+                                    .recover_completion(&key, &playback.torrent_id, credential, playing)
+                                    .await
+                                    .is_err();
+                                suspended
+                            } else {
+                                recovery
+                                    .recover_outgoing(&key, &playback.torrent_id, credential, terminal, playing)
+                                    .await
+                                    .is_err()
+                            };
+                            if failed {
+                                outgoing_unconfirmed.push_back((key, terminal));
+                            }
+                        }
+                        next_retry = Instant::now() + SAVE_INTERVAL;
+                        unconfirmed.store(
+                            !outgoing_unconfirmed.is_empty() || suspended,
+                            Ordering::Release,
+                        );
                         continue;
                     }
                     event = self.next() => event?,
@@ -339,10 +388,18 @@ impl Companion {
                         continue;
                     };
                     if suspended && *action.borrow() == SessionAction::Play {
-                        suspended = recovery
-                            .recover(&playback.key, &playback.torrent_id, credential)
+                        let retained = recovery
+                            .has_retained_completion(&playback.key)
                             .await
-                            .is_err();
+                            .unwrap_or(false);
+                        suspended = (completed && !changed && !retained)
+                            || recovery
+                                .recover_while(&playback.key, &playback.torrent_id, credential, playing)
+                                .await
+                                .is_err();
+                        if retained && !suspended {
+                            outgoing_unconfirmed.retain(|(key, _)| key != &playback.key);
+                        }
                         unconfirmed.store(
                             !outgoing_unconfirmed.is_empty() || suspended,
                             Ordering::Release,
@@ -359,9 +416,13 @@ impl Companion {
                                 credential,
                                 sample.clone(),
                                 completed,
+                                may_finish,
                             )
                             .await
                             .is_err();
+                        if !suspended {
+                            outgoing_unconfirmed.retain(|(key, _)| key != &playback.key);
+                        }
                         changed = false;
                         unconfirmed.store(
                             !outgoing_unconfirmed.is_empty() || suspended,
@@ -372,14 +433,32 @@ impl Companion {
                         break;
                     }
                     if suspended {
-                        outgoing_unconfirmed.insert(playback.key.file_id.clone());
+                        if let Some((_, terminal)) = outgoing_unconfirmed
+                            .iter_mut()
+                            .find(|(key, _)| key == &playback.key)
+                        {
+                            *terminal |= completed;
+                        } else {
+                            outgoing_unconfirmed.push_back((playback.key.clone(), completed));
+                        }
                     }
                     // Recovery can be persisting a journal entry on a blocking worker.
-                    let recovered = recovery
-                        .recover(&incoming.key, &incoming.torrent_id, credential)
-                        .await;
+                    let pending_completion = outgoing_unconfirmed
+                        .iter()
+                        .any(|(key, terminal)| *terminal && key == &incoming.key);
+                    let recovered = if pending_completion {
+                        recovery
+                            .recover_completion(&incoming.key, &incoming.torrent_id, credential, playing)
+                            .await
+                    } else {
+                        recovery
+                            .recover_while(&incoming.key, &incoming.torrent_id, credential, playing)
+                            .await
+                    };
                     suspended = recovered.is_err();
-                    outgoing_unconfirmed.remove(file_id);
+                    if !suspended || !pending_completion {
+                        outgoing_unconfirmed.retain(|(key, _)| key != &incoming.key);
+                    }
                     unconfirmed.store(
                         !outgoing_unconfirmed.is_empty() || suspended,
                         Ordering::Release,
@@ -430,10 +509,17 @@ impl Companion {
                 changed = true;
                 if terminal || Instant::now() >= next_save {
                     if suspended {
+                        let retained = recovery
+                            .has_retained_completion(&playback.key)
+                            .await
+                            .unwrap_or(false);
                         suspended = recovery
-                            .recover(&playback.key, &playback.torrent_id, credential)
+                            .recover_while(&playback.key, &playback.torrent_id, credential, playing)
                             .await
                             .is_err();
+                        if retained && !suspended {
+                            outgoing_unconfirmed.retain(|(key, _)| key != &playback.key);
+                        }
                     }
                     if (!suspended || terminal) && *action.borrow() == SessionAction::Play {
                         suspended = recovery
@@ -443,9 +529,13 @@ impl Companion {
                                 credential,
                                 sample.clone(),
                                 terminal,
+                                may_finish,
                             )
                             .await
                             .is_err();
+                        if !suspended {
+                            outgoing_unconfirmed.retain(|(key, _)| key != &playback.key);
+                        }
                         changed = false;
                     }
                     next_save = Instant::now() + SAVE_INTERVAL;
@@ -481,6 +571,12 @@ impl Companion {
             }
         }
         self.reap().await?;
+        if *action.borrow() == SessionAction::Finish && changed && suspended {
+            suspended = recovery
+                .recover_while(&playback.key, &playback.torrent_id, credential, may_finish)
+                .await
+                .is_err();
+        }
         if *action.borrow() != SessionAction::Cancel && changed && (!suspended || completed) {
             let result = recovery
                 .save(
@@ -489,6 +585,7 @@ impl Companion {
                     credential,
                     sample,
                     completed,
+                    may_finish,
                 )
                 .await;
             unconfirmed.store(

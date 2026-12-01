@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gtk::{gio, prelude::*};
 use reqwest::Method;
@@ -21,7 +21,7 @@ use torrplay_api::{PlaybackToken, PlaybackTokenCreation, ProgressUpdate, Torrent
 use crate::player_session::{
     Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
 };
-use crate::progress_recovery::{ProgressKey, ProgressRecovery};
+use crate::progress_recovery::{ProgressIdentity, ProgressKey, ProgressRecovery};
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -121,7 +121,9 @@ pub(crate) struct NativePlayers {
     recovery: Arc<AsyncMutex<ProgressRecovery>>,
     session: AsyncMutex<Option<LiveSession>>,
     installed_active: AtomicBool,
+    stopping: AtomicBool,
     generation: Arc<AtomicU64>,
+    progress_identity: ProgressIdentity,
     unconfirmed: Arc<AtomicBool>,
 }
 
@@ -160,7 +162,9 @@ impl NativePlayers {
                 recovery,
                 session: AsyncMutex::new(None),
                 installed_active: AtomicBool::new(false),
+                stopping: AtomicBool::new(false),
                 generation: Arc::new(AtomicU64::new(0)),
+                progress_identity: ProgressIdentity::default(),
                 unconfirmed: Arc::new(AtomicBool::new(false)),
             }),
             "standalone player choices were already initialized",
@@ -245,6 +249,10 @@ impl NativePlayers {
     /// between checking for an outstanding handoff and starting playback.
     fn confirm_handoff(&self, stopped: bool) -> Result<()> {
         ensure!(
+            !self.stopping.load(Ordering::Acquire),
+            "the application is shutting down"
+        );
+        ensure!(
             stopped || !self.installed_active.load(Ordering::Acquire),
             "close the installed player before starting playback"
         );
@@ -318,10 +326,27 @@ impl NativePlayers {
     }
 
     pub async fn stop(&self, action: SessionAction) -> Result<()> {
+        if action == SessionAction::Cancel {
+            self.progress_identity.invalidate();
+        }
         self.generation.fetch_add(1, Ordering::AcqRel);
         let mut active = self.session.lock().await;
         if let Some(session) = active.take() {
             session.stop(action).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&self, hurry: impl Future<Output = ()>) -> Result<()> {
+        self.stopping.store(true, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut active = tokio::select! {
+            biased;
+            active = self.session.lock() => active,
+            () = hurry => bail!("a pending player launch did not settle before forced shutdown"),
+        };
+        if let Some(session) = active.take() {
+            session.stop(SessionAction::Finish).await?;
         }
         Ok(())
     }
@@ -343,6 +368,7 @@ impl NativePlayers {
     }
 
     async fn launch(&self, target: PlayTarget, stopped_installed: bool) -> Result<()> {
+        let authority = self.progress_identity.authority();
         let generation = self.generation.load(Ordering::Acquire);
         let mut ready = {
             let mut active = self
@@ -421,7 +447,9 @@ impl NativePlayers {
                     // Recovery may be writing the journal on a blocking worker.
                     // Keep its lock until that operation has settled.
                     let recovered = recovery
-                        .recover(&playback.key, &playback.torrent_id, credential)
+                        .recover_while(&playback.key, &playback.torrent_id, credential, || {
+                            authority.admits_write() && *stop.borrow() == SessionAction::Play
+                        })
                         .await;
                     unconfirmed.store(recovered.is_err(), Ordering::Release);
                     let start_at = playback
@@ -464,6 +492,7 @@ impl NativePlayers {
                                 focus: focus_requests,
                                 ready: report,
                                 unconfirmed,
+                                authority,
                             },
                         ),
                         events,
@@ -678,10 +707,14 @@ pub(crate) async fn player_choice(
                 ref profile_id,
                 ref credential,
             } => {
+                let authority = state.progress_identity.authority();
                 if let Ok(mut recovery) = state.recovery.try_lock() {
                     let pending = recovery
-                        .recover_pending(profile_id, credential.as_deref())
+                        .recover_pending(profile_id, credential.as_deref(), || {
+                            authority.admits_write() && !state.stopping.load(Ordering::Acquire)
+                        })
                         .await;
+                    ensure!(authority.admits_write(), "playback identity changed");
                     state.unconfirmed.store(
                         pending.as_ref().map_or(true, |pending| !pending.is_empty()),
                         Ordering::Release,
@@ -695,7 +728,9 @@ pub(crate) async fn player_choice(
                 ref sample,
                 terminal,
             } => {
-                let generation = state.generation.load(Ordering::Acquire);
+                let authority = state.progress_identity.authority();
+                let may_submit =
+                    || authority.admits_write() && !state.stopping.load(Ordering::Acquire);
                 let mut recovery = state
                     .recovery
                     .try_lock()
@@ -706,15 +741,13 @@ pub(crate) async fn player_choice(
                         &playback.key,
                         &playback.torrent_id,
                         playback.credential.as_deref(),
+                        may_submit,
                     )
                     .await;
                 if !terminal {
                     settled?;
                 }
-                ensure!(
-                    state.generation.load(Ordering::Acquire) == generation,
-                    "playback identity changed"
-                );
+                ensure!(may_submit(), "playback identity changed");
                 recovery
                     .save(
                         &playback.key,
@@ -722,6 +755,7 @@ pub(crate) async fn player_choice(
                         playback.credential.as_deref(),
                         sample.clone(),
                         terminal,
+                        may_submit,
                     )
                     .await?;
                 None
@@ -774,4 +808,51 @@ pub(crate) async fn player_choice(
     }
     .await
     .map_err(|error: anyhow::Error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_second_stop_can_hurry_shutdown_while_an_installed_launch_is_pending() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let origin = Url::parse("http://127.0.0.1:12345/")?;
+        let players = NativePlayers {
+            capability_key: String::new(),
+            settings: directory.path().join("player.json"),
+            preferences: Mutex::new(Preferences::default()),
+            recovery: Arc::new(AsyncMutex::new(ProgressRecovery::new(
+                origin.clone(),
+                directory.path(),
+            )?)),
+            origin,
+            session: AsyncMutex::new(None),
+            installed_active: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            generation: Arc::new(AtomicU64::new(0)),
+            progress_identity: ProgressIdentity::default(),
+            unconfirmed: Arc::new(AtomicBool::new(false)),
+        };
+        let dispatch = players.session.lock().await;
+        let (force, forced) = oneshot::channel();
+        let shutdown = players.shutdown(async {
+            let _ = forced.await;
+        });
+        tokio::pin!(shutdown);
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, &mut shutdown)
+                .await
+                .is_err()
+        );
+        assert!(players.stopping.load(Ordering::Acquire));
+        assert!(force.send(()).is_ok());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), shutdown)
+                .await?
+                .is_err()
+        );
+        drop(dispatch);
+        Ok(())
+    }
 }

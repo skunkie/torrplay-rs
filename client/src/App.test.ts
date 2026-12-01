@@ -12,7 +12,8 @@ import { ApiError } from "./lib/api/http";
 import type { Backend } from "./lib/backend";
 import { en } from "./lib/i18n/en";
 import { location, navigate, replaceQuery } from "./lib/navigation.svelte";
-import { resetProfiles } from "./lib/profile.svelte";
+import { playerChoice } from "./lib/player/choice.svelte";
+import { chooseProfile, resetProfiles } from "./lib/profile.svelte";
 import { addPath, homePath, libraryPath, settingsPath, titlePath } from "./lib/routes";
 import { signIn, signOut } from "./lib/session.svelte";
 import { fakeBackend, profile, system, torrent } from "./testing";
@@ -62,9 +63,50 @@ beforeEach(() => {
 
 afterEach(() => {
   clearAddition();
+  delete window.__TORRPLAY_PLAYER_CHOICE__;
+  playerChoice.supported = false;
+  playerChoice.options = undefined;
   signOut();
   vi.restoreAllMocks();
   navigate(homePath);
+});
+
+it("skips recovery for a profile superseded during native invalidation", async () => {
+  const [first, second, third] = [profile(1, "Ana"), profile(2, "Bo"), profile(3, "Cy")];
+  const recovered: string[] = [];
+  let finishInvalidation = () => {};
+  const waiting = new Promise<void>((resolve) => {
+    finishInvalidation = resolve;
+  });
+  const options = {
+    player: "built_in" as const,
+    torrplay: true,
+    installed: null,
+    installed_active: false,
+    external: false,
+    unconfirmed: false,
+  };
+  let invalidations = 0;
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "invalidate" && ++invalidations === 1) await waiting;
+      if (choice.action === "recover") recovered.push(choice.profile_id);
+      return options;
+    },
+    { playbackAction: () => undefined },
+  );
+  playerChoice.supported = true;
+  chooseProfile(first);
+  render(App, { backend: backend({ listProfiles: async () => [first, second, third] }) });
+  await waitFor(() => expect(recovered).toContain(first.id));
+  chooseProfile(second);
+  await waitFor(() => expect(invalidations).toBe(1));
+  chooseProfile(third);
+  await waitFor(() => expect(recovered).toContain(third.id));
+  finishInvalidation();
+  // Yield until the invalidation reply and its awaiting effect have run.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  expect(recovered).not.toContain(second.id);
 });
 
 it("keeps what was typed when moving from the settings page to one of its sections", async () => {
