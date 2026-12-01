@@ -8,6 +8,7 @@ SPDX-License-Identifier: MIT
 
 - Status: accepted on 2026-11-27
 - Date: 2026-11-26
+- Viewer amendment: proposed on 2026-12-01
 
 ## Context
 
@@ -22,6 +23,185 @@ client. The Linux service client has its own Debian package and opens the
 local service, using loopback for the default listen address. Users need a
 reference for their installed version, including when the service is
 unreachable or the Windows MSI was installed without its client.
+
+## Proposed amendment: dedicated Help window
+
+The installed Help entry points hand the guide to the system's HTML handler.
+On Windows, the `.html` association can bring up the app chooser even when
+the user has a default browser for web links. A shared Help window gives the
+desktop packages a consistent way to open the guide and use TorrPlay's styles.
+
+Use a dedicated Tauri Help window on macOS, Windows, and Linux. Tauri uses
+WKWebView, WebView2, and WebKitGTK on those platforms, respectively. The
+window loads the selected language's bundled HTML locally. Use TorrPlay's
+typography, colors, icons, and System, Light, and Dark themes. Keep the table
+of contents, section links, and selectable commands. Add a **Find in Help**
+field with **Command+F** on macOS and **Ctrl+F** on Windows and Linux.
+Limit the viewer to bundled content and give it no access to the desktop
+client's native commands or service connection.
+
+Route the existing menu item, title-bar buttons, **F1** shortcuts, and
+installed Help launchers to a separate viewer process. The viewer has its
+own instance identity scoped to the installed package, guide version, and
+invoking user's desktop session. Use the AppImage file path instead of its
+transient mount path for that package's identity. Reopening the same guide
+in the same session focuses the existing Help window. Help can launch
+before the main app, and closing the main window still shuts down the
+standalone server while Help stays open.
+
+Provide a standalone Help entry point in the macOS app bundle, a Help
+launcher in the Linux desktop packages, and a Help-only launch option for
+the AppImage. Document how to use each entry point when the main window
+cannot start. Keep the bundled HTML and its direct-open recovery paths.
+For Help opened from a running AppImage, first stage a complete English
+and Russian pair from the running mount in a directory named by a checksum
+of both files under `~/TorrPlay Help`. Publish the directory only after
+both files are in place and preserve older pairs. Keep the package's
+relative paths so the language links work after both mounts close.
+
+Start the viewer by re-entering the same AppImage revision through its
+outer file so the viewer owns its own mount. Remove the running mount's
+paths and bundle-specific environment settings before launch so the new
+AppRun configures its own mount. Verify the outer file's identity and bind
+re-entry to the verified file so a path replacement cannot launch another
+image. The viewer checks the expected guide pair before displaying it and
+reports readiness once it has opened or focused a usable window for that
+pair. Wait for readiness with a bounded timeout. If re-entry is unavailable,
+the viewer fails or exits before readiness, or the timeout expires, offer
+to open the staged HTML in the selected language and show its path for
+manual recovery. Cancel a timed-out launch so it cannot open a second
+window after recovery begins. Use the pair from the running mount for
+this fallback.
+
+Install the Windows MSI viewer and its all-users Help shortcut with the
+required Service feature. Use the Evergreen WebView2 runtime that ships
+with Windows 11. The standard MSI ships the viewer and HTML without the
+offline runtime installer. Help uses the runtime available to the current
+user and never downloads or installs it. Keep the existing WebView2 setup
+for the optional MSI Client feature and the NSIS desktop application.
+Service-only setup can finish offline even when the runtime is missing or
+unusable. If the viewer cannot start, show the installed HTML path in a
+native dialog so the user can open the guide manually. Document Microsoft's
+separate, architecture-matched Evergreen Standalone Installer for systems
+that need offline runtime installation or repair.
+
+On Windows, NSIS and MSI detect Help viewers for the installation being
+upgraded or removed across signed-in sessions. Request orderly shutdown
+where possible, wait for those processes to exit, and prevent a new viewer
+for that installation from opening in any session while its files and
+shortcuts are being changed. If a viewer cannot be closed, stop before
+replacing or removing its files and tell the user to close Help in the
+session where it is open and retry. In unattended mode, return an error
+with the reason in the installer log. Other installations' viewers stay open.
+
+### Languages and content
+
+Ship every desktop Help guide and its viewer controls in American English
+and Russian. Include the same topics and platform instructions in both
+languages for each package version. Use the client terminology and follow
+the [Russian translation guidelines](../../.agents/skills/russian-technical-translation/SKILL.md)
+when writing the Russian Help.
+
+On first launch, use Russian for a Russian system locale and English for
+other locales. Provide a language switcher in the viewer and remember the
+user's choice in per-user storage that the launcher can read before the
+WebView starts. Keep the current section when switching languages by using
+the same section anchors in both versions.
+
+Generate self-contained English HTML at `help/index.html` and Russian HTML
+at `help/ru/index.html`. Set each document's HTML language and give it a
+local link to the other language so both versions are available from the
+direct-open recovery path. Keep those links working in the staged AppImage
+copy. On Windows, localize the native fallback dialog using the saved
+choice or the same system-locale default, and point it to that language's
+file. Extend the reference validator to allow the reciprocal language link
+between the two packaged files alongside section anchors.
+
+Add shared user-facing sections before the startup and CLI reference. Start
+with adding and playing a torrent, saving it to the library, resuming playback,
+choosing audio and subtitles, and choosing memory or disk storage. Follow with
+watching on another device and troubleshooting common problems. Use screenshots
+where readers need to locate a control or recognize a state. Capture shared
+screens with demo fixtures, use platform-specific captures where the controls
+differ, and embed them in the HTML with descriptive alt text. Include the
+steps in text so the guide works without the images. Capture screenshots
+with the corresponding UI language whenever they show interface text, and
+write alt text in the guide's language.
+
+Update `scripts/check-reference.py` to allow embedded raster screenshot
+data URLs on `img` elements. Check that each generated guide contains the
+screenshots expected for its edition and that their alt text is nonempty.
+Continue rejecting external and relative image sources and `srcset`.
+
+The first set of screenshots covers these steps.
+
+- **Add a torrent.** Show the add form with **Play** and **Add to library**
+  visible so readers can see the temporary and saved options.
+- **Save a temporary torrent.** Show the torrent's **Download** panel with
+  **Add to library** visible.
+- **Choose audio or subtitles.** Use one screenshot of the built-in
+  player's shared track menu, with **Audio** open and the **Subtitles**
+  button visible. Explain both controls in the text. Add a TorrPlayer
+  screenshot if its controls require different steps.
+- **Connect Stremio.** Create a link in the demo with two or more sample
+  addresses. Capture the newly created link in a clipboard-capable browser
+  with **Address other devices use** and **Copy** visible. Use a mock link
+  with no real access token.
+
+### Viewer and package verification
+
+Generate and check both languages for every package target. Verify matching
+required sections and anchors, language metadata, reciprocal local language
+links, and the expected screenshots for each edition and language. Fail
+package preflight if either staged file is missing or has the wrong
+language, target, or version. Verify that install includes both files,
+upgrades replace both, and uninstall removes both wherever those operations
+are supported, including the service-only MSI. Test Russian, English, and
+unsupported system locales, switching languages offline, restoring the
+user's selection, and finding text in both languages. Open both languages
+through the HTML recovery path.
+
+Before making the viewer the default, exercise each packaged entry point on
+macOS, Windows, and Linux, including both Linux standalone formats and both
+Linux service-client packages. Verify that the correct guide opens offline,
+that the contents, screenshots, themes, find shortcuts, and copying commands
+work. Exercise both launch orders, main-window shutdown with Help still
+open, and co-installed packages or versions. Verify that each entry point
+opens its own guide and that reopening it focuses the correct window. Test
+the Windows service-only MSI offline on x64 and ARM64. With the service
+stopped and the optional client absent, verify that a standard user can
+open Help with the installed Windows 11 runtime. Also verify that setup
+finishes offline when the runtime is missing or unusable, including when
+only the installer account has a runtime. On an English Windows system,
+save Russian as the Help language, make WebView2 unavailable to a standard
+user with that preference, and verify that the native dialog appears in
+Russian and points to the readable Russian guide.
+Verify that neither service-only setup nor the Help viewer attempts
+runtime provisioning, and that desktop application and optional client
+setup retain their existing runtime handling. Exercise NSIS and MSI
+upgrade and uninstall with Help open and the main application closed.
+Verify that a responsive viewer exits, upgrade launches the new guide,
+and removal cleans up its files and shortcuts without a viewer-induced
+reboot. Check the close-and-retry behavior when the viewer cannot exit,
+and confirm that an open viewer from another installation stays open. With
+two Windows users signed in, verify that opening Help focuses a window
+only in the invoking session. Exercise MSI upgrade and removal while a
+different standard user still has Help open, including a launch attempt
+from that session while setup changes the viewer files.
+Exercise independent launch with the main app unable to start. After
+launching AppImage Help, exit the main app and verify that the viewer
+uses its own mount and can still open sections and screenshots and search
+the guide. Move, remove, and replace the outer file while its app is still
+running, then invoke Help. Exercise a matching image whose viewer fails
+before reporting readiness and one whose startup times out. Verify that
+recovery uses the running revision's staged pair and that neither a
+replacement guide nor a late viewer window appears. Stage guides from two
+AppImage revisions, close their app and viewer processes, and verify
+both language files and both directions of the language link in each saved
+pair after the mounts close.
+
+The accepted decision below describes the current packages. This amendment
+proposes changing their primary Help entry points after the viewer is ready.
 
 ## Options
 
@@ -211,5 +391,8 @@ search can be revisited if browser search becomes insufficient.
 ## References
 
 - [Pandoc standalone HTML and embedded resources](https://pandoc.org/MANUAL.html#option--embed-resources)
+- [Tauri webview runtimes](https://v2.tauri.app/reference/webview-versions/)
+- [WebView2 Runtime distribution](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)
+- [AppImage runtime and mount lifecycle](https://docs.appimage.org/introduction/software-overview.html)
 - [Apple guidance on the macOS Help menu](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar)
 - [Freedesktop desktop entry specification](https://specifications.freedesktop.org/desktop-entry/latest-single/)
