@@ -15,6 +15,7 @@ SPDX-License-Identifier: MIT
     playerChoice,
     playerLabel,
   } from "../lib/player/choice.svelte";
+  import Icon from "./Icon.svelte";
 
   interface Props {
     selected?: Player | undefined;
@@ -28,6 +29,7 @@ SPDX-License-Identifier: MIT
   let trigger: HTMLButtonElement | undefined = $state();
   let popup: HTMLUListElement | undefined = $state();
   const players = $derived(availablePlayers());
+  const activePlayer = $derived(selected ?? playerChoice.options?.player ?? "built_in");
 
   function position() {
     if (!trigger || !popup || !open) return;
@@ -91,6 +93,7 @@ SPDX-License-Identifier: MIT
   <!-- Let the popover close before the watch page handles Escape as Back. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
+    class={{ "max-w-full": appearance === "hero" }}
     data-player-chooser-open={open || undefined}
     onfocusout={(event) => {
       // In WebKit a pointer can blur the focused option without focusing the
@@ -126,7 +129,7 @@ SPDX-License-Identifier: MIT
       type="button"
       class={[
         "btn",
-        appearance === "hero" && "h-12 rounded-button btn-glass px-5 max-md:px-3",
+        appearance === "hero" && "h-12 max-w-full rounded-button btn-glass px-5 max-md:px-3",
         appearance === "player" && "btn-glass",
       ]}
       aria-expanded={open}
@@ -135,10 +138,15 @@ SPDX-License-Identifier: MIT
       bind:this={trigger}
       disabled={playerChoice.pending}
     >
-      {t().playerChoice.choose}
-      {#if selected}
-        <span aria-hidden="true">·</span>
-        <span>{playerLabel(selected)}</span>
+      {#if appearance === "hero"}
+        <span class="truncate">{playerLabel(activePlayer)}</span>
+        <Icon name="chevron-down" class="size-4 shrink-0" />
+      {:else}
+        {t().playerChoice.choose}
+        {#if selected}
+          <span aria-hidden="true">·</span>
+          <span>{playerLabel(selected)}</span>
+        {/if}
       {/if}
     </button>
     <ul
@@ -155,9 +163,7 @@ SPDX-License-Identifier: MIT
             <button
               type="button"
               class="player-menu-item w-full text-start hover:bg-tile"
-              aria-current={player === (selected ?? playerChoice.options?.player)
-                ? "true"
-                : undefined}
+              aria-current={player === activePlayer ? "true" : undefined}
               onmousedown={(event) => {
                 // Keep WebKit from moving focus outside the popover before click.
                 if (event.button === 0) event.preventDefault();

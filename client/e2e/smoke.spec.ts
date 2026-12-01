@@ -884,7 +884,10 @@ test.describe("on the real server", () => {
     await expect.poll(scrollTop).toBeLessThan(scrolled);
   });
 
-  test("selects a player without launching until Resume is pressed", async ({ page, request }) => {
+  test("shows the saved player and overrides it once without starting playback", async ({
+    page,
+    request,
+  }) => {
     await page.addInitScript(() => {
       type Bridge = NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>;
       window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
@@ -892,7 +895,7 @@ test.describe("on the real server", () => {
           if (choice.action === "launch") sessionStorage.setItem("selected-player", choice.player);
           if (choice.action === "set") sessionStorage.setItem("default-player-changed", "yes");
           return {
-            player: "built_in" as const,
+            player: "installed" as const,
             torrplay: true,
             installed: "Test Media App",
             can_pick_application: false,
@@ -922,24 +925,31 @@ test.describe("on the real server", () => {
     expect(progress.ok()).toBe(true);
     await page.reload();
     const resume = hero.getByRole("link", { name: "Resume", exact: true });
-    await expect(resume).toBeVisible();
-
-    const chooser = hero.getByRole("button", { name: "Choose player" });
-    await chooser.click();
-    const builtIn = page.getByRole("button", { name: "Built-in player", exact: true });
-    await expect(builtIn).toBeFocused();
-    await page.getByRole("button", { name: "Test Media App", exact: true }).click();
     await expect(hero.getByRole("link", { name: "Play", exact: true })).toBeVisible();
+
+    const chooser = hero.locator("button[popovertarget]");
+    const options = hero.locator("[popover]");
+    await expect(chooser).toHaveAccessibleName("Test Media App");
+    await chooser.click();
+    await expect(options.getByRole("button", { name: "Test Media App" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    const builtIn = options.getByRole("button", { name: "Built-in player" });
+    await expect(builtIn).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(chooser).toHaveAccessibleName("Built-in player");
+    await expect(resume).toBeVisible();
     expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
     await chooser.click();
     await expect(builtIn).toBeFocused();
-    const torrPlayer = page.getByRole("button", { name: "TorrPlayer", exact: true });
+    const torrPlayer = options.getByRole("button", { name: "TorrPlayer" });
     await torrPlayer.hover();
     await page.mouse.down();
     // Focus must stay inside the open chooser until the click is delivered.
     await expect(builtIn).toBeFocused();
     await page.mouse.up();
-    await expect(chooser).toContainText("TorrPlayer");
+    await expect(chooser).toHaveAccessibleName("TorrPlayer");
     await expect(chooser).toBeFocused();
     expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
     await expect(page).toHaveURL(/\/titles\/[^/]+$/);
@@ -948,7 +958,7 @@ test.describe("on the real server", () => {
     await expect
       .poll(() => page.evaluate(() => sessionStorage.getItem("selected-player")))
       .toBe("torrplay");
-    await expect(chooser).not.toContainText("TorrPlayer");
+    await expect(chooser).toHaveAccessibleName("Test Media App");
     expect(await page.evaluate(() => sessionStorage.getItem("default-player-changed"))).toBeNull();
     await expect(page).toHaveURL(/\/titles\/[^/]+$/);
   });

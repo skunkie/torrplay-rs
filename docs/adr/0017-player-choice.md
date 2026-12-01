@@ -93,7 +93,7 @@ works independently of the system's default handler for web links.
 ### Availability
 
 The web version uses only the built-in player. It shows neither the
-**Default player** setting nor the **Choose player** menu.
+**Default player** setting nor a player chooser.
 
 The first desktop rollout is the standalone Linux application. It offers
 GPUI when the companion is available on X11 or XWayland. The Linux service
@@ -130,11 +130,12 @@ before opening the other player. Double-clicking the video background in
 TorrPlayer enters or exits fullscreen when the renderer draws into the
 player's surface.
 
-When multiple players are available, put **Choose player** beside the
-title's primary **Play** or **Resume** action, including the featured
-title on Home. Selecting a player updates the chooser label and waits
-for **Play** or **Resume**. The next activation of that action uses the
-choice once. Individual episode and file rows use the saved default.
+When multiple players are available, show the saved player's name in a
+dropdown beside the title's primary **Play** or **Resume** action,
+including the featured title on Home. Choosing a different player shows
+that player's name and waits for **Play** or **Resume**. The next
+activation uses the choice once and returns the dropdown to the saved
+player. Individual episode and file rows use the saved default.
 On the watch page, selecting a player reveals a separate playback action
 when a handoff is needed. That action follows the same desktop launch
 and progress handoff rules. Escape, Back on a remote, or a selection
@@ -411,7 +412,7 @@ spike worktree.
 Run the following checks against TorrPlay's implementation.
 
 Verify that browser playback uses the built-in player and that the
-browser shows neither **Default player** nor **Choose player**, including
+browser shows neither **Default player** nor a player chooser, including
 after a playback error.
 
 Test native availability in trusted local and remote windows, requests
@@ -542,7 +543,8 @@ close or startup failure. This check can run separately from Linux hardware
 acceptance and desktop integration.
 The Apple Silicon preview gives TorrPlayer a grid-and-play Dock icon
 with light and dark appearances on macOS 26 and packages the libmpv
-renderer as a background-only helper.
+renderer as a background-only helper. Launching another installed player
+on macOS still needs a native application picker and launch integration.
 
 Before enabling TorrPlayer in the macOS desktop app, verify the trusted
 chooser handoff, authentication, progress recovery, and shutdown.
