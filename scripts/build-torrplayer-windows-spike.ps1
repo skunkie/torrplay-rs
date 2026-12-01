@@ -116,7 +116,13 @@ EXPORTS
     if ($embedded.SelectSingleNode('//dpi:dpiAwareness', $namespaces).InnerText -cne 'PerMonitorV2') {
         throw 'The staged TorrPlayer executable is missing its PerMonitorV2 DPI manifest.'
     }
-    Invoke-Checked $player @('--surface-version')
+    try {
+        Invoke-Checked $player @('--surface-version')
+    } catch {
+        dumpbin.exe /imports $player
+        dumpbin.exe /dependents $renderer
+        throw
+    }
 
     if (Test-Path -LiteralPath $output) {
         Remove-Item -LiteralPath $output -Recurse -Force

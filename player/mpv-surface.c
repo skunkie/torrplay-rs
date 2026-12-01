@@ -315,13 +315,13 @@ int main(int argc, char **argv)
                         int64_t width = integer_param(property, "dw");
                         int64_t height = integer_param(property, "dh");
                         if (angle && width > 0 && height > 0) {
-                            double radians = angle * (acos(-1.0) / 180.0);
+                            double radians = (double)angle * (acos(-1.0) / 180.0);
                             double c = fabs(cos(radians)), s = fabs(sin(radians));
-                            expected_aspect = (c * width + s * height) / (s * width + c * height);
+                            expected_aspect = (c * (double)width + s * (double)height) / (s * (double)width + c * (double)height);
                         }
                         if (angle != rotation) {
-                            apply_rotation(mpv, angle);
-                            rotation = angle;
+                            apply_rotation(mpv, (int)angle);
+                            rotation = (int)angle;
                             rotation_pending++;
                         }
                     }
