@@ -1324,7 +1324,7 @@ Extract the ZIP and use its `TorrPlayer.app` in the playback check below.
 The preview is ad hoc signed and follows the runner's macOS version.
 
 ```sh
-brew install pkgconf mpv ffmpeg
+brew install mpv ffmpeg
 bash scripts/build-torrplayer-macos-spike.sh
 player=target/torrplayer-macos-spike/TorrPlayer.app/Contents/MacOS
 env -i PATH=/usr/bin:/bin "$player/torrplay-gpui-player" --surface-version

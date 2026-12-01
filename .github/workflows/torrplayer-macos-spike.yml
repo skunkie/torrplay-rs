@@ -42,7 +42,7 @@ jobs:
           if ! xcrun --find metal || ! xcrun --find metallib; then
             xcodebuild -downloadComponent MetalToolchain
           fi
-          brew install pkgconf mpv ffmpeg
+          brew install mpv ffmpeg
       - name: Build and check the player
         run: |
           bash scripts/build-torrplayer-macos-spike.sh --record-homebrew-kegs
