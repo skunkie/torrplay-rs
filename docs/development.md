@@ -413,8 +413,9 @@ The packaged desktop smoke test also launches TorrPlayer from the chooser
 with authentication enabled and seeds a synthetic video over loopback.
 It checks saved playback progress and the renderer's loaded libmpv.
 After switching to the built-in player, it checks process cleanup and
-that video playback advances. It uses FFmpeg for the fixture, `aria2`
-for local seeding, and `mesa-vulkan-drivers` for software Vulkan.
+that video resumes within one second of the saved position and advances.
+It uses FFmpeg for the fixture, `aria2` for local seeding, and
+`mesa-vulkan-drivers` for software Vulkan.
 When testing an AppImage from another distribution, use a WebKitWebDriver
 version that matches the WebKitGTK bundled in the image.
 
