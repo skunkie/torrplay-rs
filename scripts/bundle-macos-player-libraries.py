@@ -114,10 +114,15 @@ def bundle(contents):
                 target = frameworks / name.removeprefix(private)
                 if not name.startswith(private) or target not in copies:
                     raise ValueError(f"Unbundled library {name!r} in {image}")
+    return copies.values()
 
 
 if __name__ == "__main__":
     try:
-        bundle(Path(sys.argv[1]).resolve(strict=True))
+        libraries = bundle(Path(sys.argv[1]).resolve(strict=True))
+        if len(sys.argv) == 4:
+            cellar = Path(sys.argv[2]).resolve(strict=True)
+            kegs = {"/".join(library.relative_to(cellar).parts[:2]) for library in libraries}
+            Path(sys.argv[3]).write_text("".join(f"{keg}\n" for keg in sorted(kegs)))
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))
