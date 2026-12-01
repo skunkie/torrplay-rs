@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 - Status: accepted on 2026-11-27
 - Date: 2026-11-26
-- Viewer amendment: proposed on 2026-12-01
+- Viewer amendment: accepted on 2026-12-01
 
 ## Context
 
@@ -24,7 +24,7 @@ local service, using loopback for the default listen address. Users need a
 reference for their installed version, including when the service is
 unreachable or the Windows MSI was installed without its client.
 
-## Proposed amendment: dedicated Help window
+## Accepted amendment: dedicated Help window
 
 The installed Help entry points hand the guide to the system's HTML handler.
 On Windows, the `.html` association can bring up the app chooser even when
@@ -200,8 +200,9 @@ AppImage revisions, close their app and viewer processes, and verify
 both language files and both directions of the language link in each saved
 pair after the mounts close.
 
-The accepted decision below describes the current packages. This amendment
-proposes changing their primary Help entry points after the viewer is ready.
+The original decision below describes the current packages. Switch their
+primary Help entry points after the viewer passes the package verification
+above.
 
 ## Options
 
