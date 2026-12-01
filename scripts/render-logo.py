@@ -27,9 +27,9 @@ also draws the installation artwork:
   icons, where the full-bleed icon.png looks larger;
 - desktop/icons/icon.icon, an Icon Composer icon for macOS 26 and later,
   which the Tauri bundler compiles with Xcode's actool into the bundle's
-  Assets.car: the pieces as one layer, light or dark with the system's
-  appearance, on the system's own tile, which macOS shapes, sizes, and
-  tints.
+  Assets.car. The tile and piece layer have default and dark variants
+  selected through the macOS Icon & widget style setting. macOS shapes,
+  sizes, and tints the tile.
 
 Run it from the repository root with Pillow 11.3.0:
     python3 scripts/render-logo.py
@@ -253,7 +253,10 @@ def icon_composer():
     and one glass layer whose image follows the appearance, opaque, so the
     pale empty pieces stay visible on the light tile."""
     return {
-        "fill": "system-light",
+        "fill-specializations": [
+            {"value": "system-light"},
+            {"appearance": "dark", "value": "system-dark"},
+        ],
         "groups": [
             {
                 "layers": [

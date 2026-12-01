@@ -27,6 +27,22 @@ fail() {
   exit 1
 }
 
+# Asset metadata identifies compiled foreground layers. Check the authored
+# background as well, since those layers can compile over a light tile.
+python3 - "$root/desktop/icons/icon.icon/icon.json" <<'PYTHON'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as file:
+    source = json.load(file)
+fills = {
+    fill.get("appearance", "default"): fill["value"]
+    for fill in source.get("fill-specializations", [])
+}
+if fills.get("default") != "system-light" or fills.get("dark") != "system-dark":
+    sys.exit("FAIL: the icon source must select light and dark system backgrounds")
+PYTHON
+
 version=$(actool --version --output-format human-readable-text |
   sed -n 's/^ *short-bundle-version: //p') ||
   fail "actool, from Xcode 26 or later, cannot run"
