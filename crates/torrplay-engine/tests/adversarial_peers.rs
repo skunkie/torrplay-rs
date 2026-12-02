@@ -18,11 +18,15 @@ use std::time::Duration;
 
 use anyhow::Context;
 use librqbit::{AddTorrent, ManagedTorrent, PeerConnectionOptions, TorrentStatsState};
-use support::{Leecher, MemoryCache, Seeder, bounded};
+use support::{Leecher, MemoryCache, Seeder, bounded, id, range, start_with, upload};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinSet;
-use torrplay_fixtures::{FixtureSpec, catalog, generator};
+use tokio::sync::mpsc;
+use tokio::task::{JoinHandle, JoinSet};
+use torrplay_core::engine::{Engine, ReaderState};
+use torrplay_core::lifecycle::DesiredState;
+use torrplay_core::metadata::FileIndex;
+use torrplay_fixtures::{FixtureSpec, Layout, catalog, generator};
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
@@ -295,6 +299,168 @@ async fn a_peer_that_never_delivers_is_dropped_after_the_stall_timeout() -> anyh
     valid.session.stop().await;
     stalling.shutdown().await;
     memory.shutdown().await?;
+    Ok(())
+}
+
+const HAVE: u8 = 4;
+const PIECE: u8 = 7;
+const READER_PIECE_BYTES: u64 = 64 * KIB;
+const READER_FILE_BYTES: u64 = 8 * READER_PIECE_BYTES;
+const WITHHELD_BLOCK_OFFSET: u32 = 48 * 1024;
+
+// Advertises one byte of availability. It can withhold piece 0's final block
+// or announce an additional piece on an already established connection.
+async fn playback_peer(
+    seed: u64,
+    bitfield: u8,
+    withhold_block: bool,
+) -> anyhow::Result<(
+    SocketAddr,
+    mpsc::Sender<u32>,
+    JoinHandle<anyhow::Result<()>>,
+)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let (announce, mut announcements) = mpsc::channel::<u32>(1);
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        stream.set_nodelay(true)?;
+        let mut handshake = [0; 68];
+        stream.read_exact(&mut handshake).await?;
+        handshake[20..28].fill(0);
+        handshake[48..68].copy_from_slice(b"-TP0000-play-peer-00");
+        handshake[67] = bitfield;
+        stream.write_all(&handshake).await?;
+        send(&mut stream, BITFIELD, &[bitfield]).await?;
+        send(&mut stream, UNCHOKE, &[]).await?;
+
+        let mut incoming = Vec::new();
+        loop {
+            tokio::select! {
+                Some(piece) = announcements.recv() => {
+                    send(&mut stream, HAVE, &piece.to_be_bytes()).await?;
+                }
+                read = stream.read_buf(&mut incoming) => {
+                    match read {
+                        Ok(0) => return Ok(()),
+                        Ok(_) => {}
+                        Err(error) if peer_disconnected(&error) => return Ok(()),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            while let Some(header) = incoming.first_chunk::<4>() {
+                let length = u32::from_be_bytes(*header) as usize;
+                anyhow::ensure!(length <= 64 * 1024, "unexpected test peer message length");
+                let Some(message) = incoming.get(4..4 + length) else {
+                    break;
+                };
+                if let [REQUEST, request @ ..] = message {
+                    let [piece, begin, size] = request.as_chunks::<4>().0 else {
+                        anyhow::bail!("malformed block request");
+                    };
+                    anyhow::ensure!(request.len() == 12, "malformed block request");
+                    let index = u32::from_be_bytes(*piece);
+                    let offset = u32::from_be_bytes(*begin);
+                    let size = u32::from_be_bytes(*size) as usize;
+                    anyhow::ensure!(
+                        index < 8 && u64::from(offset) + size as u64 <= READER_PIECE_BYTES
+                    );
+                    if !(withhold_block && index == 0 && offset == WITHHELD_BLOCK_OFFSET) {
+                        let mut payload = vec![0; 8 + size];
+                        payload[..8].copy_from_slice(&request[..8]);
+                        let offset = u64::from(index) * READER_PIECE_BYTES + u64::from(offset);
+                        generator::fill(seed, offset, &mut payload[8..]);
+                        if let Err(error) = send(&mut stream, PIECE, &payload).await {
+                            // Completing the torrent can close this socket while
+                            // the peer is answering a redundant block request.
+                            if error
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(peer_disconnected)
+                            {
+                                return Ok(());
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                incoming.drain(..4 + length);
+            }
+        }
+    });
+    Ok((addr, announce, task))
+}
+
+fn peer_disconnected(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_announcement_resumes_a_reader_waiting_for_a_shared_block() -> anyhow::Result<()> {
+    let spec = FixtureSpec {
+        id: "reader-recovery".into(),
+        torrent_name: "reader-recovery.bin".into(),
+        seed: 117,
+        piece_length: u32::try_from(READER_PIECE_BYTES)?,
+        layout: Layout::SingleFile {
+            size_bytes: READER_FILE_BYTES,
+        },
+    };
+    let (owner, _keep_open, owner_task) = playback_peer(spec.seed, 0x80, true).await?;
+    let (helper, announce, helper_task) = playback_peer(spec.seed, 0x7f, false).await?;
+    let started = start_with(vec![owner, helper], |config| {
+        *config = config.clone().with_cache_capacity(MIB);
+        config.piece_wait = Duration::from_secs(8);
+        config.readahead_ramp_bytes = 0;
+    })
+    .await?;
+    let engine = &started.engine;
+    let torrent = id(1);
+    let result: anyhow::Result<Vec<u8>> = async {
+        engine.add(&torrent, &upload(&spec), DesiredState::Started).await?;
+        let mut reader = engine.open_reader(&torrent, FileIndex(0), range(0, READER_FILE_BYTES)).await?;
+        let read = async {
+            let mut data = vec![0; READER_FILE_BYTES as usize];
+            reader.read_exact(&mut data).await?;
+            Ok::<_, std::io::Error>(data)
+        };
+        tokio::pin!(read);
+        let readahead = bounded("the reader blocked with all seven later pieces verified", async {
+            loop {
+                let stats = engine.torrent_statistics(&torrent).await?;
+                if stats.pieces.is_some_and(|pieces| pieces.verified == [0x7f] && pieces.partial == [0x80])
+                    && stats.readers.iter().any(|reader| reader.piece_index == 0 && reader.state == ReaderState::Active)
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        tokio::select! {
+            result = readahead => result?,
+            result = &mut read => {
+                result?;
+                anyhow::bail!("the reader completed before the helper announced the withheld piece");
+            }
+        }
+        // Both peers are out of eligible work. Let their request loops enter
+        // the idle wait before the helper announces the current piece.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        announce.send(0).await?;
+        Ok(tokio::time::timeout(Duration::from_secs(2), &mut read).await
+            .context("the stream waited for the idle retry after the helper announced piece 0")??)
+    }.await;
+    engine.shutdown().await?;
+    bounded("stopping the playback peers", async {
+        owner_task.await??;
+        helper_task.await??;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(generator::first_mismatch(spec.seed, 0, &result?), None);
     Ok(())
 }
 
