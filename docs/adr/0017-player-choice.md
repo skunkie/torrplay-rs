@@ -47,8 +47,8 @@ Use the client design system from [ADR 11](0011-web-client.md) for every
 player choice and recovery control:
 
 - Match the adjacent playback action on title heroes. Use the secondary
-  button treatment in lists, on file and episode rows, and for playback
-  recovery. Keep the chooser's popup above neighboring cards and dialogs.
+  button treatment for playback recovery. Keep the chooser's popup above
+  neighboring cards and dialogs.
   Align it to the button's left edge when it fits, and keep it inside the
   window near the right edge. Use the same surface, spacing, and
   44-pixel minimum option height as the built-in player's track menus.
@@ -93,12 +93,14 @@ works independently of the system's default handler for web links.
 ### Availability
 
 The web version uses only the built-in player. It shows neither the
-**Default player** setting nor the **Choose player** menu.
+**Default player** setting nor a player chooser.
 
 The first desktop rollout is the standalone Linux application. It offers
-GPUI when the companion is available on X11 or XWayland. The Linux service
-client, Windows and macOS bundles, and remote Tauri window use the
-built-in player for this rollout. Headless server and service packages
+GPUI when the companion is available on X11 or XWayland. The standalone
+macOS application offers installed players in the universal macOS 15+
+package. The Apple Silicon package for macOS 26 or later also offers
+bundled TorrPlayer. The Linux service client, Windows bundles,
+and remote Tauri window use the built-in player. Headless server and service packages
 have no player dependency. Remote windows follow
 [ADR 15](0015-remote-service-client.md#local-integration).
 
@@ -111,7 +113,8 @@ arguments.
 
 ### Launch and recovery
 
-Explicit playback actions use the saved default. This includes **Play**
+Explicit playback actions use the saved default unless there is a
+one-time choice for that action. This includes **Play**
 and **Resume** on titles and files, episode actions on title pages, Home's
 **Up next**, **Play now** after adding a torrent, and the explicit play
 action at the end of an episode. Direct links to `/watch`, history navigation,
@@ -125,18 +128,24 @@ the switch rules below.
 Previous and next episode buttons inside a player stay in that player.
 They preserve fullscreen and leave the saved default alone. Switching
 from the built-in player to an external player exits built-in fullscreen
-before opening the other player.
+before opening the other player. Double-clicking the video background in
+TorrPlayer enters or exits fullscreen when the renderer draws into the
+player's surface.
 
-When multiple players are available, put **Choose player** beside the
-primary action on a title, file, or episode. Offer the same chooser on
-the watch page during built-in playback and after a built-in playback
-error. Each selection applies to that file for one launch. Replace the
-spike's **Open in GPUI** button and remove its fragment-based launch
-route. Route watch-page selections through the same desktop launch and
-progress handoff as other playback actions. Escape, Back on a remote,
-or a selection closes the chooser and restores focus to its trigger.
-The chooser uses the client's English and Russian labels and follows
-its keyboard and remote navigation conventions.
+When multiple players are available, show the saved player's name in a
+dropdown beside the title's primary **Play** or **Resume** action,
+including the featured title on Home. Choosing a different player shows
+that player's name and waits for **Play** or **Resume**. The next
+activation uses the choice once and returns the dropdown to the saved
+player. Canceling confirmation to stop an installed player preserves the
+choice. Leaving the page discards an unused choice. Individual episode
+and file rows use the saved default.
+On the watch page, selecting a player reveals a separate playback action
+when a handoff is needed. That action follows the same desktop launch
+and progress handoff rules. Escape, Back on a remote, or a selection
+closes the chooser and restores focus to its trigger. The chooser uses
+the client's English and Russian labels and follows its keyboard and
+remote navigation conventions.
 
 The desktop shell records a pending native launch before starting the
 handoff or dispatching the launch. Repeated activation of the same
@@ -152,19 +161,20 @@ mechanisms that provide a bounded result or cancellation that prevents
 a late start.
 
 Bind the pending launch to its originating authentication session and
-profile. The shell revalidates both immediately before dispatch and
-serializes that check and dispatch with authentication changes, profile
-changes, and shutdown. Invalidate pending launches when any of those
+profile. The client includes the native generation in each launch request
+so a queued command cannot adopt a later identity. Each launch checks the
+generation. The macOS installed-player path serializes the final check
+and Launch Services submission with identity changes and shutdown. Invalidate pending launches when any of those
 transitions begins. Authentication changes include signing out,
 establishing or replacing a sign-in in Security Settings, and detecting
 that the current sign-in is invalid.
 Cancel work that has yet to dispatch. For an in-flight GPUI launch,
 cancel and reap the process, ignoring late readiness. For an in-flight
 installed-player launch, cancel if the shell can prevent dispatch.
-Otherwise, wait for the bounded OS result. If the OS accepts the
-launch, retain it as an outstanding handoff for the current desktop
-run and ask the viewer to stop external playback before starting
-another player. On shutdown, settle pending launches before stopping
+Otherwise, wait for the bounded OS result. Keep an outstanding handoff
+when the OS accepts the launch or macOS cannot rule out acceptance.
+Ask the viewer to stop external playback before starting another
+player. On shutdown, settle pending launches before stopping
 the local server.
 
 For GPUI, startup succeeds when the player confirms that it loaded
@@ -189,8 +199,8 @@ playback has stopped. On desktop shutdown, request a final position,
 give the save a bounded chance to finish, and reap GPUI before stopping
 the local server.
 
-An installed-player launch becomes an outstanding handoff when the OS
-accepts it. Keep that state in the desktop shell for the current run
+An accepted or potentially accepted installed-player launch is an
+outstanding handoff. Keep that state in the desktop shell for the current run
 so it survives page navigation and reloads. Before starting another
 playback action, ask the viewer to confirm that they have stopped the
 external playback. Confirmation clears the handoff and proceeds with
@@ -303,9 +313,15 @@ available again. The next external launch uses the new content URL and,
 when required, a fresh playback grant.
 
 The generic desktop installed player receives the file's content URL
-with the scoped playback token when required. TorrPlay sends no resume
-position and preserves its previously saved progress. The installed app
-controls where playback starts.
+with the scoped playback token when required. On macOS the native picker
+selects an application bundle that declares M3U support. Launch Services
+opens a private playlist in that application. TorrPlay holds the playlist until the
+viewer confirms playback stopped or TorrPlay exits. If Launch Services
+does not confirm the open in time, TorrPlay removes the playlist and
+still asks the viewer to stop any external playback before switching.
+A moved or removed application must be selected again. TorrPlay sends
+no resume position and preserves its previously saved progress. The
+installed app controls where playback starts.
 Applications may reuse a running process, so TorrPlay can
 reliably observe neither playback position nor the end of that playback
 session. Desktop generic launches therefore leave application viewings
@@ -407,7 +423,7 @@ spike worktree.
 Run the following checks against TorrPlay's implementation.
 
 Verify that browser playback uses the built-in player and that the
-browser shows neither **Default player** nor **Choose player**, including
+browser shows neither **Default player** nor a player chooser, including
 after a playback error.
 
 Test native availability in trusted local and remote windows, requests
@@ -514,14 +530,14 @@ resolution](../development.md#linux-application-packages) for both packages.
 
 The desktop launch reservation still needs to start before the client's
 built-in handoff so it survives a page reload. Installed-player dispatch
-still needs to share the result for duplicate requests and settle within
-a bounded interval, including when the OS has already accepted the
-launch. A stalled OS launch can delay the first shutdown request. A
-second termination signal can hurry shutdown while that result is
-unknown. Invalidate the launch when identity changes before dispatch,
-including changes during OS application lookup. Verify reload, identity
-change, and shutdown against a controllable launcher before enabling the
-desktop integration on another platform.
+still needs to share a result for duplicate requests. The Linux path
+checks the generation before GIO application lookup. Invalidation can
+still arrive before submission. A stalled Linux OS launch can delay the
+first shutdown request. A second termination signal
+can hurry shutdown while that result is unknown. macOS bounds the wait
+for Launch Services and withdraws the playlist if the result is unknown.
+Verify reload, identity changes during application lookup and dispatch,
+and shutdown against a controllable launcher.
 
 The standalone watch page already links to Add when the torrent lookup
 returns `404`. External playback still needs a specific expiration
@@ -529,22 +545,24 @@ outcome and a recovery action that reuses the original source when
 available. Verify that this flow also offers Add when the source is
 unavailable and obtains a fresh playback grant when re-add requires one.
 
-### Future desktop ports
+### macOS verification and future Windows port
 
-Start macOS with a standalone Apple Silicon build. Use a local synthetic
-stream to verify visible video and overlays, renderer readiness and mpv
+Test the standalone Apple Silicon build with a local synthetic stream
+to verify visible video and overlays, renderer readiness and mpv
 IPC, seeking, playback from a supplied start position, and cleanup after
 close or startup failure. This check can run separately from Linux hardware
 acceptance and desktop integration.
+The Apple Silicon macOS package includes TorrPlayer with its light and
+dark Dock icon variants and background-only libmpv renderer.
 
-Before enabling TorrPlayer in the macOS desktop app, verify the trusted
-chooser handoff, authentication, progress recovery, and shutdown.
+Verify the chooser handoff, authentication, progress recovery, and
+shutdown in the integrated macOS build. Repeat installed-player playback
+with VLC and IINA when each app is closed and already running.
 Verify the companion and its bundled runtime on a clean Mac without
 Homebrew. Test a DMG containing the ad hoc-signed app under
-[ADR 13's signing policy](0013-packaging.md#signing). Determine how the
-companion and its runtime fit into the
-[universal macOS 15+ package](0013-packaging.md#platforms), including
-whether and how to offer the companion on Intel.
+[ADR 13's signing policy](0013-packaging.md#signing). TorrPlayer on Intel
+and on macOS versions before 26 still needs validation before it can
+be included in the [universal package](0013-packaging.md#platforms).
 
 On Windows, run a native build and verify video presentation, mpv IPC,
 and shutdown with the packaged runtime. Test fresh installs with and

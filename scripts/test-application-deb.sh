@@ -51,7 +51,7 @@ fi
 echo "== install"
 command -v ffmpeg >/dev/null || fail "FFmpeg is required to generate the playback fixture"
 sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes "$package"
-for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplay-gpui-player /usr/bin/torrplay-mpv-surface \
+for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplayer /usr/bin/torrplay-mpv-surface \
   /usr/share/man/man1/torrplay.1.gz /usr/share/doc/torrplay/copyright \
   /usr/share/doc/torrplay/THIRD-PARTY-NOTICES.txt; do
   [[ -e $path ]] || fail "the package installed no $path"
@@ -69,9 +69,9 @@ python3 "$(dirname "$0")/check-reference.py" \
   fail "/usr/bin/torrplay-desktop is not this version's"
 [[ "$(/usr/bin/torrplay --version)" == "torrplay $version" ]] ||
   fail "/usr/bin/torrplay is not this version's"
-mpv_version=$(/usr/bin/torrplay-gpui-player --mpv-version)
+mpv_version=$(/usr/bin/torrplayer --mpv-version)
 [[ $mpv_version == mpv\ * ]] || fail "the GPUI player cannot run the system mpv"
-surface_version=$(/usr/bin/torrplay-gpui-player --surface-version)
+surface_version=$(/usr/bin/torrplayer --surface-version)
 [[ $surface_version == "libmpv client API "* ]] || fail "the GPUI player cannot load the system libmpv"
 python3 "$(dirname "$0")/check-mpv-surface.py" /usr/bin/torrplay-mpv-surface
 
@@ -92,7 +92,7 @@ fi
 
 echo "== removal"
 sudo DEBIAN_FRONTEND=noninteractive apt-get purge --yes torrplay
-for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplay-gpui-player /usr/bin/torrplay-mpv-surface \
+for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplayer /usr/bin/torrplay-mpv-surface \
   "$entry" /usr/share/doc/torrplay; do
   [[ ! -e $path ]] || fail "removing the package left $path"
 done

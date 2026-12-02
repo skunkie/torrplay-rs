@@ -61,7 +61,7 @@ def native_packages(appdir):
         name = path.relative_to(appdir).as_posix()
         if name in {
             "AppRun", "AppRun.wrapped", "usr/bin/torrplay", "usr/bin/torrplay-desktop",
-            "usr/bin/torrplay-gpui-player", "usr/bin/torrplay-mpv-surface",
+            "usr/bin/torrplayer", "usr/bin/torrplay-mpv-surface",
         }:
             continue
         identity = binary_identity(path)

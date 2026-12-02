@@ -2,15 +2,16 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Playback preferences and native application selection in standalone Linux.
+//! Playback preferences and native application selection in the standalone application.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(target_os = "linux")]
 use gtk::{gio, prelude::*};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,7 @@ pub(crate) enum Player {
     Installed,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Preferences {
     player: Player,
     application_id: Option<String>,
@@ -41,6 +42,7 @@ struct Preferences {
 #[derive(Serialize)]
 pub(crate) struct Options {
     player: Player,
+    generation: u64,
     torrplay: bool,
     installed: Option<String>,
     external: bool,
@@ -58,6 +60,7 @@ pub(crate) enum Choice {
     PickApplication,
     Launch {
         player: Player,
+        generation: u64,
         target: PlayTarget,
         stopped_installed: bool,
     },
@@ -121,6 +124,10 @@ pub(crate) struct NativePlayers {
     recovery: Arc<AsyncMutex<ProgressRecovery>>,
     session: AsyncMutex<Option<LiveSession>>,
     installed_active: AtomicBool,
+    #[cfg(target_os = "macos")]
+    installed_playlist: Mutex<Option<tempfile::NamedTempFile>>,
+    #[cfg(target_os = "macos")]
+    installed_dispatch: Mutex<()>,
     stopping: AtomicBool,
     generation: Arc<AtomicU64>,
     progress_identity: ProgressIdentity,
@@ -140,7 +147,7 @@ impl NativePlayers {
         };
         app.add_capability(
             serde_json::json!({
-                "identifier": "standalone-linux-player",
+                "identifier": "standalone-native-player",
                 "local": false,
                 "remote": { "urls": [format!("{}/*", origin.origin().ascii_serialization())] },
                 "windows": [crate::window::MAIN_WINDOW],
@@ -162,6 +169,10 @@ impl NativePlayers {
                 recovery,
                 session: AsyncMutex::new(None),
                 installed_active: AtomicBool::new(false),
+                #[cfg(target_os = "macos")]
+                installed_playlist: Mutex::new(None),
+                #[cfg(target_os = "macos")]
+                installed_dispatch: Mutex::new(()),
                 stopping: AtomicBool::new(false),
                 generation: Arc::new(AtomicU64::new(0)),
                 progress_identity: ProgressIdentity::default(),
@@ -219,7 +230,70 @@ impl NativePlayers {
         Ok(())
     }
 
+    fn preferences(&self) -> Result<MutexGuard<'_, Preferences>> {
+        self.preferences
+            .lock()
+            .map_err(|_| anyhow::anyhow!("player settings are unavailable"))
+    }
+
+    /// Called on a blocking worker. Inspect external bundles without
+    /// holding the settings lock, then recheck the ID before saving.
+    fn preference_options(&self, choice: Choice, picked: Option<String>) -> Result<Options> {
+        let checked_application = match choice {
+            Choice::Set {
+                player: Player::Installed,
+            } => {
+                let id = self.preferences()?.application_id.clone();
+                ensure!(
+                    id.as_deref().and_then(installed_player_name).is_some(),
+                    "the selected player is unavailable"
+                );
+                id
+            }
+            Choice::Set {
+                player: Player::Torrplay,
+            } => {
+                ensure!(
+                    configured_player().is_some(),
+                    "the selected player is unavailable"
+                );
+                None
+            }
+            _ => None,
+        };
+
+        let snapshot = {
+            let mut preferences = self.preferences()?;
+            let mut next = preferences.clone();
+            match choice {
+                Choice::Set { player } => {
+                    if matches!(player, Player::Installed) {
+                        ensure!(
+                            preferences.application_id == checked_application,
+                            "the selected application changed"
+                        );
+                    }
+                    next.player = player;
+                }
+                Choice::PickApplication if picked.is_some() => next.application_id = picked,
+                _ => {
+                    drop(preferences);
+                    return Ok(self.options(&next));
+                }
+            }
+            self.change(&next)?;
+            *preferences = next.clone();
+            next
+        };
+        Ok(self.options(&snapshot))
+    }
+
     fn options(&self, preferences: &Preferences) -> Options {
+        let torrplay = configured_player().is_some();
+        let installed = preferences
+            .application_id
+            .as_deref()
+            .and_then(installed_player_name);
         let (installed_active, external) = {
             let session = self.session.try_lock();
             let installed_active = self.installed_active.load(Ordering::Acquire);
@@ -233,12 +307,9 @@ impl NativePlayers {
         };
         Options {
             player: preferences.player,
-            torrplay: configured_player().is_some(),
-            installed: preferences
-                .application_id
-                .as_deref()
-                .and_then(installed_player)
-                .map(|app| app.display_name().to_string()),
+            generation: self.generation.load(Ordering::Acquire),
+            torrplay,
+            installed,
             installed_active,
             unconfirmed: self.unconfirmed.load(Ordering::Acquire),
             external,
@@ -257,13 +328,63 @@ impl NativePlayers {
             "close the installed player before starting playback"
         );
         if stopped {
+            #[cfg(target_os = "macos")]
+            self.remove_installed_playlist();
             self.installed_active.store(false, Ordering::Release);
         }
         Ok(())
     }
 
-    async fn launch_installed(&self, target: PlayTarget, stopped_installed: bool) -> Result<()> {
-        let generation = self.generation.load(Ordering::Acquire);
+    #[cfg(target_os = "macos")]
+    fn remove_installed_playlist(&self) {
+        let playlist = self
+            .installed_playlist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(playlist);
+    }
+
+    /// Tauri can stop the event loop before the server thread finishes.
+    #[cfg(target_os = "macos")]
+    pub fn withdraw_installed_playlist_on_exit(&self) {
+        self.invalidate_pending_launches(|| self.stopping.store(true, Ordering::Release));
+        self.remove_installed_playlist();
+    }
+
+    fn invalidate_pending_launches(&self, invalidate: impl FnOnce()) {
+        #[cfg(target_os = "macos")]
+        let _dispatch = self
+            .installed_dispatch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        invalidate();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn submit_installed_launch(&self, generation: u64, submit: impl FnOnce()) -> Result<()> {
+        // Keep the final check and synchronous Launch Services submission
+        // together. The OS acknowledgement is awaited after releasing the lock.
+        let _dispatch = self
+            .installed_dispatch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure!(
+            !self.stopping.load(Ordering::Acquire)
+                && self.generation.load(Ordering::Acquire) == generation,
+            "playback identity changed"
+        );
+        submit();
+        Ok(())
+    }
+
+    async fn launch_installed(
+        &self,
+        target: PlayTarget,
+        stopped_installed: bool,
+        generation: u64,
+    ) -> Result<()> {
         let mut active = self
             .session
             .try_lock()
@@ -281,20 +402,17 @@ impl NativePlayers {
             previous.stop(SessionAction::Finish).await?;
         }
         let id = self
-            .preferences
-            .lock()
-            .map_err(|_| anyhow::anyhow!("player settings are unavailable"))?
+            .preferences()?
             .application_id
             .clone()
             .context("choose an installed player in Settings")?;
         let recovery = self.recovery.lock().await;
         let (_, url) = prepare(&recovery, &self.origin, target).await?;
         let current = self.generation.clone();
+        let may_launch = move || current.load(Ordering::Acquire) == generation;
+        #[cfg(target_os = "linux")]
         tokio::task::spawn_blocking(move || {
-            ensure!(
-                current.load(Ordering::Acquire) == generation,
-                "playback identity changed"
-            );
+            ensure!(may_launch(), "playback identity changed");
             let application =
                 installed_player(&id).context("the installed player is unavailable")?;
             let context = gio::AppLaunchContext::new();
@@ -321,15 +439,49 @@ impl NativePlayers {
                 .map_err(|_| anyhow::anyhow!("the installed player could not open the file"))
         })
         .await??;
+        #[cfg(target_os = "macos")]
+        {
+            use crate::macos_installed_player::{self, LaunchOutcome};
+
+            let playlist = macos_installed_player::prepare_playlist(id.clone(), url).await?;
+            let path = playlist.path().to_owned();
+            {
+                let mut slot = self
+                    .installed_playlist
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ensure!(may_launch(), "playback identity changed");
+                *slot = Some(playlist);
+            }
+            let outcome = macos_installed_player::launch(&id, &path, |submit| {
+                self.submit_installed_launch(generation, submit)
+            })
+            .await;
+            match outcome {
+                Ok(LaunchOutcome::Accepted) => {}
+                Ok(LaunchOutcome::Unconfirmed) => {
+                    // Prevent a delayed open from reading the credential. If
+                    // the player already read it, require stop confirmation.
+                    self.installed_active.store(true, Ordering::Release);
+                    self.remove_installed_playlist();
+                    anyhow::bail!("the installed player launch could not be confirmed");
+                }
+                Err(error) => {
+                    self.remove_installed_playlist();
+                    return Err(error);
+                }
+            }
+        }
         self.installed_active.store(true, Ordering::Release);
         Ok(())
     }
 
     pub async fn stop(&self, action: SessionAction) -> Result<()> {
-        if action == SessionAction::Cancel {
-            self.progress_identity.invalidate();
-        }
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.invalidate_pending_launches(|| {
+            if action == SessionAction::Cancel {
+                self.progress_identity.invalidate();
+            }
+        });
         let mut active = self.session.lock().await;
         if let Some(session) = active.take() {
             session.stop(action).await?;
@@ -338,20 +490,27 @@ impl NativePlayers {
     }
 
     pub async fn shutdown(&self, hurry: impl Future<Output = ()>) -> Result<()> {
-        self.stopping.store(true, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        let mut active = tokio::select! {
+        self.invalidate_pending_launches(|| self.stopping.store(true, Ordering::Release));
+        let active = tokio::select! {
             biased;
-            active = self.session.lock() => active,
-            () = hurry => bail!("a pending player launch did not settle before forced shutdown"),
+            active = self.session.lock() => Some(active),
+            () = hurry => None,
         };
+        #[cfg(target_os = "macos")]
+        self.remove_installed_playlist();
+        let mut active =
+            active.context("a pending player launch did not settle before forced shutdown")?;
         if let Some(session) = active.take() {
             session.stop(SessionAction::Finish).await?;
         }
         Ok(())
     }
 
-    async fn switch_to_built_in(&self, stopped_installed: bool) -> Result<()> {
+    async fn switch_to_built_in(
+        &self,
+        stopped_installed: bool,
+        generation: Option<u64>,
+    ) -> Result<()> {
         let mut active = self
             .session
             .try_lock()
@@ -360,6 +519,11 @@ impl NativePlayers {
             !active.as_ref().is_some_and(LiveSession::starting),
             "another player is starting"
         );
+        ensure!(
+            generation
+                .is_none_or(|generation| self.generation.load(Ordering::Acquire) == generation),
+            "playback identity changed"
+        );
         self.confirm_handoff(stopped_installed)?;
         if let Some(session) = active.take() {
             session.stop(SessionAction::Finish).await?;
@@ -367,9 +531,13 @@ impl NativePlayers {
         Ok(())
     }
 
-    async fn launch(&self, target: PlayTarget, stopped_installed: bool) -> Result<()> {
+    async fn launch(
+        &self,
+        target: PlayTarget,
+        stopped_installed: bool,
+        generation: u64,
+    ) -> Result<()> {
         let authority = self.progress_identity.authority();
-        let generation = self.generation.load(Ordering::Acquire);
         let mut ready = {
             let mut active = self
                 .session
@@ -619,7 +787,7 @@ async fn file_playback(recovery: &ProgressRecovery, target: PlayTarget) -> Resul
     })
 }
 
-fn executable(path: &Path) -> bool {
+pub(super) fn executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.is_absolute()
         && path
@@ -627,23 +795,61 @@ fn executable(path: &Path) -> bool {
             .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
+#[cfg(target_os = "linux")]
 fn configured_player() -> Option<PathBuf> {
     if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
         return None;
     }
     let path = match std::env::var_os("TORRPLAY_GPUI_PLAYER") {
         Some(path) => PathBuf::from(path),
-        None => std::env::current_exe()
-            .ok()?
-            .with_file_name("torrplay-gpui-player"),
+        None => std::env::current_exe().ok()?.with_file_name("torrplayer"),
     };
     executable(&path).then_some(path)
 }
 
+#[cfg(target_os = "macos")]
+fn configured_player() -> Option<PathBuf> {
+    if cfg!(target_arch = "aarch64") {
+        return bundled_player(&std::env::current_exe().ok()?);
+    }
+    None
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn bundled_player(launcher: &Path) -> Option<PathBuf> {
+    let macos = launcher.parent()?;
+    let contents = macos.parent()?;
+    if macos.file_name()? != "MacOS"
+        || contents.file_name()? != "Contents"
+        || contents.parent()?.extension()? != "app"
+    {
+        return None;
+    }
+    let player = contents.join("Helpers/TorrPlayer.app/Contents");
+    let companion = player.join("MacOS/torrplayer");
+    let renderer =
+        player.join("Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface");
+    (executable(&companion) && executable(&renderer)).then_some(companion)
+}
+
+fn installed_player_name(id: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        installed_player(id).map(|app| app.display_name().to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_installed_player::application_name(id)
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn installed_player(id: &str) -> Option<gio::DesktopAppInfo> {
     gio::DesktopAppInfo::new(id).filter(|application| application.supports_uris())
 }
 
+#[cfg(target_os = "linux")]
 async fn pick_application(window: &WebviewWindow) -> Result<Option<String>> {
     let parent = window.clone();
     let (send, receive) = oneshot::channel();
@@ -693,10 +899,15 @@ pub(crate) async fn player_choice(
                 && window.url()?.origin() == state.origin.origin(),
             "player choices require the standalone window"
         );
-        let picked = match choice {
+        let picked: Option<String> = match choice {
+            #[cfg(target_os = "linux")]
             Choice::PickApplication => pick_application(&window).await?,
+            #[cfg(target_os = "macos")]
+            Choice::PickApplication => {
+                crate::macos_installed_player::pick_application(&window).await?
+            }
             Choice::Stop { stopped_installed } => {
-                state.switch_to_built_in(stopped_installed).await?;
+                state.switch_to_built_in(stopped_installed, None).await?;
                 None
             }
             Choice::Invalidate => {
@@ -762,49 +973,38 @@ pub(crate) async fn player_choice(
             }
             Choice::Launch {
                 player,
+                generation,
                 ref target,
                 stopped_installed,
             } => {
                 match player {
-                    Player::Torrplay => state.launch(target.clone(), stopped_installed).await?,
-                    Player::Installed => {
+                    Player::Torrplay => {
                         state
-                            .launch_installed(target.clone(), stopped_installed)
+                            .launch(target.clone(), stopped_installed, generation)
                             .await?
                     }
-                    Player::BuiltIn => state.switch_to_built_in(stopped_installed).await?,
+                    Player::Installed => {
+                        state
+                            .launch_installed(target.clone(), stopped_installed, generation)
+                            .await?
+                    }
+                    Player::BuiltIn => {
+                        state
+                            .switch_to_built_in(stopped_installed, Some(generation))
+                            .await?
+                    }
                 }
                 None
             }
             _ => None,
         };
-        let mut preferences = state
-            .preferences
-            .lock()
-            .map_err(|_| anyhow::anyhow!("player settings are unavailable"))?;
-        let mut next = Preferences {
-            player: preferences.player,
-            application_id: preferences.application_id.clone(),
-        };
-        match choice {
-            Choice::Set { player } => {
-                let options = state.options(&preferences);
-                ensure!(
-                    match player {
-                        Player::BuiltIn => true,
-                        Player::Torrplay => options.torrplay,
-                        Player::Installed => options.installed.is_some(),
-                    },
-                    "the selected player is unavailable"
-                );
-                next.player = player;
-            }
-            Choice::PickApplication if picked.is_some() => next.application_id = picked,
-            _ => return Ok(state.options(&preferences)),
-        }
-        state.change(&next)?;
-        *preferences = next;
-        Ok(state.options(&preferences))
+        let app = window.app_handle().clone();
+        tokio::task::spawn_blocking(move || {
+            app.state::<NativePlayers>()
+                .preference_options(choice, picked)
+        })
+        .await
+        .context("reading player preferences")?
     }
     .await
     .map_err(|error: anyhow::Error| error.to_string())
@@ -814,26 +1014,147 @@ pub(crate) async fn player_choice(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_second_stop_can_hurry_shutdown_while_an_installed_launch_is_pending() -> Result<()> {
+    #[test]
+    fn finds_only_the_complete_executable_companion_in_the_app_bundle() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
         let directory = tempfile::tempdir()?;
+        let contents = directory.path().join("Moved TorrPlay.app/Contents");
+        let launcher = contents.join("MacOS/torrplay-desktop");
+        let helper_directory = contents.join("Helpers/TorrPlayer.app/Contents");
+        let companion = helper_directory.join("MacOS/torrplayer");
+        let renderer = helper_directory
+            .join("Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface");
+        for binary in [&companion, &renderer] {
+            fs::create_dir_all(
+                binary
+                    .parent()
+                    .context("locating the executable directory")?,
+            )?;
+        }
+
+        fs::write(&companion, [])?;
+        fs::set_permissions(&companion, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(bundled_player(&launcher), None);
+
+        fs::write(&renderer, [])?;
+        fs::set_permissions(&renderer, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(bundled_player(&launcher), None);
+
+        fs::set_permissions(&renderer, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(bundled_player(&launcher), Some(companion));
+        assert_eq!(
+            bundled_player(&directory.path().join("torrplay-desktop")),
+            None
+        );
+        Ok(())
+    }
+
+    fn test_players(directory: &Path) -> Result<NativePlayers> {
         let origin = Url::parse("http://127.0.0.1:12345/")?;
-        let players = NativePlayers {
+        Ok(NativePlayers {
             capability_key: String::new(),
-            settings: directory.path().join("player.json"),
+            settings: directory.join("player.json"),
             preferences: Mutex::new(Preferences::default()),
             recovery: Arc::new(AsyncMutex::new(ProgressRecovery::new(
                 origin.clone(),
-                directory.path(),
+                directory,
             )?)),
             origin,
             session: AsyncMutex::new(None),
             installed_active: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            installed_playlist: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            installed_dispatch: Mutex::new(()),
             stopping: AtomicBool::new(false),
             generation: Arc::new(AtomicU64::new(0)),
             progress_identity: ProgressIdentity::default(),
             unconfirmed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_queued_launch_cannot_adopt_the_next_generation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let outgoing = players.options(&Preferences::default()).generation;
+        players.stop(SessionAction::Cancel).await?;
+        let target = PlayTarget {
+            profile_id: "old-profile".into(),
+            torrent_id: "torrent".into(),
+            file_id: "file".into(),
+            credential: None,
+            start_at: None,
         };
+        let error = players
+            .launch_installed(target, false, outgoing)
+            .await
+            .expect_err("a queued launch should be rejected before looking up its target");
+        assert_eq!(error.to_string(), "playback identity changed");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn installed_dispatch_rejects_an_invalidated_identity_or_shutdown() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let outgoing = players.generation.load(Ordering::Acquire);
+        let mut submissions = 0;
+        players.submit_installed_launch(outgoing, || {
+            assert!(matches!(
+                players.installed_dispatch.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            submissions += 1;
+        })?;
+        players.stop(SessionAction::Cancel).await?;
+        assert!(
+            players
+                .submit_installed_launch(outgoing, || submissions += 1)
+                .is_err()
+        );
+        players.shutdown(std::future::pending()).await?;
+        let stopped = players.generation.load(Ordering::Acquire);
+        assert!(
+            players
+                .submit_installed_launch(stopped, || submissions += 1)
+                .is_err()
+        );
+        assert_eq!(submissions, 1);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn shutdown_removes_the_playlist_even_while_launch_is_pending() -> Result<()> {
+        for forced in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let players = test_players(directory.path())?;
+            let launch = if forced {
+                Some(players.session.lock().await)
+            } else {
+                None
+            };
+            let playlist = crate::macos_installed_player::playlist(&players.origin)?;
+            let path = playlist.path().to_owned();
+            *players
+                .installed_playlist
+                .lock()
+                .map_err(|_| anyhow::anyhow!("locking the test playlist"))? = Some(playlist);
+            let shutdown = players.shutdown(async {}).await;
+            assert_eq!(shutdown.is_err(), forced);
+            assert!(!path.exists(), "forced shutdown: {forced}");
+            drop(launch);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_second_stop_can_hurry_shutdown_while_an_installed_launch_is_pending() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
         let dispatch = players.session.lock().await;
         let (force, forced) = oneshot::channel();
         let shutdown = players.shutdown(async {

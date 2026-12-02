@@ -23,6 +23,7 @@ SPDX-License-Identifier: MIT
     torrentTitle,
   } from "../lib/describe";
   import { t } from "../lib/i18n/index.svelte";
+  import type { Player } from "../lib/player/choice.svelte";
   import { libraryPath, temporaryTorrentsPath, titlePath, watchPath } from "../lib/routes";
   import { toneOf } from "../lib/tone";
 
@@ -35,14 +36,26 @@ SPDX-License-Identifier: MIT
     temporary: TorrentPage | undefined;
     error: string | undefined;
     canResume: boolean;
+    selectedPlayer: (path: string) => Player | undefined;
+    onselectplayer: (path: string, player: Player) => void;
     /** The URL of a torrent's poster, or `undefined` without one. */
     poster: (torrent: Torrent) => string | undefined;
     ondismiss: (entry: UpNextEntry) => void;
     onretry: () => void;
   }
 
-  let { entries, recent, temporary, error, canResume, poster, ondismiss, onretry }: Props =
-    $props();
+  let {
+    entries,
+    recent,
+    temporary,
+    error,
+    canResume,
+    selectedPlayer,
+    onselectplayer,
+    poster,
+    ondismiss,
+    onretry,
+  }: Props = $props();
 
   const lead = $derived(entries?.[0]);
   const rest = $derived(entries?.slice(1) ?? []);
@@ -75,6 +88,9 @@ SPDX-License-Identifier: MIT
   {#if entries === undefined}
     <p class="text-text-muted" role="status">{t().common.loading}</p>
   {:else if lead}
+    {@const playback = watchPath(lead.torrent.id, lead.file.id)}
+    {@const selected = selectedPlayer(playback)}
+    {@const resume = selected === undefined ? canResume : selected !== "installed"}
     {@const subject = entrySubject(lead)}
     {@const note = lead.reason === "next_episode" ? undefined : resumeNote(lead.progress)}
     <Hero
@@ -101,15 +117,20 @@ SPDX-License-Identifier: MIT
       <div class="mt-2 flex flex-wrap items-center gap-2 md:gap-4">
         <!-- When the actions stack, this spans both sides so Up and Down can reach Dismiss. -->
         <a
-          href={watchPath(lead.torrent.id, lead.file.id)}
+          href={playback}
           data-playback
+          data-playback-choice
           data-focus-start
           class="btn btn-hero max-md:px-3 max-md:@max-[18rem]:h-auto max-md:@max-[18rem]:min-h-12 max-md:@max-[18rem]:w-full max-md:@max-[18rem]:wrap-anywhere"
         >
           <Icon name="play" class="size-4" />
-          {canResume && lead.reason !== "next_episode" ? t().progress.resume : t().common.play}
+          {resume && lead.reason !== "next_episode" ? t().progress.resume : t().common.play}
         </a>
-        <PlayerChooser path={watchPath(lead.torrent.id, lead.file.id)} appearance="hero" />
+        <PlayerChooser
+          appearance="hero"
+          {selected}
+          onselect={(player) => onselectplayer(playback, player)}
+        />
         <!-- On phones, keep this link in the same column as Dismiss. -->
         <a
           href={titlePath(lead.torrent.id)}
@@ -167,7 +188,6 @@ SPDX-License-Identifier: MIT
                   </span>
                 </span>
               </a>
-              <PlayerChooser path={watchPath(entry.torrent.id, entry.file.id)} />
               {@render dismiss(entry, "text-text-muted")}
             </li>
           {/each}

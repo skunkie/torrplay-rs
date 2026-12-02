@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::playback_state::{Track, TrackKind};
 use crate::{
     ACCENT_TEXT, ControlIcon, ControlTooltip, FOCUS, HERO_TEXT, Player, RAISED, SURFACE, TILE,
-    control_icon, title_bar,
+    control_icon,
 };
 
 pub const MENU_WIDTH: f32 = 300.0;
@@ -59,16 +59,17 @@ impl Player {
 
     fn menu_height(&self, menu: TrackMenu, window: &Window) -> Pixels {
         let rows = self.track_count(menu.kind) + usize::from(menu.kind == TrackKind::Subtitle);
-        let title_bar_height = if title_bar::visible(window) {
-            title_bar::HEIGHT
+        let available = window.viewport_size().height - px(self.controls_height() + MENU_GAP);
+        #[cfg(target_os = "linux")]
+        let available = if crate::title_bar::visible(window) {
+            available - px(crate::title_bar::HEIGHT)
         } else {
-            0.0
+            available
         };
-        let available = window.viewport_size().height
-            - px(self.controls_height() + MENU_GAP + title_bar_height);
         px(MENU_PADDING + MENU_ROW * rows.min(MENU_VISIBLE_ROWS) as f32).min(available.max(px(0.0)))
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn layout_video(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(target) = &self.video_target
             && let Err(error) = target.layout(window, self.track_menu.is_some())
@@ -85,6 +86,7 @@ impl Player {
             self.track_buttons[kind.index()].focus(window);
             self.track_scroll = ScrollHandle::new();
             self.track_menu = Some(TrackMenu { kind, cursor: None });
+            #[cfg(target_os = "linux")]
             self.layout_video(window, cx);
             cx.notify();
         }
@@ -98,6 +100,7 @@ impl Player {
                 self.focus.focus(window);
             }
             self.show_controls(cx);
+            #[cfg(target_os = "linux")]
             self.layout_video(window, cx);
             cx.notify();
         }

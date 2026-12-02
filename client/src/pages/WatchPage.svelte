@@ -20,9 +20,10 @@ SPDX-License-Identifier: MIT
   import { AudioTracks } from "../lib/player/audio-tracks.svelte";
   import {
     explicitPlayback,
-    type Player,
     playerChoice,
     saveBuiltIn,
+    selectedPlaybackPlayer,
+    selectPlaybackPlayer,
     updateChoice,
   } from "../lib/player/choice.svelte";
   import { feedOf, sampleOf, subtitleHost, trackPlayback } from "../lib/player/media";
@@ -77,6 +78,8 @@ SPDX-License-Identifier: MIT
         playerChoice.options.external),
   );
   let held = $state(false);
+  const choiceKey = $derived(`watch:${watchPath(torrentId, fileId)}`);
+  const selected = $derived(selectedPlaybackPlayer(choiceKey));
 
   $effect(() => {
     if (
@@ -90,6 +93,7 @@ SPDX-License-Identifier: MIT
     if (playerChoice.pending || playerChoice.changingIdentity) return;
     const installed = playerChoice.options?.installed_active === true;
     if (installed && !confirm(t().playerChoice.stopInstalled)) return;
+    selectPlaybackPlayer(choiceKey, undefined);
     playerChoice.pending = true;
     try {
       await updateChoice({ action: "stop", stopped_installed: installed });
@@ -110,15 +114,15 @@ SPDX-License-Identifier: MIT
     await Promise.all([exitPlaybackFullscreen(media), tick().then(() => outgoing?.release())]);
   }
 
-  function choosePlayer(player: Player) {
-    if (player === "built_in") {
-      if (held || blocked) void playBuiltIn();
+  function playSelectedPlayer() {
+    const player = selected;
+    if (!player || player === "built_in" || playerChoice.pending || playerChoice.changingIdentity)
       return;
-    }
     const sample = media && sampleOf(media);
-    explicitPlayback(watchPath(torrentId, fileId), player, sample?.position, () =>
-      prepareExternal(sample),
-    );
+    explicitPlayback(watchPath(torrentId, fileId), player, sample?.position, () => {
+      selectPlaybackPlayer(choiceKey, undefined);
+      return prepareExternal(sample);
+    });
   }
 
   async function load(): Promise<void> {
@@ -327,10 +331,20 @@ SPDX-License-Identifier: MIT
   {#if playerChoice.supported && file}
     <div class="flex min-w-0 flex-wrap items-center gap-2">
       <PlayerChooser
-        path={watchPath(torrentId, fileId)}
         appearance="player"
-        onselect={choosePlayer}
+        {selected}
+        onselect={(player) => selectPlaybackPlayer(choiceKey, player)}
       />
+      {#if selected && selected !== "built_in"}
+        <button
+          type="button"
+          class="btn btn-glass"
+          disabled={playerChoice.pending || playerChoice.changingIdentity}
+          onclick={playSelectedPlayer}
+        >
+          {selected !== "installed" && (media || startAt) ? t().progress.resume : t().common.play}
+        </button>
+      {/if}
       {#if playerChoice.pending}
         <p role="status" class="text-meta text-hero-muted">{t().playerChoice.launching}</p>
       {/if}
@@ -340,11 +354,11 @@ SPDX-License-Identifier: MIT
       {#if playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
         <p role="status" class="alert text-text-muted">{t().playerChoice.progressUnconfirmed}</p>
       {/if}
-      {#if held}
+      {#if held || (blocked && selected === "built_in")}
         <button
           type="button"
           class="btn btn-secondary"
-          disabled={playerChoice.pending}
+          disabled={playerChoice.pending || playerChoice.changingIdentity}
           onclick={playBuiltIn}
         >
           {t().playerChoice.playBuiltIn}

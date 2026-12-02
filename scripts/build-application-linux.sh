@@ -57,8 +57,8 @@ cargo build --release --locked --manifest-path player/Cargo.toml \
   --target-dir target/gpui-player
 mkdir -p desktop/binaries
 cp target/release/torrplay "desktop/binaries/torrplay-$target"
-strip --strip-unneeded -o "desktop/binaries/torrplay-gpui-player-$target" \
-  target/gpui-player/release/torrplay-gpui-player
+strip --strip-unneeded -o "desktop/binaries/torrplayer-$target" \
+  target/gpui-player/release/torrplayer
 read -r -a mpv_cflags <<< "$(pkg-config --cflags mpv)"
 read -r -a mpv_libs <<< "$(pkg-config --libs mpv)"
 cc -std=c11 -O2 -Wall -Wextra -Werror "${mpv_cflags[@]}" player/mpv-surface.c \
@@ -104,7 +104,7 @@ tar -cf "$work/mpv-source.tar" -C "$work/mpv-source" .
 cat >"$work/linux.json" <<'EOF'
 {
   "bundle": {
-    "externalBin": ["binaries/torrplay", "binaries/torrplay-gpui-player", "binaries/torrplay-mpv-surface"],
+    "externalBin": ["binaries/torrplay", "binaries/torrplayer", "binaries/torrplay-mpv-surface"],
     "linux": {
       "appimage": { "files": { "/usr/bin/mpv": "/usr/bin/mpv" } }
     }
@@ -201,7 +201,7 @@ control="$work/root/DEBIAN/control"
 mkdir "$work/debian"
 printf 'Source: torrplay\n\nPackage: torrplay\nArchitecture: any\n' >"$work/debian/control"
 depends=$(cd "$work" && dpkg-shlibdeps -O root/usr/bin/torrplay-desktop root/usr/bin/torrplay \
-  root/usr/bin/torrplay-gpui-player root/usr/bin/torrplay-mpv-surface)
+  root/usr/bin/torrplayer root/usr/bin/torrplay-mpv-surface)
 depends=${depends#shlibs:Depends=}
 [[ $depends == *libc6* ]] || {
   echo "dpkg-shlibdeps found no C library dependency: $depends" >&2

@@ -46,16 +46,16 @@ fn serve(
         let torrplay::StopRequests { shutdown, hurry } = torrplay::termination_or(async {
             let _ = stop.await;
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (force, forced) = tokio::sync::watch::channel(false);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut force_player_wait = forced.clone();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let server_hurry = async move {
             let mut forced = forced;
             let _ = forced.wait_for(|forced| *forced).await;
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let server_hurry = hurry;
         let server = torrplay::run_server(
             config,
@@ -64,7 +64,7 @@ fn serve(
                 let shell = opener.state::<Shell>();
                 shell.advance(Stage::Running);
                 let opened = window::window_url(listening).and_then(|own| {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if (listening.ip().is_loopback() || listening.ip().is_unspecified())
                         && let Err(error) = config.data_dir().and_then(|data_dir| {
                             crate::player_choice::NativePlayers::attach(
@@ -76,6 +76,21 @@ fn serve(
                     {
                         tracing::warn!(%error, "standalone player choices are unavailable");
                     }
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Native Quit can wait for this server thread on the
+                        // main thread. Queue the UI work and never wait for it.
+                        let application = opener.clone();
+                        opener.run_on_main_thread(move || {
+                            if application.state::<Shell>().stage() != Stage::Stopping
+                                && let Err(error) = window::open_window(&application, own)
+                            {
+                                window_failed(&application, error);
+                            }
+                        })?;
+                        Ok(())
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     window::open_window(&opener, own)
                 });
                 if let Err(error) = opened {
@@ -87,7 +102,7 @@ fn serve(
                 shutdown: async {
                     shutdown.await;
                     stopping.state::<Shell>().advance(Stage::Stopping);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if let Some(players) =
                         stopping.try_state::<crate::player_choice::NativePlayers>()
                         && let Err(error) = players
@@ -102,7 +117,7 @@ fn serve(
                 hurry: server_hurry,
             },
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // A second signal can arrive while a native launch is still
             // holding up the first stop request, before server drain starts.
@@ -115,7 +130,7 @@ fn serve(
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         server.await
     });
     runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN);
@@ -451,6 +466,8 @@ pub fn main() -> ExitCode {
 
 fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::Result<()> {
     let (stop, stopped) = oneshot::channel();
+    #[cfg(target_os = "macos")]
+    let (server_finished, server_done) = std::sync::mpsc::channel();
     let app = tauri::Builder::default()
         // First, so a second launch ends before the rest of it starts anything.
         .plugin(tauri_plugin_single_instance::init(
@@ -473,11 +490,11 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
         .manage(Shell::new(stop, options))
         .manage(Pages::default());
     #[cfg(target_os = "linux")]
-    let app = app
-        .plugin(tauri_plugin_shell::init())
-        .invoke_handler(tauri::generate_handler![
-            crate::player_choice::player_choice
-        ]);
+    let app = app.plugin(tauri_plugin_shell::init());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let app = app.invoke_handler(tauri::generate_handler![
+        crate::player_choice::player_choice
+    ]);
     #[cfg(target_os = "macos")]
     let app = app.menu(macos_menu).on_menu_event(|app, event| {
         if event.id() == HELP_ITEM_ID {
@@ -514,6 +531,8 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
                     )?;
                     serve(&config, format, &handle, stopped)
                 });
+                #[cfg(target_os = "macos")]
+                let _ = server_finished.send(());
                 let shell = handle.state::<Shell>();
                 let code = if let Some(error) = shell.take_window_failure() {
                     report_failure(&handle, &error, Some(Notice::CouldNotStart));
@@ -538,7 +557,7 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
         })
         .build(tauri::generate_context!())
         .context("starting the application")?;
-    app.run(|app, event| match event {
+    app.run(move |app, event| match event {
         RunEvent::ExitRequested {
             code: None, api, ..
         } => {
@@ -550,6 +569,24 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
         // The new run starts here, once the single instance's lock is let go, which Tauri
         // does only on cleaning up after this event.
         RunEvent::Exit => {
+            #[cfg(target_os = "macos")]
+            {
+                // AppKit's applicationWillTerminate can reach this event
+                // directly for Quit from the menu or Dock. The player and
+                // server stop on the server thread, before its UI cleanup.
+                app.state::<Shell>().request_stop();
+                // Allow the full server drain after the native handoff or
+                // progress save settles, then let the server runtime stop.
+                let wait = std::time::Duration::from_secs(15)
+                    + torrplay::SHUTDOWN_TIMEOUT_DEFAULT
+                    + torrplay::RUNTIME_SHUTDOWN;
+                if server_done.recv_timeout(wait).is_err() {
+                    tracing::warn!("macOS quit could not wait for server shutdown");
+                }
+                if let Some(players) = app.try_state::<crate::player_choice::NativePlayers>() {
+                    players.withdraw_installed_playlist_on_exit();
+                }
+            }
             if let Some(arguments) = app.state::<Shell>().relaunch_arguments() {
                 app.cleanup_before_exit();
                 let mut env = tauri::Env::default();
