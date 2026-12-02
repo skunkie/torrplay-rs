@@ -545,6 +545,22 @@ outcome and a recovery action that reuses the original source when
 available. Verify that this flow also offers Add when the source is
 unavailable and obtains a fresh playback grant when re-add requires one.
 
+### TorrPlayer keyboard input on Linux
+
+GPUI's X11 backend reports key repeats as fresh presses, so holding a
+key can repeatedly trigger a toggle such as fullscreen. Keep **F** as
+the fullscreen shortcut and defer assigning **Enter** to fullscreen on
+Linux until TorrPlay can use a GPUI release with X11 repeat detection.
+Track [the upstream GPUI fix](https://github.com/zed-industries/zed/pull/67118).
+
+Validate that release on native X11 and XWayland before enabling the
+shortcut. Check that holding **F** or **Enter** toggles fullscreen once,
+a tap immediately after focus arrives works, and **Enter** held in
+another window does not activate TorrPlayer when it gains focus. Check
+that **Space** still toggles playback, **Enter** activates its focused
+button or track without activating one that gained focus mid-press, and
+arrow keys still repeat for seeking and volume.
+
 ### macOS verification and future Windows port
 
 Test the standalone Apple Silicon build with a local synthetic stream
