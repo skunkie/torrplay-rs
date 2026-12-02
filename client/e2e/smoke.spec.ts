@@ -1019,9 +1019,13 @@ test.describe("on the real server", () => {
       const invoke: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
         async ({ action }: { action: string }, before?: Promise<void>) => {
           await before;
+          if (action === "stop" && sessionStorage.getItem("reject-recovery-stop") === "yes") {
+            throw new Error("The player did not stop");
+          }
           if (action !== "launch")
             return {
               ...options,
+              torrplay: sessionStorage.getItem("torrplayer-unavailable") !== "yes",
               unconfirmed: sessionStorage.getItem("progress-warning") === "on",
             };
           sessionStorage.setItem("fullscreen-at-launch", String(!!document.fullscreenElement));
@@ -1144,18 +1148,73 @@ test.describe("on the real server", () => {
       await expect
         .poll(() => page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")))
         .toBe("false");
-      const recover = page.getByRole("button", { name: "Play in built-in player" });
-      await expect(recover).toBeVisible();
-      if (!afterEpisode) {
-        const chooser = page.getByRole("button", { name: "Choose player" });
+      const chooser = page.getByRole("button", { name: "Choose player" });
+      const recover = page.getByRole("button", { name: /^(Play|Resume)$/ });
+      const direct = page.getByRole("button", { name: "Play in built-in player" });
+      await expect(chooser).toBeVisible();
+      await expect(recover).toHaveCount(0);
+      await expect(direct).toHaveCount(0);
+      if (afterEpisode) {
+        // Leave room for the chooser only above the trigger.
+        await chooser.evaluate((button) => {
+          button.style.position = "fixed";
+          button.style.bottom = "12px";
+        });
+      }
+      await chooser.click();
+      const builtIn = page.getByRole("button", { name: "Built-in player", exact: true });
+      if (afterEpisode) {
+        const torrPlayer = page.getByRole("button", { name: "TorrPlayer", exact: true });
+        await expect(builtIn).toBeFocused();
+        await page.keyboard.press("Tab");
+        await expect(torrPlayer).toBeFocused();
+        const watchUrl = page.url();
+        await page.evaluate(() => sessionStorage.setItem("torrplayer-unavailable", "yes"));
+        await expect(torrPlayer).toHaveCount(0);
+        await expect(builtIn).toBeFocused();
+        await page.keyboard.press("Escape");
+        await expect(chooser).toBeFocused();
+        await expect(page).toHaveURL(watchUrl);
         await chooser.click();
-        await page.getByRole("button", { name: "Built-in player", exact: true }).click();
-        await expect(chooser).toContainText("Built-in player");
-        await expect(page.getByRole("button", { name: /^(Play|Resume)$/ })).toHaveCount(0);
-        await expect(recover).toHaveCount(1);
+
+        const gapAbove = () =>
+          chooser.evaluate((button) => {
+            const popup = document.getElementById(button.getAttribute("aria-controls") ?? "");
+            return (
+              button.getBoundingClientRect().top - (popup?.getBoundingClientRect().bottom ?? 0)
+            );
+          });
+        await expect.poll(gapAbove).toBeCloseTo(4);
+        await page.evaluate(() => sessionStorage.removeItem("torrplayer-unavailable"));
+        await expect(torrPlayer).toBeVisible();
+        await expect(builtIn).toBeFocused();
+        await expect.poll(gapAbove).toBeCloseTo(4);
+        await page.evaluate(() => sessionStorage.setItem("torrplayer-unavailable", "yes"));
+        await expect(torrPlayer).toHaveCount(0);
+        await expect.poll(gapAbove).toBeCloseTo(4);
+      }
+      if (!afterEpisode) {
+        const torrPlayer = page.getByRole("button", { name: "TorrPlayer", exact: true });
+        await expect(torrPlayer).toBeVisible();
+        await page.evaluate(() => sessionStorage.setItem("torrplayer-unavailable", "yes"));
+        await expect(torrPlayer).toHaveCount(0);
+      }
+      await builtIn.click();
+      await expect(chooser).toContainText("Built-in player");
+      await expect(recover).toBeVisible();
+      await expect(direct).toHaveCount(0);
+      if (!afterEpisode) {
+        await page.evaluate(() => sessionStorage.setItem("reject-recovery-stop", "yes"));
         await recover.click();
-        await expect(chooser).toHaveAccessibleName("Choose player");
-        await expect(recover).toHaveCount(0);
+        await expect(page.getByText("The selected player could not start.")).toBeVisible();
+        await expect(chooser).toContainText("Built-in player");
+        await expect(video).toHaveCount(0);
+        await expect(recover).toBeEnabled();
+
+        await page.evaluate(() => sessionStorage.removeItem("reject-recovery-stop"));
+        await recover.click();
+        await expect(chooser).toHaveCount(0);
+        await expect(video).toBeVisible();
       }
     });
   }

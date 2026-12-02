@@ -827,6 +827,24 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(self.run_it("--invented").returncode, 2)
 
 
+def select_built_in_for_recovery(driver):
+    chooser = "//button[@popovertarget and normalize-space()='Choose player']"
+    action = (
+        "//button[@popovertarget and starts-with(normalize-space(),'Choose player')]"
+        "/parent::div/parent::div/button[normalize-space()='Play' or normalize-space()='Resume']"
+    )
+    wait_until(lambda: driver._find(chooser), 15, "the watch player chooser")
+    direct = "//button[normalize-space()='Play in built-in player']"
+    if driver._find(action) or driver._find(direct):
+        raise AssertionError("playback was offered before a choice was made")
+    driver.click(chooser)
+    driver.click("//button[contains(@class,'player-menu-item') and normalize-space()='Built-in player']")
+    wait_until(lambda: driver._find(action), 15, "the selected built-in playback action")
+    if driver._find(direct):
+        raise AssertionError("the retired playback shortcut was shown alongside the selected action")
+    return action
+
+
 class PlayerTests(unittest.TestCase):
     """The standalone player chooser through the application's real IPC."""
 
@@ -1335,8 +1353,7 @@ event('completed', 2, 100)
                 "the repeated playback action to focus the existing companion",
             )
             driver.go(watch)
-            button = "//button[normalize-space()='Play in built-in player']"
-            wait_until(lambda: driver._find(button), 15, "the explicit switch back to built-in")
+            button = select_built_in_for_recovery(driver)
             self.assertFalse(driver.script("return !!document.querySelector('video')"))
             driver.click(button)
             wait_until(lambda: not driver._find(button), 15, "the companion to finish")
@@ -1624,8 +1641,7 @@ class PackagedPlayerTests(unittest.TestCase):
                 resume_checkpoint, 30, "TorrPlayer to save a position of at least three seconds",
             )
             driver.go(f"/watch/{torrent['id']}/{media_file['id']}")
-            switch = "//button[normalize-space()='Play in built-in player']"
-            wait_until(lambda: driver._find(switch), 15, "the built-in playback action")
+            switch = select_built_in_for_recovery(driver)
             self.assertTrue(
                 player_running(),
                 "TorrPlayer and its renderer must still be running before the switch",

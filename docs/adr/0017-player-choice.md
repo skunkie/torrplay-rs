@@ -46,9 +46,8 @@ without relearning the controls.
 Use the client design system from [ADR 11](0011-web-client.md) for every
 player choice and recovery control:
 
-- Match the adjacent playback action on title heroes. Use the secondary
-  button treatment for playback recovery. Keep the chooser's popup above
-  neighboring cards and dialogs.
+- Match the adjacent playback action on title heroes. Keep the chooser's
+  popup above neighboring cards and dialogs.
   Align it to the button's left edge when it fits, and keep it inside the
   window near the right edge. Use the same surface, spacing, and
   44-pixel minimum option height as the built-in player's track menus.
@@ -56,9 +55,10 @@ player choice and recovery control:
   settings rows. Use a secondary button for the application picker and
   keep the selected application's name next to it. The picker and native
   installer follow the platform's appearance.
-- Use the watch page's status, alert, and secondary action styles for
-  launch, recovery, and progress messages. Keep the watch header's
-  chooser and focus behavior when the watch page shows a playback error.
+- Use the watch page's status and alert styles for launch and progress
+  messages. After the viewer chooses a player, use the same glass
+  **Play** or **Resume** button for switching and recovery. Keep the
+  watch header's chooser and focus behavior when playback fails.
   Use the same native confirmation as other navigation guards when a viewer
   must stop an installed player before starting built-in playback.
 - Keep the player's dark surfaces, scrims, and accent colors. In both
@@ -122,8 +122,8 @@ reloads, and the built-in player's next-episode countdown use the
 built-in player and leave the saved default alone. If TorrPlay has a
 pending native launch, a GPUI session, or an outstanding installed-player
 handoff, passive navigation can open the watch page. Starting playback
-there requires an explicit **Play in built-in player** action and follows
-the switch rules below.
+there requires choosing a player and pressing **Play** or **Resume**.
+This follows the switch rules below.
 
 Previous and next episode buttons inside a player stay in that player.
 They preserve fullscreen and leave the saved default alone. Switching
@@ -141,11 +141,12 @@ player. Canceling confirmation to stop an installed player preserves the
 choice. Leaving the page discards an unused choice. Individual episode
 and file rows use the saved default.
 On the watch page, selecting a player reveals a separate playback action
-when a handoff is needed. That action follows the same desktop launch
-and progress handoff rules. Escape, Back on a remote, or a selection
-closes the chooser and restores focus to its trigger. The chooser uses
-the client's English and Russian labels and follows its keyboard and
-remote navigation conventions.
+when a handoff is needed. During recovery, keep the chooser available
+even when only the built-in player is available. The action follows the
+same desktop launch and progress handoff rules. Escape, Back on a
+remote, or a selection closes the chooser and restores focus to its
+trigger. The chooser uses the client's English and Russian labels and
+follows its keyboard and remote navigation conventions.
 
 The desktop shell records a pending native launch before starting the
 handoff or dispatching the launch. Repeated activation of the same
@@ -156,9 +157,9 @@ show the page without starting the built-in player or its preload.
 On success, replace the pending state with the active GPUI session or
 outstanding installed-player handoff as one transition. On failure or
 cancellation, clear it once the shell knows the launch cannot still
-start, then make **Play in built-in player** available. Use launch
-mechanisms that provide a bounded result or cancellation that prevents
-a late start.
+start, then let the viewer choose a player for the next attempt. Use
+launch mechanisms that provide a bounded result or cancellation that
+prevents a late start.
 
 Bind the pending launch to its originating authentication session and
 profile. The client includes the native generation in each launch request
@@ -180,11 +181,11 @@ the local server.
 For GPUI, startup succeeds when the player confirms that it loaded
 the media and resolved the requested starting position. On an explicit
 failure, early exit, or startup timeout, cancel and reap the GPUI
-process before offering **Play in built-in player**. Ignore readiness
+process before allowing another playback attempt. Ignore readiness
 from a canceled launch. For an installed player, the shell can report
 whether the OS accepted the launch. A later decoder error may only be
-visible in that app, so keep **Play in built-in player** available in
-TorrPlay after an external handoff. Unavailability or a launch failure
+visible in that app, so keep the player chooser available in TorrPlay
+after an external handoff. Unavailability or a launch failure
 leaves the saved default in place.
 
 The desktop owns one GPUI session at a time. If GPUI is already playing
@@ -204,10 +205,9 @@ outstanding handoff. Keep that state in the desktop shell for the current run
 so it survives page navigation and reloads. Before starting another
 playback action, ask the viewer to confirm that they have stopped the
 external playback. Confirmation clears the handoff and proceeds with
-the requested action, including **Play in built-in player**. Canceling
-leaves the handoff outstanding and starts no playback. Start a new
-desktop run with no outstanding handoff. The local server stops on
-desktop shutdown.
+the requested action. Canceling leaves the handoff outstanding and
+starts no playback. Start a new desktop run with no outstanding
+handoff. The local server stops on desktop shutdown.
 
 ### Playback handoff
 
