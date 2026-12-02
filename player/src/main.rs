@@ -6,7 +6,9 @@ use std::cell::{Cell, RefCell};
 use std::io::{self, BufRead, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,31 +19,34 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use gpui::{
     App, Application, Bounds, Context, Div, FocusHandle, FontWeight, MouseButton, PathBuilder,
-    Pixels, Point, RenderImage, ScrollHandle, Subscription, Task, Timer, TitlebarOptions, Window,
-    WindowBounds, WindowDecorations, WindowOptions, canvas, div, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgb, rgba, size,
+    Pixels, Point, RenderImage, ScrollHandle, Task, Timer, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, canvas, div, img, linear_color_stop, linear_gradient, point, prelude::*, px,
+    rgb, rgba, size,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smol::{channel, future};
 use url::Url;
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt, CreateWindowAux, WindowClass,
-};
-use x11rb::rust_connection::RustConnection;
 
+#[cfg(target_os = "linux")]
+mod linux_video;
 mod playback_state;
 mod surface_frames;
+#[cfg(target_os = "linux")]
 mod title_bar;
 mod track_menu;
 
+#[cfg(target_os = "linux")]
+use gpui::{Subscription, WindowDecorations};
+#[cfg(target_os = "linux")]
+use linux_video::VideoSurface;
 use surface_frames::SurfaceFrames;
 
 use playback_state::{PROPERTIES, PlaybackEvents, PlaybackState, Track, TrackKind};
 
-use track_menu::{MENU_RIGHT, MENU_WIDTH, TrackMenu};
+use track_menu::TrackMenu;
 
+const TITLE: &str = "TorrPlayer";
 const CONTROLS_HEIGHT: f32 = 100.0;
 const BAR_BUTTON_SIZE: f32 = 44.0;
 const SLIDER_HEIGHT: f32 = 24.0;
@@ -79,9 +84,22 @@ fn main() -> ExitCode {
     }
 }
 
+fn surface_helper(executable: &std::path::Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let contents = executable.parent()?.parent()?;
+        Some(contents.join("Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(executable.with_file_name("torrplay-mpv-surface"))
+    }
+}
+
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
+    #[cfg(target_os = "linux")]
     if mode.as_deref() == Some(std::ffi::OsStr::new("--mpv-version")) {
         let status = Command::new(mpv_path(std::env::current_exe().ok().as_deref()))
             .args(["--no-config", "--version"])
@@ -94,7 +112,7 @@ fn run() -> Result<()> {
     }
     let helper = std::env::current_exe()
         .ok()
-        .map(|path| path.with_file_name("torrplay-mpv-surface"))
+        .and_then(|executable| surface_helper(&executable))
         .filter(|path| path.is_file());
     if mode.as_deref() == Some(std::ffi::OsStr::new("--surface-version")) {
         let status = Command::new(helper.context("find the libmpv renderer")?)
@@ -122,8 +140,13 @@ fn run() -> Result<()> {
         }
         _ => bail!("unrecognized player argument"),
     };
+    #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
         bail!("the GPUI player needs an X11 display");
+    }
+    #[cfg(target_os = "macos")]
+    if helper.is_none() {
+        bail!("TorrPlayer needs the libmpv renderer in Contents/Helpers/TorrPlayerRenderer.app");
     }
     // Accept the URL over stdin so scoped playback tokens stay out of process arguments.
     let mut input = String::new();
@@ -153,6 +176,24 @@ fn run() -> Result<()> {
     };
 
     Application::new().run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        {
+            let reporter = playback_reporter.clone();
+            let failed = failed_in_app.clone();
+            cx.on_app_quit(move |_| {
+                let reporter = reporter.clone();
+                let failed = failed.clone();
+                // GPUI clears the windows and releases their playback before
+                // polling this future. AppKit then terminates the process.
+                async move {
+                    if let Err(error) = finish_session(failed.get(), &reporter) {
+                        eprintln!("{error:#}");
+                        std::process::exit(1);
+                    }
+                }
+            })
+            .detach();
+        }
         cx.on_window_closed(|cx| {
             // GPUI's X11 close callback still holds the platform state borrow.
             cx.spawn(async |cx| {
@@ -163,7 +204,7 @@ fn run() -> Result<()> {
         .detach();
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some(title_bar::TITLE.into()),
+                title: Some(TITLE.into()),
                 ..Default::default()
             }),
             window_bounds: Some(WindowBounds::centered(size(px(832.0), px(528.0)), cx)),
@@ -172,6 +213,7 @@ fn run() -> Result<()> {
                 px(600.0),
                 px(if helper.is_some() { 230.0 } else { 260.0 }),
             )),
+            #[cfg(target_os = "linux")]
             window_decorations: Some(WindowDecorations::Client),
             ..Default::default()
         };
@@ -191,11 +233,18 @@ fn run() -> Result<()> {
         });
         match result {
             Ok(handle) => {
+                #[cfg(target_os = "macos")]
+                cx.activate(true);
                 if let Some(owner) = owner {
                     cx.spawn(async move |cx| {
                         while !owner.closed.load(Ordering::Acquire) {
                             if owner.focus.swap(false, Ordering::AcqRel) {
-                                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    if cfg!(target_os = "macos") {
+                                        cx.activate(true);
+                                    }
+                                    window.activate_window();
+                                });
                             }
                             Timer::after(POLL_INTERVAL).await;
                         }
@@ -211,10 +260,14 @@ fn run() -> Result<()> {
             }
         }
     });
-    if failed.get() {
+    finish_session(failed.get(), &reporter)
+}
+
+fn finish_session(failed: bool, reporter: &CurrentReporter) -> Result<()> {
+    if failed {
         bail!("the GPUI player encountered a playback error");
     }
-    if let Some(reporter) = reporter.borrow().as_ref() {
+    if let Some(reporter) = reporter.borrow_mut().take() {
         reporter.finish()?;
     }
     Ok(())
@@ -404,6 +457,7 @@ impl ProgressReporter {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn mpv_path(player: Option<&Path>) -> PathBuf {
     player
         .map(|path| path.with_file_name("mpv"))
@@ -411,125 +465,14 @@ fn mpv_path(player: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("mpv"))
 }
 
-struct VideoSurface {
-    connection: RustConnection,
-    window: u32,
-}
-
-impl VideoSurface {
-    fn attach(window: &Window) -> Result<Self> {
-        let (connection, screen) = x11rb::connect(None).context("connect to the X11 display")?;
-        Self::new(connection, screen, window)
-    }
-
-    fn new(connection: RustConnection, screen: usize, window: &Window) -> Result<Self> {
-        let screen = &connection.setup().roots[screen];
-        let parent = gpui_window(&connection, screen.root)?;
-        let id = connection.generate_id()?;
-        let (top, width, height) = video_geometry(window);
-        connection
-            .create_window(
-                x11rb::COPY_DEPTH_FROM_PARENT,
-                id,
-                parent,
-                0,
-                top,
-                width,
-                height,
-                0,
-                WindowClass::INPUT_OUTPUT,
-                x11rb::COPY_FROM_PARENT,
-                &CreateWindowAux::new().background_pixel(screen.black_pixel),
-            )?
-            .check()?;
-        connection.map_window(id)?.check()?;
-        Ok(Self {
-            connection,
-            window: id,
-        })
-    }
-
-    fn layout(&self, window: &Window, menu_open: bool) -> Result<()> {
-        let (top, width, height) = video_geometry(window);
-        // A separate native child window draws above GPUI. Leave a strip
-        // beside the video while the track menu is visible.
-        let width = if menu_open {
-            let reserved = ((MENU_WIDTH + MENU_RIGHT * 2.0) * window.scale_factor()).round() as u16;
-            width.saturating_sub(reserved).max(1)
-        } else {
-            width
-        };
-        self.connection.configure_window(
-            self.window,
-            &ConfigureWindowAux::new()
-                .y(i32::from(top))
-                .width(u32::from(width))
-                .height(u32::from(height)),
-        )?;
-        self.connection.flush()?;
-        Ok(())
-    }
-}
-
-fn gpui_window(connection: &RustConnection, root: u32) -> Result<u32> {
-    // GPUI 0.2.2's X11 HasWindowHandle implementation panics. This process
-    // opens one GPUI window, which GPUI tags with its PID before mapping it.
-    let pid_atom = connection.intern_atom(true, b"_NET_WM_PID")?.reply()?.atom;
-    let top_level = connection.query_tree(root)?.reply()?.children;
-    for &id in top_level.iter().rev() {
-        let pid = connection.get_property(false, id, pid_atom, AtomEnum::CARDINAL, 0, 1)?;
-        if pid
-            .reply()
-            .ok()
-            .and_then(|property| property.value32()?.next())
-            == Some(std::process::id())
-        {
-            return Ok(id);
-        }
-    }
-    // A reparenting window manager may already have put it inside a frame.
-    for id in top_level.into_iter().rev() {
-        if let Ok(frame) = connection.query_tree(id)?.reply() {
-            for child in frame.children {
-                let pid =
-                    connection.get_property(false, child, pid_atom, AtomEnum::CARDINAL, 0, 1)?;
-                if pid
-                    .reply()
-                    .ok()
-                    .and_then(|property| property.value32()?.next())
-                    == Some(std::process::id())
-                {
-                    return Ok(child);
-                }
-            }
-        }
-    }
-    bail!("could not find the GPUI window on X11");
-}
-
-fn video_geometry(window: &Window) -> (i16, u16, u16) {
-    let viewport = window.viewport_size();
-    let scale = window.scale_factor();
-    let header = if title_bar::visible(window) {
-        title_bar::HEIGHT
-    } else {
-        0.0
-    };
-    let width = f32::from(viewport.width) * scale;
-    let height = f32::from(viewport.height - px(FALLBACK_CONTROLS_HEIGHT + header)) * scale;
-    (
-        (header * scale).round() as i16,
-        width.round().max(1.0) as u16,
-        height.round().max(1.0) as u16,
-    )
-}
-
 #[derive(Clone)]
 enum VideoTarget {
     Surface(PathBuf),
+    #[cfg(target_os = "linux")]
     X11(Rc<VideoSurface>),
 }
 
+#[cfg(target_os = "linux")]
 impl VideoTarget {
     fn new(helper: Option<PathBuf>, window: &Window) -> Result<Self> {
         match helper {
@@ -578,6 +521,7 @@ impl Playback {
                     .stdout(Stdio::piped());
                 command
             }
+            #[cfg(target_os = "linux")]
             VideoTarget::X11(surface) => {
                 let mut command = Command::new(mpv_path(std::env::current_exe().ok().as_deref()));
                 command
@@ -714,6 +658,7 @@ struct Player {
     video_target: Option<VideoTarget>,
     frame: Option<Arc<RenderImage>>,
     title: Option<String>,
+    #[cfg(target_os = "linux")]
     light_title_bar: bool,
     controls_until: Option<Instant>,
     reporter: CurrentReporter,
@@ -736,6 +681,7 @@ struct Player {
     russian: bool,
     failed: Rc<Cell<bool>>,
     _poll: Task<()>,
+    #[cfg(target_os = "linux")]
     _resize: Subscription,
 }
 
@@ -752,6 +698,7 @@ impl Player {
         let title = std::env::var("TORRPLAY_PLAYBACK_TITLE")
             .ok()
             .filter(|title| !title.is_empty());
+        #[cfg(target_os = "linux")]
         let light_title_bar =
             std::env::var_os("TORRPLAY_TITLE_BAR_THEME").is_some_and(|theme| theme == "light");
         let russian = sys_locale::get_locale().is_some_and(|locale| locale.starts_with("ru"));
@@ -762,7 +709,13 @@ impl Player {
         } else {
             POLL_INTERVAL
         };
-        let playback = VideoTarget::new(helper, window)
+        #[cfg(target_os = "linux")]
+        let target = VideoTarget::new(helper, window);
+        #[cfg(target_os = "macos")]
+        let target = helper
+            .context("missing libmpv surface helper")
+            .map(VideoTarget::Surface);
+        let playback = target
             .and_then(|target| {
                 let target = video_target.insert(target);
                 let state = PlaybackState::default();
@@ -785,6 +738,7 @@ impl Player {
         } else {
             "Could not start playback"
         });
+        #[cfg(target_os = "linux")]
         let resize = cx.observe_window_bounds(window, |player, window, cx| {
             player.layout_video(window, cx);
         });
@@ -806,7 +760,7 @@ impl Player {
                 if !matches!(active, Ok(Ok(true))) {
                     break;
                 }
-                // A refilled queue must give X11 input and redraws a turn.
+                // A refilled queue must give input and redraws a turn.
                 future::yield_now().await;
             }
         });
@@ -820,6 +774,7 @@ impl Player {
             video_target,
             frame: None,
             title,
+            #[cfg(target_os = "linux")]
             light_title_bar,
             controls_until,
             reporter,
@@ -842,6 +797,7 @@ impl Player {
             russian,
             failed,
             _poll: poll,
+            #[cfg(target_os = "linux")]
             _resize: resize,
         }
     }
@@ -984,6 +940,7 @@ impl Player {
                 self.status = None;
                 self.failed.set(false);
                 self.episode_start = Some(Instant::now() + EPISODE_START_TIMEOUT);
+                #[cfg(target_os = "linux")]
                 self.layout_video(window, cx);
             }
             Err(_) => {
@@ -1421,6 +1378,7 @@ impl Player {
             .rounded(px(12.0))
             .when(center, |button| {
                 button
+                    .on_mouse_down(MouseButton::Left, stop_video_double_click)
                     .rounded(px(if primary { 20.0 } else { 16.0 }))
                     .bg(if primary {
                         rgb(ACCENT)
@@ -1677,12 +1635,21 @@ fn overlay_gradient(angle: f32, alpha: u32) -> gpui::Background {
     )
 }
 
+fn stop_video_double_click(event: &gpui::MouseDownEvent, _: &mut Window, cx: &mut App) {
+    if event.click_count == 2 {
+        cx.stop_propagation();
+    }
+}
+
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = window.is_fullscreen();
+        #[cfg(target_os = "linux")]
         let title_bar_visible = title_bar::visible(window);
         let viewport = window.viewport_size();
-        let video_height = f32::from(viewport.height)
+        let video_height = f32::from(viewport.height);
+        #[cfg(target_os = "linux")]
+        let video_height = video_height
             - if title_bar_visible {
                 title_bar::HEIGHT
             } else {
@@ -1731,6 +1698,7 @@ impl Render for Player {
             .bg(rgb(SURFACE))
             .when(surface, |bar| {
                 bar.absolute()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .left_0()
                     .bottom_0()
                     .w_full()
@@ -1873,6 +1841,18 @@ impl Render for Player {
                     .as_ref()
                     .map(|frame| img(frame.clone()).absolute().inset_0().size_full()),
             )
+            .when(surface && self.status.is_none(), |video| {
+                video.child(div().absolute().inset_0().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|player, event: &gpui::MouseDownEvent, window, cx| {
+                        player.close_track_menu(window, cx);
+                        if event.click_count == 2 {
+                            window.toggle_fullscreen();
+                            player.show_controls(cx);
+                        }
+                    }),
+                ))
+            })
             .when(surface && show_overlays && self.status.is_none(), |video| {
                 let sizing = TransportSizing::new(f32::from(viewport.width), video_height);
                 // On short windows shift the transport just enough to clear the footer.
@@ -1890,7 +1870,7 @@ impl Render for Player {
         let menu_panel = self
             .track_menu
             .map(|menu| self.track_panel(menu, window, cx));
-        div()
+        let root = div()
             .id("player")
             .relative()
             .track_focus(&self.focus)
@@ -1986,11 +1966,13 @@ impl Render for Player {
                     }
                     cx.stop_propagation();
                 }),
-            )
-            .when(title_bar_visible, |root| {
-                root.child(title_bar::render(window, self.light_title_bar))
-            })
-            .child(video.when(menu_panel.is_some(), |video| {
+            );
+        #[cfg(target_os = "linux")]
+        let root = root.when(title_bar_visible, |root| {
+            root.child(title_bar::render(window, self.light_title_bar))
+        });
+        let root = root
+            .child(video.when(!surface && menu_panel.is_some(), |video| {
                 video.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|player, _, window, cx| {
@@ -2002,10 +1984,12 @@ impl Render for Player {
                 !surface || show_overlays || self.status.is_some(),
                 |player| player.child(bar),
             )
-            .children(menu_panel)
-            .when(title_bar_visible && !window.is_maximized(), |root| {
-                root.children(title_bar::resize_handles())
-            })
+            .children(menu_panel);
+        #[cfg(target_os = "linux")]
+        let root = root.when(title_bar_visible && !window.is_maximized(), |root| {
+            root.children(title_bar::resize_handles())
+        });
+        root
     }
 }
 
@@ -2015,6 +1999,7 @@ mod tests {
         Duration, Instant, OwnedFd, Playback, PlaybackEvents, Stdio, SurfaceFrames,
         TransportSizing, UnixStream, Url, channel,
     };
+    #[cfg(target_os = "linux")]
     use std::path::Path;
     use std::process::Command;
     use std::thread;
@@ -2036,6 +2021,7 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .expect("start synthetic renderer");
+        #[cfg(target_os = "linux")]
         let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let (wake, _notifications) = channel::bounded(1);
@@ -2062,6 +2048,7 @@ mod tests {
             }
         };
         drop(playback);
+        #[cfg(target_os = "linux")]
         assert!(
             !Path::new(&format!("/proc/{pid}")).exists(),
             "helper was not reaped"

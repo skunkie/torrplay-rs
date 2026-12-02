@@ -3,22 +3,20 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Checks the icons of a bundled TorrPlay.app on macOS: the .icns that earlier
-# macOS and the Dock of an unbundled build show, and the Assets.car that the
-# Tauri bundler compiles from desktop/icons/icon.icon with Xcode 26's actool,
-# with a dark appearance. The bundler only logs an error and leaves Assets.car
-# out when actool is older, so this fails rather than pass without it:
+# Checks an app bundle's fallback .icns and the light and dark layers in the
+# asset catalog compiled by Xcode 26's actool. Defaults to TorrPlay's .icns.
 #
 #   scripts/check-macos-icon.sh desktop/target/debug/bundle/macos/TorrPlay.app
 
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "usage: $0 APP" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "usage: $0 APP [EXPECTED_ICNS]" >&2
   exit 2
 fi
 app=$1
 root=$(cd "$(dirname "$0")/.." && pwd)
+expected=${2:-"$root/desktop/icons/icon.icns"}
 plist="$app/Contents/Info.plist"
 resources="$app/Contents/Resources"
 
@@ -35,8 +33,8 @@ version=$(actool --version --output-format human-readable-text |
 file=$(plutil -extract CFBundleIconFile raw "$plist") ||
   fail "the bundle names no icon file"
 [[ -f "$resources/${file%.icns}.icns" ]] || fail "the bundle has no $file"
-cmp -s "$resources/${file%.icns}.icns" "$root/desktop/icons/icon.icns" ||
-  fail "the bundle's $file is not desktop/icons/icon.icns"
+cmp -s "$resources/${file%.icns}.icns" "$expected" ||
+  fail "the bundle's $file differs from $expected"
 
 name=$(plutil -extract CFBundleIconName raw "$plist") ||
   fail "the bundle names no icon in an asset catalog"

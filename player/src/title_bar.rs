@@ -7,7 +7,7 @@ use gpui::{
     canvas, div, point, prelude::*, px, rgb,
 };
 
-pub(crate) const TITLE: &str = "TorrPlayer";
+use super::TITLE;
 pub(crate) const HEIGHT: f32 = 32.0;
 
 pub(crate) fn visible(window: &Window) -> bool {
