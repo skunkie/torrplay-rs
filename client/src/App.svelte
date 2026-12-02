@@ -27,7 +27,12 @@ SPDX-License-Identifier: MIT
   import { librarySearch } from "./lib/library-search.svelte";
   import { here, listPath, location, navigate, startNavigation } from "./lib/navigation.svelte";
   import { pageTitle } from "./lib/page-title.svelte";
-  import { followPlaybackAction, playerChoice, updateChoice } from "./lib/player/choice.svelte";
+  import {
+    followPlaybackAction,
+    launchPending,
+    playerChoice,
+    updateChoice,
+  } from "./lib/player/choice.svelte";
   import { poll } from "./lib/poll";
   import { loadProfiles, profiles, resetProfiles } from "./lib/profile.svelte";
   import { addPath, demo, homePath, libraryPath, match, pagePath, signInPath } from "./lib/routes";
@@ -489,12 +494,12 @@ SPDX-License-Identifier: MIT
 
 {#if page?.name !== "watch"}
   <EngineBanner />
-  {#if playerChoice.pending || playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
+  {#if launchPending() || playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
     <p
       role="status"
       class="fixed right-4 bottom-24 z-20 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4"
     >
-      {playerChoice.pending ? t().playerChoice.launching : t().playerChoice.progressUnconfirmed}
+      {launchPending() ? t().playerChoice.launching : t().playerChoice.progressUnconfirmed}
     </p>
   {/if}
 {/if}
