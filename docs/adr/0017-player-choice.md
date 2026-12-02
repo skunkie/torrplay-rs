@@ -98,8 +98,8 @@ The web version uses only the built-in player. It shows neither the
 The first desktop rollout is the standalone Linux application. It offers
 GPUI when the companion is available on X11 or XWayland. The standalone
 macOS application offers installed players in the universal macOS 15+
-package. The desktop also detects TorrPlayer when placed in an Apple
-Silicon app bundle. The Linux service client, Windows bundles,
+package. The Apple Silicon package for macOS 26 or later also offers
+bundled TorrPlayer. The Linux service client, Windows bundles,
 and remote Tauri window use the built-in player. Headless server and service packages
 have no player dependency. Remote windows follow
 [ADR 15](0015-remote-service-client.md#local-integration).
@@ -552,8 +552,8 @@ to verify visible video and overlays, renderer readiness and mpv
 IPC, seeking, playback from a supplied start position, and cleanup after
 close or startup failure. This check can run separately from Linux hardware
 acceptance and desktop integration.
-TorrPlayer's standalone macOS bundle has light and dark Dock icon
-variants and a background-only libmpv renderer.
+The Apple Silicon macOS package includes TorrPlayer with its light and
+dark Dock icon variants and background-only libmpv renderer.
 
 Verify the chooser handoff, authentication, progress recovery, and
 shutdown in the integrated macOS build. Repeat installed-player playback

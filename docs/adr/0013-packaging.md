@@ -60,6 +60,7 @@ For the service edition's Windows installer:
 | Linux: Debian 13+, Ubuntu 24.04+ | x86_64, aarch64 | `.deb`, AppImage | `.deb` |
 | Windows 11 | x86_64, arm64 | NSIS installer | MSI installer |
 | macOS 15+ | one universal build for arm64 and x86_64 | `.dmg` with the `.app` | none |
+| macOS 26+ | arm64 | `.dmg` with TorrPlayer and private libmpv | none |
 
 The Linux versions are the first with systemd 254, which the unit's
 restart backoff needs, and WebKitGTK 4.1, which Tauri 2 needs. Windows and
@@ -81,9 +82,11 @@ its newer runners. Windows packages build on `windows-latest`, Windows
 Server, for x86_64, and on `windows-11-arm` for arm64. Automated tests run
 on those same images. Interactive validation of the installer and OS prompts on
 Windows 11 is still pending.
-macOS gets one universal `.app`, for both architectures, in one `.dmg` and
-one updater archive, so neither the download page nor the updater's
-manifest chooses between two.
+The universal macOS `.dmg` supports both architectures and provides the
+built-in player and installed-player selection. The Apple Silicon
+`.dmg` for macOS 26 and later also bundles TorrPlayer. CI uploads both
+disk images and the corresponding runtime source archive for the Apple
+Silicon package.
 
 ### The application
 
@@ -273,7 +276,9 @@ manifest chooses between two.
 - [ADR 17](0017-player-choice.md#linux-packages) adds TorrPlayer to the
   Linux application packages. The Debian package depends on mpv and
   libmpv2. The AppImage includes both and their notices and ships with
-  a matching mpv source archive.
+  a matching mpv source archive. The macOS Apple Silicon package bundles
+  the player, its libmpv runtime, and the native library notices. The
+  matching runtime source archive accompanies the disk image.
 
 ### Signing
 

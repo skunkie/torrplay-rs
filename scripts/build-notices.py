@@ -211,7 +211,7 @@ def scalar_notice():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
-    parser.add_argument("--gpui-target", help="include the Linux GPUI player for this Rust target")
+    parser.add_argument("--gpui-target", help="include the GPUI player for this Rust target")
     args = parser.parse_args()
     config = tomllib.loads(Path("packaging/notices.toml").read_text(encoding="utf-8"))
     web_groups, versions = web_client(config["npm"])
