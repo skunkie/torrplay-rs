@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 [package]
-name = "torrplay-gpui-player"
+name = "torrplayer"
 version = "0.1.0"
 description = "TorrPlayer for Linux on X11 or XWayland"
 edition = "2024"

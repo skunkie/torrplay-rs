@@ -633,9 +633,7 @@ fn configured_player() -> Option<PathBuf> {
     }
     let path = match std::env::var_os("TORRPLAY_GPUI_PLAYER") {
         Some(path) => PathBuf::from(path),
-        None => std::env::current_exe()
-            .ok()?
-            .with_file_name("torrplay-gpui-player"),
+        None => std::env::current_exe().ok()?.with_file_name("torrplayer"),
     };
     executable(&path).then_some(path)
 }

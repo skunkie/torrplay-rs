@@ -1484,7 +1484,7 @@ class PackagedPlayerTests(unittest.TestCase):
         environment.variables["VK_LOADER_DRIVERS_SELECT"] = "lvp_icd*"
         appdir = os.environ.get("TORRPLAY_SMOKE_APPDIR")
         installed_bin = Path(appdir).resolve() / "usr/bin" if appdir else Path("/usr/bin")
-        player_binary = (installed_bin / "torrplay-gpui-player").resolve(strict=True)
+        player_binary = (installed_bin / "torrplayer").resolve(strict=True)
         renderer_binary = (installed_bin / "torrplay-mpv-surface").resolve(strict=True)
         credential = None
 
