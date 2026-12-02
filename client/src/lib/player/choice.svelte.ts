@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { t } from "../i18n/index.svelte";
-import { navigate } from "../navigation.svelte";
+import { location, navigate } from "../navigation.svelte";
 import { profiles } from "../profile.svelte";
 import { demo, match, pagePath } from "../routes";
 import { session } from "../session.svelte";
@@ -13,6 +13,7 @@ export type Player = "built_in" | "torrplay" | "installed";
 
 interface Options {
   player: Player;
+  generation: number;
   torrplay: boolean;
   installed: string | null;
   installed_active: boolean;
@@ -34,6 +35,7 @@ type Choice =
   | {
       action: "launch";
       player: Player;
+      generation: number;
       stopped_installed: boolean;
       target: PlayTarget;
     };
@@ -65,13 +67,28 @@ export const playerChoice = $state({
   unconfirmed: false,
 });
 
+let choiceRequest = 0;
+let appliedChoiceRequest = 0;
+
 export async function updateChoice(
   choice: Choice,
   before?: Promise<void>,
   invoke: InvokeChoice | undefined = window.__TORRPLAY_PLAYER_CHOICE__,
 ): Promise<void> {
   if (playerChoice.supported) {
-    playerChoice.options = await invoke?.(choice, before);
+    const request = ++choiceRequest;
+    const next = await invoke?.(choice, before);
+    const current = playerChoice.options;
+    // A slow poll can return after the launch or invalidation it overlapped.
+    if (
+      next &&
+      current &&
+      (next.generation < current.generation ||
+        (next.generation === current.generation && request < appliedChoiceRequest))
+    )
+      return;
+    playerChoice.options = next;
+    appliedChoiceRequest = request;
   }
 }
 
@@ -135,12 +152,36 @@ export function playerLabel(player: Player): string {
   }
 }
 
+let selection = $state<{ visit: number; path: string; player: Player }>();
+
+export function selectedPlaybackPlayer(path: string): Player | undefined {
+  return selection?.visit === location.visit &&
+    selection.path === path &&
+    availablePlayers().includes(selection.player)
+    ? selection.player
+    : undefined;
+}
+
+export function selectPlaybackPlayer(path: string, player: Player | undefined): void {
+  selection = player ? { visit: location.visit, path, player } : undefined;
+}
+
+export function followPlaybackAction(path: string, useSelection: boolean): boolean {
+  const selected = useSelection ? selectedPlaybackPlayer(path) : undefined;
+  if (!selected) return explicitPlayback(path);
+  const choice = selection;
+  return explicitPlayback(path, selected, undefined, undefined, undefined, () => {
+    if (selection === choice) selection = undefined;
+  });
+}
+
 export function explicitPlayback(
   path: string,
   player?: Player,
   start_at?: number,
   prepareExternal?: () => Promise<void>,
   invoke?: InvokeChoice,
+  onAccepted?: () => void,
 ): boolean {
   if (!playerChoice.supported) return false;
   if (playerChoice.pending || playerChoice.changingIdentity) return true;
@@ -154,17 +195,21 @@ export function explicitPlayback(
     profiles.current?.id === profile_id &&
     session.token === credential;
   const current = playerChoice.options;
+  // The saved-choice lookup and the stop prompt can outlast the click's activation.
+  const authorized =
+    invoke ??
+    (!current || current.installed_active
+      ? window.__TORRPLAY_PLAYER_CHOICE__?.playbackAction()
+      : undefined);
   if (!current) {
-    // A title can render before the first native options response. Preserve
-    // the click's activation while reading the saved default and handoff.
-    const authorized = invoke ?? window.__TORRPLAY_PLAYER_CHOICE__?.playbackAction();
     playerChoice.pending = true;
     void updateChoice({ action: "options" })
       .finally(() => (playerChoice.pending = false))
       .then(() => {
         if (!sameIdentity()) return;
         if (!playerChoice.options) throw new Error("Player options are unavailable");
-        if (!explicitPlayback(path, player, start_at, prepareExternal, authorized)) navigate(path);
+        if (!explicitPlayback(path, player, start_at, prepareExternal, authorized, onAccepted))
+          navigate(path);
       })
       .catch(() => {
         if (!sameIdentity()) return;
@@ -174,9 +219,10 @@ export function explicitPlayback(
     return true;
   }
   const selected = player ?? current.player;
-  if (selected === "built_in" && !current.external) return false;
   const stopped_installed = current.installed_active && confirm(t().playerChoice.stopInstalled);
   if (current.installed_active && !stopped_installed) return true;
+  onAccepted?.();
+  if (selected === "built_in" && !current.external) return false;
   const release = selected === "built_in" ? undefined : prepareExternal?.();
   playerChoice.failed = false;
   playerChoice.pending = true;
@@ -195,16 +241,21 @@ export function explicitPlayback(
     {
       action: "launch",
       player: selected,
+      generation: current.generation,
       stopped_installed,
       target: { profile_id, torrent_id, file_id, credential, start_at },
     },
     ready,
-    invoke,
+    authorized,
   )
     .then(() => {
       if (selected === "built_in" && sameIdentity()) navigate(path);
     })
-    .catch(() => {
+    .catch(async () => {
+      if (!sameIdentity()) return;
+      // A failed acknowledgement can leave an outstanding installed-player
+      // handoff. Refresh it before offering to start built-in playback.
+      await updateChoice({ action: "options" }).catch(() => {});
       if (!sameIdentity()) return;
       playerChoice.failed = true;
       navigate(path);
@@ -216,6 +267,7 @@ export function explicitPlayback(
 /** Stop playback under the old identity before mutating credentials. */
 export async function changePlaybackIdentity<T>(change: () => Promise<T>): Promise<T> {
   if (!playerChoice.supported) return change();
+  selection = undefined;
   playerChoice.changingIdentity = true;
   const next = identityChanges.then(async () => {
     await updateChoice({ action: "invalidate" });
@@ -242,6 +294,7 @@ export function playbackAction(
   const profile = profiles.current?.id;
   const credential = session.token;
   const player = playerChoice.options?.player;
+  const generation = playerChoice.options?.generation;
   const launch: InvokeChoice | undefined =
     invoke &&
     ((choice, before) => {
@@ -249,7 +302,13 @@ export function playbackAction(
       return invoke(choice, before);
     });
   return (path) => {
-    if (invoke && (profiles.current?.id !== profile || session.token !== credential)) return;
+    if (
+      invoke &&
+      (profiles.current?.id !== profile ||
+        session.token !== credential ||
+        (generation !== undefined && playerChoice.options?.generation !== generation))
+    )
+      return;
     if (!explicitPlayback(path, player, undefined, undefined, launch)) open(path);
   };
 }

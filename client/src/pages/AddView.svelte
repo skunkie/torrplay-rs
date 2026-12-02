@@ -7,7 +7,6 @@ SPDX-License-Identifier: MIT
   import Dotted from "../components/Dotted.svelte";
   import Hero from "../components/Hero.svelte";
   import Icon from "../components/Icon.svelte";
-  import PlayerChooser from "../components/PlayerChooser.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
   import type { AdditionSource } from "../lib/addition.svelte";
   import type { PreviewFile, StorageMode, Torrent, TorrentContents } from "../lib/backend";
@@ -271,7 +270,6 @@ SPDX-License-Identifier: MIT
                 >
                   <Icon name="play" class="size-4" />
                 </a>
-                <PlayerChooser path={watchPath(existing.id, file.id)} />
               {:else}
                 <button
                   type="button"

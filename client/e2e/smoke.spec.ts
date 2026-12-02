@@ -632,6 +632,7 @@ test.describe("profiles", () => {
               player: "built_in" as const,
               torrplay: false,
               installed: null,
+              generation: 0,
               installed_active: false,
               external: false,
               unconfirmed: false,
@@ -883,12 +884,134 @@ test.describe("on the real server", () => {
     await expect.poll(scrollTop).toBeLessThan(scrolled);
   });
 
+  test("shows the saved player and overrides it once without starting playback", async ({
+    page,
+    request,
+  }) => {
+    await page.addInitScript(() => {
+      type Bridge = NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>;
+      type Choice = Parameters<Bridge>[0];
+      let expired = false;
+      const confirm = window.confirm.bind(window);
+      window.confirm = (message) => {
+        const accepted = confirm(message);
+        // Model a prompt that stays open until WebKit's click activation expires.
+        expired = true;
+        return accepted;
+      };
+      window.addEventListener("click", () => (expired = false), { capture: true });
+
+      async function dispatch(choice: Choice, before?: Promise<void>) {
+        await before;
+        if (choice.action === "launch") sessionStorage.setItem("selected-player", choice.player);
+        if (choice.action === "set") sessionStorage.setItem("default-player-changed", "yes");
+        const installedActive =
+          sessionStorage.getItem("installed-player-active") === "yes" && choice.action !== "launch";
+        return {
+          player: "installed" as const,
+          torrplay: true,
+          installed: "Test Media App",
+          generation: 0,
+          installed_active: installedActive,
+          external: installedActive || choice.action === "launch",
+          unconfirmed: false,
+        };
+      }
+      window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+        async (choice: Choice, before?: Promise<void>) => {
+          if (choice.action === "launch" && expired) throw new Error("Click activation expired");
+          return dispatch(choice, before);
+        },
+        { playbackAction: () => (expired ? undefined : dispatch) },
+      );
+    });
+    await page.goto("/add");
+    await page.locator('input[type="file"]').setInputFiles(environment("TORRPLAY_E2E_TORRENT"));
+    await page.getByRole("button", { name: "Add to library" }).click();
+    const hero = page.locator("[data-hero]");
+    const watch = await hero.locator("a[data-playback-choice]").getAttribute("href");
+    const [, , torrent, file] = watch?.split("/") ?? [];
+    if (!torrent || !file) throw new Error("The title has no playable file");
+    const profiles = await request.get("/api/v1/profiles");
+    const { items } = (await profiles.json()) as { items: { id: string; kind: string }[] };
+    const profile = items.find(({ kind }) => kind === "person");
+    if (!profile) throw new Error("The test profile is missing");
+    const progress = await request.put(
+      `/api/v1/profiles/${profile.id}/torrents/${torrent}/progress/${file}`,
+      { data: { position_seconds: 8, duration_seconds: 20, viewed: false } },
+    );
+    expect(progress.ok()).toBe(true);
+    const title = new URL(page.url()).pathname;
+    await page.goto("/");
+    const chooser = hero.locator("button[popovertarget]");
+    const options = hero.locator("[popover]");
+    await expect(chooser).toHaveAccessibleName("Test Media App");
+    await chooser.click();
+    await options.getByRole("button", { name: "TorrPlayer", exact: true }).click();
+    await expect(chooser).toHaveAccessibleName("TorrPlayer");
+    await hero.locator(`a[href="${title}"]`).first().click();
+    await expect(page).toHaveURL(/\/titles\/[^/]+$/);
+    await expect(chooser).toHaveAccessibleName("Test Media App");
+    await page.goBack();
+    await expect(chooser).toHaveAccessibleName("Test Media App");
+    await page.goForward();
+    await expect(chooser).toHaveAccessibleName("Test Media App");
+
+    await page.evaluate(() => sessionStorage.setItem("installed-player-active", "yes"));
+    await page.reload();
+    const resume = hero.getByRole("link", { name: "Resume", exact: true });
+    await expect(hero.getByRole("link", { name: "Play", exact: true })).toBeVisible();
+
+    await expect(chooser).toHaveAccessibleName("Test Media App");
+    await chooser.click();
+    await expect(options.getByRole("button", { name: "Test Media App" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    const builtIn = options.getByRole("button", { name: "Built-in player" });
+    await expect(builtIn).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(chooser).toHaveAccessibleName("Built-in player");
+    await expect(resume).toBeVisible();
+    expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
+    await chooser.click();
+    await expect(builtIn).toBeFocused();
+    const torrPlayer = options.getByRole("button", { name: "TorrPlayer" });
+    await torrPlayer.hover();
+    await page.mouse.down();
+    // Focus must stay inside the open chooser until the click is delivered.
+    await expect(builtIn).toBeFocused();
+    await page.mouse.up();
+    await expect(chooser).toHaveAccessibleName("TorrPlayer");
+    await expect(chooser).toBeFocused();
+    expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
+    await expect(page).toHaveURL(/\/titles\/[^/]+$/);
+
+    const canceled = page.waitForEvent("dialog").then((prompt) => prompt.dismiss());
+    await resume.click();
+    await canceled;
+    await expect(chooser).toHaveAccessibleName("TorrPlayer");
+    await expect(resume).toBeVisible();
+    expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
+
+    const confirmed = page.waitForEvent("dialog").then((prompt) => prompt.accept());
+    await resume.click();
+    await confirmed;
+    await expect
+      .poll(() => page.evaluate(() => sessionStorage.getItem("selected-player")))
+      .toBe("torrplay");
+    await expect(chooser).toHaveAccessibleName("Test Media App");
+    expect(await page.evaluate(() => sessionStorage.getItem("default-player-changed"))).toBeNull();
+    await expect(page).toHaveURL(/\/titles\/[^/]+$/);
+  });
+
   async function openDesktopPlayback(page: Page, afterEpisode = false): Promise<Locator> {
     await page.addInitScript((useExternalDefault) => {
       const options = {
         player: useExternalDefault ? ("torrplay" as const) : ("built_in" as const),
         torrplay: true,
         installed: null,
+        generation: 0,
         installed_active: false,
         external: false,
         unconfirmed: false,
@@ -1010,11 +1133,30 @@ test.describe("on the real server", () => {
           .toBe("media-container");
         await expect(page.locator("media-controls")).toHaveAttribute("data-visible", "");
         await torrPlayer.click();
+        expect(
+          await page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")),
+        ).toBeNull();
+        await page
+          .locator("media-controls")
+          .getByRole("button", { name: "Resume", exact: true })
+          .click();
       }
       await expect
         .poll(() => page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")))
         .toBe("false");
-      await expect(page.getByRole("button", { name: "Play in built-in player" })).toBeVisible();
+      const recover = page.getByRole("button", { name: "Play in built-in player" });
+      await expect(recover).toBeVisible();
+      if (!afterEpisode) {
+        const chooser = page.getByRole("button", { name: "Choose player" });
+        await chooser.click();
+        await page.getByRole("button", { name: "Built-in player", exact: true }).click();
+        await expect(chooser).toContainText("Built-in player");
+        await expect(page.getByRole("button", { name: /^(Play|Resume)$/ })).toHaveCount(0);
+        await expect(recover).toHaveCount(1);
+        await recover.click();
+        await expect(chooser).toHaveAccessibleName("Choose player");
+        await expect(recover).toHaveCount(0);
+      }
     });
   }
 

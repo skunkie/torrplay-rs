@@ -10,6 +10,7 @@ import {
   playbackAction,
   playerChoice,
   saveBuiltIn,
+  updateChoice,
 } from "./choice.svelte";
 
 vi.mock("../profile.svelte", () => ({ profiles: { current: { id: "profile" } } }));
@@ -19,6 +20,7 @@ afterEach(() => {
   delete window.__TORRPLAY_PLAYER_CHOICE__;
   playerChoice.supported = false;
   playerChoice.options = undefined;
+  playerChoice.failed = false;
 });
 
 function gate() {
@@ -41,6 +43,7 @@ it("closes the old player before a credential mutation and blocks a new launch m
         torrplay: true,
         installed: null,
         external: false,
+        generation: 0,
         installed_active: false,
         unconfirmed: false,
       };
@@ -67,6 +70,7 @@ it("dispatches the external player after both the outgoing save and preload rele
     torrplay: true,
     installed: null,
     external: false,
+    generation: 0,
     installed_active: false,
     unconfirmed: false,
   };
@@ -106,6 +110,7 @@ it("retains a temporary torrent when a deferred Play action dispatches externall
     torrplay: true,
     installed: null,
     external: false,
+    generation: 0,
     installed_active: false,
     unconfirmed: false,
   };
@@ -133,6 +138,7 @@ it("honors the first Play click while the saved default is still loading", async
     torrplay: true,
     installed: null,
     external: false,
+    generation: 0,
     installed_active: false,
     unconfirmed: false,
   };
@@ -155,7 +161,101 @@ it("honors the first Play click while the saved default is still loading", async
   options.open();
   await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
   expect(launch).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ action: "launch", player: "torrplay" }),
+    expect.objectContaining({
+      action: "launch",
+      player: "torrplay",
+      generation: status.generation,
+    }),
     expect.any(Promise),
   );
+});
+
+it("refreshes the installed-player handoff before allowing recovery from a launch error", async () => {
+  const status = {
+    player: "installed" as const,
+    torrplay: true,
+    installed: "Test Media App",
+    external: false,
+    generation: 0,
+    installed_active: false,
+    unconfirmed: false,
+  };
+  const bridge: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "launch") throw new Error("The OS did not confirm the launch");
+      return { ...status, external: true, installed_active: true };
+    },
+    { playbackAction: () => undefined },
+  );
+  window.__TORRPLAY_PLAYER_CHOICE__ = bridge;
+  playerChoice.supported = true;
+  playerChoice.options = status;
+
+  expect(explicitPlayback("/watch/torrent/file")).toBe(true);
+  await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
+
+  expect(playerChoice.failed).toBe(true);
+  expect(playerChoice.options?.installed_active).toBe(true);
+});
+
+it("ignores a native options response from before identity invalidation", async () => {
+  const current = {
+    player: "built_in" as const,
+    generation: 1,
+    torrplay: true,
+    installed: null,
+    installed_active: false,
+    external: false,
+    unconfirmed: false,
+  };
+  playerChoice.supported = true;
+  playerChoice.options = current;
+
+  await updateChoice({ action: "options" }, undefined, async () => ({
+    ...current,
+    generation: 0,
+  }));
+
+  expect(playerChoice.options?.generation).toBe(1);
+});
+
+it("keeps a completed installed-player handoff when an older poll returns", async () => {
+  const inactive = {
+    player: "installed" as const,
+    generation: 0,
+    torrplay: true,
+    installed: "Test Media App",
+    installed_active: false,
+    external: false,
+    unconfirmed: false,
+  };
+  playerChoice.supported = true;
+  playerChoice.options = inactive;
+
+  const reading = gate();
+  const poll = updateChoice({ action: "options" }, undefined, async () => {
+    await reading.pending;
+    return inactive;
+  });
+  await updateChoice(
+    {
+      action: "launch",
+      player: "installed",
+      generation: 0,
+      stopped_installed: false,
+      target: {
+        profile_id: "profile",
+        torrent_id: "torrent",
+        file_id: "file",
+        credential: undefined,
+      },
+    },
+    undefined,
+    async () => ({ ...inactive, installed_active: true, external: true }),
+  );
+  reading.open();
+  await poll;
+
+  expect(playerChoice.options?.installed_active).toBe(true);
+  expect(playerChoice.options?.external).toBe(true);
 });

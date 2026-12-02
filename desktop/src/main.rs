@@ -30,17 +30,19 @@ mod client;
 mod help;
 #[cfg(target_os = "linux")]
 mod linux_title_bar;
+#[cfg(all(feature = "engine", target_os = "macos"))]
+mod macos_installed_player;
 // For its tests only: `build.rs` uses it.
 #[cfg(test)]
 mod merge_patch;
 mod opening;
 #[cfg(feature = "client")]
 mod owner;
-#[cfg(all(feature = "engine", target_os = "linux"))]
+#[cfg(all(feature = "engine", any(target_os = "linux", target_os = "macos")))]
 mod player_choice;
-#[cfg(all(feature = "engine", target_os = "linux"))]
+#[cfg(all(feature = "engine", any(target_os = "linux", target_os = "macos")))]
 mod player_session;
-#[cfg(all(feature = "engine", target_os = "linux"))]
+#[cfg(all(feature = "engine", any(target_os = "linux", target_os = "macos")))]
 mod progress_recovery;
 mod window;
 

@@ -11,6 +11,7 @@ import { demo, homePath, isDemoPath, libraryPath, match, pagePath } from "./rout
 export const location = $state({
   path: window.location.pathname,
   search: window.location.search,
+  visit: 0,
 });
 
 /** The newest history entry made, whose number the next one passes. */
@@ -151,7 +152,9 @@ function restoreFocus(): void {
 export const listPath = $state({ value: homePath });
 
 function follow(): void {
-  location.path = window.location.pathname;
+  const path = window.location.pathname;
+  if (location.path !== path) location.visit++;
+  location.path = path;
   location.search = window.location.search;
   const route = routeAt();
   const name = route?.name;
@@ -260,7 +263,9 @@ export function guardNavigation(allow: (path: string) => boolean): () => void {
 
 /** Follows the back and forward buttons, and turns clicks on links within
  * the client into navigations. Returns what stops it. */
-export function startNavigation(onPlayback?: (path: string) => boolean): () => void {
+export function startNavigation(
+  onPlayback?: (path: string, useSelection: boolean) => boolean,
+): () => void {
   const popped = () => {
     if (mayLeaveFor(window.location.pathname)) {
       positions.set(entry, window.scrollY);
@@ -303,7 +308,11 @@ export function startNavigation(onPlayback?: (path: string) => boolean): () => v
     event.preventDefault();
     if (!mayLeaveFor(link.pathname)) return;
     const target = link.pathname + link.search + link.hash;
-    if (link.hasAttribute("data-playback") && onPlayback?.(target)) return;
+    if (
+      link.hasAttribute("data-playback") &&
+      onPlayback?.(target, link.hasAttribute("data-playback-choice"))
+    )
+      return;
     // Links that lead back to where a page was reached from say so.
     if (link.hasAttribute("data-returns")) returnTo(target);
     else navigate(target);

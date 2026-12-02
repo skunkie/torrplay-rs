@@ -27,7 +27,7 @@ SPDX-License-Identifier: MIT
   import { librarySearch } from "./lib/library-search.svelte";
   import { here, listPath, location, navigate, startNavigation } from "./lib/navigation.svelte";
   import { pageTitle } from "./lib/page-title.svelte";
-  import { explicitPlayback, playerChoice, updateChoice } from "./lib/player/choice.svelte";
+  import { followPlaybackAction, playerChoice, updateChoice } from "./lib/player/choice.svelte";
   import { poll } from "./lib/poll";
   import { loadProfiles, profiles, resetProfiles } from "./lib/profile.svelte";
   import { addPath, demo, homePath, libraryPath, match, pagePath, signInPath } from "./lib/routes";
@@ -75,7 +75,7 @@ SPDX-License-Identifier: MIT
   // svelte-ignore state_referenced_locally
   provideBackend(backend);
 
-  $effect(() => startNavigation(explicitPlayback));
+  $effect(() => startNavigation(followPlaybackAction));
   $effect(() => startArrowNavigation());
   $effect(() => followSystem());
 

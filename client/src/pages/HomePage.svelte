@@ -14,7 +14,11 @@ SPDX-License-Identifier: MIT
   import { imageGrant, refreshGrant } from "../lib/grant.svelte";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
   import { posterUrl } from "../lib/playback";
-  import { playerChoice } from "../lib/player/choice.svelte";
+  import {
+    playerChoice,
+    selectedPlaybackPlayer,
+    selectPlaybackPlayer,
+  } from "../lib/player/choice.svelte";
   import { poll } from "../lib/poll";
   import { chooseProfile, loadProfiles, profiles } from "../lib/profile.svelte";
   import HomeView from "./HomeView.svelte";
@@ -127,6 +131,8 @@ SPDX-License-Identifier: MIT
     {temporary}
     {error}
     canResume={playerChoice.options?.player !== "installed"}
+    selectedPlayer={selectedPlaybackPlayer}
+    onselectplayer={selectPlaybackPlayer}
     poster={(torrent) => posterUrl(torrent, imageGrant.current)}
     ondismiss={dismiss}
     onretry={() => {

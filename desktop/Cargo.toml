@@ -27,6 +27,7 @@ default = ["engine"]
 # The application: the server and its engine in this process. The build takes one of
 # this and `client`.
 engine = [
+    "dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:plist",
     "dep:getrandom", "dep:gtk", "dep:reqwest", "dep:serde", "dep:tauri-plugin-shell", "dep:tempfile",
     "dep:tokio", "dep:torrplay", "dep:torrplay-api", "dep:torrplay-engine", "dep:webkit2gtk",
 ]
@@ -57,17 +58,24 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [target.'cfg(windows)'.dependencies]
 windows-service = { version = "0.8", optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 getrandom = { version = "0.3", optional = true }
-gtk = { version = "0.18", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
+torrplay-api = { path = "../crates/torrplay-api", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
 tauri-plugin-shell = { version = "2.6", optional = true }
 tempfile = { version = "3", optional = true }
-torrplay-api = { path = "../crates/torrplay-api", optional = true }
 webkit2gtk = { version = "2", features = ["v2_40"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "NSWorkspace", "block2", "std"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSError", "NSFileManager", "NSString", "NSURL", "std"], optional = true }
+plist = { version = "1", optional = true }
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
