@@ -627,7 +627,7 @@ outside the prototype's scope.
 
 ### Patch set
 
-The fork's `torrplay/patches` branch holds twenty-three commits on upstream
+The fork's `torrplay/patches` branch holds thirty commits on upstream
 `57e95d16`, each small enough to propose on its own:
 
 | Commit | Patch | Purpose |
@@ -652,6 +652,7 @@ The fork's `torrplay/patches` branch holds twenty-three commits on upstream
 | `e6df504e` | Fix | End a dead peer's reconnect wait without an error when the torrent paused or stopped meanwhile, so shutdowns and pauses log no false errors (milestone 7) |
 | `27b6c6ec` | Fix | Log a failure at debug level when its task's token is already cancelled, so a task running through a pause, such as a peer finding the chunk tracker gone, logs no false error (milestone 7) |
 | `fb2e14e9` | P15 | Read the bytes received of pieces still in progress, counted by chunk, so a preload's progress moves within a large piece (milestone 7) |
+| `ee41be64` | P16 | Wake an idle peer when it announces a newly available piece needed for playback or selected downloads |
 
 Two more patches remain candidates. Setting `TCP_NODELAY` on peer sockets
 cut the time to first byte after a reconnect from about 43 ms to about
