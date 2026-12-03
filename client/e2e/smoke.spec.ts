@@ -634,6 +634,8 @@ test.describe("profiles", () => {
               installed: null,
               generation: 0,
               installed_active: false,
+              launch_pending: false,
+              torrplay_starting: false,
               external: false,
               unconfirmed: false,
             };
@@ -901,8 +903,8 @@ test.describe("on the real server", () => {
       };
       window.addEventListener("click", () => (expired = false), { capture: true });
 
-      async function dispatch(choice: Choice, before?: Promise<void>) {
-        await before;
+      async function dispatch(choice: Choice, before?: () => Promise<number | undefined>) {
+        await before?.();
         if (choice.action === "launch") sessionStorage.setItem("selected-player", choice.player);
         if (choice.action === "set") sessionStorage.setItem("default-player-changed", "yes");
         const installedActive =
@@ -913,12 +915,14 @@ test.describe("on the real server", () => {
           installed: "Test Media App",
           generation: 0,
           installed_active: installedActive,
+          launch_pending: false,
+          torrplay_starting: false,
           external: installedActive || choice.action === "launch",
           unconfirmed: false,
         };
       }
       window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
-        async (choice: Choice, before?: Promise<void>) => {
+        async (choice: Choice, before?: () => Promise<number | undefined>) => {
           if (choice.action === "launch" && expired) throw new Error("Click activation expired");
           return dispatch(choice, before);
         },
@@ -1013,12 +1017,29 @@ test.describe("on the real server", () => {
         installed: null,
         generation: 0,
         installed_active: false,
+        launch_pending: false,
+        torrplay_starting: false,
         external: false,
         unconfirmed: false,
       };
       const invoke: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
-        async ({ action }: { action: string }, before?: Promise<void>) => {
-          await before;
+        async (
+          choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0],
+          before?: () => Promise<number | undefined>,
+        ) => {
+          const { action } = choice;
+          if (choice.action === "save_built_in") {
+            sessionStorage.setItem("test-last-built-in-save", JSON.stringify(choice));
+          }
+          if (action === "launch" && sessionStorage.getItem("reject-reservation") === "yes")
+            throw new Error("Native reservation rejected");
+          if (action === "launch" && sessionStorage.getItem("hold-reservation") === "yes") {
+            sessionStorage.setItem("reservation-requested", "yes");
+            await new Promise<void>((resolve) =>
+              window.addEventListener("test-reservation-ready", () => resolve(), { once: true }),
+            );
+          }
+          await before?.();
           if (action === "stop" && sessionStorage.getItem("reject-recovery-stop") === "yes") {
             throw new Error("The player did not stop");
           }
@@ -1097,6 +1118,61 @@ test.describe("on the real server", () => {
     });
   });
 
+  test("keeps the new episode blocked while the outgoing reservation is pending", async ({
+    page,
+  }) => {
+    const video = await openDesktopPlayback(page, true);
+    await expect
+      .poll(() =>
+        video.evaluate(
+          (element: HTMLMediaElement) => Number.isFinite(element.duration) && element.duration > 0,
+        ),
+      )
+      .toBe(true);
+    await page.evaluate(() => sessionStorage.setItem("hold-reservation", "yes"));
+    await video.evaluate((element: HTMLMediaElement) => {
+      element.pause();
+      element.dispatchEvent(new Event("ended"));
+    });
+    await page.getByRole("link", { name: "Play now" }).click();
+    await expect
+      .poll(() => page.evaluate(() => sessionStorage.getItem("reservation-requested")))
+      .toBe("yes");
+
+    const outgoing = await video.evaluate((element: HTMLMediaElement) => {
+      const file = location.pathname.split("/").at(-1);
+      element.currentTime = element.duration * 0.6;
+      const position = Math.round(element.currentTime * 1000) / 1000;
+      sessionStorage.removeItem("test-last-built-in-save");
+      const next = location.pathname.replace(/[^/]+$/, "fil_test_next_episode");
+      history.pushState(null, "", next);
+      dispatchEvent(new PopStateEvent("popstate"));
+      return { file, position };
+    });
+    await expect(page).toHaveURL(/\/fil_test_next_episode$/);
+    const chooser = page.getByRole("button", { name: "Choose player" });
+    const play = page.getByRole("button", { name: /^(Play|Resume)$/ });
+    await expect(chooser).toBeDisabled();
+    await expect(play).toHaveCount(0);
+    await expect(page.locator("video, #preloading")).toHaveCount(0);
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          JSON.parse(sessionStorage.getItem("test-last-built-in-save") ?? "null"),
+        ),
+      )
+      .toMatchObject({
+        target: { file_id: outgoing.file },
+        sample: { position_seconds: outgoing.position },
+      });
+    await page.evaluate(() => window.dispatchEvent(new Event("test-reservation-ready")));
+    await expect(chooser).toBeEnabled();
+    await chooser.click();
+    await page.getByRole("button", { name: "Built-in player", exact: true }).click();
+    await expect(play).toBeEnabled();
+    expect(await page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch"))).toBeNull();
+  });
+
   for (const from of ["the chooser", "Play now after an episode"] as const) {
     test(`exits fullscreen before handing off from ${from}`, async ({ page }) => {
       const afterEpisode = from !== "the chooser";
@@ -1140,10 +1216,35 @@ test.describe("on the real server", () => {
         expect(
           await page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")),
         ).toBeNull();
-        await page
-          .locator("media-controls")
-          .getByRole("button", { name: "Resume", exact: true })
-          .click();
+        const watchUrl = page.url();
+        const resume = page.locator("media-controls").getByRole("button", {
+          name: "Resume",
+          exact: true,
+        });
+        await page.evaluate(() => sessionStorage.setItem("reject-reservation", "yes"));
+        await resume.click();
+        await expect(
+          page.locator("media-controls").getByText("The selected player could not start."),
+        ).toBeVisible();
+        await expect(page).toHaveURL(watchUrl);
+        await expect(video).toBeVisible();
+        expect(await page.evaluate(() => document.fullscreenElement?.localName)).toBe(
+          "media-container",
+        );
+
+        await page.evaluate(() => {
+          sessionStorage.removeItem("reject-reservation");
+          sessionStorage.setItem("hold-reservation", "yes");
+        });
+        await resume.click();
+        await expect
+          .poll(() => page.evaluate(() => sessionStorage.getItem("reservation-requested")))
+          .toBe("yes");
+        await expect(video).toBeVisible();
+        expect(await page.evaluate(() => document.fullscreenElement?.localName)).toBe(
+          "media-container",
+        );
+        await page.evaluate(() => window.dispatchEvent(new Event("test-reservation-ready")));
       }
       await expect
         .poll(() => page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")))

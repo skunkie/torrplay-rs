@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -46,6 +47,8 @@ pub(crate) struct Options {
     torrplay: bool,
     installed: Option<String>,
     external: bool,
+    launch_pending: bool,
+    torrplay_starting: bool,
     installed_active: bool,
     unconfirmed: bool,
 }
@@ -61,8 +64,20 @@ pub(crate) enum Choice {
     Launch {
         player: Player,
         generation: u64,
+        stopped_installed: bool,
+    },
+    ReserveLaunch {
+        player: Player,
+        generation: u64,
         target: PlayTarget,
         stopped_installed: bool,
+    },
+    LaunchReserved {
+        reservation: u64,
+        start_at: Option<f64>,
+    },
+    CancelLaunch {
+        reservation: u64,
     },
     Stop {
         stopped_installed: bool,
@@ -77,6 +92,96 @@ pub(crate) enum Choice {
         sample: ProgressUpdate,
         terminal: bool,
     },
+}
+
+const RESERVATION_TTL: Duration = Duration::from_secs(20);
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ChoiceResponse {
+    Options(Options),
+    Reserved(u64),
+    Acknowledged,
+}
+
+struct LaunchRequest {
+    player: Player,
+    generation: u64,
+    target: PlayTarget,
+    stopped_installed: bool,
+}
+
+#[derive(Default)]
+struct LaunchReservations {
+    next: u64,
+    pending: Option<PendingLaunch>,
+}
+
+enum PendingLaunch {
+    Prepared {
+        id: u64,
+        until: Instant,
+        request: LaunchRequest,
+    },
+    Dispatching(u64),
+}
+
+impl LaunchReservations {
+    fn expire(&mut self, now: Instant) {
+        if matches!(self.pending, Some(PendingLaunch::Prepared { until, .. }) if now >= until) {
+            self.pending = None;
+        }
+    }
+
+    fn reserve(&mut self, request: LaunchRequest, now: Instant) -> Result<u64> {
+        self.expire(now);
+        ensure!(self.pending.is_none(), "another player is starting");
+        self.next = self.next.checked_add(1).context("reserving playback")?;
+        self.pending = Some(PendingLaunch::Prepared {
+            id: self.next,
+            until: now + RESERVATION_TTL,
+            request,
+        });
+        Ok(self.next)
+    }
+
+    fn take(&mut self, id: u64, now: Instant) -> Result<LaunchRequest> {
+        self.expire(now);
+        ensure!(
+            matches!(&self.pending, Some(PendingLaunch::Prepared { id: current, .. }) if *current == id),
+            "the player launch reservation is no longer available"
+        );
+        match self.pending.replace(PendingLaunch::Dispatching(id)) {
+            Some(PendingLaunch::Prepared { request, .. }) => Ok(request),
+            _ => anyhow::bail!("the player launch reservation is no longer available"),
+        }
+    }
+
+    fn cancel(&mut self, id: Option<u64>) {
+        if matches!(&self.pending, Some(PendingLaunch::Prepared { id: current, .. }) if id.is_none_or(|id| id == *current))
+        {
+            self.pending = None;
+        }
+    }
+
+    fn is_pending(&mut self, now: Instant) -> bool {
+        self.expire(now);
+        self.pending.is_some()
+    }
+}
+
+struct LaunchDispatch<'a> {
+    players: &'a NativePlayers,
+    id: u64,
+}
+
+impl Drop for LaunchDispatch<'_> {
+    fn drop(&mut self) {
+        let mut reservations = self.players.launch_reservations();
+        if matches!(reservations.pending, Some(PendingLaunch::Dispatching(id)) if id == self.id) {
+            reservations.pending = None;
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -123,6 +228,7 @@ pub(crate) struct NativePlayers {
     preferences: Mutex<Preferences>,
     recovery: Arc<AsyncMutex<ProgressRecovery>>,
     session: AsyncMutex<Option<LiveSession>>,
+    reservations: Mutex<LaunchReservations>,
     installed_active: AtomicBool,
     #[cfg(target_os = "macos")]
     installed_playlist: Mutex<Option<tempfile::NamedTempFile>>,
@@ -168,6 +274,7 @@ impl NativePlayers {
                 preferences: Mutex::new(preferences),
                 recovery,
                 session: AsyncMutex::new(None),
+                reservations: Mutex::new(LaunchReservations::default()),
                 installed_active: AtomicBool::new(false),
                 #[cfg(target_os = "macos")]
                 installed_playlist: Mutex::new(None),
@@ -188,27 +295,64 @@ impl NativePlayers {
             "if (window === window.top && location.origin === {} &&
                 location.pathname !== '/demo' && !location.pathname.startsWith('/demo/')) {{
                 const key = {};
-                const invoke = (choice, before) => {{
-                    const send = () => window.__TAURI_INTERNALS__.invoke('player_choice', {{ key, choice }});
-                    return before ? before.then(send) : send();
+                const send = (choice) => window.__TAURI_INTERNALS__.invoke('player_choice', {{ key, choice }});
+                const playTarget = ({{ profile_id, torrent_id, file_id, credential }}) =>
+                    ({{ profile_id, torrent_id, file_id, credential }});
+                const snapshot = (choice) => {{
+                    const {{ action }} = choice;
+                    switch (action) {{
+                        case 'options':
+                        case 'pick_application':
+                        case 'invalidate':
+                            return {{ action }};
+                        case 'set':
+                            return {{ action, player: choice.player }};
+                        case 'stop':
+                            return {{ action, stopped_installed: choice.stopped_installed }};
+                        case 'recover':
+                            return {{ action, profile_id: choice.profile_id, credential: choice.credential }};
+                        case 'save_built_in': {{
+                            const {{ position_seconds, duration_seconds, viewed }} = choice.sample;
+                            return {{ action, target: playTarget(choice.target), terminal: choice.terminal,
+                                sample: {{ position_seconds, duration_seconds, viewed }} }};
+                        }}
+                        case 'launch':
+                            return {{ action, player: choice.player, generation: choice.generation,
+                                stopped_installed: choice.stopped_installed, target: playTarget(choice.target) }};
+                        default:
+                            throw new Error('Unknown player choice');
+                    }}
                 }};
-                const bridge = (choice, before) => {{
+                const invoke = async (choice, before) => {{
+                    if (choice.action !== 'launch' || choice.player === 'built_in') {{
+                        if (before) await before();
+                        return send(choice);
+                    }}
+                    const reservation = await send({{ ...choice, action: 'reserve_launch' }});
+                    try {{
+                        const start_at = before ? await before() : undefined;
+                        return await send({{ action: 'launch_reserved', reservation, start_at }});
+                    }} catch (error) {{
+                        await send({{ action: 'cancel_launch', reservation }}).catch(() => {{}});
+                        throw error;
+                    }}
+                }};
+                const bridge = async (request, before) => {{
+                    const choice = snapshot(request);
                     if (['launch', 'pick_application'].includes(choice.action) &&
                         !navigator.userActivation?.isActive) {{
-                        before?.catch(() => {{}});
-                        return Promise.reject();
+                        throw new Error('Player choice requires user activation');
                     }}
                     return invoke(choice, before);
                 }};
                 Object.defineProperty(bridge, 'playbackAction', {{ value: () => {{
                     if (!navigator.userActivation?.isActive) return;
                     let used = false;
-                    return (choice, before) => {{
-                        if (used || choice.action !== 'launch') {{
-                            before?.catch(() => {{}});
-                            return Promise.reject();
-                        }}
+                    return async (request, before) => {{
+                        if (used) throw new Error('Playback action already used');
                         used = true;
+                        const choice = snapshot(request);
+                        if (choice.action !== 'launch') throw new Error('Expected a playback launch');
                         return invoke(choice, before);
                     }};
                 }} }});
@@ -294,16 +438,26 @@ impl NativePlayers {
             .application_id
             .as_deref()
             .and_then(installed_player_name);
-        let (installed_active, external) = {
+        let (installed_active, external, launch_pending, torrplay_starting) = {
             let session = self.session.try_lock();
             let installed_active = self.installed_active.load(Ordering::Acquire);
+            let launch_pending = self.launch_reservations().is_pending(Instant::now());
+            let torrplay_starting = session
+                .as_ref()
+                .is_ok_and(|session| session.as_ref().is_some_and(LiveSession::starting));
             let external = installed_active
+                || launch_pending
                 || session.map_or(true, |session| {
                     session
                         .as_ref()
                         .is_some_and(|session| !session.task.is_finished())
                 });
-            (installed_active, external)
+            (
+                installed_active,
+                external,
+                launch_pending,
+                torrplay_starting,
+            )
         };
         Options {
             player: preferences.player,
@@ -313,6 +467,71 @@ impl NativePlayers {
             installed_active,
             unconfirmed: self.unconfirmed.load(Ordering::Acquire),
             external,
+            launch_pending,
+            torrplay_starting,
+        }
+    }
+
+    fn launch_reservations(&self) -> MutexGuard<'_, LaunchReservations> {
+        self.reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn reserve_launch(&self, request: LaunchRequest) -> Result<u64> {
+        ensure!(
+            matches!(request.player, Player::Torrplay | Player::Installed),
+            "only external playback can be reserved"
+        );
+        let session = self
+            .session
+            .try_lock()
+            .context("another player is starting")?;
+        ensure!(
+            session.as_ref().is_none_or(|active| {
+                !active.starting()
+                    || (matches!(request.player, Player::Torrplay)
+                        && active.matches(&request.target))
+            }),
+            "another player is starting"
+        );
+        let mut reservations = self.launch_reservations();
+        ensure!(
+            !self.stopping.load(Ordering::Acquire)
+                && self.generation.load(Ordering::Acquire) == request.generation,
+            "playback identity changed"
+        );
+        ensure!(
+            request.stopped_installed || !self.installed_active.load(Ordering::Acquire),
+            "close the installed player before starting playback"
+        );
+        reservations.reserve(request, Instant::now())
+    }
+
+    async fn launch_reserved(&self, id: u64, start_at: Option<f64>) -> Result<()> {
+        let mut request = self.launch_reservations().take(id, Instant::now())?;
+        request.target.start_at = start_at;
+        let dispatch = LaunchDispatch { players: self, id };
+        match request.player {
+            Player::Torrplay => {
+                self.launch(
+                    request.target,
+                    request.stopped_installed,
+                    request.generation,
+                    dispatch,
+                )
+                .await
+            }
+            Player::Installed => {
+                let _dispatch = dispatch;
+                self.launch_installed(
+                    request.target,
+                    request.stopped_installed,
+                    request.generation,
+                )
+                .await
+            }
+            Player::BuiltIn => anyhow::bail!("only external playback can be reserved"),
         }
     }
 
@@ -358,8 +577,10 @@ impl NativePlayers {
             .installed_dispatch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reservations = self.launch_reservations();
         invalidate();
         self.generation.fetch_add(1, Ordering::AcqRel);
+        reservations.cancel(None);
     }
 
     #[cfg(target_os = "macos")]
@@ -385,10 +606,7 @@ impl NativePlayers {
         stopped_installed: bool,
         generation: u64,
     ) -> Result<()> {
-        let mut active = self
-            .session
-            .try_lock()
-            .context("another player is starting")?;
+        let mut active = self.session.lock().await;
         ensure!(
             !active.as_ref().is_some_and(LiveSession::starting),
             "another player is starting"
@@ -516,6 +734,10 @@ impl NativePlayers {
             .try_lock()
             .context("another player is starting")?;
         ensure!(
+            !self.launch_reservations().is_pending(Instant::now()),
+            "another player is starting"
+        );
+        ensure!(
             !active.as_ref().is_some_and(LiveSession::starting),
             "another player is starting"
         );
@@ -536,13 +758,11 @@ impl NativePlayers {
         target: PlayTarget,
         stopped_installed: bool,
         generation: u64,
+        dispatch: LaunchDispatch<'_>,
     ) -> Result<()> {
         let authority = self.progress_identity.authority();
         let mut ready = {
-            let mut active = self
-                .session
-                .try_lock()
-                .context("another player is starting")?;
+            let mut active = self.session.lock().await;
             ensure!(
                 self.generation.load(Ordering::Acquire) == generation,
                 "playback identity changed"
@@ -682,6 +902,9 @@ impl NativePlayers {
                 ready
             }
         };
+        // The session now keeps built-in playback blocked and can share its
+        // startup result with another request for the same target.
+        drop(dispatch);
         loop {
             if let Some(started) = *ready.borrow_and_update() {
                 ensure!(started, "TorrPlayer did not start");
@@ -888,7 +1111,7 @@ pub(crate) async fn player_choice(
     window: WebviewWindow,
     key: String,
     choice: Choice,
-) -> std::result::Result<Options, String> {
+) -> std::result::Result<ChoiceResponse, String> {
     async {
         let state = window
             .try_state::<NativePlayers>()
@@ -969,31 +1192,45 @@ pub(crate) async fn player_choice(
                         may_submit,
                     )
                     .await?;
+                return Ok(ChoiceResponse::Acknowledged);
+            }
+            Choice::ReserveLaunch {
+                player,
+                generation,
+                target,
+                stopped_installed,
+            } => {
+                let id = state.reserve_launch(LaunchRequest {
+                    player,
+                    generation,
+                    target,
+                    stopped_installed,
+                })?;
+                return Ok(ChoiceResponse::Reserved(id));
+            }
+            Choice::LaunchReserved {
+                reservation,
+                start_at,
+            } => {
+                state.launch_reserved(reservation, start_at).await?;
                 None
+            }
+            Choice::CancelLaunch { reservation } => {
+                state.launch_reservations().cancel(Some(reservation));
+                return Ok(ChoiceResponse::Acknowledged);
             }
             Choice::Launch {
                 player,
                 generation,
-                ref target,
                 stopped_installed,
             } => {
-                match player {
-                    Player::Torrplay => {
-                        state
-                            .launch(target.clone(), stopped_installed, generation)
-                            .await?
-                    }
-                    Player::Installed => {
-                        state
-                            .launch_installed(target.clone(), stopped_installed, generation)
-                            .await?
-                    }
-                    Player::BuiltIn => {
-                        state
-                            .switch_to_built_in(stopped_installed, Some(generation))
-                            .await?
-                    }
-                }
+                ensure!(
+                    matches!(player, Player::BuiltIn),
+                    "reserve external playback first"
+                );
+                state
+                    .switch_to_built_in(stopped_installed, Some(generation))
+                    .await?;
                 None
             }
             _ => None,
@@ -1002,6 +1239,7 @@ pub(crate) async fn player_choice(
         tokio::task::spawn_blocking(move || {
             app.state::<NativePlayers>()
                 .preference_options(choice, picked)
+                .map(ChoiceResponse::Options)
         })
         .await
         .context("reading player preferences")?
@@ -1062,6 +1300,7 @@ mod tests {
             )?)),
             origin,
             session: AsyncMutex::new(None),
+            reservations: Mutex::new(LaunchReservations::default()),
             installed_active: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             installed_playlist: Mutex::new(None),
@@ -1072,6 +1311,114 @@ mod tests {
             progress_identity: ProgressIdentity::default(),
             unconfirmed: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    fn launch_request(generation: u64) -> LaunchRequest {
+        LaunchRequest {
+            player: Player::Torrplay,
+            generation,
+            target: PlayTarget {
+                profile_id: "profile".into(),
+                torrent_id: "torrent".into(),
+                file_id: "file".into(),
+                credential: None,
+                start_at: None,
+            },
+            stopped_installed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reserved_launch_blocks_built_in_playback_and_is_invalidated_on_identity_change()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let preferences = Preferences::default();
+
+        let first = players.reserve_launch(launch_request(0))?;
+        let options = players.options(&preferences);
+        assert!(options.external);
+        assert!(options.launch_pending);
+        assert!(players.switch_to_built_in(false, None).await.is_err());
+        assert!(players.reserve_launch(launch_request(0)).is_err());
+
+        players.stop(SessionAction::Cancel).await?;
+        assert!(!players.options(&preferences).external);
+        assert!(players.launch_reserved(first, None).await.is_err());
+        assert!(players.reserve_launch(launch_request(0)).is_err());
+
+        let next = players.reserve_launch(launch_request(1))?;
+        players.launch_reservations().cancel(Some(first));
+        assert!(players.options(&preferences).external);
+        players.launch_reservations().cancel(Some(next));
+        assert!(!players.options(&preferences).external);
+        players.switch_to_built_in(false, None).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_live_session_accepts_a_repeated_launch_while_starting() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let target = launch_request(0).target;
+        let (_, file) = watch::channel(target.file_id.clone());
+        let (action, mut stop) = watch::channel(SessionAction::Play);
+        let (focus, mut focus_requests) = mpsc::channel(1);
+        let (report_ready, ready) = watch::channel(None);
+        let task = tokio::spawn(async move {
+            let _ = stop.changed().await;
+        });
+        *players.session.lock().await = Some(LiveSession {
+            target,
+            file,
+            action,
+            focus,
+            ready,
+            task,
+        });
+
+        let first = players.reserve_launch(launch_request(0))?;
+        let (started, next) = tokio::join!(players.launch_reserved(first, None), async {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), focus_requests.recv()).await?,
+                Some(())
+            );
+            let mut different = launch_request(0);
+            different.target.file_id = "different".into();
+            assert!(players.reserve_launch(different).is_err());
+            let next = players.reserve_launch(launch_request(0));
+            report_ready.send(Some(true))?;
+            next
+        });
+        started?;
+        let session = players.session.lock().await;
+        let (repeated, ()) = tokio::join!(players.launch_reserved(next?, None), async {
+            tokio::task::yield_now().await;
+            drop(session);
+        });
+        repeated?;
+        players.stop(SessionAction::Finish).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_uncommitted_launches_expire_and_their_ids_cannot_be_reused() -> Result<()> {
+        let mut reservations = LaunchReservations::default();
+        let now = Instant::now();
+        let expired = reservations.reserve(launch_request(0), now)?;
+        assert!(reservations.is_pending(now));
+        assert!(reservations.take(expired, now + RESERVATION_TTL).is_err());
+        assert!(!reservations.is_pending(now + RESERVATION_TTL));
+
+        let now = now + RESERVATION_TTL;
+        let current = reservations.reserve(launch_request(0), now)?;
+        assert_ne!(expired, current);
+        let request = reservations.take(current, now)?;
+        assert_eq!(request.target.file_id, "file");
+        reservations.cancel(Some(current));
+        assert!(reservations.is_pending(now + RESERVATION_TTL));
+        assert!(reservations.take(current, now).is_err());
+        Ok(())
     }
 
     #[tokio::test]

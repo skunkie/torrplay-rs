@@ -967,6 +967,95 @@ class PlayerTests(unittest.TestCase):
         finally:
             driver.stop()
 
+    def test_reloading_while_the_handoff_is_paused_keeps_playback_reserved(self):
+        driver = Driver(self.environment)
+        try:
+            torrent = self.upload_video()
+            with urllib.request.urlopen(ORIGIN + "/api/v1/profiles", timeout=10) as response:
+                profile = next(item for item in json.load(response)["items"] if item["kind"] == "person")
+            driver.go("/titles/" + torrent["id"])
+            watch = wait_until(
+                lambda: driver.script(
+                    "return document.querySelector('a[data-playback][data-focus-start]')?.pathname"
+                ),
+                20,
+                "the primary playback action",
+            )
+            driver.go(watch)
+            wait_until(
+                lambda: driver.script("return !!document.getElementById('preloading')"),
+                15,
+                "the original built-in preload",
+            )
+            driver.script("""
+                const target = { profile_id: arguments[0], torrent_id: arguments[1], file_id: arguments[2] };
+                const bridge = window.__TORRPLAY_PLAYER_CHOICE__;
+                const button = document.createElement('button');
+                button.id = 'pause-test-handoff';
+                button.textContent = 'Pause test handoff';
+                button.style = 'position:fixed; top:4px; left:4px; z-index:10000';
+                button.onclick = async () => {
+                    const launch = bridge.playbackAction();
+                    const options = await bridge({ action: 'options' });
+                    await launch({
+                        action: 'launch', player: 'torrplay', generation: options.generation,
+                        target, stopped_installed: false,
+                    }, () => {
+                        sessionStorage.setItem('test-handoff-paused', 'yes');
+                        return new Promise(() => {});
+                    });
+                };
+                document.body.append(button);
+            """, profile["id"], torrent["id"], watch.rsplit("/", 1)[-1])
+            driver.click("//button[@id='pause-test-handoff']")
+            wait_until(
+                lambda: driver.script("return sessionStorage.getItem('test-handoff-paused') === 'yes'"),
+                10,
+                "the launch to wait for the outgoing handoff",
+            )
+            self.assertFalse(os.path.exists(self.player_started))
+
+            driver.go(watch)
+            self.assertTrue(driver.script(
+                "return window.__TORRPLAY_PLAYER_CHOICE__({action:'options'})"
+                ".then(options => options.external && options.launch_pending);"
+            ))
+            wait_until(
+                lambda: driver.script(
+                    "return document.body.innerText.includes('Opening player…');"
+                ),
+                10,
+                "the pending launch status on the reloaded watch page",
+            )
+            self.assertFalse(driver.script(
+                "return Array.from(document.querySelectorAll('button:not(:disabled)')).some(button => "
+                "['Play in built-in player', 'Play', 'Resume'].includes(button.textContent.trim()));"
+            ), "the reloaded page must not offer a competing playback action")
+            self.assertFalse(driver.script(
+                "return !!document.querySelector('video, #preloading');"
+            ), "reloading during the handoff must not start video or preload")
+            self.assertTrue(driver.script(
+                "return window.__TORRPLAY_PLAYER_CHOICE__({action:'stop', stopped_installed:false})"
+                ".then(() => false, () => true);"
+            ), "built-in playback must wait for the reserved launch")
+            self.assertFalse(os.path.exists(self.player_started))
+
+            self.assertFalse(driver.script(
+                "return window.__TORRPLAY_PLAYER_CHOICE__({action:'invalidate'})"
+                ".then(options => options.external || options.launch_pending);"
+            ), "invalidating an abandoned reservation releases it")
+            driver.go("/titles/" + torrent["id"])
+            driver.click(TITLE_PLAYER_CHOOSER)
+            driver.click("//ul[@popover]//button[normalize-space()='TorrPlayer']")
+            driver.click("//a[@data-playback-choice]")
+            wait_until(
+                lambda: os.path.exists(self.player_started),
+                10,
+                "a fresh external launch after clearing the abandoned reservation",
+            )
+        finally:
+            driver.stop()
+
     def test_switching_episodes_saves_and_resumes_each_file(self):
         root = self.environment.root
         player = self.environment.variables["TORRPLAY_GPUI_PLAYER"]
@@ -1127,14 +1216,17 @@ event('completed', 2, 100)
         finally:
             driver.stop()
 
+    def test_a_reloaded_title_can_repeat_a_pending_one_time_torrplayer_choice(self):
+        self.exercise_player_handoff("repeat")
+
     def test_sign_out_reaps_a_player_that_has_not_reported_ready(self):
-        self.assert_player_closes_on_identity_change("sign-out")
+        self.exercise_player_handoff("sign-out")
 
     def test_profile_change_reaps_an_active_player(self):
-        self.assert_player_closes_on_identity_change("profile")
+        self.exercise_player_handoff("profile")
 
     def test_credential_rotation_reaps_an_active_player(self):
-        self.assert_player_closes_on_identity_change("rotate")
+        self.exercise_player_handoff("rotate")
 
     def test_missing_watch_target_offers_add(self):
         driver = Driver(self.environment)
@@ -1145,17 +1237,25 @@ event('completed', 2, 100)
         finally:
             driver.stop()
 
-    def assert_player_closes_on_identity_change(self, change):
+    def exercise_player_handoff(self, change):
         environment = self.environment
         started = os.path.join(environment.root, "player-started")
         player = environment.variables["TORRPLAY_GPUI_PLAYER"]
         position = "printf '%s\\n' '{\"event\":\"position\",\"position\":1,\"duration\":100}'\n"
+        ready_signal = os.path.join(environment.root, "report-ready")
+        position_before_close = "" if change == "sign-out" else position
+        if change == "repeat":
+            position_before_close = (
+                f'while [ ! -f "{ready_signal}" ]; do sleep 0.1; done\n'
+                + position
+                + f'if [ "$(head -c 1)" = f ]; then : > "{self.focus_requested}"; fi\n'
+            )
         with open(player, "w", encoding="utf-8") as output:
             output.write(
                 "#!/bin/sh\n"
                 "IFS= read -r url\n"
                 f'printf "%s" "$$" > "{started}"\n'
-                + ("" if change == "sign-out" else position)
+                + position_before_close
                 + "cat >/dev/null\n"
                 + (position if change == "sign-out" else "")
                 + "printf '%s\\n' '{\"event\":\"completed\",\"position\":100,\"duration\":100}'\n"
@@ -1215,13 +1315,45 @@ event('completed', 2, 100)
             wait_until(lambda: os.path.exists(started), 10, "the starting companion")
             with open(started, encoding="utf-8") as source:
                 pid = int(source.read())
-            if change == "sign-out":
-                driver.go(f"/titles/{torrent['id']}")
+            if change in ("sign-out", "repeat"):
+                watch = driver.script(
+                    "return document.querySelector('a[data-playback][data-focus-start]')?.pathname"
+                )
+                self.assertTrue(watch, "the title offers a watch URL")
+                driver.go(watch)
+                wait_until(
+                    lambda: driver.script(
+                        "return document.body.innerText.includes('Opening player…');"
+                    ),
+                    7,
+                    "the reloaded watch to show TorrPlayer startup",
+                )
+                driver.click("//button[@popovertarget and starts-with(normalize-space(),'Choose player')]")
+                self.assertIsNotNone(driver._find(
+                    "//ul[@popover]//button[@disabled and normalize-space()='Built-in player']"
+                ))
                 self.assertTrue(driver.script(
                     "return window.__TORRPLAY_PLAYER_CHOICE__({action:'stop', stopped_installed:false})"
                     ".then(() => false, () => true);"
                 ), "a reloaded page cannot switch players while the launch is starting")
                 self.assertTrue(os.path.exists(f"/proc/{pid}"))
+                driver.go(f"/titles/{torrent['id']}")
+                if change == "repeat":
+                    driver.click(TITLE_PLAYER_CHOOSER)
+                    self.assertIsNotNone(driver._find(
+                        "//ul[@popover]//button[@disabled and normalize-space()='Built-in player']"
+                    ))
+                    driver.click("//ul[@popover]//button[normalize-space()='TorrPlayer']")
+                    driver.click("//a[@data-playback-choice]")
+                    open(ready_signal, "w", encoding="utf-8").close()
+                    wait_until(
+                        lambda: os.path.exists(self.focus_requested),
+                        7,
+                        "a repeated one-time chooser action to reach the starting companion",
+                    )
+                    with open(started, encoding="utf-8") as source:
+                        self.assertEqual(int(source.read()), pid)
+                    return
             else:
                 wait_until(
                     lambda: driver.script("return !document.body.innerText.includes('Opening player…')"),
@@ -1283,6 +1415,8 @@ event('completed', 2, 100)
             )
             self.assertEqual(progress["items"], [], "the old session cannot start a progress save")
         finally:
+            if change == "repeat":
+                open(ready_signal, "w", encoding="utf-8").close()
             driver.stop()
 
     def test_player_choice_is_local_and_updates_progress(self):

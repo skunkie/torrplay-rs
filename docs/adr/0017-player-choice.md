@@ -148,14 +148,18 @@ remote, or a selection closes the chooser and restores focus to its
 trigger. The chooser uses the client's English and Russian labels and
 follows its keyboard and remote navigation conventions.
 
-The desktop shell records a pending native launch before starting the
-handoff or dispatching the launch. Repeated activation of the same
-launch shares its result. Show that a launch is in progress and require
-a new action for a different playback request after the pending launch
-resolves. While it is pending, opening or reloading the watch page can
-show the page without starting the built-in player or its preload.
-On success, replace the pending state with the active GPUI session or
-outstanding installed-player handoff as one transition. On failure or
+The desktop shell reserves an external launch before the client exits
+fullscreen or releases the built-in playback and preload. The client
+dispatches the reservation after the outgoing progress save and handoff
+settle. A reservation the client abandons expires, and identity changes
+and shutdown invalidate any uncommitted reservation. Show that a launch is
+in progress and require a new action for a different playback request after
+the launch resolves. While the reservation or GPUI startup is pending,
+opening or reloading the watch page can show it without starting the
+built-in player or its preload. Once a GPUI session exists, repeated
+requests for the same launch share its startup result. The shell clears the
+pending state when the GPUI session reports ready or the installed-player
+handoff is recorded. On failure or
 cancellation, clear it once the shell knows the launch cannot still
 start, then let the viewer choose a player for the next attempt. Use
 launch mechanisms that provide a bounded result or cancellation that
@@ -528,10 +532,9 @@ resolution](../development.md#linux-application-packages) for both packages.
 
 ### Desktop implementation gaps
 
-The desktop launch reservation still needs to start before the client's
-built-in handoff so it survives a page reload. Installed-player dispatch
-still needs to share a result for duplicate requests. The Linux path
-checks the generation before GIO application lookup. Invalidation can
+Installed-player dispatch still needs to share a result for duplicate
+requests. The Linux path checks the generation before GIO application
+lookup. Invalidation can
 still arrive before submission. A stalled Linux OS launch can delay the
 first shutdown request. A second termination signal
 can hurry shutdown while that result is unknown. macOS bounds the wait

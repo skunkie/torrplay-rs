@@ -18,6 +18,8 @@ interface Options {
   installed: string | null;
   installed_active: boolean;
   external: boolean;
+  launch_pending: boolean;
+  torrplay_starting: boolean;
   unconfirmed: boolean;
 }
 
@@ -45,10 +47,10 @@ interface PlayTarget {
   torrent_id: string;
   file_id: string;
   credential: string | undefined;
-  start_at?: number | undefined;
 }
 
-type InvokeChoice = (choice: Choice, before?: Promise<void>) => Promise<Options>;
+export type PlaybackHandoff = () => Promise<number | undefined>;
+type InvokeChoice = (choice: Choice, before?: PlaybackHandoff) => Promise<Options | null>;
 
 declare global {
   interface Window {
@@ -62,8 +64,10 @@ export const playerChoice = $state({
   supported: !demo && typeof window.__TORRPLAY_PLAYER_CHOICE__ === "function",
   options: undefined as Options | undefined,
   pending: false,
+  reservingVisit: undefined as number | undefined,
   changingIdentity: false,
   failed: false,
+  holdAfterFailure: false,
   unconfirmed: false,
 });
 
@@ -72,7 +76,7 @@ let appliedChoiceRequest = 0;
 
 export async function updateChoice(
   choice: Choice,
-  before?: Promise<void>,
+  before?: PlaybackHandoff,
   invoke: InvokeChoice | undefined = window.__TORRPLAY_PLAYER_CHOICE__,
 ): Promise<void> {
   if (playerChoice.supported) {
@@ -87,23 +91,42 @@ export async function updateChoice(
         (next.generation === current.generation && request < appliedChoiceRequest))
     )
       return;
-    playerChoice.options = next;
+    playerChoice.options = next ?? undefined;
     appliedChoiceRequest = request;
   }
+}
+
+/** A starting TorrPlayer can accept another request for the same file. */
+export function launchPending(player?: Player): boolean {
+  return (
+    playerChoice.pending ||
+    playerChoice.options?.launch_pending === true ||
+    (player !== "torrplay" && playerChoice.options?.torrplay_starting === true)
+  );
+}
+
+export function preservingOutgoingPlayback(visit = location.visit): boolean {
+  return playerChoice.reservingVisit === visit;
 }
 
 let builtInSaves = Promise.resolve();
 let identityChanges = Promise.resolve();
 const HANDOFF_TIMEOUT_MS = 15_000;
 
-export function saveBuiltIn(torrent_id: string, file_id: string, sample: Sample): void {
+export function saveBuiltIn(
+  torrent_id: string,
+  file_id: string,
+  sample: Sample,
+  visit: number,
+): void {
   const profile_id = profiles.current?.id;
   const credential = session.token;
+  const outgoing = preservingOutgoingPlayback(visit);
   if (
     !profile_id ||
     playerChoice.changingIdentity ||
-    playerChoice.pending ||
-    playerChoice.options?.external
+    (playerChoice.pending && !outgoing) ||
+    (playerChoice.options?.external && !outgoing)
   )
     return;
   builtInSaves = builtInSaves.then(async () => {
@@ -114,7 +137,7 @@ export function saveBuiltIn(torrent_id: string, file_id: string, sample: Sample)
     )
       return;
     try {
-      await updateChoice({
+      await window.__TORRPLAY_PLAYER_CHOICE__?.({
         action: "save_built_in",
         target: { profile_id, torrent_id, file_id, credential },
         terminal: sample.position >= sample.duration,
@@ -170,7 +193,7 @@ export function followPlaybackAction(path: string, useSelection: boolean): boole
   const selected = useSelection ? selectedPlaybackPlayer(path) : undefined;
   if (!selected) return explicitPlayback(path);
   const choice = selection;
-  return explicitPlayback(path, selected, undefined, undefined, undefined, () => {
+  return explicitPlayback(path, selected, undefined, undefined, () => {
     if (selection === choice) selection = undefined;
   });
 }
@@ -178,19 +201,20 @@ export function followPlaybackAction(path: string, useSelection: boolean): boole
 export function explicitPlayback(
   path: string,
   player?: Player,
-  start_at?: number,
-  prepareExternal?: () => Promise<void>,
+  handoff?: () => { release: Promise<void>; startAt?: number },
   invoke?: InvokeChoice,
   onAccepted?: () => void,
 ): boolean {
   if (!playerChoice.supported) return false;
-  if (playerChoice.pending || playerChoice.changingIdentity) return true;
+  if (launchPending("torrplay") || playerChoice.changingIdentity) return true;
   const target = match(pagePath(path));
   const { torrent_id, file_id } = target?.params ?? {};
   const profile_id = profiles.current?.id;
   if (!torrent_id || !file_id || !profile_id) return false;
   const credential = session.token;
-  const sameIdentity = () =>
+  const visit = location.visit;
+  const sameAction = () =>
+    location.visit === visit &&
     !playerChoice.changingIdentity &&
     profiles.current?.id === profile_id &&
     session.token === credential;
@@ -206,61 +230,89 @@ export function explicitPlayback(
     void updateChoice({ action: "options" })
       .finally(() => (playerChoice.pending = false))
       .then(() => {
-        if (!sameIdentity()) return;
+        if (!sameAction()) return;
         if (!playerChoice.options) throw new Error("Player options are unavailable");
-        if (!explicitPlayback(path, player, start_at, prepareExternal, authorized, onAccepted))
-          navigate(path);
+        if (!explicitPlayback(path, player, handoff, authorized, onAccepted)) navigate(path);
       })
       .catch(() => {
-        if (!sameIdentity()) return;
+        if (!sameAction()) return;
         playerChoice.failed = true;
-        navigate(path);
+        playerChoice.holdAfterFailure = !handoff;
+        if (!handoff) navigate(path);
       });
     return true;
   }
   const selected = player ?? current.player;
+  if (launchPending(selected)) return true;
   const stopped_installed = current.installed_active && confirm(t().playerChoice.stopInstalled);
   if (current.installed_active && !stopped_installed) return true;
   onAccepted?.();
   if (selected === "built_in" && !current.external) return false;
-  const release = selected === "built_in" ? undefined : prepareExternal?.();
   playerChoice.failed = false;
+  playerChoice.holdAfterFailure = false;
+  playerChoice.reservingVisit = selected !== "built_in" && handoff ? visit : undefined;
   playerChoice.pending = true;
-  let timer: ReturnType<typeof setTimeout>;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Playback handoff timed out")), HANDOFF_TIMEOUT_MS);
+  const expires = performance.now() + HANDOFF_TIMEOUT_MS;
+  let handingOff = false;
+  let acknowledged = false;
+  let acknowledgementTimer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = () => new Error("Playback handoff timed out");
+  const acknowledgement = new Promise<never>((_, reject) => {
+    acknowledgementTimer = setTimeout(() => reject(timeout()), HANDOFF_TIMEOUT_MS);
   });
-  const ready = Promise.race([Promise.all([builtInSaves, release]), deadline])
-    .then(() => {
-      if (!sameIdentity()) {
-        throw new Error("Playback identity changed");
-      }
-    })
-    .finally(() => clearTimeout(timer));
-  void updateChoice(
+
+  async function ready(): Promise<number | undefined> {
+    const remaining = expires - performance.now();
+    if (remaining <= 0) throw timeout();
+    if (!sameAction()) throw new Error("Playback request changed");
+    acknowledged = true;
+    clearTimeout(acknowledgementTimer);
+    let handoffTimer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      handoffTimer = setTimeout(() => reject(timeout()), remaining);
+    });
+    try {
+      const outgoing = selected === "built_in" ? undefined : handoff?.();
+      handingOff = !!outgoing;
+      playerChoice.reservingVisit = undefined;
+      await Promise.race([Promise.all([builtInSaves, outgoing?.release]), deadline]);
+      if (!sameAction()) throw new Error("Playback request changed");
+      if (performance.now() >= expires) throw timeout();
+      return outgoing?.startAt;
+    } finally {
+      clearTimeout(handoffTimer);
+    }
+  }
+  const launched = updateChoice(
     {
       action: "launch",
       player: selected,
       generation: current.generation,
       stopped_installed,
-      target: { profile_id, torrent_id, file_id, credential, start_at },
+      target: { profile_id, torrent_id, file_id, credential },
     },
     ready,
     authorized,
-  )
+  );
+  void Promise.race([launched, acknowledgement])
     .then(() => {
-      if (selected === "built_in" && sameIdentity()) navigate(path);
+      if (selected === "built_in" && sameAction()) navigate(path);
     })
     .catch(async () => {
-      if (!sameIdentity()) return;
+      if (!sameAction()) return;
       // A failed acknowledgement can leave an outstanding installed-player
       // handoff. Refresh it before offering to start built-in playback.
-      await updateChoice({ action: "options" }).catch(() => {});
-      if (!sameIdentity()) return;
+      if (acknowledged) await updateChoice({ action: "options" }).catch(() => {});
+      if (!sameAction()) return;
       playerChoice.failed = true;
-      navigate(path);
+      playerChoice.holdAfterFailure = handingOff || !handoff;
+      if (playerChoice.holdAfterFailure) navigate(path);
     })
-    .finally(() => (playerChoice.pending = false));
+    .finally(() => {
+      clearTimeout(acknowledgementTimer);
+      playerChoice.reservingVisit = undefined;
+      playerChoice.pending = false;
+    });
   return true;
 }
 
@@ -309,6 +361,6 @@ export function playbackAction(
         (generation !== undefined && playerChoice.options?.generation !== generation))
     )
       return;
-    if (!explicitPlayback(path, player, undefined, undefined, launch)) open(path);
+    if (!explicitPlayback(path, player, undefined, launch)) open(path);
   };
 }

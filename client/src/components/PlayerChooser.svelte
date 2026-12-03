@@ -11,6 +11,7 @@ SPDX-License-Identifier: MIT
   import { t } from "../lib/i18n/index.svelte";
   import {
     availablePlayers,
+    launchPending,
     type Player,
     playerChoice,
     playerLabel,
@@ -86,7 +87,9 @@ SPDX-License-Identifier: MIT
       if (!open || popup !== list) return;
       position();
       if (open && restoreFocus && document.activeElement === document.body) {
-        list.querySelector("button")?.focus({ preventScroll: true });
+        list
+          .querySelector<HTMLButtonElement>("button:not(:disabled)")
+          ?.focus({ preventScroll: true });
       }
     });
   });
@@ -95,7 +98,9 @@ SPDX-License-Identifier: MIT
     if (event.newState !== "open") return;
     await tick();
     position();
-    popup?.querySelector("button")?.focus({ preventScroll: true });
+    popup
+      ?.querySelector<HTMLButtonElement>("button:not(:disabled)")
+      ?.focus({ preventScroll: true });
   }
 
   function closeAndRestoreFocus() {
@@ -156,7 +161,7 @@ SPDX-License-Identifier: MIT
       aria-controls={popupId}
       popovertarget={popupId}
       bind:this={trigger}
-      disabled={playerChoice.pending}
+      disabled={launchPending("torrplay")}
     >
       {#if appearance === "hero"}
         <span class="truncate">{playerLabel(activePlayer)}</span>
@@ -182,7 +187,8 @@ SPDX-License-Identifier: MIT
           <li>
             <button
               type="button"
-              class="player-menu-item w-full text-start hover:bg-tile"
+              class="player-menu-item w-full text-start enabled:hover:bg-tile disabled:opacity-50"
+              disabled={launchPending(player)}
               aria-current={player === activePlayer ? "true" : undefined}
               data-player-option={player}
               onmousedown={(event) => {
