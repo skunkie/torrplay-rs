@@ -221,6 +221,61 @@ impl LiveSession {
     }
 }
 
+#[derive(Default)]
+struct LaunchIdentity {
+    #[cfg(target_os = "linux")]
+    installed_dispatch: AsyncMutex<()>,
+    #[cfg(target_os = "macos")]
+    installed_dispatch: Mutex<()>,
+    stopping: AtomicBool,
+    generation: AtomicU64,
+}
+
+impl LaunchIdentity {
+    #[cfg(target_os = "macos")]
+    fn dispatch_lock(&self) -> MutexGuard<'_, ()> {
+        self.installed_dispatch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    fn admits(&self, generation: u64) -> bool {
+        !self.is_stopping() && self.generation() == generation
+    }
+
+    fn submit<T>(&self, generation: u64, submit: impl FnOnce() -> T) -> Result<T> {
+        // Order the OS handoff against invalidation. Linux calls this on a
+        // blocking worker and the GIO call submits without waiting for the app
+        // to acknowledge the URI. macOS awaits its result outside the lock.
+        #[cfg(target_os = "linux")]
+        let _dispatch = self.installed_dispatch.blocking_lock();
+        #[cfg(target_os = "macos")]
+        let _dispatch = self.dispatch_lock();
+        ensure!(self.admits(generation), "playback identity changed");
+        Ok(submit())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_and_submit<T, R>(
+        &self,
+        generation: u64,
+        prepare: impl FnOnce() -> Result<T>,
+        submit: impl FnOnce(T) -> R,
+    ) -> Result<R> {
+        ensure!(self.admits(generation), "playback identity changed");
+        let prepared = prepare()?;
+        self.submit(generation, || submit(prepared))
+    }
+}
+
 pub(crate) struct NativePlayers {
     origin: Url,
     capability_key: String,
@@ -232,10 +287,7 @@ pub(crate) struct NativePlayers {
     installed_active: AtomicBool,
     #[cfg(target_os = "macos")]
     installed_playlist: Mutex<Option<tempfile::NamedTempFile>>,
-    #[cfg(target_os = "macos")]
-    installed_dispatch: Mutex<()>,
-    stopping: AtomicBool,
-    generation: Arc<AtomicU64>,
+    launch_identity: Arc<LaunchIdentity>,
     progress_identity: ProgressIdentity,
     unconfirmed: Arc<AtomicBool>,
 }
@@ -278,10 +330,7 @@ impl NativePlayers {
                 installed_active: AtomicBool::new(false),
                 #[cfg(target_os = "macos")]
                 installed_playlist: Mutex::new(None),
-                #[cfg(target_os = "macos")]
-                installed_dispatch: Mutex::new(()),
-                stopping: AtomicBool::new(false),
-                generation: Arc::new(AtomicU64::new(0)),
+                launch_identity: Arc::default(),
                 progress_identity: ProgressIdentity::default(),
                 unconfirmed: Arc::new(AtomicBool::new(false)),
             }),
@@ -461,7 +510,7 @@ impl NativePlayers {
         };
         Options {
             player: preferences.player,
-            generation: self.generation.load(Ordering::Acquire),
+            generation: self.launch_identity.generation(),
             torrplay,
             installed,
             installed_active,
@@ -497,8 +546,7 @@ impl NativePlayers {
         );
         let mut reservations = self.launch_reservations();
         ensure!(
-            !self.stopping.load(Ordering::Acquire)
-                && self.generation.load(Ordering::Acquire) == request.generation,
+            self.launch_identity.admits(request.generation),
             "playback identity changed"
         );
         ensure!(
@@ -539,7 +587,7 @@ impl NativePlayers {
     /// between checking for an outstanding handoff and starting playback.
     fn confirm_handoff(&self, stopped: bool) -> Result<()> {
         ensure!(
-            !self.stopping.load(Ordering::Acquire),
+            !self.launch_identity.is_stopping(),
             "the application is shutting down"
         );
         ensure!(
@@ -567,37 +615,23 @@ impl NativePlayers {
     /// Tauri can stop the event loop before the server thread finishes.
     #[cfg(target_os = "macos")]
     pub fn withdraw_installed_playlist_on_exit(&self) {
-        self.invalidate_pending_launches(|| self.stopping.store(true, Ordering::Release));
+        {
+            let _dispatch = self.launch_identity.dispatch_lock();
+            self.invalidate_pending_launches(|| {
+                self.launch_identity.stopping.store(true, Ordering::Release)
+            });
+        }
         self.remove_installed_playlist();
     }
 
+    // Order invalidation with installed dispatch unless shutdown was forced.
     fn invalidate_pending_launches(&self, invalidate: impl FnOnce()) {
-        #[cfg(target_os = "macos")]
-        let _dispatch = self
-            .installed_dispatch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut reservations = self.launch_reservations();
         invalidate();
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.launch_identity
+            .generation
+            .fetch_add(1, Ordering::AcqRel);
         reservations.cancel(None);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn submit_installed_launch(&self, generation: u64, submit: impl FnOnce()) -> Result<()> {
-        // Keep the final check and synchronous Launch Services submission
-        // together. The OS acknowledgement is awaited after releasing the lock.
-        let _dispatch = self
-            .installed_dispatch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ensure!(
-            !self.stopping.load(Ordering::Acquire)
-                && self.generation.load(Ordering::Acquire) == generation,
-            "playback identity changed"
-        );
-        submit();
-        Ok(())
     }
 
     async fn launch_installed(
@@ -612,7 +646,7 @@ impl NativePlayers {
             "another player is starting"
         );
         ensure!(
-            self.generation.load(Ordering::Acquire) == generation,
+            self.launch_identity.generation() == generation,
             "playback identity changed"
         );
         self.confirm_handoff(stopped_installed)?;
@@ -626,37 +660,14 @@ impl NativePlayers {
             .context("choose an installed player in Settings")?;
         let recovery = self.recovery.lock().await;
         let (_, url) = prepare(&recovery, &self.origin, target).await?;
-        let current = self.generation.clone();
-        let may_launch = move || current.load(Ordering::Acquire) == generation;
         #[cfg(target_os = "linux")]
-        tokio::task::spawn_blocking(move || {
-            ensure!(may_launch(), "playback identity changed");
-            let application =
-                installed_player(&id).context("the installed player is unavailable")?;
-            let context = gio::AppLaunchContext::new();
-            if let Some(appdir) = std::env::var_os("APPDIR").map(PathBuf::from) {
-                // The application picker launches a host application. Do not
-                // let it inherit the bundle's private executables or libraries.
-                for variable in ["PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS"] {
-                    if let Some(value) = std::env::var_os(variable) {
-                        let paths =
-                            std::env::split_paths(&value).filter(|path| !path.starts_with(&appdir));
-                        let value = std::env::join_paths(paths)?;
-                        if value.is_empty() {
-                            context.unsetenv(variable);
-                        } else {
-                            context.setenv(variable, value);
-                        }
-                    }
-                }
-                context.unsetenv("APPDIR");
-                context.unsetenv("APPIMAGE");
-            }
-            application
-                .launch_uris(&[url.as_str()], Some(&context))
-                .map_err(|_| anyhow::anyhow!("the installed player could not open the file"))
-        })
-        .await??;
+        {
+            let identity = self.launch_identity.clone();
+            tokio::task::spawn_blocking(move || {
+                launch_linux_application(&identity, generation, &id, &url)
+            })
+            .await??;
+        }
         #[cfg(target_os = "macos")]
         {
             use crate::macos_installed_player::{self, LaunchOutcome};
@@ -668,11 +679,14 @@ impl NativePlayers {
                     .installed_playlist
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                ensure!(may_launch(), "playback identity changed");
+                ensure!(
+                    self.launch_identity.admits(generation),
+                    "playback identity changed"
+                );
                 *slot = Some(playlist);
             }
             let outcome = macos_installed_player::launch(&id, &path, |submit| {
-                self.submit_installed_launch(generation, submit)
+                self.launch_identity.submit(generation, submit)
             })
             .await;
             match outcome {
@@ -695,11 +709,17 @@ impl NativePlayers {
     }
 
     pub async fn stop(&self, action: SessionAction) -> Result<()> {
-        self.invalidate_pending_launches(|| {
-            if action == SessionAction::Cancel {
-                self.progress_identity.invalidate();
-            }
-        });
+        {
+            #[cfg(target_os = "linux")]
+            let _dispatch = self.launch_identity.installed_dispatch.lock().await;
+            #[cfg(target_os = "macos")]
+            let _dispatch = self.launch_identity.dispatch_lock();
+            self.invalidate_pending_launches(|| {
+                if action == SessionAction::Cancel {
+                    self.progress_identity.invalidate();
+                }
+            });
+        }
         let mut active = self.session.lock().await;
         if let Some(session) = active.take() {
             session.stop(action).await?;
@@ -708,11 +728,29 @@ impl NativePlayers {
     }
 
     pub async fn shutdown(&self, hurry: impl Future<Output = ()>) -> Result<()> {
-        self.invalidate_pending_launches(|| self.stopping.store(true, Ordering::Release));
+        tokio::pin!(hurry);
+        {
+            #[cfg(target_os = "linux")]
+            let dispatch = tokio::select! {
+                biased;
+                dispatch = self.launch_identity.installed_dispatch.lock() => Some(dispatch),
+                () = &mut hurry => None,
+            };
+            #[cfg(target_os = "macos")]
+            let _dispatch = self.launch_identity.dispatch_lock();
+            self.invalidate_pending_launches(|| {
+                self.launch_identity.stopping.store(true, Ordering::Release)
+            });
+            #[cfg(target_os = "linux")]
+            ensure!(
+                dispatch.is_some(),
+                "a pending player launch did not settle before forced shutdown"
+            );
+        }
         let active = tokio::select! {
             biased;
             active = self.session.lock() => Some(active),
-            () = hurry => None,
+            () = &mut hurry => None,
         };
         #[cfg(target_os = "macos")]
         self.remove_installed_playlist();
@@ -742,8 +780,7 @@ impl NativePlayers {
             "another player is starting"
         );
         ensure!(
-            generation
-                .is_none_or(|generation| self.generation.load(Ordering::Acquire) == generation),
+            generation.is_none_or(|generation| self.launch_identity.generation() == generation),
             "playback identity changed"
         );
         self.confirm_handoff(stopped_installed)?;
@@ -764,7 +801,7 @@ impl NativePlayers {
         let mut ready = {
             let mut active = self.session.lock().await;
             ensure!(
-                self.generation.load(Ordering::Acquire) == generation,
+                self.launch_identity.generation() == generation,
                 "playback identity changed"
             );
             if let Some(session) = active.as_ref() {
@@ -786,7 +823,7 @@ impl NativePlayers {
                     previous.stop(SessionAction::Finish).await?;
                 }
                 ensure!(
-                    self.generation.load(Ordering::Acquire) == generation,
+                    self.launch_identity.generation() == generation,
                     "playback identity changed"
                 );
                 let path = configured_player().context("TorrPlayer is unavailable")?;
@@ -795,7 +832,7 @@ impl NativePlayers {
                 let (send, ready) = watch::channel(None);
                 let (current_file, file) = watch::channel(target.file_id.clone());
                 let origin = self.origin.clone();
-                let current = self.generation.clone();
+                let identity = self.launch_identity.clone();
                 let unconfirmed = self.unconfirmed.clone();
                 let recovery = self.recovery.clone();
                 let requested = target.clone();
@@ -827,9 +864,7 @@ impl NativePlayers {
                     } else {
                         EpisodeOrder::default()
                     };
-                    if *stop.borrow() != SessionAction::Play
-                        || current.load(Ordering::Acquire) != generation
-                    {
+                    if *stop.borrow() != SessionAction::Play || !identity.admits(generation) {
                         return;
                     }
                     // Recovery may be writing the journal on a blocking worker.
@@ -847,9 +882,7 @@ impl NativePlayers {
                             .flatten()
                             .map(|progress| progress.position_seconds))
                         .unwrap_or_default();
-                    if *stop.borrow() != SessionAction::Play
-                        || current.load(Ordering::Acquire) != generation
-                    {
+                    if *stop.borrow() != SessionAction::Play || !identity.admits(generation) {
                         return;
                     }
                     let companion = match Companion::start(
@@ -1068,6 +1101,53 @@ fn installed_player_name(id: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn launch_linux_application(
+    identity: &LaunchIdentity,
+    generation: u64,
+    id: &str,
+    url: &Url,
+) -> Result<()> {
+    identity.prepare_and_submit(
+        generation,
+        || {
+            let application =
+                installed_player(id).context("the installed player is unavailable")?;
+            Ok((application, linux_launch_context()?))
+        },
+        |(application, context)| {
+            // The synchronous GIO call spawns the process or submits the D-Bus
+            // request here. The async API would defer even submission.
+            application
+                .launch_uris(&[url.as_str()], Some(&context))
+                .map_err(|_| anyhow::anyhow!("the installed player could not open the file"))
+        },
+    )?
+}
+
+#[cfg(target_os = "linux")]
+fn linux_launch_context() -> Result<gio::AppLaunchContext> {
+    let context = gio::AppLaunchContext::new();
+    if let Some(appdir) = std::env::var_os("APPDIR").map(PathBuf::from) {
+        // The application picker launches a host application. Do not
+        // let it inherit the bundle's private executables or libraries.
+        for variable in ["PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS"] {
+            if let Some(value) = std::env::var_os(variable) {
+                let paths = std::env::split_paths(&value).filter(|path| !path.starts_with(&appdir));
+                let value = std::env::join_paths(paths)?;
+                if value.is_empty() {
+                    context.unsetenv(variable);
+                } else {
+                    context.setenv(variable, value);
+                }
+            }
+        }
+        context.unsetenv("APPDIR");
+        context.unsetenv("APPIMAGE");
+    }
+    Ok(context)
+}
+
+#[cfg(target_os = "linux")]
 fn installed_player(id: &str) -> Option<gio::DesktopAppInfo> {
     gio::DesktopAppInfo::new(id).filter(|application| application.supports_uris())
 }
@@ -1145,7 +1225,7 @@ pub(crate) async fn player_choice(
                 if let Ok(mut recovery) = state.recovery.try_lock() {
                     let pending = recovery
                         .recover_pending(profile_id, credential.as_deref(), || {
-                            authority.admits_write() && !state.stopping.load(Ordering::Acquire)
+                            authority.admits_write() && !state.launch_identity.is_stopping()
                         })
                         .await;
                     ensure!(authority.admits_write(), "playback identity changed");
@@ -1164,7 +1244,7 @@ pub(crate) async fn player_choice(
             } => {
                 let authority = state.progress_identity.authority();
                 let may_submit =
-                    || authority.admits_write() && !state.stopping.load(Ordering::Acquire);
+                    || authority.admits_write() && !state.launch_identity.is_stopping();
                 let mut recovery = state
                     .recovery
                     .try_lock()
@@ -1304,10 +1384,7 @@ mod tests {
             installed_active: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             installed_playlist: Mutex::new(None),
-            #[cfg(target_os = "macos")]
-            installed_dispatch: Mutex::new(()),
-            stopping: AtomicBool::new(false),
-            generation: Arc::new(AtomicU64::new(0)),
+            launch_identity: Arc::default(),
             progress_identity: ProgressIdentity::default(),
             unconfirmed: Arc::new(AtomicBool::new(false)),
         })
@@ -1442,16 +1519,119 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn invalidation_during_linux_application_lookup_prevents_submission() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let identity = players.launch_identity.clone();
+        let generation = identity.generation();
+        let (lookup_started, looking_up) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        let (submitted, submission) = oneshot::channel();
+
+        let launch = tokio::task::spawn_blocking(move || {
+            identity.prepare_and_submit(
+                generation,
+                || {
+                    lookup_started
+                        .send(())
+                        .map_err(|_| anyhow::anyhow!("the test stopped waiting for lookup"))?;
+                    resumed.blocking_recv()?;
+                    Ok(())
+                },
+                |()| submitted.send(()),
+            )
+        });
+        let lookup = tokio::time::timeout(Duration::from_secs(2), looking_up).await;
+        let invalidated =
+            tokio::time::timeout(Duration::from_secs(2), players.stop(SessionAction::Cancel)).await;
+
+        // Always release the worker, including when invalidation times out.
+        let resumed = resume.send(());
+        let result = launch.await?;
+        invalidated.context("identity invalidation blocked on application lookup")??;
+        lookup??;
+        assert!(resumed.is_ok());
+        assert_eq!(
+            result
+                .expect_err("the old launch must be rejected")
+                .to_string(),
+            "playback identity changed"
+        );
+        assert!(submission.await.is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_second_stop_can_hurry_shutdown_during_gio_submission() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let dispatch = players.launch_identity.installed_dispatch.lock().await;
+        let outgoing = players.launch_identity.generation();
+        let (force, forced) = oneshot::channel();
+        let shutdown = players.shutdown(async {
+            let _ = forced.await;
+        });
+        tokio::pin!(shutdown);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut shutdown)
+                .await
+                .is_err()
+        );
+        assert!(force.send(()).is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), shutdown)
+                .await?
+                .is_err()
+        );
+        assert!(players.launch_identity.is_stopping());
+        assert!(!players.launch_identity.admits(outgoing));
+        drop(dispatch);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn identity_change_waits_for_an_in_flight_gio_submission() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let identity = players.launch_identity.clone();
+        let outgoing = identity.generation();
+        let (entered, submitting) = oneshot::channel();
+        let (finish, finished) = oneshot::channel();
+        let launch = tokio::task::spawn_blocking(move || {
+            identity.submit(outgoing, || {
+                entered.send(()).ok();
+                finished.blocking_recv().ok();
+            })
+        });
+        let entered = tokio::time::timeout(Duration::from_secs(2), submitting).await;
+        let stop = players.stop(SessionAction::Cancel);
+        tokio::pin!(stop);
+        let stopped = tokio::time::timeout(Duration::ZERO, &mut stop).await;
+        let still_current = players.launch_identity.admits(outgoing);
+        let _ = finish.send(());
+        launch.await??;
+        entered??;
+        assert!(stopped.is_err(), "invalidation must wait for GIO to submit");
+        assert!(still_current, "invalidation must follow the submission");
+        tokio::time::timeout(Duration::from_secs(2), stop).await??;
+        assert!(!players.launch_identity.admits(outgoing));
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn installed_dispatch_rejects_an_invalidated_identity_or_shutdown() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let players = test_players(directory.path())?;
-        let outgoing = players.generation.load(Ordering::Acquire);
+        let outgoing = players.launch_identity.generation();
         let mut submissions = 0;
-        players.submit_installed_launch(outgoing, || {
+        players.launch_identity.submit(outgoing, || {
             assert!(matches!(
-                players.installed_dispatch.try_lock(),
+                players.launch_identity.installed_dispatch.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             ));
             submissions += 1;
@@ -1459,14 +1639,16 @@ mod tests {
         players.stop(SessionAction::Cancel).await?;
         assert!(
             players
-                .submit_installed_launch(outgoing, || submissions += 1)
+                .launch_identity
+                .submit(outgoing, || submissions += 1)
                 .is_err()
         );
         players.shutdown(std::future::pending()).await?;
-        let stopped = players.generation.load(Ordering::Acquire);
+        let stopped = players.launch_identity.generation();
         assert!(
             players
-                .submit_installed_launch(stopped, || submissions += 1)
+                .launch_identity
+                .submit(stopped, || submissions += 1)
                 .is_err()
         );
         assert_eq!(submissions, 1);
@@ -1513,7 +1695,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(players.stopping.load(Ordering::Acquire));
+        assert!(players.launch_identity.is_stopping());
         assert!(force.send(()).is_ok());
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(1), shutdown)
