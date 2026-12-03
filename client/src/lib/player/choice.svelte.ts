@@ -18,6 +18,7 @@ interface Options {
   installed: string | null;
   installed_active: boolean;
   external: boolean;
+  torrplay_active?: boolean;
   launch_pending: boolean;
   torrplay_starting: boolean;
   installed_starting: boolean;
@@ -208,6 +209,7 @@ export function explicitPlayback(
   handoff?: () => { release: Promise<void>; startAt?: number },
   invoke?: InvokeChoice,
   onAccepted?: () => void,
+  onLaunched?: () => void,
 ): boolean {
   if (!playerChoice.supported) return false;
   if (playerChoice.pending || playerChoice.changingIdentity) return true;
@@ -236,7 +238,9 @@ export function explicitPlayback(
       .then(() => {
         if (!sameAction()) return;
         if (!playerChoice.options) throw new Error("Player options are unavailable");
-        if (!explicitPlayback(path, player, handoff, authorized, onAccepted)) navigate(path);
+        if (!explicitPlayback(path, player, handoff, authorized, onAccepted, onLaunched)) {
+          navigate(path);
+        }
       })
       .catch(() => {
         if (!sameAction()) return;
@@ -309,7 +313,9 @@ export function explicitPlayback(
   );
   void Promise.race([launched, acknowledgement])
     .then(() => {
-      if (selected === "built_in" && sameAction()) navigate(path);
+      if (!sameAction()) return;
+      if (selected === "built_in") navigate(path);
+      else if (acknowledged) onLaunched?.();
     })
     .catch(async () => {
       if (!sameAction()) return;

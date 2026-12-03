@@ -1046,14 +1046,19 @@ test.describe("on the real server", () => {
           if (action === "stop" && sessionStorage.getItem("reject-recovery-stop") === "yes") {
             throw new Error("The player did not stop");
           }
-          if (action !== "launch")
-            return {
-              ...options,
-              torrplay: sessionStorage.getItem("torrplayer-unavailable") !== "yes",
-              unconfirmed: sessionStorage.getItem("progress-warning") === "on",
-            };
-          sessionStorage.setItem("fullscreen-at-launch", String(!!document.fullscreenElement));
-          return { ...options, external: true };
+          if (action === "stop") sessionStorage.removeItem("active-companion");
+          if (action === "launch") {
+            sessionStorage.setItem("active-companion", "yes");
+            sessionStorage.setItem("fullscreen-at-launch", String(!!document.fullscreenElement));
+          }
+          const external = sessionStorage.getItem("active-companion") === "yes";
+          return {
+            ...options,
+            external,
+            torrplay_active: external,
+            torrplay: sessionStorage.getItem("torrplayer-unavailable") !== "yes",
+            unconfirmed: sessionStorage.getItem("progress-warning") === "on",
+          };
         },
         { playbackAction: () => undefined },
       );
@@ -1062,7 +1067,8 @@ test.describe("on the real server", () => {
     await page.goto("/add");
     await page.locator('input[type="file"]').setInputFiles(environment("TORRPLAY_E2E_TORRENT"));
     await page.getByRole("button", { name: "Add to library" }).click();
-    const path = await page.locator("a[data-playback][data-focus-start]").getAttribute("href");
+    const primaryPlay = page.locator("a[data-playback][data-focus-start]");
+    const path = await primaryPlay.getAttribute("href");
     if (!path) throw new Error("The title's playback action has no watch URL");
     if (afterEpisode) {
       const torrent = `/api/v1/torrents/${path.split("/")[2]}`;
@@ -1093,7 +1099,8 @@ test.describe("on the real server", () => {
         },
       );
     }
-    await page.goto(path);
+    if (afterEpisode) await page.goto(path);
+    else await primaryPlay.click();
     const preload = page.getByRole("button", { name: "Play now" });
     const video = page.locator("video");
     await preload.or(video).first().waitFor();
@@ -1153,9 +1160,10 @@ test.describe("on the real server", () => {
       return { file, position };
     });
     await expect(page).toHaveURL(/\/fil_test_next_episode$/);
-    const chooser = page.getByRole("button", { name: "Choose player" });
+    const chooser = page.locator("button[popovertarget]");
     const play = page.getByRole("button", { name: /^(Play|Resume)$/ });
     await expect(chooser).toBeDisabled();
+    await expect(chooser).toHaveText("Choose player");
     await expect(play).toHaveCount(0);
     await expect(page.locator("video, #preloading")).toHaveCount(0);
     await expect
@@ -1196,25 +1204,35 @@ test.describe("on the real server", () => {
           .poll(() => video.evaluate((element: HTMLMediaElement) => element.paused))
           .toBe(false);
         await page.mouse.move(360, 180);
-        const chooser = page.getByRole("button", { name: "Choose player" });
-        const builtIn = page.getByRole("button", { name: "Built-in player", exact: true });
+        const chooser = page.locator("media-controls button[popovertarget]");
+        const menu = page.locator("media-controls [popover]:popover-open");
+        const builtIn = menu.getByRole("button", { name: "Built-in player", exact: true });
+        const torrPlayer = menu.getByRole("button", { name: "TorrPlayer", exact: true });
+        await expect(chooser).toHaveText("Built-in player");
         await chooser.click();
-        await expect(builtIn).toBeFocused();
-        await builtIn.dispatchEvent("keydown", { key: "GoBack" });
-        await expect(chooser).toBeFocused();
         await expect(builtIn).toHaveCount(0);
-        await chooser.click();
-        await expect(builtIn).toBeFocused();
-        await page.keyboard.press("f");
-        await page.keyboard.press("ArrowDown");
-        const torrPlayer = page.getByRole("button", { name: "TorrPlayer", exact: true });
         await expect(torrPlayer).toBeFocused();
+        await torrPlayer.dispatchEvent("keydown", { key: "GoBack" });
+        await expect(chooser).toBeFocused();
+        await expect(menu).toHaveCount(0);
+        await chooser.click();
+        await expect(torrPlayer).toBeFocused();
+        await page.keyboard.press("f");
         await page.clock.fastForward(5_100);
         await expect(torrPlayer).toBeFocused();
         await expect
           .poll(() => page.evaluate(() => document.fullscreenElement?.localName))
           .toBe("media-container");
         await expect(page.locator("media-controls")).toHaveAttribute("data-visible", "");
+        await torrPlayer.click();
+        await expect(chooser).toHaveText("TorrPlayer");
+        await chooser.click();
+        await builtIn.click();
+        await expect(chooser).toHaveText("Built-in player");
+        await expect(
+          page.locator("media-controls").getByRole("button", { name: "Resume", exact: true }),
+        ).toHaveCount(0);
+        await chooser.click();
         await torrPlayer.click();
         expect(
           await page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")),
@@ -1248,78 +1266,88 @@ test.describe("on the real server", () => {
           "media-container",
         );
         await page.evaluate(() => window.dispatchEvent(new Event("test-reservation-ready")));
+        await expect(page).toHaveURL(
+          new URL(watchUrl).pathname.replace(/^\/watch\/([^/]+)\/.*$/, "/titles/$1"),
+        );
+        await expect(page.locator("video")).toHaveCount(0);
+        // The title page was already in history, so Back leaves it for Add.
+        await page.goBack();
+        await expect(page).toHaveURL("/add");
+        // Direct watch navigation while the one-time launch is still active
+        // identifies the companion, even though the saved default is Built-in.
+        await page.goto(watchUrl);
+        const recoveryChooser = page.locator("button[popovertarget]");
+        await expect(recoveryChooser).toHaveText("TorrPlayer");
+        await recoveryChooser.click();
+        const options = page.locator("[popover]:popover-open");
+        await expect(options.getByRole("button", { name: "TorrPlayer" })).toHaveAttribute(
+          "aria-current",
+          "true",
+        );
+        await expect(options.getByRole("button", { name: "Built-in player" })).not.toHaveAttribute(
+          "aria-current",
+          "true",
+        );
       }
       await expect
         .poll(() => page.evaluate(() => sessionStorage.getItem("fullscreen-at-launch")))
         .toBe("false");
-      const chooser = page.getByRole("button", { name: "Choose player" });
+      if (!afterEpisode) return;
+      const chooser = page.locator("button[popovertarget]");
+      const menu = page.locator("[popover]:popover-open");
       const recover = page.getByRole("button", { name: /^(Play|Resume)$/ });
       const direct = page.getByRole("button", { name: "Play in built-in player" });
       await expect(chooser).toBeVisible();
       await expect(recover).toHaveCount(0);
       await expect(direct).toHaveCount(0);
-      if (afterEpisode) {
-        // Leave room for the chooser only above the trigger.
-        await chooser.evaluate((button) => {
-          button.style.position = "fixed";
-          button.style.bottom = "12px";
-        });
-      }
+      // Leave room for the chooser only above the trigger.
+      await chooser.evaluate((button) => {
+        button.style.position = "fixed";
+        button.style.bottom = "12px";
+      });
       await chooser.click();
-      const builtIn = page.getByRole("button", { name: "Built-in player", exact: true });
-      if (afterEpisode) {
-        const torrPlayer = page.getByRole("button", { name: "TorrPlayer", exact: true });
-        await expect(builtIn).toBeFocused();
-        await page.keyboard.press("Tab");
-        await expect(torrPlayer).toBeFocused();
-        const watchUrl = page.url();
-        await page.evaluate(() => sessionStorage.setItem("torrplayer-unavailable", "yes"));
-        await expect(torrPlayer).toHaveCount(0);
-        await expect(builtIn).toBeFocused();
-        await page.keyboard.press("Escape");
-        await expect(chooser).toBeFocused();
-        await expect(page).toHaveURL(watchUrl);
-        await chooser.click();
+      const builtIn = menu.getByRole("button", { name: "Built-in player", exact: true });
+      const torrPlayer = menu.getByRole("button", { name: "TorrPlayer", exact: true });
+      await expect(builtIn).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(torrPlayer).toBeFocused();
+      const watchUrl = page.url();
+      await page.evaluate(() => sessionStorage.setItem("torrplayer-unavailable", "yes"));
+      await expect(torrPlayer).toHaveCount(0);
+      await expect(builtIn).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(chooser).toBeFocused();
+      await expect(page).toHaveURL(watchUrl);
+      await chooser.click();
 
-        const gapAbove = () =>
-          chooser.evaluate((button) => {
-            const popup = document.getElementById(button.getAttribute("aria-controls") ?? "");
-            return (
-              button.getBoundingClientRect().top - (popup?.getBoundingClientRect().bottom ?? 0)
-            );
-          });
-        await expect.poll(gapAbove).toBeCloseTo(4);
-        await page.evaluate(() => sessionStorage.removeItem("torrplayer-unavailable"));
-        await expect(torrPlayer).toBeVisible();
-        await expect(builtIn).toBeFocused();
-        await expect.poll(gapAbove).toBeCloseTo(4);
-        await page.evaluate(() => sessionStorage.setItem("torrplayer-unavailable", "yes"));
-        await expect(torrPlayer).toHaveCount(0);
-        await expect.poll(gapAbove).toBeCloseTo(4);
-      }
-      if (!afterEpisode) {
-        const torrPlayer = page.getByRole("button", { name: "TorrPlayer", exact: true });
-        await expect(torrPlayer).toBeVisible();
-        await page.evaluate(() => sessionStorage.setItem("torrplayer-unavailable", "yes"));
-        await expect(torrPlayer).toHaveCount(0);
-      }
+      const gapAbove = () =>
+        chooser.evaluate((button) => {
+          const popup = document.getElementById(button.getAttribute("aria-controls") ?? "");
+          return button.getBoundingClientRect().top - (popup?.getBoundingClientRect().bottom ?? 0);
+        });
+      await expect.poll(gapAbove).toBeCloseTo(4);
+      await page.evaluate(() => sessionStorage.removeItem("torrplayer-unavailable"));
+      await expect(torrPlayer).toBeVisible();
+      await expect(builtIn).toBeFocused();
+      await expect.poll(gapAbove).toBeCloseTo(4);
+      await page.evaluate(() => sessionStorage.setItem("torrplayer-unavailable", "yes"));
+      await expect(torrPlayer).toHaveCount(0);
+      await expect.poll(gapAbove).toBeCloseTo(4);
       await builtIn.click();
       await expect(chooser).toContainText("Built-in player");
       await expect(recover).toBeVisible();
       await expect(direct).toHaveCount(0);
-      if (!afterEpisode) {
-        await page.evaluate(() => sessionStorage.setItem("reject-recovery-stop", "yes"));
-        await recover.click();
-        await expect(page.getByText("The selected player could not start.")).toBeVisible();
-        await expect(chooser).toContainText("Built-in player");
-        await expect(video).toHaveCount(0);
-        await expect(recover).toBeEnabled();
+      await page.evaluate(() => sessionStorage.setItem("reject-recovery-stop", "yes"));
+      await recover.click();
+      await expect(page.getByText("The selected player could not start.")).toBeVisible();
+      await expect(chooser).toContainText("Built-in player");
+      await expect(video).toHaveCount(0);
+      await expect(recover).toBeEnabled();
 
-        await page.evaluate(() => sessionStorage.removeItem("reject-recovery-stop"));
-        await recover.click();
-        await expect(chooser).toHaveCount(0);
-        await expect(video).toBeVisible();
-      }
+      await page.evaluate(() => sessionStorage.removeItem("reject-recovery-stop"));
+      await recover.click();
+      await expect(chooser).toHaveCount(0);
+      await expect(video).toBeVisible();
     });
   }
 

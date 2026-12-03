@@ -44,6 +44,8 @@ ORIGIN = f"http://127.0.0.1:{PORT}"
 DRIVER_PORT = 14444
 WATCH = "/demo/watch/trr_aaaaaaaaaaaaaaaaaaaaaaaaa1/fil_aaaaaaaaaaaaaaaaaaaaaa1003"
 TITLE_PLAYER_CHOOSER = "//section[@data-hero]//button[@popovertarget]"
+WATCH_PLAYER_CHOOSER = "//main//button[@popovertarget and not(ancestor::media-error-dialog)]"
+WATCH_PLAYER_MENU = WATCH_PLAYER_CHOOSER + "/following-sibling::ul[@popover]"
 READY_SECONDS = 60
 # Longer than the application's own limit on shutting down.
 STOP_SECONDS = 50
@@ -828,17 +830,20 @@ class CommandLineTests(unittest.TestCase):
 
 
 def select_built_in_for_recovery(driver):
-    chooser = "//button[@popovertarget and normalize-space()='Choose player']"
     action = (
-        "//button[@popovertarget and starts-with(normalize-space(),'Choose player')]"
-        "/parent::div/parent::div/button[normalize-space()='Play' or normalize-space()='Resume']"
+        WATCH_PLAYER_CHOOSER
+        + "/parent::div/parent::div/button[normalize-space()='Play' or normalize-space()='Resume']"
     )
-    wait_until(lambda: driver._find(chooser), 15, "the watch player chooser")
+    wait_until(
+        lambda: driver._find(WATCH_PLAYER_CHOOSER + "[normalize-space()='TorrPlayer']"),
+        15,
+        "the watch chooser to show the active TorrPlayer",
+    )
     direct = "//button[normalize-space()='Play in built-in player']"
     if driver._find(action) or driver._find(direct):
         raise AssertionError("playback was offered before a choice was made")
-    driver.click(chooser)
-    driver.click("//button[contains(@class,'player-menu-item') and normalize-space()='Built-in player']")
+    driver.click(WATCH_PLAYER_CHOOSER)
+    driver.click(WATCH_PLAYER_MENU + "//button[normalize-space()='Built-in player']")
     wait_until(lambda: driver._find(action), 15, "the selected built-in playback action")
     if driver._find(direct):
         raise AssertionError("the retired playback shortcut was shown alongside the selected action")
@@ -1328,9 +1333,14 @@ event('completed', 2, 100)
                     7,
                     "the reloaded watch to show TorrPlayer startup",
                 )
-                driver.click("//button[@popovertarget and starts-with(normalize-space(),'Choose player')]")
+                wait_until(
+                    lambda: driver._find(WATCH_PLAYER_CHOOSER + "[normalize-space()='TorrPlayer']"),
+                    7,
+                    "the watch chooser to show the starting TorrPlayer",
+                )
+                driver.click(WATCH_PLAYER_CHOOSER)
                 self.assertIsNotNone(driver._find(
-                    "//ul[@popover]//button[@disabled and normalize-space()='Built-in player']"
+                    WATCH_PLAYER_MENU + "//button[@disabled and normalize-space()='Built-in player']"
                 ))
                 self.assertTrue(driver.script(
                     "return window.__TORRPLAY_PLAYER_CHOICE__({action:'stop', stopped_installed:false})"
@@ -1585,16 +1595,16 @@ event('completed', 2, 100)
         try:
             torrent = self.upload_video()
             driver.go("/titles/" + torrent["id"])
+            watch = wait_until(
+                lambda: driver.script(
+                    "return document.querySelector('a[data-playback-choice]')?.pathname;"
+                ),
+                15,
+                "the title playback link",
+            )
             if repeat:
                 with urllib.request.urlopen(ORIGIN + "/api/v1/profiles", timeout=10) as response:
                     profile = next(item for item in json.load(response)["items"] if item["kind"] == "person")
-                watch = wait_until(
-                    lambda: driver.script(
-                        "return document.querySelector('a[data-playback-choice]')?.pathname;"
-                    ),
-                    15,
-                    "the title playback link",
-                )
                 driver.script("""
                     const target = { profile_id: arguments[0], torrent_id: arguments[1], file_id: arguments[2] };
                     const bridge = window.__TORRPLAY_PLAYER_CHOICE__;
@@ -1659,6 +1669,35 @@ event('completed', 2, 100)
                 url = received.read()
             self.assertTrue(url.startswith(f"{ORIGIN}/api/v1/torrents/{torrent['id']}/files/"))
             self.assertTrue(url.endswith("/content"))
+            driver.go(watch)
+            wait_until(
+                lambda: driver.script(
+                    "return window.__TORRPLAY_PLAYER_CHOICE__({action:'options'})"
+                    ".then(options => options.installed_active && !options.launch_pending"
+                    " && !options.installed_starting);"
+                ),
+                15,
+                "the installed launch to settle with stop confirmation outstanding",
+            )
+            wait_until(
+                lambda: driver._find(WATCH_PLAYER_CHOOSER + "[normalize-space()='Choose player']"),
+                15,
+                "a neutral recovery chooser after the installed app exits",
+            )
+            driver.click(WATCH_PLAYER_CHOOSER)
+            wait_until(
+                lambda: driver._find(WATCH_PLAYER_MENU + "//button[normalize-space()='Built-in player']"),
+                15,
+                "the built-in option in the open recovery menu",
+            )
+            self.assertIsNone(driver._find(WATCH_PLAYER_MENU + "//button[@aria-current]"))
+            self.assertEqual(
+                driver.script(
+                    "return window.__TORRPLAY_PLAYER_CHOICE__({action:'stop', stopped_installed:false})"
+                    ".then(() => null, error => String(error));"
+                ),
+                "close the installed player before starting playback",
+            )
             driver.go("/settings/playback")
             wait_until(
                 lambda: driver.script(

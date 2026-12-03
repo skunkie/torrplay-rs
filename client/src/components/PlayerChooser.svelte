@@ -20,18 +20,33 @@ SPDX-License-Identifier: MIT
 
   interface Props {
     selected?: Player | undefined;
+    /** The player in use. Null means it is unknown during recovery. */
+    current?: Player | null;
     allowSingleOption?: boolean;
+    excludeBuiltIn?: boolean;
     appearance: "hero" | "player";
     onselect: (player: Player) => void;
   }
 
-  let { selected, allowSingleOption = false, appearance, onselect }: Props = $props();
+  let {
+    selected,
+    current,
+    allowSingleOption = false,
+    excludeBuiltIn = false,
+    appearance,
+    onselect,
+  }: Props = $props();
   const popupId = $props.id();
   let open = $state(false);
   let trigger: HTMLButtonElement | undefined = $state();
   let popup: HTMLUListElement | undefined = $state();
-  const players = $derived(availablePlayers());
-  const activePlayer = $derived(selected ?? playerChoice.options?.player ?? "built_in");
+  const players = $derived(
+    availablePlayers().filter((player) => !excludeBuiltIn || player !== "built_in"),
+  );
+  const activePlayer = $derived(
+    selected ?? (current === undefined ? (playerChoice.options?.player ?? "built_in") : current),
+  );
+  const label = $derived(activePlayer ? playerLabel(activePlayer) : t().playerChoice.choose);
 
   function position() {
     if (!trigger || !popup || !open) return;
@@ -114,11 +129,11 @@ SPDX-License-Identifier: MIT
   }
 </script>
 
-{#if players.length > 1 || allowSingleOption}
+{#if players.length > 1 || (players.length === 1 && (allowSingleOption || excludeBuiltIn))}
   <!-- Let the popover close before the watch page handles Escape as Back. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
-    class={{ "max-w-full": appearance === "hero" }}
+    class="max-w-full"
     data-player-chooser-open={open || undefined}
     onfocusout={(event) => {
       // In WebKit a pointer can blur the focused option without focusing the
@@ -153,9 +168,8 @@ SPDX-License-Identifier: MIT
     <button
       type="button"
       class={[
-        "btn",
-        appearance === "hero" && "h-12 max-w-full rounded-button btn-glass px-5 max-md:px-3",
-        appearance === "player" && "btn-glass",
+        "btn max-w-full btn-glass",
+        appearance === "hero" && "h-12 rounded-button px-5 max-md:px-3",
       ]}
       aria-expanded={open}
       aria-controls={popupId}
@@ -163,16 +177,8 @@ SPDX-License-Identifier: MIT
       bind:this={trigger}
       disabled={players.every((player) => launchPending(player))}
     >
-      {#if appearance === "hero"}
-        <span class="truncate">{playerLabel(activePlayer)}</span>
-        <Icon name="chevron-down" class="size-4 shrink-0" />
-      {:else}
-        {t().playerChoice.choose}
-        {#if selected}
-          <span aria-hidden="true">·</span>
-          <span>{playerLabel(selected)}</span>
-        {/if}
-      {/if}
+      <span class="truncate">{label}</span>
+      <Icon name="chevron-down" class="size-4 shrink-0" />
     </button>
     <ul
       id={popupId}

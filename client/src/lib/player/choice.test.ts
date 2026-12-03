@@ -88,6 +88,8 @@ it("reserves external playback before releasing the preload and dispatches after
   const save = gate();
   const reservation = gate();
   const release = gate();
+  const finish = gate();
+  const onLaunched = vi.fn();
   const dispatched: string[] = [];
   const bridge: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
     async (
@@ -101,6 +103,7 @@ it("reserves external playback before releasing the preload and dispatches after
       }
       dispatched.push(choice.action);
       if (choice.action === "save_built_in") await save.pending;
+      if (choice.action === "launch") await finish.pending;
       return status;
     },
     { playbackAction: () => undefined },
@@ -112,10 +115,14 @@ it("reserves external playback before releasing the preload and dispatches after
   saveBuiltIn("torrent", "file", { position: 30, duration: 100 }, location.visit);
   const releasePreload = vi.fn(() => release.pending);
   expect(
-    explicitPlayback("/watch/torrent/file", "torrplay", () => ({
-      release: releasePreload(),
-      startAt: 42,
-    })),
+    explicitPlayback(
+      "/watch/torrent/file",
+      "torrplay",
+      () => ({ release: releasePreload(), startAt: 42 }),
+      undefined,
+      undefined,
+      onLaunched,
+    ),
   ).toBe(true);
   await vi.waitFor(() => expect(dispatched).toEqual(["reserve", "save_built_in"]));
   expect(preservingOutgoingPlayback()).toBe(true);
@@ -127,8 +134,11 @@ it("reserves external playback before releasing the preload and dispatches after
   await Promise.resolve();
   expect(dispatched).toEqual(["reserve", "save_built_in"]);
   save.open();
+  await vi.waitFor(() => expect(dispatched).toEqual(["reserve", "save_built_in", "launch"]));
+  expect(onLaunched).not.toHaveBeenCalled();
+  finish.open();
   await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
-  expect(dispatched).toEqual(["reserve", "save_built_in", "launch"]);
+  expect(onLaunched).toHaveBeenCalledOnce();
 });
 
 it.each(["the deadline passes", "the viewer leaves"])(

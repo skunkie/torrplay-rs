@@ -208,7 +208,7 @@ export function goBack(fallback: string): void {
 
 /** Shows `target`, going back through the history if that is where this page was
  * reached from, so a remote's back key does not then return here. */
-function returnTo(target: string): void {
+export function returnTo(target: string): void {
   if (cameFrom() === target) window.history.back();
   else navigate(target);
 }
