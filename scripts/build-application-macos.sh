@@ -7,7 +7,8 @@
 # Run from the repository root with Xcode 26, the Tauri CLI, cargo-about,
 # dmgbuild, the built web client, and staged offline help.
 # The universal build needs both Rust macOS targets. Passing the TorrPlayer
-# bundle builds the Apple Silicon package with the aarch64 target.
+# bundle builds the Apple Silicon package with the aarch64 target. Set
+# TORRPLAY_NOTICES_FILE to package a prebuilt third-party notice.
 #
 #   scripts/build-application-macos.sh target/dmg/TorrPlay.dmg
 
@@ -63,11 +64,19 @@ if [[ "$macos_target" == universal-apple-darwin ]]; then
   lipo -create desktop/binaries/torrplay-{aarch64,x86_64}-apple-darwin \
     -output desktop/binaries/torrplay-universal-apple-darwin
 fi
-notices_args=(target/notices/THIRD-PARTY-NOTICES.txt)
-if [[ -n "$companion" ]]; then
-  notices_args+=(--gpui-target "$macos_target")
+notices_file=target/notices/THIRD-PARTY-NOTICES.txt
+if [[ -n "${TORRPLAY_NOTICES_FILE:-}" ]]; then
+  if [[ ! -f $notices_file || ! $TORRPLAY_NOTICES_FILE -ef $notices_file ]]; then
+    mkdir -p target/notices
+    cp -- "$TORRPLAY_NOTICES_FILE" "$notices_file"
+  fi
+else
+  notices_args=("$notices_file")
+  if [[ -n "$companion" ]]; then
+    notices_args+=(--gpui-target "$macos_target")
+  fi
+  python3 scripts/build-notices.py "${notices_args[@]}"
 fi
-python3 scripts/build-notices.py "${notices_args[@]}"
 
 (cd desktop && cargo tauri build --target "$macos_target" --bundles app \
   --config tauri.bundle.conf.json \

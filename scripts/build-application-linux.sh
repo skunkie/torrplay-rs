@@ -13,18 +13,26 @@
 # Pandoc 3.12.1, patchelf,
 # cargo-about, mpv, libmpv-dev, and GStreamer's plugins installed. APT needs the
 # distribution's source indexes for the installed mpv. DEB and APPIMAGE
-# are the packages to write:
+# are the packages to write. Pass TORRPLAY to use a prebuilt release service
+# executable for the same target, with the default features and web bundle.
+# Otherwise the script builds it. Set TORRPLAY_NOTICES_FILE to package a
+# prebuilt third-party notice for this target.
 #
 #   scripts/build-application-linux.sh target/debian/torrplay.deb target/appimage/torrplay.AppImage
 
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: $0 DEB APPIMAGE" >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  echo "usage: $0 DEB APPIMAGE [TORRPLAY]" >&2
   exit 2
 fi
 out=$1
 appimage_out=$2
+if [[ $# -eq 3 && ! ( -f $3 && -x $3 ) ]]; then
+  echo "not an executable service binary: $3" >&2
+  exit 1
+fi
+torrplay_binary=${3:-target/release/torrplay}
 mpv_source_out="${appimage_out%.AppImage}.mpv-source.tar"
 arch=$(uname -m)
 target=$(rustc -vV | sed -n 's/^host: //p')
@@ -47,16 +55,29 @@ python3 scripts/build-reference.py html --platform linux --edition application "
 python3 scripts/check-reference.py --linux-application-help "$help_directory/help/index.html"
 # TorrPlay's license and the third-party notices, which the packages install
 # beside it.
-python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt \
-  --gpui-target "$target" >/dev/null
+notices_file=target/notices/THIRD-PARTY-NOTICES.txt
+if [[ -n "${TORRPLAY_NOTICES_FILE:-}" ]]; then
+  if [[ ! -f $notices_file || ! $TORRPLAY_NOTICES_FILE -ef $notices_file ]]; then
+    mkdir -p target/notices
+    cp -- "$TORRPLAY_NOTICES_FILE" "$notices_file"
+  fi
+else
+  python3 scripts/build-notices.py "$notices_file" \
+    --gpui-target "$target" >/dev/null
+fi
 
 # The bundler takes an extra executable named for the target, from beside the
 # configuration, and installs it without that suffix.
-cargo build --release --locked -p torrplay --target-dir target
+if [[ $# -eq 2 ]]; then
+  cargo build --release --locked -p torrplay --target-dir target
+fi
 cargo build --release --locked --manifest-path player/Cargo.toml \
   --target-dir target/gpui-player
 mkdir -p desktop/binaries
-cp target/release/torrplay "desktop/binaries/torrplay-$target"
+sidecar="desktop/binaries/torrplay-$target"
+if [[ ! $torrplay_binary -ef $sidecar ]]; then
+  cp -- "$torrplay_binary" "$sidecar"
+fi
 strip --strip-unneeded -o "desktop/binaries/torrplayer-$target" \
   target/gpui-player/release/torrplayer
 read -r -a mpv_cflags <<< "$(pkg-config --cflags mpv)"

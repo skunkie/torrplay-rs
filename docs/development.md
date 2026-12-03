@@ -133,9 +133,10 @@ cargo install cargo-about --version 0.9.2 --locked --features cli
 python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt
 ```
 
-The packaging jobs run it, and their tests check that the license and
-notices are installed. The lockfiles and vendored bundle pin
-the common notices. For AppImage builds, linuxdeploy's output hook also writes
+One CI job generates the common notices and the three variants that include
+TorrPlayer. Packaging jobs download the matching file and verify that it is
+installed. The lockfiles and vendored bundle pin the common notices. For
+AppImage builds, linuxdeploy's output hook also writes
 `NATIVE-NOTICES.txt` from ELF files in the assembled image directory. It checks
 their build IDs against the installed originals and copies the matching Debian
 or Ubuntu copyright and common license files. The image also includes license
@@ -1196,6 +1197,15 @@ writable folder and a free port, then checks that an upgrade and a silent
 reinstall preserve the settings file.
 
 ### Downloading CI packages
+
+CI builds the production web bundle once per run. Browser and packaging jobs
+download that bundle. The Ubuntu 24.04 service and application packages also
+share the release service executable for their architecture. Each package
+still goes through its own install and runtime checks. The web bundle, package
+notices, and Ubuntu executables are kept for 30 days so individual jobs can
+reuse them on reruns. Package reference artifacts expire after seven days.
+After they expire, rerun the full workflow to regenerate the references for
+packaging jobs that need them.
 
 Each packaging job uploads its packages after its tests pass. GitHub Actions
 keeps these artifacts for seven days:
