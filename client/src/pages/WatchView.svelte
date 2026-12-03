@@ -129,6 +129,11 @@ SPDX-License-Identifier: MIT
   const BARS_HELD_MS = 5000;
 
   let video = $state<HTMLVideoElement>();
+  let duration = $state(0);
+  // Reserve six characters for :MM:SS and a quarter character for font rounding.
+  const seekTimeWidth = $derived(
+    `${6.25 + Math.max(2, String(Math.floor(duration / 3600)).length)}ch`,
+  );
   let ended = $state(false);
   let secondsLeft = $state(NEXT_SECONDS);
   /** Whether the viewer chose to stay at the end of this episode. */
@@ -395,6 +400,11 @@ SPDX-License-Identifier: MIT
       autoplay
       playsinline
       class="size-full object-contain"
+      ondurationchange={(event) => {
+        const sample = sampleOf(event.currentTarget);
+        duration = Number.isFinite(sample.duration) ? sample.duration : 0;
+      }}
+      onemptied={() => (duration = 0)}
       ontimeupdate={(event) => onplayed(sampleOf(event.currentTarget))}
       onpause={(event) => onflush(sampleOf(event.currentTarget), false)}
       onplay={() => {
@@ -494,8 +504,16 @@ SPDX-License-Identifier: MIT
         <div
           class="flex flex-col gap-1 self-end bg-linear-to-t from-scrim/90 to-transparent player-gutter pt-12 pb-2 md:pb-5 short:pt-0 short:pb-2"
         >
-          <div class="flex items-center gap-2.5 md:gap-3.5">
-            <media-time type="current" class="shrink-0 mono whitespace-nowrap"></media-time>
+          <div
+            data-arrows-seek-row
+            class="flex items-center gap-2.5 md:gap-3.5"
+            style:--seek-time-width={seekTimeWidth}
+          >
+            <!-- Reserve space for the longest timestamp in this video. -->
+            <media-time
+              type="current"
+              class="min-w-(--seek-time-width) shrink-0 mono whitespace-nowrap"
+            ></media-time>
             <media-time-slider class="player-slider min-w-0 flex-1">
               <media-slider-track class="player-track">
                 <media-slider-buffer class="player-buffer"></media-slider-buffer>
@@ -505,7 +523,10 @@ SPDX-License-Identifier: MIT
               </media-slider-track>
               <media-slider-thumb class="player-thumb bg-accent"></media-slider-thumb>
             </media-time-slider>
-            <media-time type="duration" class="shrink-0 mono whitespace-nowrap"></media-time>
+            <media-time
+              type="duration"
+              class="min-w-(--seek-time-width) shrink-0 text-right mono whitespace-nowrap"
+            ></media-time>
           </div>
           <div class="flex items-center gap-1 md:gap-2">
             <media-mute-button class="group btn size-11 shrink-0 px-0">

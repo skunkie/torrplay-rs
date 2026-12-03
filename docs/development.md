@@ -432,6 +432,17 @@ Ubuntu, install `libfontconfig1-dev`, `libfreetype-dev`, `libxcb1-dev`, and
 `torrplay-mpv-surface` beside the companion. An unbundled companion without
 the helper uses the X11 child window.
 
+To check the seek track at a timestamp rollover, run the companion with its
+renderer in an isolated X11 session with a window manager. On Debian, install
+`libxdo3` for playback controls, `x11-utils` for `xwininfo`, `x11-apps` for
+`xwd`, and `ffmpeg` to read the captured frames. The layout test runs the
+player at 1× scale for consistent screenshot measurements.
+
+```sh
+python3 scripts/check-torrplayer-seek-layout.py /path/to/torrplayer \
+  client/e2e/fixtures/test-pattern.webm
+```
+
 The bundler downloads the AppImage's tools, AppRun, linuxdeploy, and its AppImage
 plugin, without checking them, the plugin from a release that changes, and the
 plugin's `appimagetool` downloads the AppImage runtime the same way. So the
