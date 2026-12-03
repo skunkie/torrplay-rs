@@ -54,7 +54,6 @@ export const en = {
     installedPlayback: "Starts at the beginning and keeps your saved position in TorrPlay.",
     chooseApplication: "Choose application",
     settingsFailed: "Could not update player settings.",
-    playBuiltIn: "Play in built-in player",
     launchFailed: "The selected player could not start.",
     launching: "Opening player…",
     stopInstalled: "Have you stopped playback in the installed player?",

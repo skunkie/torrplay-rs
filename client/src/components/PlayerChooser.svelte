@@ -19,11 +19,12 @@ SPDX-License-Identifier: MIT
 
   interface Props {
     selected?: Player | undefined;
+    allowSingleOption?: boolean;
     appearance: "hero" | "player";
     onselect: (player: Player) => void;
   }
 
-  let { selected, appearance, onselect }: Props = $props();
+  let { selected, allowSingleOption = false, appearance, onselect }: Props = $props();
   const popupId = $props.id();
   let open = $state(false);
   let trigger: HTMLButtonElement | undefined = $state();
@@ -71,6 +72,25 @@ SPDX-License-Identifier: MIT
     };
   });
 
+  $effect.pre(() => {
+    if (!open || !popup) return;
+    const options = players;
+    const list = popup;
+    const focused = document.activeElement;
+    const choice = focused?.getAttribute("data-player-option");
+    const restoreFocus =
+      list.contains(focused) && choice && !options.some((player) => player === choice);
+
+    // Capture focus before Svelte removes an option, then measure the updated list.
+    void tick().then(() => {
+      if (!open || popup !== list) return;
+      position();
+      if (open && restoreFocus && document.activeElement === document.body) {
+        list.querySelector("button")?.focus({ preventScroll: true });
+      }
+    });
+  });
+
   async function showOptions(event: ToggleEvent) {
     if (event.newState !== "open") return;
     await tick();
@@ -89,7 +109,7 @@ SPDX-License-Identifier: MIT
   }
 </script>
 
-{#if players.length > 1}
+{#if players.length > 1 || allowSingleOption}
   <!-- Let the popover close before the watch page handles Escape as Back. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
@@ -164,6 +184,7 @@ SPDX-License-Identifier: MIT
               type="button"
               class="player-menu-item w-full text-start hover:bg-tile"
               aria-current={player === activePlayer ? "true" : undefined}
+              data-player-option={player}
               onmousedown={(event) => {
                 // Keep WebKit from moving focus outside the popover before click.
                 if (event.button === 0) event.preventDefault();

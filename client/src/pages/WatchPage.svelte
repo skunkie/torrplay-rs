@@ -93,10 +93,10 @@ SPDX-License-Identifier: MIT
     if (playerChoice.pending || playerChoice.changingIdentity) return;
     const installed = playerChoice.options?.installed_active === true;
     if (installed && !confirm(t().playerChoice.stopInstalled)) return;
-    selectPlaybackPlayer(choiceKey, undefined);
     playerChoice.pending = true;
     try {
       await updateChoice({ action: "stop", stopped_installed: installed });
+      selectPlaybackPlayer(choiceKey, undefined);
       playerChoice.failed = false;
       await load();
       held = false;
@@ -332,15 +332,16 @@ SPDX-License-Identifier: MIT
     <div class="flex min-w-0 flex-wrap items-center gap-2">
       <PlayerChooser
         appearance="player"
+        allowSingleOption={held}
         {selected}
         onselect={(player) => selectPlaybackPlayer(choiceKey, player)}
       />
-      {#if selected && selected !== "built_in"}
+      {#if selected && (selected !== "built_in" || held || blocked)}
         <button
           type="button"
           class="btn btn-glass"
           disabled={playerChoice.pending || playerChoice.changingIdentity}
-          onclick={playSelectedPlayer}
+          onclick={selected === "built_in" ? playBuiltIn : playSelectedPlayer}
         >
           {selected !== "installed" && (media || startAt) ? t().progress.resume : t().common.play}
         </button>
@@ -353,16 +354,6 @@ SPDX-License-Identifier: MIT
       {/if}
       {#if playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
         <p role="status" class="alert text-text-muted">{t().playerChoice.progressUnconfirmed}</p>
-      {/if}
-      {#if held || (blocked && selected === "built_in")}
-        <button
-          type="button"
-          class="btn btn-secondary"
-          disabled={playerChoice.pending || playerChoice.changingIdentity}
-          onclick={playBuiltIn}
-        >
-          {t().playerChoice.playBuiltIn}
-        </button>
       {/if}
     </div>
   {/if}

@@ -219,11 +219,14 @@ impl Player {
             .when(open, |button| button.bg(rgba((HERO_TEXT << 8) | 0x26)))
             .hover(|style| style.bg(rgba((HERO_TEXT << 8) | 0x26)))
             .focus(|style| style.border_1().border_color(rgb(FOCUS)))
-            .tooltip(move |_, cx| cx.new(|_| ControlTooltip(label)).into())
             .when_else(
                 wide,
                 |button| button.child(label),
-                |button| button.child(control_icon(icon, 20.0, HERO_TEXT)),
+                |button| {
+                    button
+                        .child(control_icon(icon, 20.0, HERO_TEXT))
+                        .tooltip(move |_, cx| cx.new(|_| ControlTooltip(label)).into())
+                },
             )
             .on_click(cx.listener(move |player, event: &ClickEvent, window, cx| {
                 // Keyboard activation is handled on key-down, since Enter can
