@@ -157,11 +157,14 @@ in progress and require a new action for a different playback request after
 the launch resolves. While the reservation or GPUI startup is pending,
 opening or reloading the watch page can show it without starting the
 built-in player or its preload. Once a GPUI session exists, repeated
-requests for the same launch share its startup result. The shell clears the
-pending state when the GPUI session reports ready or the installed-player
-handoff is recorded. On failure or cancellation, clear it once the shell
-knows the launch cannot still start, then let the viewer choose a player
-for the next attempt.
+requests for the same launch share its startup result. A request can also
+join a pending installed-player launch when the application, file,
+profile, and sign-in match. Only the original request performs the
+handoff. Joined requests share its result or cancellation. The shell
+clears the pending state when the GPUI session reports ready or the
+installed-player handoff is recorded. On failure or cancellation, clear
+it once the shell knows the launch cannot still start, then let the
+viewer choose a player for the next attempt.
 
 Bind the pending launch to its originating authentication session and
 profile. The client includes the native generation in each launch request
@@ -533,9 +536,8 @@ resolution](../development.md#linux-application-packages) for both packages.
 
 ### Desktop implementation gaps
 
-Installed-player dispatch still needs to share a result for duplicate
-requests. Verify reload, identity changes after OS submission, and
-shutdown against a controllable launcher.
+Verify installed-player reload, identity changes after OS submission,
+and shutdown against a controllable launcher on both platforms.
 
 The standalone watch page already links to Add when the torrent lookup
 returns `404`. External playback still needs a specific expiration

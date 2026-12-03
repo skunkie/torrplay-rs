@@ -127,10 +127,13 @@ SPDX-License-Identifier: MIT
     const player = selected;
     if (!player || player === "built_in" || launchPending(player) || playerChoice.changingIdentity)
       return;
-    explicitPlayback(watchPath(torrentId, fileId), player, () => {
-      selectPlaybackPlayer(choiceKey, undefined);
-      return handoff(true);
-    });
+    explicitPlayback(
+      watchPath(torrentId, fileId),
+      player,
+      () => handoff(true),
+      undefined,
+      () => selectPlaybackPlayer(choiceKey, undefined),
+    );
   }
 
   async function load(): Promise<void> {

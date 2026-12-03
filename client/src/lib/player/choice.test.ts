@@ -52,6 +52,7 @@ it("closes the old player before a credential mutation and blocks a new launch m
         installed_active: false,
         launch_pending: false,
         torrplay_starting: false,
+        installed_starting: false,
         unconfirmed: false,
       };
     },
@@ -81,6 +82,7 @@ it("reserves external playback before releasing the preload and dispatches after
     installed_active: false,
     launch_pending: false,
     torrplay_starting: false,
+    installed_starting: false,
     unconfirmed: false,
   };
   const save = gate();
@@ -146,6 +148,7 @@ it.each(["the deadline passes", "the viewer leaves"])(
       installed_active: false,
       launch_pending: false,
       torrplay_starting: false,
+      installed_starting: false,
       unconfirmed: false,
     };
     window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
@@ -202,6 +205,7 @@ it("retains a temporary torrent when a deferred Play action dispatches externall
     installed_active: false,
     launch_pending: false,
     torrplay_starting: false,
+    installed_starting: false,
     unconfirmed: false,
   };
   const dispatched: string[] = [];
@@ -232,6 +236,7 @@ it("honors the first Play click while the saved default is still loading", async
     installed_active: false,
     launch_pending: false,
     torrplay_starting: false,
+    installed_starting: false,
     unconfirmed: false,
   };
   const options = gate();
@@ -272,6 +277,7 @@ it("forwards a repeated TorrPlayer request during startup while built-in recover
     installed_active: false,
     launch_pending: false,
     torrplay_starting: true,
+    installed_starting: false,
     unconfirmed: false,
   };
   const bridge = vi.fn(async () => ({ ...status, torrplay_starting: false }));
@@ -290,6 +296,84 @@ it("forwards a repeated TorrPlayer request during startup while built-in recover
   );
 });
 
+it("joins a pending installed launch without repeating the outgoing handoff", async () => {
+  const status = {
+    player: "installed" as const,
+    torrplay: true,
+    installed: "Test Media App",
+    external: true,
+    generation: 0,
+    installed_active: false,
+    launch_pending: true,
+    torrplay_starting: false,
+    installed_starting: true,
+    unconfirmed: false,
+  };
+  const bridge = vi.fn(
+    async (_choice: unknown, before?: (joined?: boolean) => Promise<unknown>) => {
+      await before?.(true);
+      return {
+        ...status,
+        launch_pending: false,
+        installed_starting: false,
+        installed_active: true,
+      };
+    },
+  );
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(bridge, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  playerChoice.options = status;
+  const accepted = vi.fn();
+  const handoff = vi.fn(() => ({ release: Promise.resolve() }));
+  const path = "/watch/torrent/file";
+
+  expect(explicitPlayback(path, "built_in")).toBe(true);
+  expect(bridge).not.toHaveBeenCalled();
+  expect(explicitPlayback(path, "installed", handoff, undefined, accepted)).toBe(true);
+  await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
+  expect(handoff).not.toHaveBeenCalled();
+  expect(accepted).toHaveBeenCalledOnce();
+  expect(bridge).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ action: "launch", player: "installed" }),
+    expect.any(Function),
+  );
+  expect(playerChoice.options?.installed_active).toBe(true);
+});
+
+it("ignores a busy response for a different file without consuming its one-time choice", async () => {
+  const status = {
+    player: "built_in" as const,
+    torrplay: true,
+    installed: "Test Media App",
+    external: true,
+    generation: 0,
+    installed_active: false,
+    launch_pending: true,
+    torrplay_starting: false,
+    installed_starting: true,
+    unconfirmed: false,
+  };
+  const bridge = vi.fn(async () => null);
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(bridge, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  playerChoice.options = status;
+  playerChoice.failed = true;
+  playerChoice.holdAfterFailure = true;
+  const accepted = vi.fn();
+  const visit = location.visit;
+
+  expect(
+    explicitPlayback("/watch/torrent/other", "installed", undefined, undefined, accepted),
+  ).toBe(true);
+  await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
+  expect(bridge).toHaveBeenCalledOnce();
+  expect(accepted).not.toHaveBeenCalled();
+  expect(location.visit).toBe(visit);
+  expect(playerChoice.failed).toBe(true);
+  expect(playerChoice.holdAfterFailure).toBe(true);
+  expect(playerChoice.options).toEqual(status);
+});
+
 it("refreshes the installed-player handoff before allowing recovery from a launch error", async () => {
   const status = {
     player: "installed" as const,
@@ -300,6 +384,7 @@ it("refreshes the installed-player handoff before allowing recovery from a launc
     installed_active: false,
     launch_pending: false,
     torrplay_starting: false,
+    installed_starting: false,
     unconfirmed: false,
   };
   const bridge: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
@@ -335,6 +420,7 @@ it("ignores a native options response from before identity invalidation", async 
     installed_active: false,
     launch_pending: false,
     torrplay_starting: false,
+    installed_starting: false,
     external: false,
     unconfirmed: false,
   };
@@ -358,6 +444,7 @@ it("keeps a completed installed-player handoff when an older poll returns", asyn
     installed_active: false,
     launch_pending: false,
     torrplay_starting: false,
+    installed_starting: false,
     external: false,
     unconfirmed: false,
   };

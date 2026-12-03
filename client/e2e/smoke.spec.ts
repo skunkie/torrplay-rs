@@ -636,6 +636,7 @@ test.describe("profiles", () => {
               installed_active: false,
               launch_pending: false,
               torrplay_starting: false,
+              installed_starting: false,
               external: false,
               unconfirmed: false,
             };
@@ -917,6 +918,7 @@ test.describe("on the real server", () => {
           installed_active: installedActive,
           launch_pending: false,
           torrplay_starting: false,
+          installed_starting: false,
           external: installedActive || choice.action === "launch",
           unconfirmed: false,
         };
@@ -1019,6 +1021,7 @@ test.describe("on the real server", () => {
         installed_active: false,
         launch_pending: false,
         torrplay_starting: false,
+        installed_starting: false,
         external: false,
         unconfirmed: false,
       };

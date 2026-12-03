@@ -1556,6 +1556,12 @@ event('completed', 2, 100)
             next_run.wait(STOP_SECONDS)
 
     def test_a_one_launch_choice_uses_the_saved_installed_app(self):
+        self.launch_saved_installed_app()
+
+    def test_repeated_installed_launches_join_the_pending_handoff(self):
+        self.launch_saved_installed_app(repeat=True)
+
+    def launch_saved_installed_app(self, repeat=False):
         environment = self.environment
         application_id = "org.torrplay.TestPlayer.desktop"
         applications = os.path.join(environment.variables["XDG_DATA_HOME"], "applications")
@@ -1579,9 +1585,74 @@ event('completed', 2, 100)
         try:
             torrent = self.upload_video()
             driver.go("/titles/" + torrent["id"])
-            driver.click(TITLE_PLAYER_CHOOSER)
-            driver.click("//ul[@popover]//button[normalize-space()='Sample Media App']")
-            driver.click("//a[@data-playback-choice]")
+            if repeat:
+                with urllib.request.urlopen(ORIGIN + "/api/v1/profiles", timeout=10) as response:
+                    profile = next(item for item in json.load(response)["items"] if item["kind"] == "person")
+                watch = wait_until(
+                    lambda: driver.script(
+                        "return document.querySelector('a[data-playback-choice]')?.pathname;"
+                    ),
+                    15,
+                    "the title playback link",
+                )
+                driver.script("""
+                    const target = { profile_id: arguments[0], torrent_id: arguments[1], file_id: arguments[2] };
+                    const bridge = window.__TORRPLAY_PLAYER_CHOICE__;
+                    const button = document.createElement('button');
+                    button.id = 'test-repeat-installed';
+                    button.textContent = 'Test repeated launch';
+                    button.style = 'position:fixed; top:4px; left:4px; z-index:10000';
+                    button.onclick = async () => {
+                        const send = bridge.playbackAction();
+                        const repeat = bridge.playbackAction();
+                        const other = bridge.playbackAction();
+                        try {
+                            const { generation } = await bridge({ action: 'options' });
+                            const request = { action: 'launch', player: 'installed', generation,
+                                              stopped_installed: false, target };
+                            let joined;
+                            const leader = send(request, async () => {
+                                let ready;
+                                const acknowledged = new Promise(resolve => { ready = resolve; });
+                                joined = repeat(request, isJoined => {
+                                    ready();
+                                    if (!isJoined) throw new Error('the second launch did not join');
+                                }).then(result => ({ result }), error => {
+                                    ready();
+                                    return { error };
+                                });
+                                await acknowledged;
+                                const busy = await other({
+                                    ...request,
+                                    target: { ...target, file_id: 'fil_' + 'a'.repeat(26) },
+                                }, () => { throw new Error('a different file should stay blocked'); });
+                                if (busy !== null) throw new Error('expected a busy launch response');
+                            });
+                            const original = await leader;
+                            const { result, error } = await joined;
+                            if (error) throw error;
+                            if (original.launch_pending || result.launch_pending) {
+                                throw new Error('a completed launch was still pending');
+                            }
+                            document.body.dataset.repeatInstalled =
+                                result.installed_active ? 'finished' : 'inactive';
+                        } catch (error) {
+                            document.body.dataset.repeatInstalled = String(error);
+                        }
+                    };
+                    document.body.append(button);
+                """, profile["id"], torrent["id"], watch.rsplit("/", 1)[-1])
+                driver.click("//button[@id='test-repeat-installed']")
+                outcome = wait_until(
+                    lambda: driver.script("return document.body.dataset.repeatInstalled;"),
+                    15,
+                    "both requests to finish",
+                )
+                self.assertEqual(outcome, "finished")
+            else:
+                driver.click(TITLE_PLAYER_CHOOSER)
+                driver.click("//ul[@popover]//button[normalize-space()='Sample Media App']")
+                driver.click("//a[@data-playback-choice]")
             wait_until(lambda: os.path.getsize(capture_path) if os.path.exists(capture_path) else
                        0, 15, "the installed app to receive the media URI")
             with open(capture_path, encoding="utf-8") as received:

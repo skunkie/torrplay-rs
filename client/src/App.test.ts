@@ -86,6 +86,7 @@ it("skips recovery for a profile superseded during native invalidation", async (
     installed_active: false,
     launch_pending: false,
     torrplay_starting: false,
+    installed_starting: false,
     external: false,
     unconfirmed: false,
   };
