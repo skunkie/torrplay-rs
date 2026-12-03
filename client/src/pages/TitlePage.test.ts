@@ -268,7 +268,7 @@ describe("the Download panel", () => {
       const section = await screen.findByRole("region", { name: "All pieces" });
       expect(small).toHaveAttribute("aria-expanded", "true");
       expect(within(section).getByRole("img", { name: "2 of 8 · 1 arriving" })).toBeInTheDocument();
-      const readers = within(section).getByRole("list", { name: "Readers" });
+      const readers = screen.getByRole("list", { name: "Readers" });
       expect(readers).toHaveTextContent("S01E01.mkv");
       expect(readers).toHaveTextContent("Active");
       expect(readers).toHaveTextContent("piece 1");
@@ -282,6 +282,7 @@ describe("the Download panel", () => {
       await fireEvent.click(small);
       await fireEvent.click(await screen.findByRole("button", { name: "Hide" }));
       expect(screen.queryByRole("region", { name: "All pieces" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("list", { name: "Readers" })).not.toBeInTheDocument();
       expect(small).toHaveFocus();
 
       await fireEvent.click(small);
@@ -319,13 +320,19 @@ describe("the Download panel", () => {
     });
   });
 
-  it("leaves readers out while there are none", async () => {
+  it("shows zero active and idle readers when there are none", async () => {
     const shown = torrent(1);
     navigate(titlePath(shown.id));
-    render(App, { backend: backend(() => shown, []) });
+    render(App, {
+      backend: {
+        ...backend(() => shown, []),
+        getTorrentStatistics: vi.fn(async () => statistics(0)),
+      },
+    });
 
     const found = await screen.findByRole("region", { name: "Download" });
-    expect(within(found).queryByText("Readers")).not.toBeInTheDocument();
+    expect(within(found).getByText("Readers")).toBeInTheDocument();
+    expect(await within(found).findByText("0 active, 0 idle")).toBeInTheDocument();
   });
 
   it("pauses with the configuration's current ETag, then shows the result", async () => {

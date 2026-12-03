@@ -210,7 +210,7 @@ SPDX-License-Identifier: MIT
   >
     {#if torrent}
       {@const label = stateLabel(torrent)}
-      <p class="flex flex-wrap items-center gap-2 mono text-accent-text uppercase">
+      <p class="flex min-h-6 flex-wrap items-center gap-2 mono text-accent-text uppercase">
         <Dotted parts={torrentDetails(torrent)} />
         {#if label}
           <span class="rounded-lg bg-scrim/80 px-2 py-1 text-hero-text">{label}</span>
@@ -297,7 +297,6 @@ SPDX-License-Identifier: MIT
             <AllPieces
               {statistics}
               muted={torrent.observed_state === "paused"}
-              fileName={fileNameOf}
               onhide={() => {
                 ontogglepieces();
                 document.getElementById("pieces-toggle")?.focus();
@@ -310,6 +309,34 @@ SPDX-License-Identifier: MIT
             ? 'lg:row-start-2'
             : 'lg:row-start-1'}"
         >
+          {#if showingPieces && statistics && statistics.readers.length > 0}
+            <!-- Reader entries can appear or disappear while the download controls stay in place. -->
+            <ul
+              class="flex flex-col rounded-panel bg-tile px-4.5 py-2"
+              aria-label={t().download.readers}
+            >
+              {#each statistics.readers as reader, index (index)}
+                <li class="flex min-h-9 items-center gap-3 text-meta">
+                  <span
+                    class="size-2.5 shrink-0 rounded-[3px] outline-2 -outline-offset-1 outline-focus"
+                    aria-hidden="true"
+                  ></span>
+                  <!-- The filename suffix can identify the episode. -->
+                  <span class="min-w-0 grow wrap-anywhere"
+                    >{fileNameOf(reader.file_id) ?? reader.file_id}</span
+                  >
+                  <span class="shrink-0 text-text-muted">
+                    {reader.state === "active"
+                      ? t().download.readerActive
+                      : t().download.readerIdle}
+                  </span>
+                  <span class="shrink-0 mono text-text-muted md:w-24 md:text-right">
+                    {t().download.readerPiece(reader.piece_index)}
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          {/if}
           {#if torrent.genres.length > 0}
             <ul class="flex flex-wrap gap-2" aria-label={t().title.genres}>
               {#each torrent.genres as genre (genre)}
