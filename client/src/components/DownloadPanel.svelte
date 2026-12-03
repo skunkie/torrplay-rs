@@ -66,6 +66,14 @@ SPDX-License-Identifier: MIT
     if (state === "failed") return "—";
     return t().common.rate(formatBytes(rate));
   });
+  const actions = $derived({
+    pause: { label: t().download.pause, run: onpause },
+    resume: { label: t().download.resume, run: onresume },
+    retry: { label: t().common.retry, run: onretry },
+  });
+  const action = $derived(
+    state === "failed" ? actions.retry : state === "paused" ? actions.resume : actions.pause,
+  );
   const failure = $derived(torrent.failure?.detail ?? torrent.storage_failure?.detail);
 </script>
 
@@ -106,7 +114,7 @@ SPDX-License-Identifier: MIT
         {/each}
       </span>
     </button>
-    <PieceLegend reading={readers.length > 0} />
+    <PieceLegend muted={state === "paused"} />
   {/if}
 
   {#if failure}
@@ -128,12 +136,10 @@ SPDX-License-Identifier: MIT
     <dd class="text-right mono">{speedLabel}</dd>
     <dt class="text-text-muted">{t().download.peers}</dt>
     <dd class="text-right mono">{statistics?.peer_count ?? "—"}</dd>
-    {#if readers.length > 0}
-      <dt class="text-text-muted">{t().download.readers}</dt>
-      <dd class="text-right mono">
-        {t().download.readerCounts(activeReaders, readers.length - activeReaders)}
-      </dd>
-    {/if}
+    <dt class="text-text-muted">{t().download.readers}</dt>
+    <dd class="text-right mono">
+      {statistics ? t().download.readerCounts(activeReaders, readers.length - activeReaders) : "—"}
+    </dd>
     <dt class="text-text-muted">{t().download.storage}</dt>
     <dd class="text-right mono">{storageLabel}</dd>
   </dl>
@@ -152,19 +158,17 @@ SPDX-License-Identifier: MIT
         {t().download.keepInMemory}
       </button>
     {/if}
-    {#if state === "failed"}
-      <button type="button" class="btn grow btn-secondary" disabled={busy} onclick={onretry}>
-        {t().common.retry}
-      </button>
-    {:else if state === "paused"}
-      <button type="button" class="btn btn-secondary" disabled={busy} onclick={onresume}>
-        {t().download.resume}
-      </button>
-    {:else}
-      <button type="button" class="btn btn-secondary" disabled={busy} onclick={onpause}>
-        {t().download.pause}
-      </button>
-    {/if}
+    <button type="button" class="btn grid btn-secondary" disabled={busy} onclick={action.run}>
+      <!-- Size the button for every label so a state change cannot wrap the action row. -->
+      {#each Object.values(actions) as option (option.label)}
+        <span
+          class="col-start-1 row-start-1 {action === option ? '' : 'invisible'}"
+          aria-hidden={action !== option}
+        >
+          {option.label}
+        </span>
+      {/each}
+    </button>
     <button
       type="button"
       class="btn bg-transparent text-arriving-text"

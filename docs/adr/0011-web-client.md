@@ -304,10 +304,11 @@ the tokens.
   it. Going back to memory confirms first, since it deletes the files. Its tiles
   are the torrent's real pieces, spread over the tiles when there are more of
   them: arriving, downloaded, or only partly downloaded, with an outline where a
-  reader is. A count of active and idle readers appears while there are any.
-  Clicking them expands every piece above the episodes, on a canvas since a
-  torrent can have tens of thousands, with the readers listed by file; it
-  refreshes every 2 seconds while open.
+  reader is. The panel shows active and idle reader counts, including zero,
+  and displays a dash before statistics arrive. Clicking the tiles shows every
+  piece above the episodes on a canvas, since a torrent can have tens of
+  thousands of pieces. While the map is open, statistics refresh every 2 seconds
+  and any readers appear by file in a separate list below the map.
 - **Settings.** A rail lists the sections, each a page of its own with a URL, and
   on a phone the rail is a list that opens them. Changes wait in a bar that saves
   or discards them together and sends only what changed, and they survive moving

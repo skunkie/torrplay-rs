@@ -15,12 +15,10 @@ SPDX-License-Identifier: MIT
     statistics: TorrentStatistics;
     /** Whether downloaded pieces show muted, as on a paused torrent. */
     muted: boolean;
-    /** A file's name by its ID. */
-    fileName: (fileId: string) => string | undefined;
     onhide: () => void;
   }
 
-  let { statistics, muted, fileName, onhide }: Props = $props();
+  let { statistics, muted, onhide }: Props = $props();
 
   const pieces = $derived(statistics.pieces);
   const counts = $derived(pieces ? pieceCounts(pieces) : undefined);
@@ -51,30 +49,6 @@ SPDX-License-Identifier: MIT
       describe={(piece) => t().download.pieceHover(piece, stateLabel(pieceState(pieces, piece)))}
     />
 
-    <PieceLegend missing reading={statistics.readers.length > 0} />
-
-    {#if statistics.readers.length > 0}
-      <ul class="flex flex-col" aria-label={t().download.readers}>
-        {#each statistics.readers as reader, index (index)}
-          <li class="flex min-h-9 items-center gap-3 text-meta">
-            <span
-              class="size-2.5 shrink-0 rounded-[3px] outline-2 -outline-offset-1 outline-focus"
-              aria-hidden="true"
-            ></span>
-            <!-- All of it on a phone, where its end names the episode and no hover can
-                 tell the rest. -->
-            <span class="min-w-0 grow break-all md:truncate"
-              >{fileName(reader.file_id) ?? reader.file_id}</span
-            >
-            <span class="shrink-0 text-text-muted">
-              {reader.state === "active" ? t().download.readerActive : t().download.readerIdle}
-            </span>
-            <span class="shrink-0 mono text-text-muted md:w-24 md:text-right">
-              {t().download.readerPiece(reader.piece_index)}
-            </span>
-          </li>
-        {/each}
-      </ul>
-    {/if}
+    <PieceLegend missing {muted} />
   </section>
 {/if}
