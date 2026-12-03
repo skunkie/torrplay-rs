@@ -215,30 +215,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  service-package:
-    name: Linux service packages (${{ matrix.arch }})
-    needs: package-references
-    # The oldest supported system, as ADR 13 decides: a binary needs the C
-    # library and WebKitGTK it was linked against or newer.
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            arch: x86_64
-          - os: ubuntu-24.04-arm
-            arch: arm64
+  package-notices:
+    name: Third-party package notices
+    needs: stage
+    if: needs.stage.outputs.rust == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     env:
-      # Corepack fetches the pnpm release package.json names and checks it
-      # against the SHA-512 written there.
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-      # A release at least two weeks old; cargo verifies the crate against the
-      # registry's checksum, and --locked builds its own lockfile.
-      CARGO_DEB_VERSION: 3.8.0
-      # A release at least two weeks old, which the third-party notices are
-      # written with; cargo verifies it as above.
       CARGO_ABOUT_VERSION: 0.9.2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -249,86 +233,45 @@ jobs:
           node-version-file: client/.node-version
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          build-warnings: warn
           cache-workspaces: |
             .
             desktop
-      - name: Install WebKitGTK and reference check tools
-        run: |
-          # Packaging does not use translated package descriptions.
-          sudo apt-get -o Acquire::Languages=none update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev \
-            desktop-file-utils groff-base
-      - name: Enable pnpm
-        working-directory: client
-        run: corepack enable pnpm
+            player
       - name: Install the web client's dependencies
         working-directory: client
-        run: pnpm install --frozen-lockfile
-      - name: Build the web client
-        working-directory: client
-        run: pnpm build
-      - name: Build the service
-        run: cargo build --release --locked -p torrplay
-      # Into a directory of its own, where the package takes it from.
-      - name: Build the client
-        working-directory: desktop
-        run: cargo build --release --locked --no-default-features --features client --target-dir target/client
-      - name: Install cargo-deb
-        run: cargo install cargo-deb --version "${CARGO_DEB_VERSION}" --locked
-      - name: Download the Debian references
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: debian-references
-          path: target
-      - name: Install Pandoc for reference checks
-        if: matrix.arch == 'x86_64'
-        run: scripts/install-pandoc.sh 3.12.1 d0c90410e90204c9ca83b8539fac5c7aed01fd537207e4585849f8abc5df20b8 "${RUNNER_TEMP}" >> "$GITHUB_PATH"
-      - name: Verify the shared man pages and offline help
-        if: matrix.arch == 'x86_64'
         run: |
-          python3 scripts/check-reference.py --torrplay target/release/torrplay \
-            --client desktop/target/client/release/torrplay-desktop
-      - name: Install cargo-about
-        run: cargo install cargo-about --version "${CARGO_ABOUT_VERSION}" --locked --features cli
-      - name: Write the third-party notices
-        run: python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt
-      - name: Build the packages
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+      - name: Install the pinned cargo-about release
         run: |
-          cargo deb --no-build --locked -p torrplay --output target/debian/torrplay-service.deb
-          python3 scripts/build-debian-client.py package target/debian/torrplay-client.deb
-      # The runner is disposable, so the test installs the packages on it.
-      - name: Install and test the packages
-        run: scripts/test-linux-service.sh --package target/debian/torrplay-service.deb target/debian/torrplay-client.deb
-      - name: Upload the tested packages
+          release="cargo-about-$CARGO_ABOUT_VERSION-x86_64-unknown-linux-musl"
+          checksum=9099a59e820c38a68b9d65f300662a567d56562f9a10f6aa4c7e86c17c2566af
+          download=$(mktemp -d)
+          trap 'rm -rf -- "$download"' EXIT
+          archive="$download/$release.tar.gz"
+          curl --proto '=https' --proto-redir '=https' --retry 3 --max-time 60 -fsSL \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/$CARGO_ABOUT_VERSION/$release.tar.gz" \
+            -o "$archive"
+          printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$download" "$release/cargo-about"
+          install -m 0755 "$download/$release/cargo-about" "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-about"
+      - name: Generate the package notices
+        run: python3 scripts/build-notices.py target/package-notices --package-variants
+      - name: Upload the package notices
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: service-linux-${{ matrix.arch }}
-          path: |
-            target/debian/torrplay-service.deb
-            target/debian/torrplay-client.deb
+          name: package-notices
+          path: target/package-notices
           if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
+          retention-days: 30
 
-  fedora:
-    name: Fedora (${{ matrix.arch }})
-    needs: package-references
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
-    uses: ./.github/workflows/fedora-ci.yml
-    with:
-      arch: ${{ matrix.arch }}
-
-  application-package:
-    name: Application packages (Linux ${{ matrix.arch }})
-    needs: stage
-    if: needs.stage.outputs.rust == 'true'
-    # The oldest supported system, as ADR 13 decides.
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+  ubuntu-packages:
+    name: Ubuntu packages (${{ matrix.arch }})
+    needs: [package-references, web-client-build, package-notices]
+    # Only the service packages need the shared Debian references.
+    if: >-
+      ${{ !cancelled() && needs.web-client-build.result == 'success' &&
+          needs.package-notices.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -339,97 +282,27 @@ jobs:
           - os: ubuntu-24.04-arm
             arch: arm64
             pandoc-sha256: 445d96fd08801fe636cab1158b4f017ee320ac3b7446328b4fe2f902117b19b9
-    env:
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-      # Use cargo-about and Pandoc releases at least two weeks old. Cargo
-      # verifies the crate, and CI verifies the Pandoc archive's SHA-256 digest.
-      CARGO_ABOUT_VERSION: 0.9.2
-      PANDOC_VERSION: 3.12.1
-      PANDOC_SHA256: ${{ matrix.pandoc-sha256 }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
-        with:
-          build-warnings: warn
-          cache-workspaces: |
-            .
-            desktop
-            player -> ../target/gpui-player
-      # Ubuntu 24.04 names WebKit's WebDriver webkit2gtk-driver, as Debian does;
-      # later releases call it webkitgtk-webdriver.
-      - name: Install WebKitGTK and what the smoke test drives it with
-        run: |
-          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
-          # Packaging does not use translated package descriptions.
-          sudo apt-get -o Acquire::Languages=none update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev \
-            desktop-file-utils webkit2gtk-driver xvfb dbus-daemon python3-gi \
-            gir1.2-gtk-3.0 at-spi2-core gir1.2-atspi-2.0 \
-            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-            gstreamer1.0-libav patchelf gir1.2-gstreamer-1.0 ffmpeg mpv libmpv-dev \
-            libfontconfig1-dev libfreetype-dev libxcb1-dev libxkbcommon-x11-dev \
-            aria2 mesa-vulkan-drivers
-      - name: Enable pnpm
-        working-directory: client
-        run: corepack enable pnpm
-      - name: Install the web client's dependencies
-        working-directory: client
-        run: pnpm install --frozen-lockfile
-      - name: Build the web client
-        working-directory: client
-        run: pnpm build
-      - name: Install the Tauri CLI
-        run: python3 scripts/install-tauri-cli.py
-      - name: Install cargo-about
-        run: cargo install cargo-about --version "${CARGO_ABOUT_VERSION}" --locked --features cli
-      - name: Install pandoc
-        run: scripts/install-pandoc.sh "${PANDOC_VERSION}" "${PANDOC_SHA256}" "${RUNNER_TEMP}" >> "$GITHUB_PATH"
-      # The script checks each AppImage tool it downloads against a pinned
-      # SHA-256.
-      - name: Build the packages
-        run: scripts/build-application-linux.sh target/debian/torrplay.deb target/appimage/torrplay.AppImage
-      - name: Test the GPUI player
-        run: cargo test --release --locked --manifest-path player/Cargo.toml --target-dir target/gpui-player
-      # The runner is disposable, so the test installs the package on it.
-      - name: Install and check the package
-        run: scripts/test-application-deb.sh --keep target/debian/torrplay.deb
-      - name: Run the smoke test on the installed application
-        working-directory: desktop
-        env:
-          TORRPLAY_SMOKE_PACKAGED_PLAYER: "1"
-        run: dbus-run-session -- python3 tests/smoke.py /usr/bin/torrplay-desktop
-      - name: Remove the package
-        run: scripts/test-application-deb.sh target/debian/torrplay.deb
-      - name: Check the AppImage
-        run: scripts/test-application-appimage.sh target/appimage/torrplay.AppImage "${RUNNER_TEMP}/appimage"
-      # The unpacked AppImage, started as its runtime would, without the FUSE
-      # mount the runner lacks, and with the .deb removed.
-      - name: Run the smoke test on the AppImage
-        working-directory: desktop
-        env:
-          TORRPLAY_SMOKE_APPDIR: ${{ runner.temp }}/appimage/squashfs-root
-          TORRPLAY_SMOKE_PACKAGED_PLAYER: "1"
-        run: dbus-run-session -- python3 tests/smoke.py "${RUNNER_TEMP}/appimage/run"
-      - name: Upload the tested packages
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: application-linux-${{ matrix.arch }}
-          path: |
-            target/debian/torrplay.deb
-            target/appimage/torrplay.AppImage
-            target/appimage/torrplay.mpv-source.tar
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
+    uses: ./.github/workflows/ubuntu-packages.yml
+    with:
+      arch: ${{ matrix.arch }}
+      runner: ${{ matrix.os }}
+      pandoc-sha256: ${{ matrix.pandoc-sha256 }}
+      references-ready: ${{ needs.package-references.result == 'success' }}
+
+  fedora:
+    name: Fedora (${{ matrix.arch }})
+    needs: [package-references, web-client-build, package-notices]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    uses: ./.github/workflows/fedora-ci.yml
+    with:
+      arch: ${{ matrix.arch }}
 
   application-installer:
     name: Application installer (${{ matrix.os }})
-    needs: package-references
+    needs: [package-references, web-client-build, package-notices]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -440,36 +313,28 @@ jobs:
         os:
           - windows-latest
           - windows-11-arm
-    env:
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-      # Use a cargo-about release at least two weeks old. Cargo verifies the crate.
-      CARGO_ABOUT_VERSION: 0.9.2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           build-warnings: warn
           cache-workspaces: |
             .
             desktop
-      - name: Enable pnpm
-        working-directory: client
-        run: corepack enable pnpm
-      - name: Install the web client's dependencies
-        working-directory: client
-        run: pnpm install --frozen-lockfile
-      - name: Build the web client
-        working-directory: client
-        run: pnpm build
+      - name: Download the production web bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
       - name: Install the Tauri CLI
         run: python scripts/install-tauri-cli.py
-      - name: Install cargo-about
-        run: cargo install cargo-about --version "${env:CARGO_ABOUT_VERSION}" --locked --features cli
+      - name: Download the package notices
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-notices
+          path: target/package-notices
       - name: Download the NSIS reference
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -477,7 +342,8 @@ jobs:
           path: target/reference/nsis
       - name: Build the installer
         shell: pwsh
-        run: scripts/build-application-nsis.ps1 target/nsis/torrplay-setup.exe
+        run: |
+          scripts/build-application-nsis.ps1 target/nsis/torrplay-setup.exe -Notices target/package-notices/THIRD-PARTY-NOTICES.txt
       # The runner is disposable and elevated, so the test installs the
       # application on it.
       - name: Install, run, and uninstall the application
@@ -494,7 +360,7 @@ jobs:
 
   service-installer:
     name: Service installer (${{ matrix.os }})
-    needs: package-references
+    needs: [package-references, web-client-build, package-notices]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -504,36 +370,28 @@ jobs:
         os:
           - windows-latest
           - windows-11-arm
-    env:
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-      # Use a cargo-about release at least two weeks old. Cargo verifies the crate.
-      CARGO_ABOUT_VERSION: 0.9.2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           build-warnings: warn
           cache-workspaces: |
             .
             desktop
-      - name: Enable pnpm
-        working-directory: client
-        run: corepack enable pnpm
-      - name: Install the web client's dependencies
-        working-directory: client
-        run: pnpm install --frozen-lockfile
-      - name: Build the web client
-        working-directory: client
-        run: pnpm build
+      - name: Download the production web bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
       - name: Install the Tauri CLI
         run: python scripts/install-tauri-cli.py
-      - name: Install cargo-about
-        run: cargo install cargo-about --version "${env:CARGO_ABOUT_VERSION}" --locked --features cli
+      - name: Download the package notices
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-notices
+          path: target/package-notices
       - name: Download the MSI references
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -541,7 +399,8 @@ jobs:
           path: target/reference/msi
       - name: Build the installer
         shell: pwsh
-        run: scripts/build-service-msi.ps1 target/msi/torrplay-service.msi
+        run: |
+          scripts/build-service-msi.ps1 target/msi/torrplay-service.msi -Notices target/package-notices/THIRD-PARTY-NOTICES.txt
       # Change the notices in the test-only MSI so the upgrade verifies replacement.
       - name: Build a later installer to upgrade to
         shell: pwsh
@@ -622,8 +481,6 @@ jobs:
       run:
         working-directory: client
     env:
-      # Corepack fetches the pnpm release package.json names and checks it
-      # against the SHA-512 written there.
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -646,8 +503,35 @@ jobs:
         run: pnpm lint
       - name: Test
         run: pnpm test
-      - name: Build the production bundle
+
+  web-client-build:
+    name: Web client bundle
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: client/.node-version
+      - name: Install the web client's dependencies
+        working-directory: client
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+      - name: Build the web client
+        working-directory: client
         run: pnpm build
+      - name: Upload the production web bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
+          if-no-files-found: error
+          retention-days: 30
 
   quality:
     name: Rust quality
@@ -674,14 +558,10 @@ jobs:
 
   desktop:
     name: Desktop application (ubuntu-26.04)
-    needs: stage
-    if: needs.stage.outputs.rust == 'true'
+    needs: [stage, web-client-build]
+    if: ${{ !cancelled() && needs.stage.result == 'success' && needs.stage.outputs.rust == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 45
-    env:
-      # Corepack fetches the pnpm release package.json names and checks it
-      # against the SHA-512 written there.
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     defaults:
       run:
         working-directory: desktop
@@ -689,9 +569,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           components: clippy, rustfmt
@@ -713,67 +590,60 @@ jobs:
         run: cargo test --locked
       - name: Test the client
         run: cargo test --locked --no-default-features --features client
-      - name: Enable pnpm
-        working-directory: client
-        run: corepack enable pnpm
-      - name: Install the client's dependencies
-        working-directory: client
-        run: pnpm install --frozen-lockfile
-      - name: Build the client
-        working-directory: client
-        run: pnpm build
+      - name: Download the production web bundle
+        if: needs.web-client-build.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
       # A release build embeds the client, as what ships does.
       - name: Build the application
+        if: needs.web-client-build.result == 'success'
         run: cargo build --release --locked
       - name: Run the smoke test
+        if: needs.web-client-build.result == 'success'
         run: dbus-run-session -- python3 tests/smoke.py target/release/torrplay-desktop
       # The service edition's client, built in place of the application.
       - name: Build the client
+        if: needs.web-client-build.result == 'success'
         run: cargo build --release --locked --no-default-features --features client
       - name: Run the client's smoke test
+        if: needs.web-client-build.result == 'success'
         run: dbus-run-session -- python3 tests/client_smoke.py target/release/torrplay-desktop
 
   macos-torrplayer-package:
     name: Application package (macOS Apple Silicon with TorrPlayer)
-    needs: package-references
+    needs: [package-references, web-client-build, package-notices]
     uses: ./.github/workflows/macos-torrplayer-package.yml
 
   macos-package:
     name: Application package (macOS universal)
-    needs: package-references
+    needs: [package-references, web-client-build, package-notices]
     # Xcode 26's actool compiles the Icon Composer icon; earlier ones cannot.
     runs-on: macos-26
     timeout-minutes: 60
-    env:
-      # Use a cargo-about release at least two weeks old. Cargo verifies the crate.
-      CARGO_ABOUT_VERSION: 0.9.2
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           build-warnings: warn
           cache-workspaces: .
       - name: Install the Rust targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Enable pnpm
-        working-directory: client
-        run: corepack enable pnpm
-      - name: Install the web client's dependencies
-        working-directory: client
-        run: pnpm install --frozen-lockfile
-      - name: Build the web client
-        working-directory: client
-        run: pnpm build
+      - name: Download the production web bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
       - name: Install the Tauri CLI
         run: python3 scripts/install-tauri-cli.py
-      - name: Install cargo-about
-        run: cargo install cargo-about --version "${CARGO_ABOUT_VERSION}" --locked --features cli
+      - name: Download the package notices
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-notices
+          path: target/package-notices
       - name: Download the macOS reference
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -786,6 +656,8 @@ jobs:
             -r packaging/macos/dmg-requirements.txt
           echo "${RUNNER_TEMP}/dmgbuild/bin" >> "$GITHUB_PATH"
       - name: Build the disk image
+        env:
+          TORRPLAY_NOTICES_FILE: target/package-notices/THIRD-PARTY-NOTICES.txt
         run: scripts/build-application-macos.sh target/dmg/TorrPlay.dmg
       - name: Check and run the packaged application
         run: |
@@ -906,13 +778,11 @@ jobs:
 
   browser:
     name: Browser smoke test
-    needs: stage
+    needs: [stage, web-client-build]
     if: needs.stage.outputs.rust == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
-      # Corepack fetches the pnpm release package.json names and checks it
-      # against the SHA-512 written there.
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -924,14 +794,16 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           build-warnings: warn
-      - name: Enable pnpm
-        run: corepack enable pnpm
-      - name: Install the client's dependencies
+      - name: Install the web client's dependencies
         working-directory: client
-        run: pnpm install --frozen-lockfile
-      - name: Build the client
-        working-directory: client
-        run: pnpm build
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+      - name: Download the production web bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
       # A release build embeds the client, as what ships does; a debug build
       # reads it from the disk.
       - name: Build the application and the local tracker

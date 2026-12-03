@@ -15,12 +15,11 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_FROM_API: "1"
       # mpv 0.42.0_1 and FFmpeg 9.1, with Apple Silicon Tahoe bottle checksums.
       HOMEBREW_CORE_REVISION: 821148295aacd439daa4229e6facaefd137b2832
-      CARGO_ABOUT_VERSION: 0.9.2
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,7 +94,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: client/.node-version
-      - name: Build the web client
+      - name: Check the web client
         working-directory: client
         run: |
           corepack enable pnpm
@@ -103,7 +102,11 @@ jobs:
           pnpm test
           pnpm check
           pnpm lint
-          pnpm build
+      - name: Download the production web bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-reference
@@ -111,14 +114,20 @@ jobs:
       - name: Install packaging tools
         run: |
           python3 scripts/install-tauri-cli.py
-          cargo install cargo-about --version "$CARGO_ABOUT_VERSION" --locked --features cli
           python3 -m venv "$RUNNER_TEMP/dmgbuild"
           "$RUNNER_TEMP/dmgbuild/bin/python" -m pip install --require-hashes --only-binary=:all: \
             -r packaging/macos/dmg-requirements.txt
           echo "$RUNNER_TEMP/dmgbuild/bin" >> "$GITHUB_PATH"
       - name: Run the native desktop tests
         run: cargo test --locked --manifest-path desktop/Cargo.toml --target-dir target --target aarch64-apple-darwin
+      - name: Download the package notices
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-notices
+          path: target/package-notices
       - name: Build the Apple Silicon disk image
+        env:
+          TORRPLAY_NOTICES_FILE: target/package-notices/aarch64-apple-darwin/THIRD-PARTY-NOTICES.txt
         run: |
           bash scripts/build-application-macos.sh target/dmg/TorrPlay-arm64.dmg \
             target/torrplayer-macos/TorrPlayer.app

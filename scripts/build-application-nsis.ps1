@@ -17,14 +17,16 @@ docs/development.md or the nsis-reference CI artifact. Run the build from
 the repository root once the web client is built (pnpm build in client),
 with the Tauri CLI and cargo-about installed and Python 3.11 or later
 available as python on PATH. Out is the installer to write. The bundler
-downloads NSIS itself and checks it against the hash it carries.
+downloads NSIS itself and checks it against the hash it carries. Notices,
+when given, supplies the prebuilt third-party notices to bundle.
 
   scripts\build-application-nsis.ps1 target\nsis\torrplay-setup.exe
 #>
 
 param(
     [Parameter(Mandatory)]
-    [string] $Out
+    [string] $Out,
+    [string] $Notices
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,7 +47,20 @@ Invoke-Checked python @('scripts/check-reference.py', '--nsis-help', 'target/ref
 Invoke-Checked cargo @('build', '--release', '--locked', '-p', 'torrplay')
 # TorrPlay's license and the third-party notices, which the installer puts
 # beside the application, as desktop\tauri.notices.conf.json names them.
-Invoke-Checked python @('scripts/build-notices.py', 'target/notices/THIRD-PARTY-NOTICES.txt')
+$noticesFile = 'target/notices/THIRD-PARTY-NOTICES.txt'
+if ($Notices) {
+    $sourceNotices = Get-Item -LiteralPath $Notices
+    if ($sourceNotices -isnot [System.IO.FileInfo]) {
+        throw 'Notices must name a file'
+    }
+    $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($noticesFile)
+    if ($sourceNotices.FullName -ne $destination) {
+        New-Item -ItemType Directory -Force -Path 'target/notices' | Out-Null
+        Copy-Item -LiteralPath $sourceNotices.FullName -Destination $destination
+    }
+} else {
+    Invoke-Checked python @('scripts/build-notices.py', $noticesFile)
+}
 $target = (rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
 New-Item -ItemType Directory -Force -Path 'desktop/binaries' | Out-Null
 Copy-Item -Path 'target/release/torrplay.exe' -Destination "desktop/binaries/torrplay-$target.exe"

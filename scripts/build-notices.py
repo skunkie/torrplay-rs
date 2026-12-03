@@ -26,14 +26,22 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from copy import deepcopy
 from pathlib import Path
 
 # The crates whose executables the packages ship. Collect both desktop editions
 # in one dependency graph because they share the same notices file.
 MANIFESTS = [
-    ("crates/torrplay/Cargo.toml", []),
-    ("desktop/Cargo.toml", ["--all-features"]),
+    ("crates/torrplay/Cargo.toml", ()),
+    ("desktop/Cargo.toml", ("--all-features",)),
 ]
+PLAYER_MANIFEST = "player/Cargo.toml"
+PLAYER_TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+)
+NOTICE_FILENAME = "THIRD-PARTY-NOTICES.txt"
 LICENSE_FILES = ("LICENSE", "LICENCE", "COPYING")
 RULE = "=" * 78
 
@@ -65,25 +73,15 @@ def normalized(text):
     return " ".join(text.split())
 
 
-def crates(gpui_target):
-    """Each license text of the crates, with the crates under it, but TorrPlay's
-    own, which its license covers."""
-    groups = {}
+def collect_crates(manifests, groups):
+    """Group the crates by license text, excluding TorrPlay's own crates."""
     with tempfile.TemporaryDirectory() as directory:
-        manifests = [(manifest, features, []) for manifest, features in MANIFESTS]
-        if gpui_target:
-            manifests.append(("player/Cargo.toml", [], ["--target", gpui_target]))
-        for manifest, features, targets in manifests:
+        for manifest, options in manifests:
             output = Path(directory) / "about.json"
-            # cargo-about reads the crates offline, from where cargo puts them.
-            subprocess.run(
-                [command("cargo"), "fetch", "--locked", "--manifest-path", manifest],
-                check=True,
-            )
             subprocess.run(
                 [command("cargo"), "about", "generate", "--format", "json", "--locked",
                  "--offline", "--fail", "-c", "about.toml", "-m", manifest,
-                 "-o", str(output), *features, *targets],
+                 "-o", str(output), *options],
                 check=True,
             )
             for license in json.loads(output.read_text(encoding="utf-8"))["licenses"]:
@@ -96,7 +94,6 @@ def crates(gpui_target):
                     crate = user["crate"]
                     if not crate["id"].startswith("path+"):
                         group["users"].add(f"{crate['name']} {crate['version']}, source: {crate_source(crate)}")
-    return [group for group in groups.values() if group["users"]]
 
 
 def npm_packages(config):
@@ -208,33 +205,58 @@ def scalar_notice():
     return [RULE, "Scalar API reference", RULE, "", notice, ""]
 
 
+def write_notices(out, header, groups, footer):
+    rust = section("Rust crates", (group for group in groups.values() if group["users"]))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(header + rust + footer), encoding="utf-8", newline="\n")
+    print(out)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
-    parser.add_argument("--gpui-target", help="include the GPUI player for this Rust target")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--gpui-target", help="include the GPUI player for this Rust target")
+    options.add_argument("--package-variants", action="store_true",
+                         help="write the common and player notices into the output directory")
     args = parser.parse_args()
     config = tomllib.loads(Path("packaging/notices.toml").read_text(encoding="utf-8"))
     web_groups, versions = web_client(config["npm"])
-    lines = [
+    header = [
         "TorrPlay's third-party notices",
         "",
         "TorrPlay is distributed under the MIT License, in its license file beside",
         "this one. It includes the software below, under the licenses that follow.",
         "",
     ]
-    lines += ffmpeg_notices(config["ffmpeg"], versions)
-    lines += section("The web client's packages", web_groups)
-    lines += section("Rust crates", crates(args.gpui_target))
-    lines += scalar_notice()
+    header += ffmpeg_notices(config["ffmpeg"], versions)
+    header += section("The web client's packages", web_groups)
+    footer = scalar_notice()
     # Some packages' license files are the license's short notice alone, as
     # Video.js's, which refers to the whole text the license asks to give.
     apache = Path("LICENSES/Apache-2.0.txt").read_text(encoding="utf-8").strip("\n")
-    lines += [RULE, "Apache License, version 2.0", RULE, "", apache, ""]
+    footer += [RULE, "Apache License, version 2.0", RULE, "", apache, ""]
 
-    out = args.out
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n".join(lines), encoding="utf-8", newline="\n")
-    print(out)
+    # cargo-about reads the crates offline, from where Cargo puts them.
+    manifests = [manifest for manifest, _ in MANIFESTS]
+    if args.gpui_target or args.package_variants:
+        manifests.append(PLAYER_MANIFEST)
+    for manifest in manifests:
+        subprocess.run([command("cargo"), "fetch", "--locked", "--manifest-path", manifest],
+                       check=True)
+
+    common = {}
+    collect_crates(MANIFESTS, common)
+    if args.package_variants:
+        write_notices(args.out / NOTICE_FILENAME, header, common, footer)
+        for target in PLAYER_TARGETS:
+            groups = deepcopy(common)
+            collect_crates([(PLAYER_MANIFEST, ("--target", target))], groups)
+            write_notices(args.out / target / NOTICE_FILENAME, header, groups, footer)
+    else:
+        if args.gpui_target:
+            collect_crates([(PLAYER_MANIFEST, ("--target", args.gpui_target))], common)
+        write_notices(args.out, header, common, footer)
 
 
 if __name__ == "__main__":
