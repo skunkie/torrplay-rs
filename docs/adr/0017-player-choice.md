@@ -159,35 +159,39 @@ opening or reloading the watch page can show it without starting the
 built-in player or its preload. Once a GPUI session exists, repeated
 requests for the same launch share its startup result. The shell clears the
 pending state when the GPUI session reports ready or the installed-player
-handoff is recorded. On failure or
-cancellation, clear it once the shell knows the launch cannot still
-start, then let the viewer choose a player for the next attempt. Use
-launch mechanisms that provide a bounded result or cancellation that
-prevents a late start.
+handoff is recorded. On failure or cancellation, clear it once the shell
+knows the launch cannot still start, then let the viewer choose a player
+for the next attempt.
 
 Bind the pending launch to its originating authentication session and
 profile. The client includes the native generation in each launch request
-so a queued command cannot adopt a later identity. Each launch checks the
-generation. The macOS installed-player path serializes the final check
-and Launch Services submission with identity changes and shutdown. Invalidate pending launches when any of those
-transitions begins. Authentication changes include signing out,
-establishing or replacing a sign-in in Security Settings, and detecting
-that the current sign-in is invalid.
-Cancel work that has yet to dispatch. For an in-flight GPUI launch,
-cancel and reap the process, ignoring late readiness. For an in-flight
-installed-player launch, cancel if the shell can prevent dispatch.
-Otherwise, wait for the bounded OS result. Keep an outstanding handoff
-when the OS accepts the launch or macOS cannot rule out acceptance.
-Ask the viewer to stop external playback before starting another
-player. On shutdown, settle pending launches before stopping
-the local server.
+so a queued command cannot adopt a later identity. Invalidate pending work
+when signing out, establishing or replacing a sign-in in Security Settings,
+detecting that the current sign-in is invalid, switching profiles, or
+shutting down. Cancel work that has yet to dispatch. For an in-flight GPUI
+launch, cancel and reap the process, ignoring late readiness.
+
+Both desktop paths serialize the final identity check and OS submission
+with ordinary invalidation. On Linux, GIO application lookup runs outside
+the dispatch lock. The synchronous GIO call spawns the process or queues
+the D-Bus request before returning, and the app can act on that request
+later. On macOS, bound the wait for Launch Services and withdraw the
+playlist when acceptance is unknown. Keep an outstanding handoff when
+GIO reports successful submission or when macOS accepts the launch or
+cannot rule out acceptance.
+
+On shutdown, settle pending launches before stopping the local server.
+A stalled Linux GIO call can delay ordinary shutdown. A second termination
+signal lets shutdown proceed and rejects launches that have yet to pass
+the final identity check. A call that already passed the check can still
+submit if it resumes before the process exits.
 
 For GPUI, startup succeeds when the player confirms that it loaded
 the media and resolved the requested starting position. On an explicit
 failure, early exit, or startup timeout, cancel and reap the GPUI
 process before allowing another playback attempt. Ignore readiness
-from a canceled launch. For an installed player, the shell can report
-whether the OS accepted the launch. A later decoder error may only be
+from a canceled launch. For an installed player, the shell reports the
+result of the platform launch call. A later decoder error may only be
 visible in that app, so keep the player chooser available in TorrPlay
 after an external handoff. Unavailability or a launch failure
 leaves the saved default in place.
@@ -198,15 +202,12 @@ A new session or switch away from GPUI closes and reaps the old session
 before starting playback. Keep GPUI open when the user leaves the watch
 page. When its originating authentication session ends or is replaced,
 stop starting progress saves and close and reap GPUI. Any already
-submitted saves remain subject to the recovery rules below. Keep any
-outstanding installed-player handoff until the viewer confirms that
-playback has stopped. On desktop shutdown, request a final position,
-give the save a bounded chance to finish, and reap GPUI before stopping
-the local server.
+submitted saves remain subject to the recovery rules below. On desktop
+shutdown, request a final position, give the save a bounded chance to
+finish, and reap GPUI before stopping the local server.
 
-An accepted or potentially accepted installed-player launch is an
-outstanding handoff. Keep that state in the desktop shell for the current run
-so it survives page navigation and reloads. Before starting another
+Keep outstanding handoffs in the desktop shell for the current run so
+they survive page navigation and reloads. Before starting another
 playback action, ask the viewer to confirm that they have stopped the
 external playback. Confirmation clears the handoff and proceeds with
 the requested action. Canceling leaves the handoff outstanding and
@@ -533,14 +534,8 @@ resolution](../development.md#linux-application-packages) for both packages.
 ### Desktop implementation gaps
 
 Installed-player dispatch still needs to share a result for duplicate
-requests. The Linux path checks the generation before GIO application
-lookup. Invalidation can
-still arrive before submission. A stalled Linux OS launch can delay the
-first shutdown request. A second termination signal
-can hurry shutdown while that result is unknown. macOS bounds the wait
-for Launch Services and withdraws the playlist if the result is unknown.
-Verify reload, identity changes during application lookup and dispatch,
-and shutdown against a controllable launcher.
+requests. Verify reload, identity changes after OS submission, and
+shutdown against a controllable launcher.
 
 The standalone watch page already links to Add when the torrent lookup
 returns `404`. External playback still needs a specific expiration
