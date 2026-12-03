@@ -119,11 +119,12 @@ and **Resume** on titles and files, episode actions on title pages, Home's
 **Up next**, **Play now** after adding a torrent, and the explicit play
 action at the end of an episode. Direct links to `/watch`, history navigation,
 reloads, and the built-in player's next-episode countdown use the
-built-in player and leave the saved default alone. If TorrPlay has a
-pending native launch, a GPUI session, or an outstanding installed-player
-handoff, passive navigation can open the watch page. Starting playback
-there requires choosing a player and pressing **Play** or **Resume**.
-This follows the switch rules below.
+built-in player and leave the saved default alone. For temporary
+torrents, the [passive watch-navigation rule](#temporary-torrent-grace)
+also applies. If TorrPlay has a pending native launch, a GPUI session, or
+an outstanding installed-player handoff, passive navigation can open
+the watch page. Starting playback there requires choosing a player and
+pressing **Play** or **Resume**. This follows the switch rules below.
 
 Previous and next episode buttons inside a player stay in that player.
 They preserve fullscreen and leave the saved default alone. Switching
@@ -318,12 +319,7 @@ Direct desktop launches follow the server's standard temporary-torrent
 retention rules. An open player window or pending handoff gives no extra
 retention while no response is streaming. An unread
 [application viewing](../lifecycle.md#viewings) can hold a temporary
-torrent for up to an hour after its last stream ends. When GPUI reports
-that the torrent expired, or TorrPlay finds it unavailable on retry,
-offer to add it again if the original source is still available. Otherwise,
-return to Add. A successful re-add makes the chooser and built-in player
-available again. The next external launch uses the new content URL and,
-when required, a fresh playback grant.
+torrent for up to an hour after its last stream ends.
 
 The generic desktop installed player receives the file's content URL
 with the scoped playback token when required. On macOS the native picker
@@ -343,6 +339,231 @@ The planned Android handoff in [ADR 11](0011-web-client.md#flows) uses the
 existing [application-viewing API](../lifecycle.md#viewings). Settings
 explains the desktop behavior, and the primary action says **Play** when
 this choice is the default.
+
+### Temporary-torrent grace
+
+Keep the playback URL usable during the configured
+[grace period](../glossary.md#lifecycle-and-storage) after a temporary torrent
+goes idle. Expose `temporary_grace_seconds` in server Settings and the
+Settings API. Accept whole seconds from 0 to 86,400 (24 hours) and default
+to 1,800 seconds (30 minutes).
+
+Read the effective grace duration when claiming the idle transition.
+With a duration of zero, use ordinary idle removal. Otherwise, set the
+deadline from the start of the pause transition. Changes to the setting
+apply to future idle transitions. Torrents already entering or in grace
+keep their deadlines, including when the setting is changed to zero.
+
+At the existing idle timeout, use validated metainfo already retained by
+the server or available from the engine. This check does not start or
+wait for peer retrieval. Grace applies to a healthy registration with
+complete metainfo. Use ordinary idle removal for a torrent that has
+already failed or is still waiting for metadata. Keep the existing idle
+clock and the hold for a viewing that ended unread.
+
+At idle timeout, pause the registered torrent, release its readers and
+preloads, and wait for old writes and piece-completion callbacks to
+settle or prevent them from modifying the cache and completion map.
+Release pending allocations and partial pieces, including pieces still
+being hashed.
+Order pause with piece completion. The cache must record verification
+before the engine marks a piece complete. If pause wins, prevent the old
+callback from publishing completion. If completion wins, let it finish
+before pause transfers storage ownership. Invalidate completion as
+pieces are evicted so the engine can download them again.
+Confirm that the engine is paused, its completed pieces are all marked
+missing, and the torrent has no pending allocations or resident pieces
+before publishing grace or allowing in-place resume.
+Reusable buffers in the shared pool remain charged under the usual cache
+rules. If the server cannot confirm these conditions within the bound,
+use ordinary removal with tracked cleanup.
+
+Keep the engine registration so playback can resume it in place. Keep the
+torrent and file IDs, source, library fields, and poster. Keep source
+data out of logs and backups.
+
+Report `in_grace` as the `observed_state` in torrent responses and use
+the same value in observed-state filters, totals, and metrics.
+Lookups, file links, the poster, and duplicate checks
+continue to use the retained record. Statistics after pause and eviction
+show zero connected peers, transfer rates, and completion, all-zero
+piece bitfields of the known size, and no readers. Keep the download total
+across pause, resume, and promotion, counting each period of activity
+once. Reloading a persisted record on restart or backup restore starts
+its torrent counter at zero.
+
+The client sets `desired_state` in the torrent configuration.
+`started` allows playback to resume the engine on an eligible request.
+`paused` blocks playback until the client sets `started` again. Both
+values can coexist with `observed_state: in_grace` while the server keeps
+the engine idle. In grace, **Pause** and **Resume** update the desired
+state and its configuration ETag without starting the engine or resetting
+the grace clock. A playback request with `desired_state: paused` receives
+`409 lifecycle-conflict`. If the engine registration fails while in
+grace or during resume, use ordinary removal with tracked cleanup.
+
+#### Playback admission
+
+An authorized content `GET` that would open a reader or a valid explicit
+preload request can reopen the same file. Do the usual authorization,
+file, playback-state, conditional, range, and applicable viewing checks
+before trying to resume. Lookups, duplicate checks, `HEAD`, `304`, and
+rejected requests leave the record idle. `HEAD` uses retained metadata
+and does not wait for pause or eviction. Listing preloads for a grace
+record returns an empty collection. An old preload ID returns `404`.
+
+Direct watch links, history navigation, and reloads wait for **Play** or
+**Resume** for temporary torrents, even when the lookup sees a live
+attachment. Apply this in the browser, desktop, and standalone demo.
+Opening the chooser leaves playback idle. A built-in next-episode
+countdown can carry playback intent into its next navigation while the
+session is active. A reload or later visit needs a new playback action.
+
+The first eligible request resumes the registered torrent in place.
+Competing requests wait within a bound, then recheck eligibility.
+Order **Pause** and **Resume** configuration writes with engine resume
+and playback admission. Recheck `desired_state` before resuming the
+engine and again in the same step that publishes the first stream's
+reader and activity guard or the new preload. If **Pause** wins before
+publication, reject the request with `409 lifecycle-conflict` and settle
+any provisional resume before acknowledging **Pause**. If admission
+wins, leave grace and apply ordinary **Pause** behavior to that playback.
+If the request fails or is canceled before admission, return a healthy
+registration to grace only after confirming the same pause and eviction
+conditions. Keep the original grace start. After successful admission,
+use the ordinary idle clock, including the latest stream end or preload
+creation.
+
+Keep the existing playback grants and application viewings subject to
+their own expiries. Creating a viewing can use retained file metadata
+while the torrent is paused. Reuse a completed seek index when it is
+still cached. An interrupted index read can retry after resume. Bind
+engine callbacks, indexes, and progress to the playback activity or
+viewing that produced them so late results cannot affect later playback
+or a restored record with the same public ID.
+
+#### Expiry, cleanup, and capacity
+
+Remove an eligible grace record on the first retention sweep that
+claims it at or after its recorded deadline. The sweep runs every 10 seconds,
+so an otherwise idle record can remain available until the next sweep.
+Explicit deletion, capacity eviction, and restart can end grace sooner.
+After removal, the old URL returns `404` after the usual authorization
+checks. Remove the record from listing results, counts, and duplicate
+matches and update affected validators. The watch page or TorrPlayer
+session offers **Add** after a lookup confirms removal. **Add** opens the
+standard form and asks for the source again. An authorized desktop retry
+can request a fresh playback grant if the torrent still exists.
+
+Order admission, desired-state changes, expiry, capacity eviction,
+deletion, and promotion under per-torrent coordination. Recheck the
+record's identity, retention, and activity when claiming a candidate.
+Perform engine work outside broad application locks. If pause or
+eviction cannot finish within the bound, retain ownership of the
+registered torrent and its resources through removal and cleanup. An
+otherwise valid request blocked beyond the wait bound receives retryable
+`503 engine-unavailable`. Include `Retry-After` when the server knows
+the retry time.
+
+Final removal unregisters the torrent. Retain the cleanup handle until
+teardown is confirmed even if the public record is gone or the HTTP
+client disconnects. Block admission for the same info hash in either
+retention mode while teardown remains unconfirmed. Charge the temporary
+slot and any buffers still held through teardown.
+
+Before making room for an add, validate the incoming source and check
+the info hash for an existing record, an add in progress, or unconfirmed
+cleanup. A duplicate or an add still blocked after the bounded wait
+leaves all eviction candidates in place. Check and claim an available
+hash in the same per-hash order as competing adds and removal, for both
+temporary and persisted torrents. Claim it before reserving eviction
+victims and hold the claim through registration or rollback. Unconfirmed
+teardown retains its cleanup reservation.
+
+Use the existing shared temporary-torrent limit for active torrents,
+grace records, and pending temporary entries, including slots charged to
+cleanup. When a temporary add needs room, prefer the oldest eligible
+grace records, then use the existing idle eviction order. Reserve enough
+eligible victims before removing any. Never evict a streaming or
+promoted torrent on the basis of an earlier scan.
+
+Keep the paused torrent's cache layout registered. Its known piece
+length continues to constrain cache shrink through the existing
+memory-storage check. Order that check with metainfo publication and
+provisional memory admission. Reject an incompatible shrink with saved
+and effective capacities unchanged. Preserve the
+[disk storage exemption](0009-disk-storage.md#disk-torrents-and-the-piece-cache).
+
+#### Promotion and backup restore
+
+For promotion, validate the configuration ETag and use the existing
+engine registration to run disk preflight if requested. Recheck
+eligibility and the ETag, then claim promotion immediately before the
+existing transaction that stores the same ID, configuration, poster,
+and progress. If expiry wins first, return `404` without queuing the
+write. Once promotion claims the write, the server owns it through
+settlement and expiry waits for the outcome. A failed write leaves the
+torrent paused with its original grace start. If expiry became due
+during the write, remove the record after failure.
+
+Commit promotion with memory storage still in effect. If the request
+also selects disk storage, store `disk` as the configured target in the
+same transaction as promotion. The response acknowledges that committed
+configuration. Apply the persisted desired state before starting the
+pending disk transition. For a torrent configured to stay paused,
+confirm the paused engine state. After restart, the existing transition
+recovery uses the difference between the configured target and the
+storage mode in effect to recover a committed disk request.
+
+If applying the desired state fails after commit, keep the library entry
+persisted in memory and report `failed` on the torrent resource so the
+viewer can use **Retry**. If a disk transition was pending, roll the
+configured target back to memory under the existing storage failure
+rules and report the disk target and cause in `storage_failure`. A
+completed rollback lets the viewer request disk storage again after
+recovery. Until rollback is durable, keep the target pending and block
+the transition while the engine is failed.
+
+Keep [backup restore](../lifecycle.md#backup-and-restore) commit-first.
+One restore owns the admission gate after validation. Before the write,
+block new work that could change the engine, disk data, or records being
+replaced. Drain conflicting work outside the write lane within a bound.
+Ordinary lookups remain available during preparation using metadata and
+status already published before the lookup. They do not record new
+metainfo or engine observations while the gate is held. Before publishing
+a delayed observation in memory or in the store, recheck the restore
+gate and the identity of the record and engine registration that
+produced it. Discard the result if restore replaced either one, including
+when the restored record uses the same torrent ID. During preparation, a
+viewing read that would release an unread hold and a viewing deletion
+return `503 engine-unavailable`. The server owns preparation and the
+write through settlement, including if the requester disconnects. If
+preparation aborts or the write fails, release the gate and leave
+temporary records in place.
+
+After a successful write, mark the server unready, invalidate old
+playback and callbacks, and remove temporary records, including grace
+records. Cancel old playback and confirm teardown of old attachments,
+including private cleanup, before admitting restored records. Preserve
+the existing disk-directory rules. The write still returns `204`. If
+teardown cannot be confirmed within the bound, leave the server unready
+and report through `/readyz` that the backup committed and a restart is
+required. Reject stale admissions against replaced records even when IDs
+match. Backups exclude temporary records. A restart clears grace.
+Include `temporary_grace_seconds` in `Backup.settings`. An explicit zero
+round-trips, and an omitted value uses the default.
+
+Before implementation, update [OpenAPI](../../api/openapi.yaml) and the
+[lifecycle documentation](../lifecycle.md) for grace visibility, content
+and preload admission, grace statistics, the grace duration setting,
+cleanup errors, cache validation, promotion, and restore readiness.
+Include the setting in the web app's server Settings and mirror it in
+the standalone demo. Update the
+[web client ADR](0011-web-client.md), the
+[temporary-torrent acceptance cases](../acceptance.md#temporary-torrents),
+and viewing case VWG-07. Broader transaction changes for persisted adds,
+duplicate metadata supply, and Pause are separate decisions. Existing
+paths still honor cleanup reservations and restore ownership.
 
 ### Linux packages
 
@@ -482,9 +703,98 @@ response is lost. Restart the desktop with each record unresolved and
 verify that saving stays suspended until recovery, then resumes. Deliver
 an old request after a newer save and verify that it cannot overwrite
 the newer position.
-Verify direct external launches avoid built-in readers and preloads. Cover
-temporary expiration and re-adding the same torrent. Verify that pending
-progress recovery follows the same file across re-add and promotion.
+Verify direct external launches avoid built-in readers and preloads.
+
+### Temporary-torrent grace acceptance
+
+- At idle timeout, cover an uploaded torrent, a magnet whose metainfo
+  arrived without a client lookup, a magnet still waiting for metainfo,
+  and a metadata-ready torrent with a fatal engine failure. Check that
+  only healthy, metadata-ready torrents enter grace. Check ID, file
+  links, poster, duplicate matching, statistics after eviction, and
+  release of readers, preloads, and cached pieces. Verify that responses,
+  filters, totals, and metrics use `in_grace`.
+- Pause while a piece is being hashed and verify its old callback cannot
+  publish completion. In a separate case, start pause while the storage
+  completion callback is running. Verify that pause waits for publication
+  and the completed piece is then evicted. Inject a storage completion
+  failure and verify that the piece stays missing and can be downloaded
+  again.
+- Include pending or partial pieces and a preload in the pause and
+  eviction test. Verify the engine and cache agree that all pieces are
+  missing before grace becomes visible, pins are released, and late
+  writes cannot refill the cache. Force pause confirmation and eviction
+  confirmation to fail separately. In each case, verify ordinary removal
+  with tracked cleanup.
+- Reopen from the original URL with a Range request and a still-valid
+  playback grant. Check `HEAD`, `304`, invalid ranges and grants, preload
+  lookups, and passive watch navigation leave the engine paused.
+  Check that a playback action or active episode countdown can reopen
+  it. Verify the engine downloads evicted pieces again and returns
+  identical bytes and validators from the original URL. Verify an
+  explicit **Pause** prevents automatic resume. Verify that **Pause**
+  and **Resume** change `desired_state` and leave `observed_state` at
+  `in_grace` until playback starts or the record is removed.
+- Race **Pause** against a playback request that already read
+  `desired_state: started`. When Pause wins, verify that a delayed
+  resume cannot publish a reader or preload and that the engine is
+  paused when the configuration change returns. When admission wins,
+  verify that the ordinary Pause behavior applies to the admitted
+  stream or preload.
+- Race two resumes and fail the first before reader admission. Check
+  that rollback pauses and evicts again without extending grace. Force
+  unconfirmed cleanup on final removal and verify the retryable response,
+  slot and cache accounting, and blocked same-hash adds in both retention
+  modes. Verify active playback wins against a stale eviction scan.
+- Fill the temporary limit with one torrent in grace and one removed
+  torrent whose cleanup still holds its slot. Retry adding the removed
+  torrent and let the wait expire. Verify the retry returns
+  `503 engine-unavailable` and the unrelated grace torrent keeps its
+  record and deadline. Confirm cleanup and verify the retry uses the
+  freed slot. Also race two adds for the same hash and verify only the
+  add that claims the hash can reserve eviction victims.
+- With a controlled clock, check that the sweep removes eligible records
+  after the recorded deadline, updates listing validators and duplicate
+  matches, and leaves the old URL unavailable. Verify the 30-minute
+  default, the 24-hour maximum, and rejection of out-of-range values.
+  Change the setting with a torrent already in grace. Verify it keeps
+  its deadline and a newly idle torrent uses the new duration. Set
+  zero and verify ordinary idle removal for the next torrent. Check
+  that an explicit zero survives backup and restore and an omitted
+  setting uses the default. Check oldest-first grace eviction, the
+  shared limit, and cache-shrink rejection for both an eligible grace
+  record and an in-flight memory attachment.
+- Keep an unread viewing through the idle timeout, then read it and let
+  the next sweep pause the torrent. Reopen through the same viewing and
+  verify position and duration still update. Deliver an old seek-index
+  result after reopen and verify it cannot overwrite the current result.
+- Race expiry with promotion before and after its write claim. Check
+  same-ID promotion and disk preflight, and force a write failure to
+  verify rollback to the original deadline. Stop the process after a
+  combined promotion commits but before disk transition handoff. Verify
+  restart recovers the disk target and completes the transition for the
+  same ID. Force activation to fail after commit with disk storage
+  requested. Verify the same entry stays persisted in memory, exposes
+  **Retry**, reports the failed disk request, and starts no disk
+  transition. Restart after the failure is settled and verify the disk
+  target stays cleared. Recover and request disk storage again. Verify a
+  promotion configured to stay paused can start its disk transition
+  without starting downloads. Verify download accounting across reopen
+  and promotion. Verify pending progress recovery follows the same file
+  across promotion and a manual re-add after removal.
+- Restore a backup that reuses an ID or info hash. A failed write leaves
+  temporary playback intact. After commit, check old viewings, readers,
+  and late work are invalidated before restored admission. Force
+  unconfirmed teardown and verify `204`, failed readiness, and recovery
+  after restart. Exercise concurrent restore and a requester disconnect
+  while preparation owns the gate.
+- Hold a torrent lookup after fetching fresh metainfo, before it can
+  publish it. Restore a backup reusing that ID with a record that lacks
+  metainfo. Check that lookups during preparation use published metadata
+  and status. Release the old lookup and verify it cannot write its
+  metainfo or failure to the restored record or the store.
+
+### Episode navigation and desktop playback
 
 Switch episodes in both directions across a season boundary. Check
 duplicate episode numbers, disabled buttons at each end, and rapid
@@ -544,11 +854,11 @@ resolution](../development.md#linux-application-packages) for both packages.
 Verify installed-player reload, identity changes after OS submission,
 and shutdown against a controllable launcher on both platforms.
 
-The standalone watch page already links to Add when the torrent lookup
-returns `404`. External playback still needs a specific expiration
-outcome and a recovery action that reuses the original source when
-available. Verify that this flow also offers Add when the source is
-unavailable and obtains a fresh playback grant when re-add requires one.
+The native desktop watch page already links to **Add** when the torrent
+lookup returns `404`. Browser and demo watch pages still need that
+action. Temporary-torrent grace also needs the server lifecycle change,
+an API contract, and browser and desktop handling for records in grace
+and records removed while a playback session is open.
 
 ### TorrPlayer keyboard input on Linux
 
