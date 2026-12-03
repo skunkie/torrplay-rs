@@ -46,12 +46,12 @@ export const en = {
   themes: { system: "System", light: "Light", dark: "Dark" },
   playerChoice: {
     defaultPlayer: "Default player",
-    choose: "Choose player",
     builtIn: "Built-in player",
     torrplay: "TorrPlayer",
     installed: "Installed player",
     separateWindow: "Opens in a separate window",
     installedPlayback: "Starts at the beginning and keeps your saved position in TorrPlay.",
+    choose: "Choose player",
     chooseApplication: "Choose application",
     settingsFailed: "Could not update player settings.",
     launchFailed: "The selected player could not start.",

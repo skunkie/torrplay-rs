@@ -255,6 +255,7 @@
    the transport until either bar needs more room. */
 @utility player-controls {
   @apply absolute inset-0 grid gap-y-1 transition-opacity duration-200;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
   pointer-events: none;
 

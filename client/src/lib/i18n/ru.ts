@@ -47,12 +47,12 @@ export const ru: Messages = {
   themes: { system: "Как в системе", light: "Светлая", dark: "Тёмная" },
   playerChoice: {
     defaultPlayer: "Плеер по умолчанию",
-    choose: "Выбрать плеер",
     builtIn: "Встроенный плеер",
     torrplay: "TorrPlayer",
     installed: "Установленный плеер",
     separateWindow: "Откроется в отдельном окне",
     installedPlayback: "Откроет файл с начала. В TorrPlay останется прежняя позиция.",
+    choose: "Выбрать плеер",
     chooseApplication: "Выбрать приложение",
     settingsFailed: "Не удалось обновить настройки плеера.",
     launchFailed: "Не удалось открыть выбранный плеер.",

@@ -13,7 +13,7 @@ SPDX-License-Identifier: MIT
   import { fileName, torrentTitle } from "../lib/describe";
   import { episodeNeighbors, playables } from "../lib/episodes";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
-  import { goBack, location, navigate } from "../lib/navigation.svelte";
+  import { goBack, location, navigate, returnTo } from "../lib/navigation.svelte";
   import { namePage } from "../lib/page-title.svelte";
   import { playbackGrants, posterUrl, withGrant } from "../lib/playback";
   import { trackLabel } from "../lib/player/audio";
@@ -133,6 +133,7 @@ SPDX-License-Identifier: MIT
       () => handoff(true),
       undefined,
       () => selectPlaybackPlayer(choiceKey, undefined),
+      () => returnTo(titlePath(torrentId)),
     );
   }
 
@@ -344,8 +345,11 @@ SPDX-License-Identifier: MIT
       <PlayerChooser
         appearance="player"
         allowSingleOption={held}
+        excludeBuiltIn={!held && (!selected || selected === "built_in")}
+        current={held ? (playerChoice.options?.torrplay_active ? "torrplay" : null) : "built_in"}
         {selected}
-        onselect={(player) => selectPlaybackPlayer(choiceKey, player)}
+        onselect={(player) =>
+          selectPlaybackPlayer(choiceKey, !held && player === "built_in" ? undefined : player)}
       />
       {#if selected && (selected !== "built_in" || held || blocked)}
         <button

@@ -140,13 +140,18 @@ activation uses the choice once and returns the dropdown to the saved
 player. Canceling confirmation to stop an installed player preserves the
 choice. Leaving the page discards an unused choice. Individual episode
 and file rows use the saved default.
-On the watch page, selecting a player reveals a separate playback action
-when a handoff is needed. During recovery, keep the chooser available
-even when only the built-in player is available. The action follows the
-same desktop launch and progress handoff rules. Escape, Back on a
-remote, or a selection closes the chooser and restores focus to its
-trigger. The chooser uses the client's English and Russian labels and
-follows its keyboard and remote navigation conventions.
+On the watch page, the dropdown shows the current or selected player.
+It shows **Choose player** when the active player is unknown, including
+when an installed player still requires stop confirmation. While the
+built-in player is open, its name appears as an option only after another
+player is selected, so the selection can be canceled.
+Selecting an external player reveals a separate playback action. After a
+successful launch from this action, return to the title page. During
+recovery, keep the chooser available even when only the built-in player
+is available. The action follows the same desktop launch and progress
+handoff rules. Escape, Back on a remote, or a selection closes the chooser
+and restores focus to its trigger. The chooser uses the client's English
+and Russian labels and follows its keyboard and remote navigation conventions.
 
 The desktop shell reserves an external launch before the client exits
 fullscreen or releases the built-in playback and preload. The client

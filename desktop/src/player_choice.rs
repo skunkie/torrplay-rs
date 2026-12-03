@@ -48,6 +48,7 @@ pub(crate) struct Options {
     torrplay: bool,
     installed: Option<String>,
     external: bool,
+    torrplay_active: bool,
     launch_pending: bool,
     torrplay_starting: bool,
     installed_starting: bool,
@@ -673,7 +674,14 @@ impl NativePlayers {
             .application_id
             .as_deref()
             .and_then(installed_player_name);
-        let (installed_active, external, launch_pending, torrplay_starting, installed_starting) = {
+        let (
+            installed_active,
+            external,
+            torrplay_active,
+            launch_pending,
+            torrplay_starting,
+            installed_starting,
+        ) = {
             let session = self.session.try_lock();
             let installed_active = self.installed_active.load(Ordering::Acquire);
             let (launch_pending, installed_starting) = {
@@ -686,16 +694,19 @@ impl NativePlayers {
             let torrplay_starting = session
                 .as_ref()
                 .is_ok_and(|session| session.as_ref().is_some_and(LiveSession::starting));
-            let external = installed_active
-                || launch_pending
-                || session.map_or(true, |session| {
-                    session
-                        .as_ref()
-                        .is_some_and(|session| !session.task.is_finished())
-                });
+            let torrplay_active = session.as_ref().is_ok_and(|session| {
+                session
+                    .as_ref()
+                    .is_some_and(|session| !session.task.is_finished())
+            });
+            // Installed playback can require stop confirmation even after the
+            // app has closed. A reservation or a busy session can also block playback.
+            let external =
+                installed_active || torrplay_active || launch_pending || session.is_err();
             (
                 installed_active,
                 external,
+                torrplay_active,
                 launch_pending,
                 torrplay_starting,
                 installed_starting,
@@ -709,6 +720,7 @@ impl NativePlayers {
             installed_active,
             unconfirmed: self.unconfirmed.load(Ordering::Acquire),
             external,
+            torrplay_active,
             launch_pending,
             torrplay_starting,
             installed_starting,
@@ -1824,6 +1836,7 @@ mod tests {
         let options = players.options(&preferences);
         assert!(options.external);
         assert!(options.launch_pending);
+        assert!(!options.torrplay_active);
         assert!(players.switch_to_built_in(false, None).await.is_err());
         assert!(reserve(&players, launch_request(0)).is_err());
 
