@@ -20,6 +20,7 @@ interface Options {
   external: boolean;
   launch_pending: boolean;
   torrplay_starting: boolean;
+  installed_starting: boolean;
   unconfirmed: boolean;
 }
 
@@ -49,7 +50,7 @@ interface PlayTarget {
   credential: string | undefined;
 }
 
-export type PlaybackHandoff = () => Promise<number | undefined>;
+export type PlaybackHandoff = (joined?: boolean) => Promise<number | undefined>;
 type InvokeChoice = (choice: Choice, before?: PlaybackHandoff) => Promise<Options | null>;
 
 declare global {
@@ -82,6 +83,8 @@ export async function updateChoice(
   if (playerChoice.supported) {
     const request = ++choiceRequest;
     const next = await invoke?.(choice, before);
+    // An unrelated launch can be declined while another player is pending.
+    if (next === null) return;
     const current = playerChoice.options;
     // A slow poll can return after the launch or invalidation it overlapped.
     if (
@@ -91,16 +94,17 @@ export async function updateChoice(
         (next.generation === current.generation && request < appliedChoiceRequest))
     )
       return;
-    playerChoice.options = next ?? undefined;
+    playerChoice.options = next;
     appliedChoiceRequest = request;
   }
 }
 
-/** A starting TorrPlayer can accept another request for the same file. */
+/** A starting external player can accept another request for the same file. */
 export function launchPending(player?: Player): boolean {
   return (
     playerChoice.pending ||
-    playerChoice.options?.launch_pending === true ||
+    (playerChoice.options?.launch_pending === true &&
+      !(player === "installed" && playerChoice.options.installed_starting)) ||
     (player !== "torrplay" && playerChoice.options?.torrplay_starting === true)
   );
 }
@@ -206,7 +210,7 @@ export function explicitPlayback(
   onAccepted?: () => void,
 ): boolean {
   if (!playerChoice.supported) return false;
-  if (launchPending("torrplay") || playerChoice.changingIdentity) return true;
+  if (playerChoice.pending || playerChoice.changingIdentity) return true;
   const target = match(pagePath(path));
   const { torrent_id, file_id } = target?.params ?? {};
   const profile_id = profiles.current?.id;
@@ -244,12 +248,14 @@ export function explicitPlayback(
   }
   const selected = player ?? current.player;
   if (launchPending(selected)) return true;
-  const stopped_installed = current.installed_active && confirm(t().playerChoice.stopInstalled);
-  if (current.installed_active && !stopped_installed) return true;
-  onAccepted?.();
-  if (selected === "built_in" && !current.external) return false;
-  playerChoice.failed = false;
-  playerChoice.holdAfterFailure = false;
+  const needsStop =
+    current.installed_active && !(selected === "installed" && current.installed_starting);
+  const stopped_installed = needsStop && confirm(t().playerChoice.stopInstalled);
+  if (needsStop && !stopped_installed) return true;
+  if (selected === "built_in" && !current.external) {
+    onAccepted?.();
+    return false;
+  }
   playerChoice.reservingVisit = selected !== "built_in" && handoff ? visit : undefined;
   playerChoice.pending = true;
   const expires = performance.now() + HANDOFF_TIMEOUT_MS;
@@ -261,12 +267,19 @@ export function explicitPlayback(
     acknowledgementTimer = setTimeout(() => reject(timeout()), HANDOFF_TIMEOUT_MS);
   });
 
-  async function ready(): Promise<number | undefined> {
+  async function ready(joined = false): Promise<number | undefined> {
     const remaining = expires - performance.now();
     if (remaining <= 0) throw timeout();
     if (!sameAction()) throw new Error("Playback request changed");
     acknowledged = true;
     clearTimeout(acknowledgementTimer);
+    playerChoice.failed = false;
+    playerChoice.holdAfterFailure = false;
+    onAccepted?.();
+    if (joined) {
+      playerChoice.reservingVisit = undefined;
+      return;
+    }
     let handoffTimer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
       handoffTimer = setTimeout(() => reject(timeout()), remaining);

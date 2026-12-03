@@ -161,7 +161,7 @@ SPDX-License-Identifier: MIT
       aria-controls={popupId}
       popovertarget={popupId}
       bind:this={trigger}
-      disabled={launchPending("torrplay")}
+      disabled={players.every((player) => launchPending(player))}
     >
       {#if appearance === "hero"}
         <span class="truncate">{playerLabel(activePlayer)}</span>
