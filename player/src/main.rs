@@ -50,6 +50,9 @@ const TITLE: &str = "TorrPlayer";
 const CONTROLS_HEIGHT: f32 = 100.0;
 const BAR_BUTTON_SIZE: f32 = 44.0;
 const SLIDER_HEIGHT: f32 = 24.0;
+const SEEK_TIME_FONT_SIZE: f32 = 13.0;
+// Room for HH:MM:SS at the seek row's text size.
+const SEEK_TIME_MIN_WIDTH: f32 = 64.0;
 const CONTROL_ROW_GAP: f32 = 4.0;
 const FALLBACK_CONTROLS_HEIGHT: f32 = CONTROLS_HEIGHT + BAR_BUTTON_SIZE + 2.0 * CONTROL_ROW_GAP;
 const SEEK_SECONDS: i32 = 10;
@@ -1677,6 +1680,13 @@ impl Render for Player {
             (Some((Slider::Seek, fraction)), Some(duration)) => duration * fraction,
             _ => state.position,
         };
+        let duration_label = state.duration.map_or_else(|| "—".to_owned(), time_label);
+        let extra_time_digits = duration_label
+            .chars()
+            .count()
+            .saturating_sub("00:00:00".len());
+        let seek_time_width =
+            px(SEEK_TIME_MIN_WIDTH + extra_time_digits as f32 * SEEK_TIME_FONT_SIZE);
         let shown_volume = match self.drag {
             Some((Slider::Volume, fraction)) => fraction,
             _ if state.muted => 0.0,
@@ -1753,8 +1763,13 @@ impl Render for Player {
                         .flex()
                         .items_center()
                         .gap(px(if wide { 14.0 } else { 10.0 }))
-                        .text_size(px(13.0))
-                        .child(div().flex_shrink_0().child(time_label(shown_position)))
+                        .text_size(px(SEEK_TIME_FONT_SIZE))
+                        .child(
+                            div()
+                                .min_w(seek_time_width)
+                                .flex_shrink_0()
+                                .child(time_label(shown_position)),
+                        )
                         .child(
                             div().flex_1().min_w_0().child(
                                 self.slider(
@@ -1770,8 +1785,10 @@ impl Render for Player {
                         )
                         .child(
                             div()
+                                .min_w(seek_time_width)
                                 .flex_shrink_0()
-                                .child(state.duration.map_or_else(|| "—".to_owned(), time_label)),
+                                .text_right()
+                                .child(duration_label),
                         ),
                 );
             let mute_label = if state.muted {

@@ -62,22 +62,21 @@ def fixture_handler(media):
     return Fixture
 
 
-def wait_for_position(player):
+def wait_for_position(player, pending=b"", *, minimum=0):
     deadline = time.monotonic() + 30
-    pending = b""
     while (remaining := deadline - time.monotonic()) > 0:
+        while b"\n" in pending:
+            line, _, pending = pending.partition(b"\n")
+            event = json.loads(line)
+            if event["event"] == "position" and minimum < event["position"] <= event["duration"]:
+                return event["position"], pending
         if not select.select([player.stdout], [], [], remaining)[0]:
             break
         chunk = os.read(player.stdout.fileno(), 4096)
         if not chunk:
             raise RuntimeError("TorrPlayer exited before reporting playback")
         pending += chunk
-        while b"\n" in pending:
-            line, _, pending = pending.partition(b"\n")
-            event = json.loads(line)
-            if event["event"] == "position" and 0 < event["position"] <= event["duration"]:
-                return pending
-    raise TimeoutError("TorrPlayer did not report advancing playback")
+    raise TimeoutError("TorrPlayer did not report a playback position")
 
 
 def wait_for_process_group_exit(group):
@@ -103,7 +102,7 @@ def check_playback(executable, url):
         try:
             player.stdin.write(f"{url}\n".encode())
             player.stdin.flush()
-            pending = wait_for_position(player)
+            _, pending = wait_for_position(player)
             player.stdin.close()
             player.stdin = None
             output, _ = player.communicate(timeout=15)

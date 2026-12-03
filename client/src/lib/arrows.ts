@@ -130,11 +130,11 @@ function focusable(element: HTMLElement): boolean {
   return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== "hidden";
 }
 
-/** Where `element` is, for moving focus: a slider's thumb counts as its whole bar,
- * since where the thumb happens to be says nothing of where the bar is. */
+/** For arrow navigation the seek thumb represents its whole row, including the
+ * timestamps. Its position and the space reserved for the labels can vary. */
 function boxOf(element: Element): Box {
-  const bar = element.closest("media-time-slider");
-  return (bar ?? element).getBoundingClientRect();
+  const row = element.closest("[data-arrows-seek-row]");
+  return (row ?? element).getBoundingClientRect();
 }
 
 /** What focus may move among: what a modal dialog or open menu holds, or the page. */
