@@ -16,7 +16,7 @@ rust-version = "1.99"
 [workspace]
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [lints.clippy]
 expect_used = "warn"
@@ -28,7 +28,7 @@ default = ["engine"]
 # this and `client`.
 engine = [
     "dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:plist",
-    "dep:getrandom", "dep:gtk", "dep:reqwest", "dep:serde", "dep:tauri-plugin-shell", "dep:tempfile",
+    "dep:getrandom", "dep:gtk", "dep:reqwest", "dep:serde", "dep:tauri-plugin-shell",
     "dep:tokio", "dep:torrplay", "dep:torrplay-api", "dep:torrplay-engine", "dep:webkit2gtk",
 ]
 # The client connects to the local service and uses the service manager to find it on
@@ -42,12 +42,15 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 anyhow = "1"
 base64 = "0.23"
+dirs = "7"
+rfd = { version = "0.17", default-features = false, features = ["common-controls-v6"] }
 serde_json = "1"
 sys-locale = "0.3"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync"], optional = true }
 torrplay = { path = "../crates/torrplay", optional = true }
 torrplay-engine = { path = "../crates/torrplay-engine", optional = true }
@@ -55,7 +58,14 @@ torrplay-settings-file = { path = "../crates/torrplay-settings-file" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+png = "0.18"
+
 [target.'cfg(windows)'.dependencies]
+torrplay-help-install = { path = "../crates/torrplay-help-install" }
+webview2-com = "0.39"
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows-service = { version = "0.8", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -66,21 +76,20 @@ torrplay-api = { path = "../crates/torrplay-api", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }
+rustix = { version = "1", features = ["fs", "process"] }
 tauri-plugin-shell = { version = "2.6", optional = true }
-tempfile = { version = "3", optional = true }
 webkit2gtk = { version = "2", features = ["v2_40"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["process"] }
 block2 = { version = "0.6", optional = true }
 objc2 = { version = "0.6", optional = true }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "NSWorkspace", "block2", "std"], optional = true }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSError", "NSFileManager", "NSString", "NSURL", "std"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSResponder", "NSRunningApplication", "NSWorkspace", "block2", "std"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSData", "NSError", "NSFileManager", "NSString", "NSURL", "std"], optional = true }
 plist = { version = "1", optional = true }
-tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
-tempfile = "3"
 
 # The service edition's client as a Linux package of its own, which ADR 13 decides:
 # the client build, which `cargo build --no-default-features --features client
@@ -111,7 +120,9 @@ assets = [
     ["../packaging/linux/org.torrplay.client.desktop", "usr/share/applications/", "644"],
     ["../packaging/linux/org.torrplay.client.help.desktop", "usr/share/applications/", "644"],
     ["icons/icon.png", "usr/share/icons/hicolor/512x512/apps/org.torrplay.client.png", "644"],
+    ["icons/help.png", "usr/share/icons/hicolor/128x128/apps/org.torrplay.client.help.png", "644"],
     ["../target/man/torrplay-client.1.gz", "usr/share/man/man1/", "644"],
     ["../target/reference/debian/help/index.html", "usr/share/doc/torrplay-client/help/index.html", "644"],
+    ["../target/reference/debian/help/ru/index.html", "usr/share/doc/torrplay-client/help/ru/index.html", "644"],
     ["../target/notices/THIRD-PARTY-NOTICES.txt", "usr/share/doc/torrplay-client/", "644"],
 ]

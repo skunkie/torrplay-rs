@@ -33,6 +33,107 @@ Var TorrPlayEnglishHelpShortcutTarget
 Var TorrPlayRussianHelpShortcutTarget
 Var TorrPlayEnglishHelpShortcutState
 Var TorrPlayRussianHelpShortcutState
+Var TorrPlayHelpGate
+
+; Keep the delete-on-close update marker open in the installer process. Viewers
+; watch it while holding a shared lock on their executable.
+!macro TorrPlayReleaseHelpGate
+  ${If} $TorrPlayHelpGate != ""
+    System::Call 'kernel32::CloseHandle(p $TorrPlayHelpGate)'
+    StrCpy $TorrPlayHelpGate ""
+  ${EndIf}
+!macroend
+
+!macro TorrPlayCheckMsiHelpGate
+  ${If} ${FileExists} "$INSTDIR\torrplay-help.msi-update"
+    ClearErrors
+    FileOpen $1 "$INSTDIR\torrplay-help.msi-update" r
+    ${If} ${Errors}
+      StrCpy $3 1
+    ${Else}
+      FileRead $1 $2
+      FileClose $1
+      StrCpy $0 ""
+      ${WordFind} "$2" "|" "+2" $0
+      ${If} $0 != ""
+        ; A marker is active only while its setup host owns the matching event.
+        System::Call 'kernel32::OpenEventW(i 0x00100000, i 0, w "Global\TorrPlay.Help.Msi.$0") p .r1 ?e'
+        Pop $2
+        ${If} $1 P<> 0
+          System::Call 'kernel32::CloseHandle(p r1)'
+          StrCpy $3 1
+        ${ElseIf} $2 <> 2 ; ERROR_FILE_NOT_FOUND
+          StrCpy $3 1
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro TorrPlayBlockHelp
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  StrCpy $3 0
+  ; CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_TEMPORARY.
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\torrplay-help.nsis-update", i 0x40010000, i 7, p 0, i 1, i 0x04000100, p 0) p .r0'
+  ${If} $0 P= -1
+    StrCpy $3 1
+  ${Else}
+    StrCpy $TorrPlayHelpGate $0
+    !insertmacro TorrPlayCheckMsiHelpGate
+    ${If} $3 = 0
+    ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${AndIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe\."
+      System::Call 'kernel32::CreateFileW(w "$INSTDIR\${MAINBINARYNAME}.exe", i 0x80000000, i 7, p 0, i 3, i 0x80, p 0) p .r1'
+      ${If} $1 P= -1
+        StrCpy $3 1
+      ${Else}
+        System::Call '*(p 0, p 0, i 0, i 0, p 0) p .r2'
+        StrCpy $3 1
+        StrCpy $0 0
+        ${Do}
+          ; LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, full file range.
+          System::Call 'kernel32::LockFileEx(p r1, i 3, i 0, i 0xFFFFFFFF, i 0xFFFFFFFF, p r2) i .r3'
+          ${If} $3 != 0
+            StrCpy $3 0
+            ${ExitDo}
+          ${EndIf}
+          IntOp $0 $0 + 1
+          ${If} $0 >= 50
+            StrCpy $3 1
+            ${ExitDo}
+          ${EndIf}
+          Sleep 200
+        ${Loop}
+        System::Free $2
+        ; Closing the executable handle releases the probe lock. The marker still
+        ; blocks every new viewer until setup completes.
+        System::Call 'kernel32::CloseHandle(p r1)'
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ${If} $3 != 0
+    !insertmacro TorrPlayReleaseHelpGate
+    StrCpy $2 "Could not close TorrPlay Help for $INSTDIR. Close it in the session where it is open and retry."
+    DetailPrint $2
+    System::Call 'kernel32::GetCurrentProcessId() i .r0'
+    ClearErrors
+    FileOpen $1 "$TEMP\TorrPlay-help-setup-$0.log" a
+    ${IfNot} ${Errors}
+      FileWriteUTF16LE /BOM $1 "$2$\r$\n"
+      FileClose $1
+    ${EndIf}
+    MessageBox MB_ICONSTOP|MB_OK "Close TorrPlay Help in the session where it is open and retry setup." /SD IDOK
+    SetErrorLevel 1
+    Abort "Could not close TorrPlay Help."
+  ${EndIf}
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+!macroend
 
 !macro TorrPlayRunSettingsCheck arguments
   Delete "$PLUGINSDIR\torrplay-error.txt"
@@ -188,6 +289,7 @@ FunctionEnd
     MessageBox MB_ICONSTOP|MB_OK "TorrPlay Service is installed on this computer. To install the desktop application, an administrator must first uninstall TorrPlay Service in Settings, Apps." /SD IDOK
     Abort "TorrPlay Service is installed on this computer."
   ${EndIf}
+  !insertmacro TorrPlayBlockHelp
 
   ; Keep a failed write retryable as a fresh install. The helper leaves an
   ; existing settings file alone, including one created by another setup.
@@ -266,6 +368,10 @@ FunctionEnd
 !macroend
 
 !macro TorrPlayMatchHelpShortcutTarget path target output
+  !insertmacro TorrPlayInspectHelpShortcut "${path}" "${target}" "" ${output}
+!macroend
+
+!macro TorrPlayInspectHelpShortcut path target icon output
   Push $0
   Push $1
   Push $2
@@ -275,7 +381,8 @@ FunctionEnd
   ${If} $0 P<> 0
     ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}", .r1)'
     ${If} $1 P<> 0
-      ${IPersistFile::Load} $1 '("${path}", ${STGM_READ}).r3'
+      ; STGM_READ is zero. Allow other processes to keep the shortcut open.
+      ${IPersistFile::Load} $1 '("${path}", ${STGM_SHARE_DENY_NONE}).r3'
       ${If} $3 = 0
         ${IShellLink::GetPath} $0 '(.r2, ${NSIS_MAX_STRLEN}, 0, ${SLGP_RAWPATH}).r3'
         ${If} $3 >= 0
@@ -283,6 +390,16 @@ FunctionEnd
           ${If} $3 = 0
           ${AndIf} $2 == "${target}"
             StrCpy ${output} 1
+            !if "${icon}" != ""
+              ; The target still matches if the optional icon write fails.
+              ${IShellLink::SetIconLocation} $0 '("${icon}", 0).r3'
+              ${If} $3 = 0
+                ${IPersistFile::Save} $1 '("${path}", 1).r3'
+              ${EndIf}
+              ${If} $3 != 0
+                DetailPrint "Could not update the Help shortcut icon at ${path} (HRESULT $3)."
+              ${EndIf}
+            !endif
           ${EndIf}
         ${EndIf}
       ${EndIf}
@@ -354,12 +471,20 @@ FunctionEnd
     ${If} $R1 != ""
     ${AndIf} $R1 == ${id}
     ${AndIf} ${target} != ""
-      !insertmacro TorrPlayMatchHelpShortcutTarget "$R0" "${target}" $R1
-      ${If} $R1 == "1"
-        ${If} ${target} == "$INSTDIR\help\index.html"
-          WriteRegStr SHCTX "${TORRPLAY_HELP_SHORTCUT_KEY}" "${name}" "${id}|${target}|installed"
+      ${If} ${target} == "$INSTDIR\help\index.html"
+        !insertmacro TorrPlayInspectHelpShortcut "$R0" "${target}" "$INSTDIR\help\help.ico" $R1
+        ${If} $R1 == "1"
           StrCpy ${output} 1
-        ${Else}
+          ; Saving with IPersistFile can replace the shortcut's file identity.
+          !insertmacro TorrPlayReadHelpShortcutId "$R0" $R1
+          ${If} $R1 != ""
+          ${AndIf} $R1 != "${TORRPLAY_HELP_UNREADABLE}"
+            WriteRegStr SHCTX "${TORRPLAY_HELP_SHORTCUT_KEY}" "${name}" "$R1|${target}|installed"
+          ${EndIf}
+        ${EndIf}
+      ${Else}
+        !insertmacro TorrPlayMatchHelpShortcutTarget "$R0" "${target}" $R1
+        ${If} $R1 == "1"
           StrCpy $R3 1
         ${EndIf}
       ${EndIf}
@@ -369,7 +494,7 @@ FunctionEnd
   ${EndIf}
   ${If} $R3 = 1
     ClearErrors
-    CreateShortCut "$R0" "$INSTDIR\help\index.html" "" "$INSTDIR\${MAINBINARYNAME}.exe"
+    CreateShortCut "$R0" "$INSTDIR\help\index.html" "" "$INSTDIR\help\help.ico"
     ${IfNot} ${Errors}
       !insertmacro TorrPlayReadHelpShortcutId "$R0" $R1
       ${If} $R1 != ""
@@ -422,6 +547,7 @@ FunctionEnd
     Pop $R2
     Pop $0
   ${EndIf}
+  !insertmacro TorrPlayReleaseHelpGate
 !macroend
 
 !macro TorrPlayUninstallHelpShortcut name id target state
@@ -432,6 +558,12 @@ FunctionEnd
     ; A previous uninstall could not remove this link. A reinstall at its
     ; recorded target makes the link live again.
     !insertmacro TorrPlayDeleteHelpShortcut "${name}" ${id} ${target} 1
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  ${If} ${FileExists} "$INSTDIR\."
+    !insertmacro TorrPlayBlockHelp
   ${EndIf}
 !macroend
 
@@ -463,4 +595,6 @@ FunctionEnd
     RMDir "$INSTDIR"
   ${EndIf}
   Pop $R0
+  !insertmacro TorrPlayReleaseHelpGate
+  RMDir "$INSTDIR"
 !macroend

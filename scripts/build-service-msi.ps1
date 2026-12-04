@@ -22,6 +22,8 @@ build a later package to upgrade to. Stage help with that same version.
 Notices, when given, supplies the notice file to bundle instead of
 generating it. The bundler downloads
 WiX itself and checks it against the hash it carries.
+PreviewHelpViewer includes the independent viewer in the required Service
+feature and targets it from the all-users shortcut for native testing.
 
   scripts\build-service-msi.ps1 target\msi\torrplay-service.msi
 #>
@@ -31,7 +33,8 @@ param(
     [string] $Out,
     [string] $Version,
     [string] $Notices,
-    [string] $HelpFile = 'target/reference/msi/help/index.html'
+    [string] $HelpFile = 'target/reference/msi/help/index.html',
+    [switch] $PreviewHelpViewer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,13 +52,15 @@ $checkHelp = @('scripts/check-reference.py', '--msi-help', $HelpFile)
 if ($Version) { $checkHelp += @('--version', $Version) }
 Invoke-Checked python $checkHelp
 $helpPath = (Resolve-Path -LiteralPath $HelpFile).Path
+$russianHelpPath = Join-Path (Split-Path -Parent $helpPath) 'ru/index.html'
 
 $repository = (Get-Location).Path
 # The variables this sets, which a script shares with the session that runs
 # it, so they are put back as they were.
 $variables = @('CARGO_TARGET_DIR', 'TAURI_TORRPLAY_SERVICE_EXE', 'TAURI_TORRPLAY_SETTINGS_TEMPLATE',
     'TAURI_TORRPLAY_SETTINGS_ACTION', 'TAURI_TORRPLAY_LICENSE', 'TAURI_TORRPLAY_LICENSE_RTF',
-    'TAURI_TORRPLAY_NOTICES', 'TAURI_TORRPLAY_SERVICE_HELP')
+    'TAURI_TORRPLAY_NOTICES', 'TAURI_TORRPLAY_SERVICE_HELP', 'TAURI_TORRPLAY_SERVICE_HELP_RU',
+    'TAURI_TORRPLAY_HELP_ICON', 'TAURI_TORRPLAY_PREVIEW_HELP')
 $saved = @{}
 foreach ($variable in $variables) {
     $saved[$variable] = [Environment]::GetEnvironmentVariable($variable)
@@ -78,6 +83,9 @@ try {
     $env:TAURI_TORRPLAY_NOTICES = $noticePath
     $env:TAURI_TORRPLAY_SETTINGS_TEMPLATE = Join-Path $repository 'packaging/windows/torrplay.env'
     $env:TAURI_TORRPLAY_SERVICE_HELP = $helpPath
+    $env:TAURI_TORRPLAY_SERVICE_HELP_RU = $russianHelpPath
+    $env:TAURI_TORRPLAY_HELP_ICON = Join-Path $repository 'desktop/icons/help.ico'
+    $env:TAURI_TORRPLAY_PREVIEW_HELP = if ($PreviewHelpViewer) { '1' } else { '0' }
 
     # Give WiX the RTF directly so Tauri does not convert it as plain text.
     $license = [IO.File]::ReadAllText($env:TAURI_TORRPLAY_LICENSE)

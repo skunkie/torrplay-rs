@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+[Desktop Entry]
+Type=Application
+Name=TorrPlay Help
+Name[ru]=Справка TorrPlay
+Exec=torrplay-desktop --offline-help
+Icon=org.torrplay.desktop.help
+NoDisplay=true
+Terminal=false
+Categories=AudioVideo;Video;

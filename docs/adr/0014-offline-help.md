@@ -57,14 +57,16 @@ For Help opened from a running AppImage, first stage a complete English
 and Russian pair from the running mount in a directory named by a checksum
 of both files under `~/TorrPlay Help`. Publish the directory only after
 both files are in place and preserve older pairs. Keep the package's
-relative paths so the language links work after both mounts close.
+relative paths so the language links work after the AppImage processes exit.
 
-Start the viewer by re-entering the same AppImage revision through its
-outer file so the viewer owns its own mount. Remove the running mount's
-paths and bundle-specific environment settings before launch so the new
-AppRun configures its own mount. Verify the outer file's identity and bind
-re-entry to the verified file so a path replacement cannot launch another
-image. The viewer checks the expected guide pair before displaying it and
+Start the viewer from the running AppImage revision. With FUSE, launch the
+desktop executable from the verified running mount and inherit AppRun's
+environment and mount keepalive. The Help process retains the mount after
+the main window closes. In extract-and-run mode, verify the supervising
+runtime and re-enter through the verified outer file with a separate
+extraction directory. Remove the running extraction's paths and
+bundle-specific environment settings so AppRun configures the new copy.
+The viewer checks the expected guide pair before displaying it and
 reports readiness once it has opened or focused a usable window for that
 pair. Wait for readiness with a bounded timeout. If re-entry is unavailable,
 the viewer fails or exits before readiness, or the timeout expires, offer
@@ -190,9 +192,10 @@ different standard user still has Help open, including a launch attempt
 from that session while setup changes the viewer files.
 Exercise independent launch with the main app unable to start. After
 launching AppImage Help, exit the main app and verify that the viewer
-uses its own mount and can still open sections and screenshots and search
-the guide. Move, remove, and replace the outer file while its app is still
-running, then invoke Help. Exercise a matching image whose viewer fails
+retains its FUSE mount or separate extraction and can still open sections
+and screenshots and search the guide. Move, remove, and replace the outer
+file while its app is still running, then invoke Help. Exercise a matching
+image whose viewer fails
 before reporting readiness and one whose startup times out. Verify that
 recovery uses the running revision's staged pair and that neither a
 replacement guide nor a late viewer window appears. Stage guides from two
@@ -386,8 +389,9 @@ targets, dependencies, and service installation and removal.
 Help is available offline and matches the installed software. Updates to
 shared descriptions flow to the man pages and HTML. Packaging jobs consume
 the verified reference for their target and version. Platform-specific
-operating instructions still need separate review. Native Help Viewer
-search can be revisited if browser search becomes insufficient.
+operating instructions still need separate review. The dedicated viewer
+provides Find in Help. The HTML recovery path supports the browser's find
+command.
 
 ## References
 

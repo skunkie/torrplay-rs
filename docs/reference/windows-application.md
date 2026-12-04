@@ -4,6 +4,8 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 
+<!-- include: getting-started.md -->
+
 ## Startup settings {#startup-settings}
 
 The application reads `%APPDATA%\org.torrplay.desktop\torrplay.env`. An
@@ -17,6 +19,12 @@ The desktop application resolves a relative download directory override
 from its working directory. During interactive setup, supply an absolute
 path for `TORRPLAY_DOWNLOAD_DIR` or leave the variable unset so setup can
 validate the directory it will use.
+
+## Open Help offline {#offline-guide}
+
+The **TorrPlay Help** shortcut in Start opens the English guide. On a Russian
+desktop, the shortcut is labeled **Справка TorrPlay**. Select **Русский** at
+the top of the page to switch to Russian.
 
 ## CLI example {#example}
 

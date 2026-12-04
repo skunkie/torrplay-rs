@@ -29,8 +29,96 @@ use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABL
 const DIRECTORY: &str = "TORRPLAY_SETUP_DOWNLOAD_DIR";
 const HOSTS: &str = "TORRPLAY_SETUP_ALLOWED_HOSTS";
 const ERROR: &str = "TorrPlaySettingsError";
+const HELP_PREFLIGHT: &str = "TorrPlayHelpPreflightEvents";
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 const SETTINGS_TEMPLATE: &[u8] = include_bytes!("../../../packaging/windows/torrplay.env");
+
+#[unsafe(no_mangle)]
+extern "system" fn PrepareTorrPlayHelp(session: MSIHANDLE) -> u32 {
+    let result = read_property(session, "INSTALLDIR").and_then(|directory| {
+        let directory = Path::new(&directory);
+        if !directory.is_absolute() {
+            return Err("Invalid TorrPlay installation directory.".into());
+        }
+        let previous = read_property(session, HELP_PREFLIGHT)?;
+        torrplay_help_install::preflight_msi(directory, Duration::from_secs(10), |events| {
+            if events.is_empty() {
+                return Ok(());
+            }
+            let owned = if previous.is_empty() {
+                events.to_owned()
+            } else {
+                format!("{previous}|{events}")
+            };
+            write_property(session, HELP_PREFLIGHT, &owned).map_err(std::io::Error::other)
+        })
+        .map_err(|error| error.to_string())
+    });
+    report_help_result(session, result)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn ReleaseTorrPlayHelpPreflight(session: MSIHANDLE) -> u32 {
+    let result = read_property(session, HELP_PREFLIGHT).and_then(|events| {
+        torrplay_help_install::release_msi_preflight(&events).map_err(|error| error.to_string())?;
+        write_property(session, HELP_PREFLIGHT, "")
+    });
+    report_help_result(session, result)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn CloseTorrPlayHelp(session: MSIHANDLE) -> u32 {
+    run_help_action(session, |directory, product, transaction| {
+        torrplay_help_install::begin_msi(directory, product, transaction, Duration::from_secs(10))
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn ReleaseTorrPlayHelp(session: MSIHANDLE) -> u32 {
+    run_help_action(session, |directory, product, _| {
+        torrplay_help_install::finish_msi(directory, product)
+    })
+}
+
+fn run_help_action(
+    session: MSIHANDLE,
+    action: impl FnOnce(&Path, &str, &str) -> std::io::Result<()>,
+) -> u32 {
+    let result = read_property(session, "CustomActionData").and_then(|data| {
+        let mut fields = data.rsplitn(3, '|');
+        let (Some(upgrading_product), Some(product), Some(directory)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err("Invalid TorrPlay Help setup data.".into());
+        };
+        let directory = Path::new(directory);
+        if !directory.is_absolute() || product.is_empty() {
+            return Err("Invalid TorrPlay installation directory.".into());
+        }
+        let transaction = if upgrading_product.is_empty() {
+            product
+        } else {
+            upgrading_product
+        };
+        action(directory, product, transaction).map_err(|error| error.to_string())
+    });
+    report_help_result(session, result)
+}
+
+fn report_help_result(session: MSIHANDLE, result: Result<(), String>) -> u32 {
+    match result {
+        Ok(()) => ERROR_SUCCESS,
+        Err(reason) => {
+            report_error(
+                session,
+                &format!(
+                    "Windows Setup could not prepare TorrPlay Help. Close Help in the session where it is open and retry. {reason}"
+                ),
+            );
+            ERROR_INSTALL_FAILURE
+        }
+    }
+}
 
 #[unsafe(no_mangle)]
 extern "system" fn ValidateTorrPlaySettings(session: MSIHANDLE) -> u32 {

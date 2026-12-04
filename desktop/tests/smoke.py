@@ -190,16 +190,19 @@ class Windows:
     def close_all(self):
         windows = self.closable()
         for window in windows:
-            event = XEvent(
-                type=self.CLIENT_MESSAGE,
-                window=window,
-                message_type=self.protocols,
-                format=32,
-            )
-            event.data[0] = self.delete
-            self.x11.XSendEvent(self.display, window, 0, 0, ctypes.byref(event))
-        self.x11.XSync(self.display, 0)
+            self.close(window)
         return len(windows)
+
+    def close(self, window):
+        event = XEvent(
+            type=self.CLIENT_MESSAGE,
+            window=window,
+            message_type=self.protocols,
+            format=32,
+        )
+        event.data[0] = self.delete
+        self.x11.XSendEvent(self.display, window, 0, 0, ctypes.byref(event))
+        self.x11.XSync(self.display, 0)
 
 
 # The other side of a real file drop: a small window that offers a file by dragging.
@@ -229,7 +232,8 @@ print("ready", flush=True)
 Gtk.main()
 """
 
-NATIVE_HELP_ACTION = """
+NATIVE_BUTTON_ACTION = """
+import sys
 import time
 
 import gi
@@ -237,13 +241,13 @@ import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
-def find_help(node, depth):
+def find_button(node, depth):
     if node is None or not depth:
         return None
-    if node.get_role() == Atspi.Role.PUSH_BUTTON and node.get_name() in ("Help", "Справка"):
+    if node.get_role() == Atspi.Role.PUSH_BUTTON and node.get_name() in sys.argv[2:]:
         return node.get_action_iface()
     for index in range(node.get_child_count()):
-        action = find_help(node.get_child_at_index(index), depth - 1)
+        action = find_button(node.get_child_at_index(index), depth - 1)
         if action is not None:
             return action
     return None
@@ -256,14 +260,14 @@ for _ in range(30):
         try:
             for child in range(app.get_child_count()):
                 window = app.get_child_at_index(child)
-                if window.get_name() == "TorrPlay":
-                    action = find_help(window, 6)
+                if not sys.argv[1] or window.get_name() == sys.argv[1]:
+                    action = find_button(window, 6)
                     if action is not None and action.do_action(0):
                         raise SystemExit(0)
         except GLib.Error:
             continue
     time.sleep(0.2)
-raise SystemExit("could not activate TorrPlay's native Help button")
+raise SystemExit("could not activate the requested native button")
 """
 
 
@@ -499,9 +503,10 @@ class Environment:
 class Driver:
     """A WebDriver session on the application in its window."""
 
-    def __init__(self, environment, extra_arguments=(), *, isolate_process_group=False):
+    def __init__(self, environment, extra_arguments=(), *, isolate_process_group=False, help_viewer=False):
         self.environment = environment
         self.isolate_process_group = isolate_process_group
+        self.help_viewer = help_viewer
         self.process = subprocess.Popen(
             ["WebKitWebDriver", f"--port={DRIVER_PORT}"],
             env={
@@ -524,6 +529,7 @@ class Driver:
 
     def _start_session(self, extra_arguments):
         wait_until(self._driver_up, 20, "WebKitWebDriver")
+        arguments = ["--offline-help"] if self.help_viewer else [*self.environment.arguments, *extra_arguments]
         created = self._call(
             "POST",
             "/session",
@@ -533,7 +539,7 @@ class Driver:
                         "browserName": "wry",
                         "webkitgtk:browserOptions": {
                             "binary": os.path.abspath(self.environment.binary),
-                            "args": [*self.environment.arguments, *extra_arguments],
+                            "args": arguments,
                         },
                     }
                 }
@@ -543,9 +549,14 @@ class Driver:
         self.session = f"/session/{created['sessionId']}"
         # WebDriver can attach to the blank document while the window starts.
         # Wait for the initial app page before a test tries to navigate away from it.
+        ready_script = (
+            "return document.querySelector('.help-tools')?.hidden === false"
+            if self.help_viewer else
+            "return location.origin === arguments[0] && document.readyState === 'complete'"
+        )
         wait_until(
             lambda: self.script(
-                "return location.origin === arguments[0] && document.readyState === 'complete'",
+                ready_script,
                 ORIGIN,
             ),
             READY_SECONDS,
@@ -1964,8 +1975,11 @@ class LifecycleTests(unittest.TestCase):
         self.environment = Environment()
         self.windows = Windows()
         self.running = []
+        self.driver = None
 
     def tearDown(self):
+        if self.driver is not None:
+            self.driver.stop()
         for process in self.running:
             if process.poll() is None:
                 process.kill()
@@ -1996,11 +2010,265 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn("recording the clean shutdown", messages)
         self.assertEqual(messages[-1], "stopped")
 
+    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
+    def test_offline_viewer_keeps_find_visible_and_preserves_settings_anchors(self):
+        self.driver = driver = Driver(self.environment, help_viewer=True, isolate_process_group=True)
+        self.assertFalse(listening(), "opening just Help must not start the server")
+        self.assertTrue(driver.script("""
+            const input = document.querySelector('.help-find input');
+            document.dispatchEvent(new Event('torrplay-find-help'));
+            if (input !== document.activeElement) return false;
+            input.blur();
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'а', code: 'KeyF', ctrlKey: true }));
+            input.value = 'Address other devices';
+            return input === document.activeElement;
+        """))
+        driver.click("//button[@aria-label='Find']")
+        self.assertTrue(driver.script("""
+            const tools = document.querySelector('.help-tools');
+            const box = tools.getBoundingClientRect();
+            return window.scrollY > 0 && box.top >= -1 && box.bottom < window.innerHeight &&
+                tools.querySelector('[role=status]').textContent === '1 / 1';
+        """))
+        driver.script("location.hash = 'download-directory';")
+        driver.click("//a[@hreflang='ru']")
+        wait_until(
+            lambda: driver.script(
+                "return document.documentElement.lang === 'ru' && location.hash === '#download-directory'"
+            ),
+            15,
+            "the same Russian settings anchor",
+        )
+
+    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
+    def test_help_with_a_missing_guide_shows_recovery_dialog(self):
+        appdir = Path(os.environ["TORRPLAY_SMOKE_APPDIR"]).resolve()
+        damaged = Path(self.environment.root) / "damaged"
+        executable = damaged / "usr/bin/torrplay-desktop"
+        english = damaged / "usr/share/doc/torrplay/help/index.html"
+        executable.parent.mkdir(parents=True)
+        english.parent.mkdir(parents=True)
+        shutil.copy2(appdir / "usr/bin/torrplay-desktop", executable)
+        shutil.copy2(appdir / "usr/share/doc/torrplay/help/index.html", english)
+        viewer = subprocess.Popen(
+            [str(executable), "--offline-help"],
+            env={**self.environment.variables, "LD_LIBRARY_PATH": str(appdir / "usr/lib")},
+        )
+        self.running.append(viewer)
+        try:
+            [dialog] = wait_until(self.windows.closable, 15, "the Help recovery dialog")
+            self.assertIsNone(viewer.poll())
+            self.assertFalse(listening())
+            self.windows.close(dialog)
+            self.assertEqual(viewer.wait(STOP_SECONDS), 1)
+        finally:
+            self.windows.close_all()
+
+    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
+    def test_appimage_help_reentry_keeps_a_single_window_after_app_closes(self):
+        appdir = Path(os.environ["TORRPLAY_SMOKE_APPDIR"]).resolve()
+        outer = Path(self.environment.root) / "outer.AppImage"
+        launches = outer.with_suffix(".log")
+        # Simulate the extract-and-run runtime. Its executable is the actual
+        # parent of AppRun, and re-entry must execute the pinned image.
+        source = f"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {{
+    if (argc > 1 && strcmp(argv[1], "--offline-help") == 0) {{
+        FILE *log = fopen({json.dumps(str(launches))}, "a");
+        const char *scratch = getenv("TMPDIR");
+        if (!log || !scratch || !getenv("APPIMAGE_EXTRACT_AND_RUN") ||
+            fprintf(log, "%s\\n", scratch) < 0 || fclose(log)) return 1;
+    }}
+    if (setenv("APPDIR", {json.dumps(str(appdir))}, 1) ||
+        setenv("APPIMAGE", argv[0], 1)) return 1;
+    pid_t child = fork();
+    if (child == 0) {{
+        execv({json.dumps(self.environment.binary)}, argv);
+        _exit(1);
+    }}
+    int status;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status)
+        ? WEXITSTATUS(status) : 1;
+}}
+"""
+        subprocess.run(
+            ["cc", "-x", "c", "-", "-o", str(outer)],
+            input=source,
+            text=True,
+            check=True,
+            timeout=20,
+        )
+        with outer.open("r+b") as runtime:
+            runtime.seek(8)
+            runtime.write(b"AI\x02")
+        self.environment.binary = str(outer)
+        self.environment.variables.update(
+            TORRPLAY_PREVIEW_HELP="1", NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
+        )
+        process = self.start_and_open()
+        [main_window] = self.windows.closable()
+
+        def request_help():
+            subprocess.run(
+                [sys.executable, "-c", NATIVE_BUTTON_ACTION, "TorrPlay", "Help", "Справка"],
+                env=self.environment.variables,
+                check=True,
+                timeout=20,
+            )
+
+        try:
+            request_help()
+            wait_until(lambda: len(self.windows.closable()) == 2, 10, "the separate Help window")
+            original = set(self.windows.closable())
+            request_help()
+            # The broker's private directory is removed as soon as the viewer acknowledges launch.
+            wait_until(
+                lambda: len(launches.read_text().splitlines()) == 2
+                    and not any(path.is_dir() for path in outer.parent.glob(".tmp*")),
+                12, "completion of the Help launch handshake",
+            )
+            extraction, forwarded_extraction = map(Path, launches.read_text().splitlines())
+            self.assertNotEqual(extraction, forwarded_extraction)
+            wait_until(lambda: not forwarded_extraction.exists(), 5, "forwarded launch cleanup")
+            self.assertTrue(extraction.is_dir())
+            self.assertEqual(set(self.windows.closable()), original)
+            self.assertEqual(self.environment.opened_links(), [])
+            self.windows.close(main_window)
+            self.assertEqual(process.wait(STOP_SECONDS), 0)
+            [viewer] = original - {main_window}
+            self.assertEqual(self.windows.closable(), [viewer])
+            self.assertTrue(extraction.is_dir())
+            self.windows.close(viewer)
+            wait_until(lambda: not extraction.exists(), 5, "standalone viewer cleanup")
+            self.assert_stopped_cleanly()
+        finally:
+            self.windows.close_all()
+
+    def exercise_mounted_appimage_help(self, after_main, after_help, capture_mount=None):
+        process = self.start_and_open()
+        [main_window] = self.windows.closable()
+        try:
+            if capture_mount:
+                capture_mount(process)
+            subprocess.run(
+                [sys.executable, "-c", NATIVE_BUTTON_ACTION, "TorrPlay", "Help", "Справка"],
+                env=self.environment.variables, check=True, timeout=20,
+            )
+            windows = wait_until(
+                lambda: set(self.windows.closable()) - {main_window}, 10, "the AppImage Help window",
+            )
+            [viewer] = windows
+            self.assertEqual(self.environment.opened_links(), [])
+            self.windows.close(main_window)
+            self.assertEqual(process.wait(STOP_SECONDS), 0)
+            self.assertIn(viewer, self.windows.closable())
+            after_main(process)
+            self.windows.close(viewer)
+            after_help()
+            self.assert_stopped_cleanly()
+        finally:
+            self.windows.close_all()
+
+    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
+    def test_appimage_help_inherits_the_mount_keepalive(self):
+        appdir = Path(os.environ["TORRPLAY_SMOKE_APPDIR"]).resolve()
+        outer = Path(self.environment.root) / "mounted.AppImage"
+        outer.write_bytes(b"\x7fELF\x02\x01\x01\0AI\x02")
+        mount_closed = outer.with_suffix(".unmounted")
+        runtime = outer.with_suffix(".py")
+        runtime.write_text(
+            f"""#!{sys.executable}
+import os
+from pathlib import Path
+import sys
+
+reader, writer = os.pipe()
+os.set_inheritable(reader, True)
+mount = os.open({str(appdir)!r}, os.O_RDONLY | os.O_DIRECTORY)
+os.dup2(mount, 1023, inheritable=True)
+os.close(mount)
+if os.fork() == 0:
+    os.close(reader)
+    os.close(1023)
+    try:
+        while True:
+            os.write(writer, b"x")
+    except BrokenPipeError:
+        Path({str(mount_closed)!r}).touch()
+    os._exit(0)
+os.close(writer)
+os.environ["APPDIR"] = {str(appdir)!r}
+os.environ["APPIMAGE"] = {str(outer)!r}
+os.execv({self.environment.binary!r}, [{self.environment.binary!r}, *sys.argv[1:]])
+""",
+            encoding="utf-8",
+        )
+        runtime.chmod(stat.S_IRWXU)
+        self.environment.binary = str(runtime)
+        self.environment.variables.update(
+            TORRPLAY_PREVIEW_HELP="1", NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
+        )
+
+        def inspect_after_main(_process):
+            self.assertFalse(mount_closed.exists(), "Help should hold the runtime keepalive")
+
+        self.exercise_mounted_appimage_help(
+            inspect_after_main,
+            lambda: wait_until(mount_closed.exists, 15, "the runtime keepalive to close"),
+        )
+
+    @unittest.skipUnless(
+        os.environ.get("TORRPLAY_SMOKE_APPIMAGE") and os.access("/dev/fuse", os.R_OK | os.W_OK),
+        "requires the packaged AppImage and FUSE",
+    )
+    def test_fuse_appimage_help_keeps_its_mount_after_app_closes(self):
+        self.environment.binary = str(Path(os.environ["TORRPLAY_SMOKE_APPIMAGE"]).resolve())
+        self.environment.variables.update(
+            TORRPLAY_PREVIEW_HELP="1", NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
+        )
+        self.environment.variables.pop("APPIMAGE_EXTRACT_AND_RUN", None)
+        mount = None
+
+        def capture_mount(process):
+            nonlocal mount
+            mount = Path(os.readlink(f"/proc/{process.pid}/exe")).parents[2]
+
+        def inspect_after_main(_process):
+            self.assertTrue((mount / "usr/share/doc/torrplay/help/index.html").is_file())
+
+        self.exercise_mounted_appimage_help(
+            inspect_after_main,
+            lambda: wait_until(lambda: not mount.exists(), 15, "the AppImage to unmount"),
+            capture_mount=capture_mount,
+        )
+
     @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires the unpacked AppImage")
     def test_appimage_help_opens_a_copy_with_host_settings(self):
         appdir = Path(os.environ["TORRPLAY_SMOKE_APPDIR"]).resolve()
-        expected = (appdir / "usr/share/doc/torrplay/help/index.html").read_bytes()
+        packaged = appdir / "usr/share/doc/torrplay/help"
+        expected = (packaged / "index.html").read_bytes()
+        expected_russian = (packaged / "ru/index.html").read_bytes()
         opened = Path(self.environment.root) / "help-opened.json"
+        # An executable at APPIMAGE alone is insufficient to prove it is the
+        # runtime that mounted this app. It must never be re-entered.
+        candidate = Path(self.environment.root) / "replacement.AppImage"
+        executed = candidate.with_suffix(".executed")
+        candidate.write_text(f'#!/bin/sh\ntouch "{executed}"\n', encoding="utf-8")
+        candidate.chmod(stat.S_IRWXU)
+        self.environment.variables.update(
+            APPDIR=str(appdir), APPIMAGE=str(candidate), NO_AT_BRIDGE="0",
+            GTK_MODULES="atk-bridge",
+        )
+        preference = Path(self.environment.home) / ".config/org.torrplay.help/language"
+        preference.parent.mkdir(parents=True)
+        preference.write_text("en-US", encoding="utf-8")
+        self.environment.variables["TORRPLAY_PREVIEW_HELP"] = "1"
         self.environment.variables["TORRPLAY_SMOKE_HELP_OPENED"] = str(opened)
         self.environment.variables.pop("XDG_DATA_DIRS", None)
         qt_plugins = Path(self.environment.home) / "qt-plugins"
@@ -2029,15 +2297,24 @@ pending.replace(result)
         process = self.start_and_open()
         # WebDriver cannot click GTK controls, so ask the native accessible button.
         subprocess.run(
-            [sys.executable, "-c", NATIVE_HELP_ACTION],
+            [sys.executable, "-c", NATIVE_BUTTON_ACTION, "TorrPlay", "Help", "Справка"],
+            env=self.environment.variables,
+            check=True,
+            timeout=20,
+        )
+        wait_until(lambda: len(self.windows.closable()) == 2, 10, "the browser recovery prompt")
+        self.assertFalse(opened.exists())
+        subprocess.run(
+            [sys.executable, "-c", NATIVE_BUTTON_ACTION, "", "Open in browser"],
             env=self.environment.variables,
             check=True,
             timeout=20,
         )
         wait_until(opened.is_file, 10, "the host Help opener")
+        self.assertFalse(executed.exists())
         invocation = json.loads(opened.read_text(encoding="utf-8"))
         guide = Path(invocation["guide"])
-        self.assertEqual(guide.parent, Path(self.environment.home) / "TorrPlay Help")
+        self.assertEqual(guide.parent.parent, Path(self.environment.home) / "TorrPlay Help")
         self.assertEqual(invocation["cwd"], "/")
         self.assertEqual(invocation["env"].get("QT_PLUGIN_PATH"), str(qt_plugins))
         for name, value in invocation["env"].items():
@@ -2052,6 +2329,7 @@ pending.replace(result)
         self.assertEqual(process.wait(STOP_SECONDS), 0)
         self.assert_stopped_cleanly()
         self.assertEqual(guide.read_bytes(), expected)
+        self.assertEqual((guide.parent / "ru/index.html").read_bytes(), expected_russian)
 
     def test_closing_the_window_stops_cleanly(self):
         process = self.start_and_open()

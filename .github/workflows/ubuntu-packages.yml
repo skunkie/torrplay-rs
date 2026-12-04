@@ -220,6 +220,7 @@ jobs:
         working-directory: desktop
         env:
           TORRPLAY_SMOKE_APPDIR: ${{ runner.temp }}/appimage/squashfs-root
+          TORRPLAY_SMOKE_APPIMAGE: ${{ github.workspace }}/target/appimage/torrplay.AppImage
           TORRPLAY_SMOKE_PACKAGED_PLAYER: "1"
         run: dbus-run-session -- python3 tests/smoke.py "${RUNNER_TEMP}/appimage/run"
       - name: Upload the tested packages

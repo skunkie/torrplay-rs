@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
-  import themeIcons from "./theme-icons.json";
+  import sharedIconPaths from "./shared-icon-paths.json";
 
   interface Props {
     /** The icons several places use. */
@@ -69,7 +69,7 @@ SPDX-License-Identifier: MIT
     fill="none"
     stroke="currentColor"
     stroke-width="2"
-    aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg
+    aria-hidden="true"><path d={sharedIconPaths.search} /></svg
   >
 {:else}
   <svg
@@ -95,7 +95,7 @@ SPDX-License-Identifier: MIT
       <rect x="3" y="8" width="18" height="12" rx="2" />
       <path d="m8 4 4 4 4-4M7 20l-1 2m11-2 1 2m-1.5-10h.5m-.5 3h.5" />
     {:else if name === "system" || name === "sun" || name === "moon"}
-      <path d={themeIcons[name]} />
+      <path d={sharedIconPaths[name]} />
     {:else}
       <path d="M5.5 3h8l5 5v13h-13zM13.5 3v5h5" />
     {/if}

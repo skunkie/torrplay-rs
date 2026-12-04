@@ -4,12 +4,34 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 
 SPDX-License-Identifier: MIT
 -->
-<html lang="en-US">
+<!--
+$onest-license$
+-->
+<html lang="$lang$">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>$title$</title>
+  <link rel="icon" type="image/png" href="data:image/png;base64,$help-favicon$">
   <style>
+    @font-face {
+      font-family: "Onest Variable";
+      font-style: normal;
+      font-weight: 100 900;
+      font-display: swap;
+      src: url(onest-cyrillic-wght-normal.woff2) format("woff2");
+      unicode-range: U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116;
+    }
+
+    @font-face {
+      font-family: "Onest Variable";
+      font-style: normal;
+      font-weight: 100 900;
+      font-display: swap;
+      src: url(onest-latin-wght-normal.woff2) format("woff2");
+      unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+    }
+
     :root {
       color-scheme: light dark;
       --surface: Canvas;
@@ -19,6 +41,9 @@ SPDX-License-Identifier: MIT
       --border: ButtonBorder;
       --panel: Canvas;
       --code: Canvas;
+      --search-surface: Field;
+      --search-muted: FieldText;
+      --search-focus: Highlight;
     }
 
     @supports (color: light-dark(white, black)) {
@@ -30,6 +55,9 @@ SPDX-License-Identifier: MIT
         --border: light-dark(#dbe4ef, #334155);
         --panel: light-dark(#ffffff, #142035);
         --code: light-dark(#eef2f7, #1e293b);
+        --search-surface: light-dark(#eef2f7, #1e293b);
+        --search-muted: light-dark(#475569, #94a3b8);
+        --search-focus: light-dark(#b45309, #fbbf24);
       }
     }
 
@@ -39,7 +67,11 @@ SPDX-License-Identifier: MIT
     }
 
     * { box-sizing: border-box; }
-    html { background: var(--surface); color: var(--text); }
+    html {
+      background: var(--surface);
+      color: var(--text);
+      scroll-padding-block-start: var(--help-tools-height, 0px);
+    }
     body {
       display: grid;
       grid-template-columns: 13rem minmax(0, 1fr);
@@ -48,14 +80,14 @@ SPDX-License-Identifier: MIT
       max-width: 73rem;
       margin: 0 auto;
       padding: 0 clamp(1rem, 4vw, 3rem) 4rem;
-      font: 1rem/1.6 system-ui, sans-serif;
+      font: 1rem/1.6 "Onest Variable", system-ui, sans-serif;
     }
 
     a { color: var(--accent); text-underline-offset: .18em; }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
     .skip-link {
       position: fixed;
-      z-index: 1;
+      z-index: 2;
       inset-block-start: .75rem;
       inset-inline-start: .75rem;
       padding: .5rem .75rem;
@@ -67,7 +99,7 @@ SPDX-License-Identifier: MIT
     .masthead {
       grid-column: 1 / -1;
       display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-columns: minmax(0, 1fr) auto auto;
       align-items: start;
       gap: .25rem clamp(.75rem, 3vw, 1.5rem);
       padding: 2rem 0 .6rem;
@@ -78,6 +110,73 @@ SPDX-License-Identifier: MIT
     h1 { margin: 0; font-size: clamp(1.9rem, 4vw, 3rem); }
     header { min-inline-size: 0; overflow-wrap: anywhere; }
     header p { margin: .4rem 0 0; color: var(--muted); font-size: .9rem; }
+    .help-language { align-self: start; padding-block: .5rem; }
+    .help-tools {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: .5rem 1rem;
+      padding-block: .5rem;
+      margin-block-end: 1rem;
+      background: var(--surface);
+      border-block-end: 1px solid var(--border);
+    }
+    .help-tools[hidden] { display: none; }
+    .help-tools .help-language { align-self: center; }
+    .help-find { min-inline-size: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+    /* Match the client header's field dimensions and focus treatment. */
+    .help-find-field {
+      position: relative;
+      inline-size: min(16.25rem, 100%);
+      block-size: 2.75rem;
+      background: var(--search-surface);
+      border-radius: .75rem;
+      font-size: .875rem;
+      line-height: 1.25rem;
+    }
+    .help-find-field:focus-within { outline: 3px solid var(--search-focus); outline-offset: 2px; }
+    .help-find input {
+      appearance: none;
+      font: inherit;
+      color: var(--text);
+      background: transparent;
+      border: 0;
+      border-radius: inherit;
+      inline-size: 100%;
+      block-size: 100%;
+      padding-block: 0;
+      padding-inline: 2.375rem .875rem;
+    }
+    .help-find input:focus-visible { outline: none; }
+    .help-find input::placeholder { color: var(--search-muted); opacity: 1; }
+    .help-find button {
+      position: absolute;
+      inset-block: 0;
+      inset-inline-start: 0;
+      display: grid;
+      place-items: center start;
+      inline-size: 2.375rem;
+      padding: 0;
+      padding-inline-start: .875rem;
+      color: var(--search-muted);
+      background: transparent;
+      border: 0;
+      border-start-start-radius: inherit;
+      border-end-start-radius: inherit;
+      cursor: pointer;
+    }
+    .help-find button:hover { color: var(--accent); }
+    .help-find button:focus-visible { color: var(--search-focus); outline: none; }
+    .help-find button svg { inline-size: 1rem; block-size: 1rem; }
+    .help-find p { margin: 0; color: var(--muted); font-size: .9rem; }
+    ::highlight(help-match) { color: var(--surface); background-color: var(--accent); }
+    main figure { margin: 1rem 0; }
+    main img { display: block; max-inline-size: 100%; block-size: auto; border-radius: .5rem; }
+    main figcaption { margin-block-start: .35rem; color: var(--muted); font-size: .9rem; }
 
     .theme-picker {
       display: none;
@@ -144,8 +243,8 @@ SPDX-License-Identifier: MIT
 
     nav {
       position: sticky;
-      top: 1rem;
-      max-height: calc(100vh - 2rem);
+      top: calc(var(--help-tools-height, 0px) + 1rem);
+      max-height: calc(100vh - var(--help-tools-height, 0px) - 2rem);
       overflow: auto;
       padding: .65rem .8rem;
       background: var(--panel);
@@ -180,30 +279,49 @@ SPDX-License-Identifier: MIT
   </style>
 </head>
 <body>
-  <a class="skip-link" href="#reference-content">Skip to content</a>
+  <a class="skip-link" href="#reference-content">$if(russian)$К содержанию$else$Skip to content$endif$</a>
   <div class="masthead">
     <header>
       <h1>$title$</h1>
-      <p>Version $version$ · $platform$</p>
+      <p>$if(russian)$Версия$else$Version$endif$ $version$ · $platform$</p>
     </header>
+    $if(russian)$
+    <a class="help-language" href="../index.html" lang="en-US" hreflang="en-US">English</a>
+    $else$
+    <a class="help-language" href="ru/index.html" lang="ru" hreflang="ru">Русский</a>
+    $endif$
     <fieldset class="theme-picker" aria-describedby="theme-hint">
-      <legend>Theme</legend>
-      <input type="radio" name="help-theme" id="help-theme-system" aria-label="System" checked>
-      <input type="radio" name="help-theme" id="help-theme-light" aria-label="Light">
-      <input type="radio" name="help-theme" id="help-theme-dark" aria-label="Dark">
-      <label class="theme-icon theme-system" for="help-theme-light" aria-hidden="true" title="System theme. Switch to light.">
+      <legend>$if(russian)$Тема$else$Theme$endif$</legend>
+      <input type="radio" name="help-theme" id="help-theme-system" aria-label="$if(russian)$Как в системе$else$System$endif$" checked>
+      <input type="radio" name="help-theme" id="help-theme-light" aria-label="$if(russian)$Светлая$else$Light$endif$">
+      <input type="radio" name="help-theme" id="help-theme-dark" aria-label="$if(russian)$Тёмная$else$Dark$endif$">
+      <label class="theme-icon theme-system" for="help-theme-light" aria-hidden="true" title="$if(russian)$Как в системе. Включить светлую тему.$else$System theme. Switch to light.$endif$">
         <svg viewBox="0 0 24 24"><path d="$icon-system$"/></svg>
       </label>
-      <label class="theme-icon theme-light" for="help-theme-dark" aria-hidden="true" title="Light theme. Switch to dark.">
+      <label class="theme-icon theme-light" for="help-theme-dark" aria-hidden="true" title="$if(russian)$Светлая тема. Включить тёмную.$else$Light theme. Switch to dark.$endif$">
         <svg viewBox="0 0 24 24"><path d="$icon-sun$"/></svg>
       </label>
-      <label class="theme-icon theme-dark" for="help-theme-system" aria-hidden="true" title="Dark theme. Follow the system.">
+      <label class="theme-icon theme-dark" for="help-theme-system" aria-hidden="true" title="$if(russian)$Тёмная тема. Следовать настройкам системы.$else$Dark theme. Follow the system.$endif$">
         <svg viewBox="0 0 24 24"><path d="$icon-moon$"/></svg>
       </label>
     </fieldset>
-    <p class="theme-hint" id="theme-hint">Use the arrow keys to change the theme.</p>
+    <p class="theme-hint" id="theme-hint">$if(russian)$Меняйте тему клавишами со стрелками.$else$Use the arrow keys to change the theme.$endif$</p>
   </div>
-  <nav aria-label="Contents">
+  <div class="help-tools" hidden>
+    <form class="help-find" role="search">
+      <div class="help-find-field">
+        <input type="search" placeholder="$if(russian)$Найти в справке$else$Find in Help$endif$"
+          aria-label="$if(russian)$Найти в справке$else$Find in Help$endif$">
+        <button type="submit" aria-label="$if(russian)$Найти$else$Find$endif$">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="$icon-search$"/>
+          </svg>
+        </button>
+      </div>
+      <p role="status"></p>
+    </form>
+  </div>
+  <nav aria-label="$if(russian)$Содержание$else$Contents$endif$">
     $table-of-contents$
   </nav>
   <main id="reference-content" tabindex="-1">

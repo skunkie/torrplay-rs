@@ -21,6 +21,7 @@ unsafe_code = "deny"
 
 [target.'cfg(windows)'.dependencies]
 torrplay = { path = "../torrplay", default-features = false }
+torrplay-help-install = { path = "../torrplay-help-install" }
 windows-service.workspace = true
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",

@@ -55,8 +55,7 @@ the bundler's when the Tauri CLI is upgraded.
         <!-- reinstall all files; rewrite all registry entries; reinstall all shortcuts -->
         <Property Id="REINSTALLMODE" Value="amus" />
 
-        <!-- WiX binds the Help shortcut to its machine-wide file. Windows
-             Installer writes a regular link so opening help never calls MSI. -->
+        <!-- Keep installer shortcuts as regular links. -->
         <Property Id="DISABLEADVTSHORTCUTS" Value="1" />
 
         <!-- Auto launch app after installation, useful for passive mode which usually used in updates -->
@@ -85,6 +84,7 @@ the bundler's when the Tauri CLI is upgraded.
         <WixVariable Id="WixUILicenseRtf" Value="$(env.TAURI_TORRPLAY_LICENSE_RTF)" />
 
         <Icon Id="ProductIcon" SourceFile="{{icon_path}}"/>
+        <Icon Id="TorrPlayHelp.ico" SourceFile="$(env.TAURI_TORRPLAY_HELP_ICON)" />
         <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
         <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />      <!-- Remove repair -->
         <SetProperty Id="ARPNOMODIFY" Value="1" After="InstallValidate" Sequence="execute"/>
@@ -173,6 +173,12 @@ the bundler's when the Tauri CLI is upgraded.
                 {{/each~}}
                 {{/each~}}
             </Component>
+            <?if $(env.TAURI_TORRPLAY_PREVIEW_HELP) = "1" ?>
+            <Component Id="TorrPlayServiceHelpViewer" Guid="*" Win64="$(var.Win64)">
+                <File Id="TorrPlayServiceHelpExecutable" Name="torrplay-help.exe"
+                      Source="{{main_binary_path}}" KeyPath="yes" Checksum="yes" />
+            </Component>
+            <?endif?>
             {{#each binaries as |bin| ~}}
             <Component Id="{{ bin.id }}" Guid="{{bin.guid}}" Win64="$(var.Win64)">
                 <File Id="Bin_{{ bin.id }}" Source="{{bin.path}}" KeyPath="yes"/>
@@ -225,6 +231,23 @@ the bundler's when the Tauri CLI is upgraded.
            </Component>
         </DirectoryRef>
 
+        <DirectoryRef Id="ProgramMenuFolder">
+            <!-- Non-advertised shortcuts need a registry key path of their own. -->
+            <Component Id="TorrPlayServiceHelpShortcut" Guid="*" Win64="$(var.Win64)">
+                <?if $(env.TAURI_TORRPLAY_PREVIEW_HELP) = "1" ?>
+                <Shortcut Id="TorrPlayServiceHelpLink" Name="TorrPlay Service Help"
+                          Target="[#TorrPlayServiceHelpExecutable]" Arguments="--offline-help"
+                          WorkingDirectory="INSTALLDIR" Icon="TorrPlayHelp.ico" IconIndex="0" />
+                <?else?>
+                <Shortcut Id="TorrPlayServiceHelpLink" Name="TorrPlay Service Help"
+                          Target="[#TorrPlayServiceHelpFile]"
+                          WorkingDirectory="INSTALLDIR" Icon="TorrPlayHelp.ico" IconIndex="0" />
+                <?endif?>
+                <RegistryValue Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}"
+                               Name="Service Help Shortcut" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+        </DirectoryRef>
+
         {{#each merge_modules as |msm| ~}}
         <DirectoryRef Id="TARGETDIR">
             <Merge Id="{{ msm.name }}" SourceFile="{{ msm.path }}" DiskId="1" Language="!(loc.TauriLanguage)" />
@@ -247,6 +270,10 @@ the bundler's when the Tauri CLI is upgraded.
 
             <ComponentRef Id="RegistryEntries"/>
             <ComponentRef Id="CMP_UninstallShortcut" />
+            <ComponentRef Id="TorrPlayServiceHelpShortcut" />
+            <?if $(env.TAURI_TORRPLAY_PREVIEW_HELP) = "1" ?>
+            <ComponentRef Id="TorrPlayServiceHelpViewer" />
+            <?endif?>
             {{#each component_group_refs as |id| ~}}
             <ComponentGroupRef Id="{{ id }}"/>
             {{/each~}}

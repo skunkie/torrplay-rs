@@ -25,8 +25,11 @@
         ],
         "desktopTemplate": "../packaging/linux/torrplay-desktop.desktop",
         "files": {
+          "/usr/share/applications/org.torrplay.desktop.help.desktop": "../packaging/linux/org.torrplay.desktop.help.desktop",
+          "/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.help.png": "icons/help.png",
           "/usr/share/man/man1/torrplay.1.gz": "../target/man/torrplay.1.gz",
           "/usr/share/doc/torrplay/help/index.html": "../target/reference/linux-application/help/index.html",
+          "/usr/share/doc/torrplay/help/ru/index.html": "../target/reference/linux-application/help/ru/index.html",
           "/usr/share/doc/torrplay/copyright": "../LICENSES/MIT.txt",
           "/usr/share/doc/torrplay/THIRD-PARTY-NOTICES.txt": "../target/notices/THIRD-PARTY-NOTICES.txt"
         }
@@ -37,6 +40,7 @@
           "/usr/share/doc/torrplay/copyright": "../LICENSES/MIT.txt",
           "/usr/share/doc/torrplay/THIRD-PARTY-NOTICES.txt": "../target/notices/THIRD-PARTY-NOTICES.txt",
           "/usr/share/doc/torrplay/help/index.html": "../target/reference/linux-application/help/index.html",
+          "/usr/share/doc/torrplay/help/ru/index.html": "../target/reference/linux-application/help/ru/index.html",
           "/usr/share/doc/torrplay/APPIMAGE-RUNTIME-NOTICES.txt": "../packaging/linux/appimage-runtime-notices.txt"
         }
       }

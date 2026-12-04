@@ -88,11 +88,13 @@ namespace TorrPlaySmoke
                 ((IPersistFile)link).Load(path, 0);
                 var target = new StringBuilder(32768);
                 var arguments = new StringBuilder(32768);
+                var icon = new StringBuilder(32768);
                 var shortcut = (IShellLinkW)link;
                 int result = shortcut.GetPath(target, target.Capacity, IntPtr.Zero, rawPath);
                 Marshal.ThrowExceptionForHR(result);
                 shortcut.GetArguments(arguments, arguments.Capacity);
-                return new[] { target.ToString(), arguments.ToString() };
+                shortcut.GetIconLocation(icon, icon.Capacity, out int iconIndex);
+                return new[] { target.ToString(), arguments.ToString(), icon.ToString(), iconIndex.ToString() };
             }
             finally
             {
@@ -170,10 +172,16 @@ namespace TorrPlaySmoke
     }
 }
 
-function Assert-ShortcutTarget([string] $Path, [string] $HelpFile) {
+function Assert-ShortcutTarget([string] $Path, [string] $HelpFile, [string] $ExpectedArguments = '',
+    [string] $ExpectedIcon = '') {
     Initialize-OfflineHelpInterop
-    $target, $arguments = [TorrPlaySmoke.ShellLink]::Read($Path)
-    if ($target -ne $HelpFile -or $arguments) {
-        Fail "expected the Help shortcut to point directly to '$HelpFile', got target '$target' with arguments '$arguments'"
+    $target, $arguments, $icon, $index = [TorrPlaySmoke.ShellLink]::Read($Path)
+    if ($target -ne $HelpFile -or $arguments -ne $ExpectedArguments) {
+        Fail "expected Help shortcut target '$HelpFile' with arguments '$ExpectedArguments', got '$target' with arguments '$arguments'"
+    }
+    if ($ExpectedIcon -and ($index -ne '0' -or -not $icon -or
+            -not (Test-Path -LiteralPath $icon -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $icon).Hash -ne (Get-FileHash -LiteralPath $ExpectedIcon).Hash)) {
+        Fail "expected the open-book icon for '$Path', got '$icon' at index '$index'"
     }
 }

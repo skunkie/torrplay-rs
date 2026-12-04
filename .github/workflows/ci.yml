@@ -183,7 +183,7 @@ jobs:
           name: debian-references
           path: |
             target/man/*.gz
-            target/reference/debian/help/index.html
+            target/reference/debian/help/
           if-no-files-found: error
           retention-days: 7
       - name: Upload the macOS reference
@@ -673,6 +673,7 @@ jobs:
           cmp target/notices/THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
           help="$app/Contents/Resources/help/index.html"
           cmp target/reference/macos/help/index.html "$help"
+          cmp target/reference/macos/help/ru/index.html "$(dirname "$help")/ru/index.html"
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
           python3 scripts/check-reference.py --macos-help "$help" --version "$version"
           lipo "$app/Contents/MacOS/torrplay-desktop" -verify_arch arm64 x86_64

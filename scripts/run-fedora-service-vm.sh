@@ -103,9 +103,14 @@ if [[ $edition == Workstation ]]; then
 elif [[ $edition == Server ]]; then
   image_name=Fedora-Server-Guest-Generic-45-1.4.$arch.qcow2
   image=$work/$image_name
-  url=https://download.fedoraproject.org/pub/fedora/linux/releases/45/Server/$arch/images/$image_name
-  timeout --kill-after=10s 8m \
-    curl --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 -fsSL "$url" -o "$image"
+  release_path=/pub/fedora/linux/releases/45/Server/$arch/images/$image_name
+  # Try the selected mirror first and fall back to Fedora's download server
+  # if that mirror can't deliver the image within the VM setup budget.
+  if ! timeout --kill-after=10s 6m curl --proto '=https' --proto-redir '=https' \
+    --connect-timeout 20 --max-time 300 -fsSL "https://download.fedoraproject.org$release_path" -o "$image"; then
+    timeout --kill-after=10s 13m curl --proto '=https' --proto-redir '=https' \
+      --connect-timeout 20 --max-time 720 -fsSL "https://dl.fedoraproject.org$release_path" -o "$image"
+  fi
   printf '%s  %s\n' "$server_checksum" "$image" > "$work/backing.sha256"
   sha256sum --check "$work/backing.sha256"
 elif [[ ! -f "$image" ]] || ! verify_image "$image"; then
@@ -128,12 +133,16 @@ case "$1" in
     ;;
   --desktop)
     cp -r -- "$fixtures" "$work/seed/fixtures"
-    cp "$root/scripts/"{check-reference.py,reference_versions.py,test-fedora-desktop.sh} "$work/seed"
-    cp "$root/desktop/tests/"{fedora_desktop_smoke.py,smoke.py} "$work/seed"
-    cp "$root/client/e2e/fixtures/test-pattern.webm" "$work/seed"
-    ffmpeg -nostdin -hide_banner -loglevel error -i "$work/seed/test-pattern.webm" \
+    mkdir -p "$work/seed/"{scripts,desktop/icons,docs/reference,LICENSES}
+    cp "$root/scripts/"{check-reference.py,reference_versions.py,test-fedora-desktop.sh} "$work/seed/scripts"
+    cp "$root/desktop/tests/"{fedora_desktop_smoke.py,smoke.py} "$work/seed/scripts"
+    cp "$root/desktop/icons/help.png" "$work/seed/desktop/icons"
+    cp -r "$root/docs/reference/fonts" "$work/seed/docs/reference"
+    cp "$root/LICENSES/OFL-1.1.txt" "$work/seed/LICENSES"
+    cp "$root/client/e2e/fixtures/test-pattern.webm" "$work/seed/scripts"
+    ffmpeg -nostdin -hide_banner -loglevel error -i "$work/seed/scripts/test-pattern.webm" \
       -c:v libx264 -preset ultrafast -profile:v baseline -pix_fmt yuv420p \
-      -c:a aac -movflags +faststart "$work/seed/test-pattern.mp4"
+      -c:a aac -movflags +faststart "$work/seed/scripts/test-pattern.mp4"
     ;;
   --workstation-smoke)
     cp -r -- "$fixtures" "$work/seed/fixtures"
@@ -179,8 +188,8 @@ if [[ -f /mnt/test-fedora-workstation.sh ]]; then
   bash /mnt/test-fedora-workstation.sh /mnt/fixtures
 elif [[ -f /mnt/test-fedora-dnf.sh ]]; then
   bash /mnt/test-fedora-dnf.sh /mnt/fixtures
-elif [[ -f /mnt/test-fedora-desktop.sh ]]; then
-  bash /mnt/test-fedora-desktop.sh /mnt/fixtures
+elif [[ -f /mnt/scripts/test-fedora-desktop.sh ]]; then
+  bash /mnt/scripts/test-fedora-desktop.sh /mnt/fixtures
 else
   bash /mnt/test-fedora-service.sh /mnt/base.rpm /mnt/upgrade.rpm
 fi

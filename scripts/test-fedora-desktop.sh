@@ -62,13 +62,18 @@ check_packages() {
 check_references() {
   local version page
   version=$(rpm -q --qf '%{VERSION}-%{RELEASE}' torrplay-client)
-  mkdir -p "$work/references"/{help,man}
+  mkdir -p "$work/references"/{help/ru,man}
   ln -sf "$help" "$work/references/help/index.html"
+  ln -sf "$(dirname "$help")/ru/index.html" "$work/references/help/ru/index.html"
   for page in torrplay.1 torrplay-client.1 torrplay.env.5; do
     ln -sf "/usr/share/man/man${page##*.}/$page.gz" "$work/references/man/$page.gz"
   done
   python3 "$scripts/check-reference.py" --fedora-references "$work/references" --version "$version"
   desktop-file-validate /usr/share/applications/org.torrplay.client{,.help}.desktop
+  if ! grep -Fxq 'Icon=org.torrplay.client.help' /usr/share/applications/org.torrplay.client.help.desktop ||
+    ! cmp -s "$scripts/../desktop/icons/help.png" /usr/share/icons/hicolor/128x128/apps/org.torrplay.client.help.png; then
+    fail "the installed help launcher does not use the open-book icon"
+  fi
 }
 
 check_client() {

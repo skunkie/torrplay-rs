@@ -149,20 +149,28 @@ fetch "linuxdeploy-$arch" "$releases/linuxdeploy-07333c6/linuxdeploy-$arch.AppIm
 fetch "plugin-$arch" \
   "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-$arch.AppImage" \
   "$work/pinned-appimage-plugin.AppImage"
-# linuxdeploy invokes its output plugin once the native files have been
-# copied. Add their notices to that exact AppDir before appimagetool runs.
+# linuxdeploy invokes its output plugin after selecting the main desktop entry
+# and copying the native files. Add the Help entry and native notices then.
 cat >"$tools/linuxdeploy-plugin-appimage.AppImage" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 args=("$@")
+prepare_appdir() {
+  local appdir=$1
+  install -Dm644 "$TORRPLAY_APPIMAGE_ROOT/packaging/linux/org.torrplay.desktop.help.desktop" \
+    "$appdir/usr/share/applications/org.torrplay.desktop.help.desktop"
+  install -Dm644 "$TORRPLAY_APPIMAGE_ROOT/desktop/icons/help.png" \
+    "$appdir/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.help.png"
+  python3 "$TORRPLAY_APPIMAGE_NOTICES" "$appdir"
+}
 while (( $# )); do
   case "$1" in
     --appdir)
-      python3 "$TORRPLAY_APPIMAGE_NOTICES" "$2"
+      prepare_appdir "$2"
       break
       ;;
     --appdir=*)
-      python3 "$TORRPLAY_APPIMAGE_NOTICES" "${1#--appdir=}"
+      prepare_appdir "${1#--appdir=}"
       break
       ;;
   esac
@@ -201,6 +209,7 @@ done
 mkdir "$work/tmp"
 (cd desktop && XDG_CACHE_HOME="$work/cache" LDAI_RUNTIME_FILE="$work/runtime" TMPDIR="$work/tmp" \
   GSTREAMER_PLUGINS_DIR="$work/gstreamer" \
+  TORRPLAY_APPIMAGE_ROOT="$PWD/.." \
   TORRPLAY_APPIMAGE_NOTICES="$PWD/../scripts/appimage-notices.py" \
   TORRPLAY_APPIMAGE_PLUGIN="$work/pinned-appimage-plugin.AppImage" \
   cargo tauri build --verbose --bundles deb,appimage --config tauri.bundle.conf.json \

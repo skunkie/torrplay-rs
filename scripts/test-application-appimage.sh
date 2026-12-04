@@ -55,6 +55,16 @@ cmp -s "$root/usr/share/doc/torrplay/copyright" "$repository/LICENSES/MIT.txt" |
   fail "the AppImage holds no copy of TorrPlay's license"
 python3 "$repository/scripts/check-reference.py" \
   --linux-application-help "$root/usr/share/doc/torrplay/help/index.html" --version "$version"
+cmp -s "$root/usr/share/applications/org.torrplay.desktop.help.desktop" \
+  "$repository/packaging/linux/org.torrplay.desktop.help.desktop" ||
+  fail "the AppImage holds no Help desktop entry"
+cmp -s "$root/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.help.png" \
+  "$repository/desktop/icons/help.png" ||
+  fail "the AppImage holds no Help icon"
+root_entries=("$root"/*.desktop)
+if [[ ${#root_entries[@]} -ne 1 ]] || ! grep -Fxq 'Exec=torrplay-desktop %U' "${root_entries[0]}"; then
+  fail "the AppImage must expose only the main application launcher at its root"
+fi
 grep -q '^GNU Lesser General Public License, version 2.1$' \
   "$root/usr/share/doc/torrplay/THIRD-PARTY-NOTICES.txt" ||
   fail "the AppImage holds no third-party notices with FFmpeg's license"
@@ -86,11 +96,7 @@ while IFS= read -r path; do
 done < <(sed -n 's/^  Notices: //p' "$native_notices")
 [[ "$("$root/usr/bin/torrplay" --version)" == "torrplay $version" ]] ||
   fail "the AppImage's torrplay is not this version's"
-entry=$(find "$root/usr/share/applications" -name '*.desktop' -print -quit)
-[[ -n $entry ]] || fail "the AppImage holds no desktop entry"
-grep -q '^Exec=torrplay-desktop %U$' "$entry" ||
-  fail "the desktop entry does not pass files and links on"
-grep -q '^MimeType=.*x-scheme-handler/magnet;' "$entry" ||
+grep -q '^MimeType=.*x-scheme-handler/magnet;' "${root_entries[0]}" ||
   fail "the desktop entry does not open magnet links"
 while read -r plugin; do
   [[ -z $plugin || $plugin == '#'* ]] && continue

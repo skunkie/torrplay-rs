@@ -34,6 +34,25 @@ SPDX-License-Identifier: MIT
             DllEntry="ValidateTorrPlaySettings" Execute="immediate" Return="check" />
         <CustomAction Id="CheckTorrPlayServiceStarted" BinaryKey="TorrPlaySettingsCA"
             DllEntry="CheckTorrPlayServiceStarted" Execute="deferred" Impersonate="no" Return="check" />
+        <CustomAction Id="PrepareTorrPlayHelp" BinaryKey="TorrPlaySettingsCA"
+            DllEntry="PrepareTorrPlayHelp" Execute="immediate" Return="check" />
+        <CustomAction Id="ReleaseTorrPlayPreflightDone" BinaryKey="TorrPlaySettingsCA"
+            DllEntry="ReleaseTorrPlayHelpPreflight" Execute="immediate" Return="ignore" />
+        <CustomAction Id="ReleaseTorrPlayPreflightCanceled" BinaryKey="TorrPlaySettingsCA"
+            DllEntry="ReleaseTorrPlayHelpPreflight" Execute="immediate" Return="ignore" />
+        <CustomAction Id="ReleaseTorrPlayPreflightFailed" BinaryKey="TorrPlaySettingsCA"
+            DllEntry="ReleaseTorrPlayHelpPreflight" Execute="immediate" Return="ignore" />
+        <CustomAction Id="ReleaseTorrPlayPreflightSuspended" BinaryKey="TorrPlaySettingsCA"
+            DllEntry="ReleaseTorrPlayHelpPreflight" Execute="immediate" Return="ignore" />
+        <CustomAction Id="SetCloseTorrPlayHelp" Property="CloseTorrPlayHelp" Value="[INSTALLDIR]|[ProductCode]|[UPGRADINGPRODUCTCODE]" />
+        <CustomAction Id="SetRollbackTorrPlayHelp" Property="RollbackTorrPlayHelp" Value="[INSTALLDIR]|[ProductCode]|[UPGRADINGPRODUCTCODE]" />
+        <CustomAction Id="SetCommitTorrPlayHelp" Property="CommitTorrPlayHelp" Value="[INSTALLDIR]|[ProductCode]|[UPGRADINGPRODUCTCODE]" />
+        <CustomAction Id="RollbackTorrPlayHelp" BinaryKey="TorrPlaySettingsCA"
+            DllEntry="ReleaseTorrPlayHelp" Execute="rollback" Impersonate="no" Return="check" />
+        <CustomAction Id="CommitTorrPlayHelp" BinaryKey="TorrPlaySettingsCA"
+            DllEntry="ReleaseTorrPlayHelp" Execute="commit" Impersonate="no" Return="check" />
+        <CustomAction Id="CloseTorrPlayHelp" BinaryKey="TorrPlaySettingsCA"
+            DllEntry="CloseTorrPlayHelp" Execute="deferred" Impersonate="no" Return="check" />
 
         <CustomAction Id="SetTorrPlaySettingsData" Property="RollbackTorrPlaySettings"
             Value="[#TorrPlaySettings]|[TORRPLAY_SETUP_DOWNLOAD_DIR]|[TORRPLAY_SETUP_ALLOWED_HOSTS]" />
@@ -51,6 +70,23 @@ SPDX-License-Identifier: MIT
         <CustomAction Id="RequestTorrPlayDirectoryProbe" Property="TorrPlayCheckSetupDirectory"
             Value="--check-setup-download-directory" />
         <InstallExecuteSequence>
+            <!-- Ask existing Help windows to exit before Windows checks files
+                 in use. The early action does not modify installed files. -->
+            <Custom Action="PrepareTorrPlayHelp" Before="InstallValidate">1</Custom>
+            <!-- Keep preflight active across InstallValidate. Its events are
+                 scoped to this sequence and are finally cleared on exit. -->
+            <Custom Action="ReleaseTorrPlayPreflightDone" OnExit="success">TorrPlayHelpPreflightEvents</Custom>
+            <Custom Action="ReleaseTorrPlayPreflightCanceled" OnExit="cancel">TorrPlayHelpPreflightEvents</Custom>
+            <Custom Action="ReleaseTorrPlayPreflightFailed" OnExit="error">TorrPlayHelpPreflightEvents</Custom>
+            <Custom Action="ReleaseTorrPlayPreflightSuspended" OnExit="suspend">TorrPlayHelpPreflightEvents</Custom>
+            <!-- Use the replacement product code in both sequences of a major
+                 upgrade so they can share the gate through commit or rollback. -->
+            <Custom Action="SetCloseTorrPlayHelp" Before="SetRollbackTorrPlayHelp">1</Custom>
+            <Custom Action="SetRollbackTorrPlayHelp" Before="RollbackTorrPlayHelp">1</Custom>
+            <Custom Action="RollbackTorrPlayHelp" Before="CloseTorrPlayHelp">1</Custom>
+            <Custom Action="CloseTorrPlayHelp" Before="StopServices">1</Custom>
+            <Custom Action="SetCommitTorrPlayHelp" Before="CommitTorrPlayHelp">1</Custom>
+            <Custom Action="CommitTorrPlayHelp" Before="InstallFinalize">1</Custom>
             <Custom Action="SetTorrPlaySettingsData" After="InstallFiles">$(var.WriteSettings)</Custom>
             <Custom Action="SetTorrPlaySettingsWrite" After="SetTorrPlaySettingsData">$(var.WriteSettings)</Custom>
             <Custom Action="RollbackTorrPlaySettings" After="SetTorrPlaySettingsWrite">$(var.WriteSettings)</Custom>
