@@ -3207,8 +3207,8 @@ mod scenario {
         server.stop().await;
     }
 
-    /// TMP-05: grace records make room before older idle torrents.
-    pub async fn capacity_prefers_grace_over_an_older_idle_torrent() {
+    /// TMP-05: grace records make room before idle torrents.
+    pub async fn capacity_prefers_grace_over_an_idle_torrent() {
         let server = TestServer::start().await;
         let settings = server.get("/api/v1/settings").await;
         let limited = server
@@ -3230,46 +3230,24 @@ mod scenario {
                 ("retention", None, b"temporary".to_vec()),
             ])
         };
-        let spec = film();
-        server.engine.add_fixture(&spec);
-        let older = server.send(upload(spec)).await;
-        assert_eq!(older.status, StatusCode::CREATED);
-        let older_path = older.header(header::LOCATION).unwrap();
-        let (film, _) = film_files(&server, older_path).await;
-        let viewing = server
-            .send(empty(
-                Method::POST,
-                film["links"]["viewings"].as_str().unwrap(),
-            ))
-            .await;
-        assert_eq!(viewing.status, StatusCode::CREATED);
-        let reading = server
-            .send(with_header(
-                Method::GET,
-                viewing.json()["links"]["content"].as_str().unwrap(),
-                header::RANGE,
-                "bytes=0-31",
-            ))
-            .await;
-        assert_eq!(reading.status, StatusCode::PARTIAL_CONTENT);
-
-        // The server drops the finished body just after the client sees it.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // An unread viewing keeps the older torrent out of grace during
-        // the sweep. Capacity eviction still sees it as idle.
-        server.advance_clock(Duration::from_secs(2));
         let candidate = server.send(upload(catalog::multi_boundary())).await;
         assert_eq!(candidate.status, StatusCode::CREATED);
         let grace_path = candidate.header(header::LOCATION).unwrap();
         server.advance_clock(Duration::from_secs(601));
         server.app.expire_temporaries().await;
         assert_eq!(
-            server.get(older_path).await.json()["observed_state"],
-            "downloading"
-        );
-        assert_eq!(
             server.get(grace_path).await.json()["observed_state"],
             "in_grace"
+        );
+
+        let spec = film();
+        server.engine.add_fixture(&spec);
+        let idle = server.send(upload(spec)).await;
+        assert_eq!(idle.status, StatusCode::CREATED);
+        let idle_path = idle.header(header::LOCATION).unwrap();
+        assert_eq!(
+            server.get(idle_path).await.json()["observed_state"],
+            "downloading"
         );
 
         let added = server.send(upload(catalog::single_small())).await;
@@ -3279,7 +3257,7 @@ mod scenario {
             StatusCode::NOT_FOUND,
             "not-found",
         );
-        assert_eq!(server.get(older_path).await.status, StatusCode::OK);
+        assert_eq!(server.get(idle_path).await.status, StatusCode::OK);
         server.stop().await;
     }
 
@@ -4630,8 +4608,7 @@ mod scenario {
 
     /// VWG-01 to VWG-08 and the viewing operations' responses: creating
     /// viewings, the estimate their content links' streams feed, reading,
-    /// expiry, deletion, and an unread viewing's hold on a temporary
-    /// torrent.
+    /// expiry, deletion, and estimate recovery after torrent removal.
     pub async fn viewings() {
         let server = TestServer::start_with_seek_indexes(film_indexes()).await;
         let spec = film();
@@ -4672,14 +4649,18 @@ mod scenario {
             .to_owned();
         let without_metadata =
             format!("{retrieving}/files/fil_aaaaaaaaaaaaaaaaaaaaaaaaaa/viewings");
+        assert_problem(
+            &server.send(empty(Method::POST, &without_metadata)).await,
+            StatusCode::CONFLICT,
+            "lifecycle-conflict",
+        );
         for exchange in [
-            server.send(empty(Method::POST, &without_metadata)).await,
             server.get(&format!("{without_metadata}/{id}")).await,
             server
                 .send(empty(Method::DELETE, &format!("{without_metadata}/{id}")))
                 .await,
         ] {
-            assert_problem(&exchange, StatusCode::CONFLICT, "lifecycle-conflict");
+            assert_problem(&exchange, StatusCode::NOT_FOUND, "not-found");
         }
 
         // VWG-02: the stream's estimate, which saves nothing.
@@ -4764,19 +4745,14 @@ mod scenario {
             assert_problem(&exchange, StatusCode::NOT_FOUND, "not-found");
         }
 
-        // Engine faults and unavailability.
+        // Creating a viewing still requires engine metadata.
         server.engine.inject_fault(Some("the engine failed"));
-        for exchange in [
-            server.send(empty(Method::POST, &viewings)).await,
-            server.get(&path).await,
-            server.send(empty(Method::DELETE, &path)).await,
-        ] {
-            assert_problem(
-                &exchange,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal-error",
-            );
-        }
+        assert_problem(
+            &server.send(empty(Method::POST, &viewings)).await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal-error",
+        );
+        assert_eq!(server.get(&path).await.status, StatusCode::OK);
         server.engine.inject_fault(None);
         // VWG-09: viewings are the application's own records, so without
         // the engine only creating one, to stream, is refused.
@@ -4803,17 +4779,39 @@ mod scenario {
             assert_problem(&exchange, StatusCode::NOT_FOUND, "not-found");
         }
 
-        // VWG-08: deleting the torrent removes its viewings.
+        // VWG-08: deleting a torrent retains its streamed viewing's estimate.
         let kept = server.send(empty(Method::POST, &viewings)).await.json();
-        let kept = kept["links"]["self"].as_str().unwrap().to_owned();
+        let kept_path = kept["links"]["self"].as_str().unwrap();
+        let kept_content = kept["links"]["content"].as_str().unwrap();
+        let stream = server.open_range(kept_content, 0, 4 << 20).await;
+        server.advance_clock(Duration::from_secs(12));
+        server.app.infer_progress().await;
+        drop(stream);
+        let final_position = ended_viewing(&server, kept_path).await;
+        assert!((12.0..13.0).contains(&seconds(&final_position)));
         assert_eq!(
             server.send(empty(Method::DELETE, &torrent)).await.status,
             StatusCode::NO_CONTENT
         );
-        assert_problem(&server.get(&kept).await, StatusCode::NOT_FOUND, "not-found");
+        let retained = server.get(kept_path).await;
+        assert_eq!(retained.status, StatusCode::OK);
+        assert_eq!(retained.json(), final_position);
+        assert_problem(
+            &server.get(kept_content).await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
+        assert_eq!(
+            server.send(empty(Method::DELETE, kept_path)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        assert_problem(
+            &server.get(kept_path).await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
 
-        // VWG-07: an unread viewing keeps its temporary torrent past the idle
-        // time until it is read.
+        // VWG-07: an unread viewing does not delay grace or expiry.
         let temporary = create_temporary(&server, &spec).await;
         assert_eq!(temporary.status, StatusCode::CREATED);
         let temporary = temporary.json()["links"]["self"]
@@ -4833,31 +4831,14 @@ mod scenario {
             .await
             .json();
         let held_path = held["links"]["self"].as_str().unwrap().to_owned();
-        let played = server
-            .send(
-                request(Method::GET, held["links"]["content"].as_str().unwrap())
-                    .header(header::RANGE, "bytes=0-1048575")
-                    .body(Vec::new())
-                    .unwrap(),
-            )
-            .await;
-        assert_eq!(played.status, StatusCode::PARTIAL_CONTENT);
-        // The server drops the finished body just after the client has it.
+        let held_content = held["links"]["content"].as_str().unwrap();
+        let stream = server.open_range(held_content, 0, 4 << 20).await;
+        server.advance_clock(Duration::from_secs(12));
+        server.app.infer_progress().await;
+        drop(stream);
+        // Let the server observe the closed stream without reading the viewing.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        server.advance_clock(Duration::from_secs(700));
-        server.app.expire_temporaries().await;
-        assert_eq!(
-            server.get(&temporary).await.status,
-            StatusCode::OK,
-            "an unread viewing holds it past the idle time"
-        );
-        for _ in 0..200 {
-            let read = server.get(&held_path).await;
-            if read.status == StatusCode::OK && read.json()["streaming"] == false {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        server.advance_clock(Duration::from_secs(601));
         server.app.expire_temporaries().await;
         assert_eq!(
             server.get(&temporary).await.json()["observed_state"],
@@ -4865,8 +4846,30 @@ mod scenario {
         );
         server.advance_clock(Duration::from_secs(1800));
         server.app.expire_temporaries().await;
+        assert_problem(
+            &server.get(&temporary).await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
+        let retained = server.get(&held_path).await;
+        assert_eq!(retained.status, StatusCode::OK);
+        let retained = retained.json();
+        assert!((12.0..13.0).contains(&seconds(&retained)));
+        assert_eq!(retained["streaming"], false);
+        assert_eq!(retained["duration_seconds"], 100.0);
+        assert_problem(
+            &server.get(held_content).await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
+        server.advance_clock(Duration::from_secs(24 * 3600));
+        assert_problem(
+            &server.get(&held_path).await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
 
-        // A read can release a temporary torrent, so shutdown refuses it.
+        // Shutdown keeps the usual viewing endpoint behavior.
         let readded = server.upload(&spec.metainfo().bytes, None).await.json();
         let (readded_film, _) =
             film_files(&server, readded["links"]["self"].as_str().unwrap()).await;
@@ -8732,7 +8735,7 @@ scenarios!(
     restored_settings_apply_at_once,
     temporary_torrents,
     temporary_grace,
-    capacity_prefers_grace_over_an_older_idle_torrent,
+    capacity_prefers_grace_over_an_idle_torrent,
     rejected_temporary_upload_keeps_the_grace_torrent,
     failed_grace_promotion_blocks_disk_until_restart,
     temporary_artwork,

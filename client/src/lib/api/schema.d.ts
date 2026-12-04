@@ -503,14 +503,14 @@ export interface paths {
         };
         /**
          * Read a viewing
-         * @description Returns the viewing's estimated position and activity. Reading it after its last stream ended releases the hold an unread viewing keeps on a temporary torrent, so it is served while the engine is unavailable but not during shutdown, as docs/lifecycle.md describes.
+         * @description Returns the viewing's estimated position and activity. If its torrent is removed after streaming, the same URL returns the final estimate until the viewing expires, 24 hours after the last stream ended or after removal if it ended an active viewing. The viewing's content link stops working when the torrent is removed. The estimate can be read while the engine is unavailable but not during shutdown.
          */
         get: operations["getFileViewing"];
         put?: never;
         post?: never;
         /**
          * Remove a viewing
-         * @description Removes the viewing. Streams of its content link that are open continue, and later ones are not-found.
+         * @description Removes the viewing, even if its torrent was already removed. Streams of its content link that are open continue, and later ones are not-found.
          */
         delete: operations["deleteFileViewing"];
         options?: never;
@@ -2808,7 +2808,7 @@ export interface components {
         /** @description A viewing of a file: the streams of its content link, and the playback position they suggest, as docs/lifecycle.md describes. Every member is observed state. */
         Viewing: {
             /**
-             * @description The viewing's ID, valid until it is removed or expires, its torrent is deleted, or the application restarts.
+             * @description The viewing's ID, valid until it is removed or expires, the application restarts, or a backup is restored. Removing the torrent also removes a viewing that never streamed.
              * @example vwg_q62qwv4xfuperelxpq4qhvgmta
              */
             id: string;
@@ -2843,7 +2843,7 @@ export interface components {
             last_active_at: string | null;
             /**
              * Format: date-time
-             * @description When the viewing expires, in UTC: 24 hours after its last activity, or after its creation before any; later while a stream is open.
+             * @description When the viewing expires, in UTC: 24 hours after its last activity, or after its creation before any; later while a stream is open. If torrent removal ends an active viewing, the expiry counts from removal.
              * @example 2026-10-20T20:22:05Z
              */
             expires_at: string;
@@ -5823,8 +5823,6 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
-            409: components["responses"]["LifecycleConflict"];
-            500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
         };
     };
@@ -5861,8 +5859,6 @@ export interface operations {
                 content?: never;
             };
             404: components["responses"]["NotFound"];
-            409: components["responses"]["LifecycleConflict"];
-            500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
         };
     };

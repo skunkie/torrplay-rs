@@ -338,6 +338,22 @@ mod tests {
     }
 
     #[test]
+    fn a_grace_torrent_makes_room_before_an_older_idle_torrent() {
+        let temporaries = Temporaries::default();
+        temporaries.insert(id(1), Source::MagnetUri("magnet:".into()), at(100));
+        temporaries.insert(id(2), Source::MagnetUri("magnet:".into()), at(200));
+        temporaries.set_grace(
+            &id(2),
+            Some(Grace {
+                started: at(800),
+                deadline: at(2600),
+                statistics: TorrentStatistics::default(),
+            }),
+        );
+        assert_eq!(temporaries.eviction_order(), [id(2), id(1)]);
+    }
+
+    #[test]
     fn the_torrent_idle_longest_makes_room() {
         let temporaries = Temporaries::default();
         let clock: Clock = Arc::new(|| at(0));

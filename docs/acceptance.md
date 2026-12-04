@@ -217,8 +217,8 @@ These scenarios accept the lifecycle's application viewings.
 | VWG-04 | Stream with an unknown `viewing_id`, another file's, and with `HEAD` | `404`, `404`, and `HEAD` ignores it |
 | VWG-05 | Let a viewing go 24 hours without activity | It is `404`, and its content link too |
 | VWG-06 | Delete a viewing, then read it and stream its link | `204`, then `404` and `404` |
-| VWG-07 | Let a temporary torrent with an unread ended viewing pass the idle timeout, then read the viewing within an hour of the stream ending | The unread viewing holds the torrent. After the read, the next eligible sweep can move it into grace |
-| VWG-08 | Delete a torrent with a viewing | The viewing is `404` |
+| VWG-07 | Leave an ended viewing unread while a temporary torrent passes idle and grace expiry | The torrent enters grace and is removed on schedule. The viewing URL returns its final estimate until 24 hours after its last stream ended, then returns `404` |
+| VWG-08 | Delete a torrent with an ended viewing, then delete the viewing | The viewing URL returns its final estimate after torrent removal. The content URL returns `404`. Deleting the viewing also makes its URL return `404` |
 | VWG-09 | Create, read, and delete viewings while the engine is unavailable, then read and delete one during shutdown | Creating is `503 engine-unavailable`, reading `200`, deleting `204`; during shutdown both are `503 engine-unavailable` |
 
 ### Disk storage
