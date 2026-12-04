@@ -2,23 +2,20 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! [`LibrqbitEngine`], the [`Engine`] facade over librqbit in memory storage
-//! mode.
+//! [`LibrqbitEngine`], the [`Engine`] facade over librqbit.
 //!
-//! Every torrent is added the way ADR 2's E3 found necessary: paused, with
-//! its scheduler as the piece selector and memory storage over the piece
-//! cache, attached to the cache, through its initial check, and only then
-//! started. Torrents never upload, request at most a small window from each
-//! peer, and drop peers that stop delivering after the piece wait bound
-//! (fork patch P6).
+//! Torrents are added paused with their scheduler as the piece selector.
+//! The adapter binds the scheduler to the piece cache or disk storage and
+//! waits for the initial check before starting the torrent. Disk torrents
+//! can upload. Each torrent bounds its request window and drops peers that
+//! stop delivering after the piece wait bound (fork patch P6).
 //!
 //! A magnet torrent's metadata is retrieved by a task the adapter owns:
 //! librqbit adds the torrent only once its metadata has arrived. Pausing
 //! cancels the task and starting runs it again, and a retrieval that fails,
 //! for example without any known peer, is retried with a growing delay, so a
 //! lack of peers never fails the torrent. Retrieved metadata whose pieces are
-//! longer than the cache capacity fails the torrent instead, as ADR 5
-//! decides.
+//! longer than the cache capacity fails a memory torrent, as ADR 5 decides.
 //!
 //! The cache capacity changes with settings. A torrent's piece length is
 //! checked against the capacity in effect once its storage is registered
@@ -26,14 +23,15 @@
 //! so a concurrent shrink and addition can never leave a torrent whose
 //! pieces exceed the capacity.
 //!
-//! Readers share one [`Playback`]: readahead is split across every torrent's
-//! readers, a stream that ends leaves its reader idle for the next stream of
-//! the file, and active playback is published as readers come and go.
+//! [`Playback`] tracks active and idle readers across all torrents. Memory
+//! readers share the global readahead budget, and each disk torrent divides
+//! a separate budget among its readers. A reader becomes idle when its
+//! stream ends and can continue on the next stream of the same file.
 //! Pausing, failing, or deleting a torrent closes its scheduler, which
-//! cancels its streams and releases its readers at once. A storage write
-//! failure reaches the engine through a channel the storage reports to, so
-//! the streams of a failed torrent end without waiting for the piece wait
-//! bound.
+//! cancels its streams and releases its readers. A memory write failure or
+//! a runtime disk read or write failure also ends preloads. After the
+//! storage reports a disk failure, the adapter pauses the engine handle
+//! asynchronously to stop its peer activity.
 //!
 //! librqbit's error text can quote tracker URLs or internal state, so it is
 //! logged redacted and never becomes a failure detail.
@@ -52,7 +50,8 @@ use librqbit::{
 };
 use tokio::io::AsyncSeekExt;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 use torrplay_core::engine::{
     ByteRange, CacheStatistics, ConnectionOutcomes, Engine, EngineError, EngineStatistics,
     HashChecks, Inspection, PeerConnections, PieceMap, Ratio, Source, SourceRejection,
@@ -123,7 +122,7 @@ const RETRIEVAL_DELAY_MAX: Duration = Duration::from_secs(60);
 /// How long a move to memory can wait for already discarded piece buffers.
 const SEED_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The failure detail of a torrent librqbit stopped with an error.
+/// The public detail for a torrent's runtime storage or engine failure.
 const ENGINE_FAILURE: &str = "The torrent engine stopped the torrent after an error.";
 
 /// How the engine reaches peers.
@@ -176,7 +175,7 @@ impl NetworkConfig {
 pub struct EngineConfig {
     /// The global cache capacity.
     pub cache_capacity_bytes: u64,
-    /// The readahead budget shared by every reader of every torrent.
+    /// The readahead budget before subtracting memory preload pins.
     pub readahead_bytes: u64,
     /// The least a new reader, or one after a seek, reads ahead while it
     /// ramps up; zero gives every reader its share at once.
@@ -249,8 +248,11 @@ struct Running {
     reaper: Mutex<Option<Reaper>>,
     preloads: Arc<Preloads>,
     preload_timer: Mutex<Option<PreloadTimer>>,
-    // Cancels the streams of torrents whose storage failed.
-    failure_monitor: Mutex<Option<JoinHandle<()>>>,
+    disk_failures: mpsc::UnboundedSender<DiskFailure>,
+    // Disk pause can block on I/O, so memory failure reporting runs separately.
+    memory_failure_monitor: Mutex<Option<JoinHandle<()>>>,
+    disk_failure_stop: CancellationToken,
+    disk_failure_monitor: Mutex<Option<JoinHandle<()>>>,
 }
 
 enum Phase {
@@ -270,6 +272,7 @@ struct Live {
 }
 
 struct TorrentState {
+    id: TorrentId,
     desired: DesiredState,
     storage_mode: StorageMode,
     metadata: Option<Arc<ReportedMetadata>>,
@@ -283,6 +286,28 @@ struct TorrentState {
     retrieval: Option<JoinHandle<()>>,
     // Bytes fetched by earlier live states, which pausing ends.
     downloaded_before: u64,
+}
+
+impl TorrentState {
+    fn publish_live(&mut self, live: Live, running: &Running) {
+        if let Some(files) = &live.files {
+            let disk_failures = running.disk_failures.clone();
+            let failure = DiskFailure {
+                id: self.id.clone(),
+                files: Arc::downgrade(files),
+            };
+            files.report_failure_with(move || {
+                let _ = disk_failures.send(failure);
+            });
+        }
+        self.live = Some(live);
+    }
+}
+
+/// A report for one disk storage instance, even if the torrent ID is reused.
+struct DiskFailure {
+    id: TorrentId,
+    files: Weak<DiskFiles>,
 }
 
 /// One torrent the engine holds.
@@ -302,15 +327,7 @@ impl Torrent {
     }
 }
 
-/// The [`Engine`] facade over librqbit in memory storage mode.
-///
-/// Torrents are added paused with their scheduler and attached to the piece
-/// cache before they start; they never upload, and peers that stop
-/// delivering are dropped after the piece wait bound. Metadata of magnet
-/// URIs is retrieved by tasks the engine owns, retried without a deadline,
-/// and torrents whose pieces are longer than the cache are refused or failed
-/// as ADR 5 decides. librqbit's error text is logged redacted and never
-/// becomes a failure detail.
+/// The [`Engine`] facade over librqbit for memory and disk storage.
 pub struct LibrqbitEngine {
     // The engine itself, for the retrieval tasks it spawns.
     this: Weak<LibrqbitEngine>,
@@ -435,9 +452,8 @@ fn piece_map(handle: &ManagedTorrent, layout: &Layout) -> Option<PieceMap> {
     })
 }
 
-/// The resume bitfield a torrent file in disk storage starts from: the
-/// recorded one, or none for a new directory, or `None` for a directory
-/// whose pieces are unknown, which the full check finds.
+/// Loads the recorded bitfield or supplies an all-zero bitfield for a new
+/// directory. Returns `None` when existing files need a full check.
 fn initial_pieces(directory: &Path, piece_count: u32) -> anyhow::Result<Option<Vec<u8>>> {
     if let Some(bits) = bitfield::load(&bitfield::path_for(directory), piece_count)? {
         return Ok(Some(bits));
@@ -564,6 +580,8 @@ impl LibrqbitEngine {
         playback.set_background_downloads(tunables.background_downloads_enabled);
         let preloads = Preloads::new(&playback, tunables.piece_wait);
         let (failures, failed) = mpsc::unbounded_channel();
+        let (disk_failures, disk_failed) = mpsc::unbounded_channel();
+        let disk_failure_stop = CancellationToken::new();
         let running = Arc::new(Running {
             factory: MemoryStorageFactory::new(cache.clone()).with_failure_reports(failures),
             disk: DiskStorageFactory::new(),
@@ -574,10 +592,17 @@ impl LibrqbitEngine {
             reaper: Mutex::new(Some(playback.spawn_reaper())),
             preload_timer: Mutex::new(Some(preloads.spawn_timer())),
             preloads,
-            failure_monitor: Mutex::new(Some(tokio::spawn(monitor_failures(
+            disk_failures,
+            memory_failure_monitor: Mutex::new(Some(tokio::spawn(monitor_memory_failures(
                 self.this.clone(),
                 failed,
             )))),
+            disk_failure_monitor: Mutex::new(Some(tokio::spawn(monitor_disk_failures(
+                self.this.clone(),
+                disk_failed,
+                disk_failure_stop.clone(),
+            )))),
+            disk_failure_stop,
             playback,
             cache,
             session,
@@ -619,11 +644,15 @@ impl LibrqbitEngine {
         // application records a clean shutdown.
         tracing::info!("flushing the data of disk torrents");
         let flushed = self.flush_disk_data().await;
-        let monitor = take(&running.failure_monitor);
-        if let Some(monitor) = monitor {
+        running.disk_failure_stop.cancel();
+        if let Some(monitor) = take(&running.memory_failure_monitor) {
             monitor.abort();
             let _ = monitor.await;
         }
+        let disk_failures_stopped = match take(&running.disk_failure_monitor) {
+            Some(monitor) => monitor.await,
+            None => Ok(()),
+        };
         tracing::info!("stopping the BitTorrent session");
         running.session.stop().await;
         tracing::info!("stopping the engine's tasks");
@@ -639,7 +668,9 @@ impl LibrqbitEngine {
         if let Some(evictor) = evictor {
             evictor.await?;
         }
-        flushed
+        flushed?;
+        disk_failures_stopped?;
+        Ok(())
     }
 
     /// Makes every disk torrent's data and resume bitfield durable.
@@ -668,11 +699,10 @@ impl LibrqbitEngine {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
-    /// Deletes every entry of the download directory named like a torrent
-    /// ID, with or without the resume bitfield's extension, except those of
-    /// `keep`, the torrents that use disk storage or move to or from it.
-    /// Other entries stay. Returns the paths deleted. Run it before the
-    /// engine adds any torrent.
+    /// Attempts to remove entries named like torrent IDs, with or without
+    /// the resume bitfield's extension. Preserves entries for the torrents
+    /// in `keep`. Returns the deleted paths on success or the first
+    /// filesystem error. Run before adding torrents to the engine.
     pub fn sweep_download_dir(&self, keep: &HashSet<TorrentId>) -> std::io::Result<Vec<PathBuf>> {
         let entries = match std::fs::read_dir(&self.config.download_dir) {
             Ok(entries) => entries,
@@ -895,10 +925,10 @@ impl LibrqbitEngine {
         }
     }
 
-    /// Adds `add` to the session, attaches it to the cache, waits for its
-    /// initial check, and starts it if `desired` says so, unless its pieces
-    /// are longer than the cache capacity in effect once the cache has
-    /// registered them. A magnet URI waits for its metadata first.
+    /// Adds `add` to the session, waits for its initial check, and starts it
+    /// if `desired` is `Started`. Memory storage attaches to the cache and
+    /// requires its pieces to fit the current cache capacity. A magnet URI
+    /// waits for its metadata first.
     async fn add_to_session(
         &self,
         running: &Running,
@@ -947,7 +977,13 @@ impl LibrqbitEngine {
             return Err(AddFailure::Unsupported(detail));
         }
         let started = match desired {
-            DesiredState::Started => running.session.unpause(&live.handle).await,
+            // A storage swap can reuse a scheduler closed by the old
+            // torrent's storage failure.
+            DesiredState::Started => running
+                .session
+                .unpause(&live.handle)
+                .await
+                .and_then(|()| live.scheduler.reopen()),
             DesiredState::Paused => live.scheduler.close().and_then(|()| match &live.cached {
                 Some(cached) => cached.set_started(false).map_err(Into::into),
                 None => Ok(()),
@@ -1082,7 +1118,7 @@ impl LibrqbitEngine {
         };
         let mut state = torrent.state();
         state.metadata = Some(Arc::new(metadata));
-        state.live = Some(live);
+        state.publish_live(live, running);
     }
 
     async fn delete_live(&self, running: &Running, live: Live) -> anyhow::Result<()> {
@@ -1104,10 +1140,10 @@ impl LibrqbitEngine {
         result
     }
 
-    /// Moves a live torrent into disk storage: copies the cache's verified
-    /// pieces of it into its files, then adds it again with them, its
-    /// readers waiting meanwhile. A failure returns it to memory storage,
-    /// with its directory deleted.
+    /// Copies verified cache pieces into disk files, then adds the
+    /// torrent again with those files. Readers wait during the swap.
+    /// On failure, the adapter attempts to clean up disk files and
+    /// preserve memory storage.
     async fn move_to_disk(
         &self,
         running: &Running,
@@ -1184,10 +1220,10 @@ impl LibrqbitEngine {
         .await
     }
 
-    /// Moves a live torrent into memory storage: seeds the cache with the
-    /// pieces its readers need first, then adds it again, its readers
-    /// waiting meanwhile, and deletes its directory once it is in memory. A
-    /// failure returns it to disk storage, its files kept.
+    /// Stages verified pieces in scheduler priority order and adds the
+    /// torrent again in memory storage. Readers wait during the swap.
+    /// After a successful move, TorrPlay attempts to delete the disk
+    /// directory and resume bitfield.
     async fn move_to_memory(
         &self,
         running: &Running,
@@ -1213,8 +1249,8 @@ impl LibrqbitEngine {
             torrent.state().live = Some(live);
             return Err(internal(anyhow::anyhow!("a disk torrent has no files")));
         };
-        // The pieces the readers need first, as far as the readahead budget
-        // goes and the files hold them.
+        // Stage verified pieces in scheduler priority order up to the
+        // configured readahead budget, before subtracting preload pins.
         let have = files.bitfield().bits();
         let budget = running.playback.readahead_bytes();
         let priorities = live.scheduler.priorities().map_err(internal)?;
@@ -1311,10 +1347,10 @@ impl LibrqbitEngine {
 
     /// Deletes a live torrent from the session and adds it again from
     /// `bytes` in `storage_mode`, starting from `initial_pieces`, with its
-    /// scheduler, whose readers wait meanwhile and then continue. If that
-    /// fails, it adds the torrent again in the storage mode it had, with the
-    /// pieces that storage records, and deletes `discard`, the directory a
-    /// failed move to disk prepared. If that fails too, the torrent fails.
+    /// scheduler, whose readers wait meanwhile and then continue. If adding
+    /// the torrent fails, rollback tries to add it in its previous storage
+    /// mode and attempts to remove any staging directory in `discard`.
+    /// The torrent fails if rollback cannot add it again.
     #[allow(clippy::too_many_arguments)]
     async fn swap(
         &self,
@@ -1348,7 +1384,7 @@ impl LibrqbitEngine {
                 .await
             {
                 Ok(added) => {
-                    torrent.state().live = Some(added);
+                    torrent.state().publish_live(added, running);
                     Ok(())
                 }
                 Err(failure) => {
@@ -1367,7 +1403,7 @@ impl LibrqbitEngine {
                         )
                         .await;
                     match restored {
-                        Ok(added) => torrent.state().live = Some(added),
+                        Ok(added) => torrent.state().publish_live(added, running),
                         Err(_) => {
                             let _ = scheduler.close();
                             torrent.state().failure = Some(Failure {
@@ -1483,9 +1519,8 @@ impl LibrqbitEngine {
         Some(failure)
     }
 
-    /// Cancels the streams of the torrent whose storage, cache key `key`,
-    /// failed a write.
-    fn storage_failed(&self, key: TorrentKey) {
+    /// Cancels playback after a failed write to the piece cache.
+    fn memory_storage_failed(&self, key: TorrentKey) {
         let torrents: Vec<_> = self
             .lock_torrents()
             .iter()
@@ -1496,22 +1531,72 @@ impl LibrqbitEngine {
             let live = state.live.as_ref()?;
             (live.cached.as_ref()?.key == key).then(|| (id.clone(), live.scheduler.clone()))
         });
-        if let Some((id, scheduler)) = found {
-            if let Ok(running) = self.running() {
-                running
-                    .preloads
-                    .fail_torrent(&id, "The torrent's storage failed a write.");
-            }
-            tracing::error!("a torrent's storage failed a write; its streams are canceled");
-            if let Err(error) = scheduler.close() {
-                tracing::error!(error = %redact(&format!("{error:#}")), "canceling the streams failed");
+        if let Some((id, scheduler)) = found
+            && let Ok(running) = self.running()
+        {
+            Self::cancel_failed_playback(
+                &running,
+                &id,
+                &scheduler,
+                "The torrent's storage failed a write.",
+            );
+        }
+    }
+
+    async fn disk_storage_failed(&self, failure: DiskFailure) {
+        let (Ok(running), Ok(torrent)) = (self.running(), self.torrent(&failure.id)) else {
+            return;
+        };
+        // Keep the report's reference weak so it cannot hold disk files
+        // open while a removal or storage swap holds the operation lock.
+        let _operations = torrent.operations.lock().await;
+        let (handle, scheduler) = {
+            let state = torrent.state();
+            let Some(live) = state.live.as_ref().filter(|live| {
+                live.files
+                    .as_ref()
+                    .is_some_and(|files| failure.files.ptr_eq(&Arc::downgrade(files)))
+            }) else {
+                return;
+            };
+            (live.handle.clone(), live.scheduler.clone())
+        };
+        Self::cancel_failed_playback(
+            &running,
+            &failure.id,
+            &scheduler,
+            "The torrent's disk storage failed.",
+        );
+        // librqbit requeues a piece when storage completion fails. Stop
+        // the live torrent here so it cannot keep requesting that piece.
+        if let Some(generation) = handle.live() {
+            match running.session.pause(&handle).await {
+                Ok(()) => {
+                    torrent.state().downloaded_before += generation.stats_snapshot().fetched_bytes;
+                }
+                Err(error) if matches!(handle.stats().state, TorrentStatsState::Live) => {
+                    tracing::error!(error = %redact(&format!("{error:#}")), "pausing a failed disk torrent failed");
+                }
+                _ => {}
             }
         }
     }
 
-    /// Restarts a live torrent that librqbit stopped with an error by adding
-    /// it again from its metainfo, since starting it in place would create
-    /// storage the cache has not attached.
+    fn cancel_failed_playback(
+        running: &Running,
+        id: &TorrentId,
+        scheduler: &TorrentScheduler,
+        detail: &str,
+    ) {
+        running.preloads.fail_torrent(id, detail);
+        tracing::error!("a torrent's storage failed; its streams are canceled");
+        if let Err(error) = scheduler.close() {
+            tracing::error!(error = %redact(&format!("{error:#}")), "canceling the streams failed");
+        }
+    }
+
+    /// Adds a failed torrent again from its metainfo so memory storage
+    /// reattaches to the cache and disk storage runs a full check.
     async fn restart_failed(
         &self,
         running: &Running,
@@ -1575,7 +1660,7 @@ impl LibrqbitEngine {
             .await
             .map_err(AddFailure::into_engine_error)?;
         let mut state = torrent.state();
-        state.live = Some(live);
+        state.publish_live(live, running);
         state.restart = None;
         state.failure = None;
         state.engine_error_logged = false;
@@ -1738,6 +1823,7 @@ impl Engine for LibrqbitEngine {
             directory,
             operations: tokio::sync::Mutex::new(()),
             state: Mutex::new(TorrentState {
+                id: id.clone(),
                 desired: desired_state,
                 storage_mode,
                 metadata,
@@ -1769,7 +1855,7 @@ impl Engine for LibrqbitEngine {
                     )
                     .await
                 {
-                    Ok(live) => torrent.state().live = Some(live),
+                    Ok(live) => torrent.state().publish_live(live, &running),
                     Err(failure) => {
                         self.lock_torrents().remove(id);
                         return Err(failure.into_engine_error());
@@ -1877,7 +1963,7 @@ impl Engine for LibrqbitEngine {
             .map_err(AddFailure::into_engine_error)?;
         let mut state = torrent.state();
         state.metadata = Some(Arc::new(inspected.metadata));
-        state.live = Some(live);
+        state.publish_live(live, &running);
         Ok(())
     }
 
@@ -1899,8 +1985,8 @@ impl Engine for LibrqbitEngine {
                 let handle = {
                     let mut state = torrent.state();
                     state.desired = DesiredState::Paused;
-                    // librqbit drops a failed torrent's storage, which
-                    // leaves the cache, so there is nothing to mark paused.
+                    // A failed memory torrent releases its cache storage
+                    // when librqbit stops it.
                     let failed = Self::engine_failure(&mut state).is_some();
                     state.live.as_ref().map(|live| {
                         let generation = live.handle.live();
@@ -1908,15 +1994,21 @@ impl Engine for LibrqbitEngine {
                         if !failed && let Some(cached) = &live.cached {
                             closed = closed.and(cached.set_started(false).map_err(Into::into));
                         }
-                        (live.handle.clone(), closed, generation, failed)
+                        (
+                            live.handle.clone(),
+                            closed,
+                            generation,
+                            failed,
+                            live.files.is_some(),
+                        )
                     })
                 };
-                if let Some((handle, started, generation, failed)) = handle {
+                if let Some((handle, started, generation, failed, uses_disk)) = handle {
                     started.map_err(internal)?;
-                    // librqbit stops a failed torrent itself, and a pause
-                    // racing that stop fails, so a torrent that failed, or
-                    // fails while it is paused, counts as paused.
-                    if !failed
+                    // A reported disk failure can precede the engine pause.
+                    // Ignore a pause error once a storage or engine failure
+                    // has been recorded.
+                    if (!failed || uses_disk)
                         && !handle.is_paused()
                         && matches!(handle.stats().state, TorrentStatsState::Live)
                         && let Err(error) = {
@@ -2321,8 +2413,7 @@ fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
     slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-/// Cancels the streams of each torrent the storage reports failed.
-async fn monitor_failures(
+async fn monitor_memory_failures(
     engine: Weak<LibrqbitEngine>,
     mut failed: mpsc::UnboundedReceiver<TorrentKey>,
 ) {
@@ -2330,14 +2421,174 @@ async fn monitor_failures(
         let Some(engine) = engine.upgrade() else {
             return;
         };
-        engine.storage_failed(key);
+        engine.memory_storage_failed(key);
+    }
+}
+
+async fn monitor_disk_failures(
+    engine: Weak<LibrqbitEngine>,
+    mut disk_failed: mpsc::UnboundedReceiver<DiskFailure>,
+    stop: CancellationToken,
+) {
+    let mut jobs = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            failure = disk_failed.recv() => {
+                let (Some(failure), Some(engine)) = (failure, engine.upgrade()) else {
+                    break;
+                };
+                // Each storage instance sends one report. A blocked handoff
+                // on one torrent must not hold up another torrent's stop.
+                jobs.spawn(async move { engine.disk_storage_failed(failure).await });
+            }
+            Some(result) = jobs.join_next() => {
+                if let Err(error) = result {
+                    tracing::error!(%error, "handling a disk storage failure failed");
+                }
+            }
+        }
+    }
+    jobs.abort_all();
+    while let Some(result) = jobs.join_next().await {
+        if let Err(error) = result
+            && !error.is_cancelled()
+        {
+            tracing::error!(%error, "handling a disk storage failure failed");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::future::Future;
+    use std::io::ErrorKind;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
 
+    use tokio::io::AsyncReadExt;
+    use torrplay_fixtures::catalog;
+
+    use super::*;
+    use crate::test_support::Seeder;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_disk_failure_leaves_storage_free_to_close_during_removal()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let engine = LibrqbitEngine::new(EngineConfig::new(
+            directory.path().to_owned(),
+            NetworkConfig::isolated(Vec::new()),
+        ));
+        engine.start().await?;
+        let id = TorrentId::from_random_bytes([1; 16]);
+        engine
+            .add_in(
+                &id,
+                &Source::Metainfo(catalog::single_small().metainfo().bytes),
+                DesiredState::Paused,
+                StorageMode::Disk,
+            )
+            .await?;
+        let running = engine.running()?;
+        let torrent = engine.torrent(&id)?;
+        let operation = torrent.operations.lock().await;
+        let live = torrent.state().live.take().unwrap();
+        let files = Arc::downgrade(live.files.as_ref().unwrap());
+        let mut report = pin!(engine.disk_storage_failed(DiskFailure {
+            id,
+            files: files.clone(),
+        }));
+        let pending = report
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending();
+
+        engine.delete_live(&running, live).await?;
+        let files_closed = files.upgrade().is_none();
+        drop(operation);
+        report.await;
+        engine.shutdown().await?;
+
+        assert!(pending, "the report waits for the ongoing removal");
+        assert!(
+            files_closed,
+            "the queued report leaves no disk handles open"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_resume_bitfield_write_failure_stops_playback_and_can_recover_in_memory()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut config = EngineConfig::new(
+            directory.path().to_owned(),
+            NetworkConfig::isolated(Vec::new()),
+        );
+        config.piece_wait = Duration::from_secs(600);
+        let engine = LibrqbitEngine::new(config);
+        engine.start().await?;
+        let spec = catalog::single_small();
+        let id = TorrentId::from_random_bytes([1; 16]);
+        engine
+            .add_in(
+                &id,
+                &Source::Metainfo(spec.metainfo().bytes),
+                DesiredState::Started,
+                StorageMode::Disk,
+            )
+            .await?;
+        let handle = {
+            let torrent = engine.torrent(&id)?;
+            let state = torrent.state();
+            let live = state.live.as_ref().unwrap();
+            live.files.as_ref().unwrap().fail_bitfield_writes();
+            live.handle.clone()
+        };
+        let mut reader = engine
+            .open_reader(&id, FileIndex(0), ByteRange::new(0, 1).unwrap())
+            .await?;
+        let seeder = Seeder::start_with_peers(
+            &spec,
+            &spec.metainfo().bytes,
+            &[engine.listen_addr().unwrap()],
+        )
+        .await?;
+
+        let mut bytes = Vec::new();
+        let read =
+            tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut bytes)).await;
+        let paused = tokio::time::timeout(Duration::from_secs(5), async {
+            while !handle.is_paused() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let status = engine.status(&id).await?;
+        let progress = handle.stats().progress_bytes;
+        let recovered = if paused.is_ok() {
+            match engine.change_storage_mode(&id, StorageMode::Memory).await {
+                Ok(()) => engine
+                    .open_reader(&id, FileIndex(0), ByteRange::new(0, 1).unwrap())
+                    .await
+                    .map(drop),
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
+        };
+        engine.shutdown().await?;
+        seeder.stop().await;
+
+        assert_eq!(read?.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+        assert!(bytes.is_empty());
+        paused?;
+        assert!(status.failure.is_some());
+        assert_eq!(progress, 0);
+        recovered?;
+        Ok(())
+    }
     #[tokio::test]
     async fn a_detached_failed_torrent_stays_failed_until_it_can_reattach() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;

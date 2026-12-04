@@ -88,10 +88,9 @@ at any moment. Clients must handle observed states added later.
   `failure` detail naming the cause. Retrieval is not retried, because peers
   would send the same metadata again. An uploaded torrent file with such
   metadata is `validation-failed` instead.
-- Retrieved metadata whose piece length exceeds cache capacity fails the
-  torrent the same way, with a `failure` detail naming the piece length and
-  the cache capacity, since the cache could never hold one of its pieces;
-  [ADR 5](adr/0005-storage.md) records why.
+- In memory storage, retrieved metadata whose piece length exceeds cache
+  capacity fails the torrent with a `failure` detail naming the piece
+  length and cache capacity. [ADR 5](adr/0005-storage.md) records why.
 - Until metadata is available, the files collection, its members, and their
   content return `lifecycle-conflict` (409).
 - When the server records retrieved metadata, it stores the torrent file the
@@ -124,23 +123,24 @@ piece cannot be written to storage or when retrieved metadata is invalid, as
 [Metadata retrieval](#metadata-retrieval) describes. A lack of reachable
 peers never fails a torrent.
 
-- The torrent's observed state becomes `failed` and `failure` describes the
-  cause. Its streams are canceled and its readers released. Its partial
-  pieces are discarded and their reservations released; its verified pieces
-  stay in the piece cache as for a paused torrent.
+- The torrent's `observed_state` becomes `failed` and `failure.detail`
+  contains the public error detail. TorrPlay cancels its streams and
+  releases its readers. A fatal memory storage failure releases that
+  torrent's cached pieces when the engine drops its storage.
 - Content requests to a failed torrent return `lifecycle-conflict`.
-- A failed torrent stays failed until the client sets its desired state to
-  `paused` and then to `started`. Starting clears `failure` and restarts the
-  torrent from its metadata, or retrieves metadata again if it had none.
+- To retry a failed torrent, set `desired_state` to `paused` and then
+  `started`. Starting clears the failure and restarts the torrent from
+  its metadata, or retrieves metadata again if it had none. A disk torrent
+  can also recover through a successful move to memory.
 - Deleting a failed torrent works as for any other torrent.
 
 ## Readers and streams
 
 - Each content GET that returns a body creates a reader, or continues an
-  idle reader for the same file, which owns a readahead window, pinned
-  ranges, and piece priorities. Of several idle readers for the file, the
-  stream continues the one nearest to its first byte. HEAD never creates a
-  reader.
+  idle reader for the same file. Each reader owns a readahead window and
+  piece priorities. Memory readers also pin cache ranges. Of several idle
+  readers for the file, the stream continues the one nearest to its first
+  byte. HEAD never creates a reader.
 - Response headers are sent without waiting for piece data. The stream then
   waits for each missing piece for at most the piece wait bound, 60 seconds
   by default, as [Settings](#settings) describes. A stream whose next piece
@@ -148,7 +148,7 @@ peers never fails a torrent.
 - When a stream ends or its client disconnects, the reader becomes an idle
   reader for at most the idle timeout, 30 seconds by default, so the player's
   next range request can continue it. An idle reader keeps its readahead
-  window and pins.
+  window and any cache pins.
 - At most 4 idle readers exist per torrent and 16 in total, by default. When
   a new idle reader would exceed either limit, the oldest idle reader in that
   scope is released first.
@@ -174,8 +174,8 @@ peers never fails a torrent.
 [ADR 9](adr/0009-disk-storage.md) decides how disk storage works. A torrent
 in disk storage keeps its verified pieces in files below the download
 directory, `downloads` in the data directory unless `--download-dir` or
-`TORRPLAY_DOWNLOAD_DIR` names another. Each torrent's files go in a
-directory named by its torrent ID, at the paths the API reports.
+`TORRPLAY_DOWNLOAD_DIR` names another. TorrPlay maps API paths to
+platform-safe filenames below a directory named by the torrent ID.
 TorrPlay owns these directories: others may read the files, but changing
 them is unsupported.
 
@@ -191,31 +191,36 @@ them is unsupported.
   changes. Another change of `storage_mode` meanwhile is
   `lifecycle-conflict`; other configuration changes and deletion are
   allowed.
-- Memory to disk copies the cache's verified pieces of the torrent into its
-  files. Disk to memory copies its readers' pinned and readahead pieces into
-  the cache, and deletes the torrent's directory once the transition
-  completes. Pieces completed during the copy are downloaded again when
-  read.
+- Memory to disk copies the torrent's verified cache pieces into its
+  files. Disk to memory seeds the cache with verified pieces in scheduler
+  priority order, up to the configured readahead budget before subtracting
+  memory preload pins. After the engine starts using memory storage, it
+  attempts to delete the disk directory and resume bitfield before the
+  application records the new mode. Pieces completed during the copy are
+  downloaded again when read.
 - Streams and readers, idle ones included, continue across a transition at
   their positions: reads wait, within the piece wait bound, while the
   engine adds the torrent again with the other storage. The torrent's peer
   connections close and peers reconnect.
-- A transition that fails returns the torrent to the storage mode in
-  effect. The configuration's `storage_mode` returns to it too, with a new
-  ETag, and the torrent resource's `storage_failure` names the target and
-  the cause until the next change of storage mode or a restart. A failed
-  transition is not retried; a failed move to disk leaves no directory. If
-  returning fails as well, the torrent fails.
-- A torrent still retrieving metadata may be set to `disk`; it uses disk
-  storage once metadata arrives, or returns to `memory` as a failed
-  transition does if the checks fail then.
+- A staging error can leave the original torrent in place. If adding the
+  replacement fails, TorrPlay tries to restore the previous mode and
+  fails the torrent if that rollback also fails. For a reported
+  transition failure, `storage_failure` names the target and cause until
+  the next change of storage mode or a restart. TorrPlay attempts to
+  revert the configured mode, with a new ETag on success. Staging or
+  replacement-add failures during a move to disk trigger a cleanup
+  attempt. See [ADR 9](adr/0009-disk-storage.md#transitions) for
+  interruption and persistence errors.
+- A torrent still retrieving metadata can be set to `disk`. TorrPlay
+  records the mode immediately and checks disk storage when metadata
+  arrives. The selected mode persists if those checks fail.
 - Torrents in disk storage upload, as
-  [ADR 3](adr/0003-peer-behavior-for-evicted-pieces.md) decides. Their
-  pieces never count toward cache usage, and their readers neither pin
-  pieces nor share the readahead budget.
-- A failed write or read of a disk torrent's files, for example on a full
-  filesystem, fails the torrent. Starting it again checks its data in full
-  and downloads whatever is missing. Its data stays through a failure.
+  [ADR 3](adr/0003-peer-behavior-for-evicted-pieces.md) decides. Their pieces
+  stay on disk, and their readers share a readahead budget per torrent.
+- A runtime engine read, data write, or resume bitfield write failure
+  fails a disk torrent. Pausing and then starting it runs a full check
+  and marks missing or changed pieces for download. Its files stay
+  through a failure.
 
 ## Background downloads
 
@@ -350,10 +355,10 @@ only until the application restarts.
   without counting as evictions. Pending allocations are released at once.
   `/api/v1/cache/statistics` reflects the remaining charges for buffers kept
   for reuse or awaiting background teardown.
-- Deleting a torrent in disk storage, or in a transition to or from it,
-  deletes its directory in the download directory, files included, after
-  the deletion is stored. Nothing else deletes disk data, except a
-  transition to memory storage.
+- After storing the deletion of a disk torrent or one transitioning to or
+  from disk storage, TorrPlay attempts to remove its directory and resume
+  bitfield. The startup sweep retries cleanup. A successful move to
+  memory storage also attempts this cleanup.
 - Creating a torrent with the same info hash afterward creates a new torrent
   with a new ID.
 
@@ -981,20 +986,22 @@ local filesystem, as [ADR 8](adr/0008-database.md) requires.
   metadata; one without starts retrieving it if its desired state is
   `started`. The piece cache starts empty, so a memory torrent's content is
   downloaded again.
-- A disk torrent starts by sampling the pieces claimed by its resume
-  bitfield. If every sampled piece passes its hash check, startup uses the
-  bitfield and skips the full check. If a sampled piece has a hash mismatch
-  or cannot be read, the engine runs the full check and marks any invalid
-  pieces as missing. After an unclean shutdown, disk torrents always check
-  their data in full before `/readyz` reports ready.
-- A transition that a crash interrupted runs again from the start. Entries
-  in the download directory named like a torrent ID that belong to no disk
-  torrent, such as those an interrupted deletion left, are deleted.
+- After a clean shutdown, an available resume bitfield can let a disk
+  torrent skip a full check. The engine hashes a sample of the pieces
+  claimed by the bitfield. If it finds a hash mismatch or cannot read a
+  sampled piece, it runs a full check and marks invalid pieces as missing.
+  After an unclean shutdown, existing disk torrents check their data in
+  full before `/readyz` reports ready.
+- The startup sweep attempts to remove entries named like torrent IDs
+  that belong to neither disk torrents nor pending disk transitions.
+  After restoration, TorrPlay retries storage transitions in the background
+  for successfully restored torrents whose configured and stored modes
+  still differ.
 - A failure does not survive a restart: a started torrent that had failed
   starts again, and fails again if its cause remains.
-- A stored torrent the engine no longer accepts, such as one whose piece
-  length exceeds a smaller cache capacity, is restored as `failed`, with a
-  `failure` detail naming the cause, rather than dropped.
+- A stored torrent the engine rejects is restored as `failed`, with a
+  `failure` detail naming the cause. For example, a memory torrent may
+  have pieces larger than the new cache capacity.
 - If the database cannot be opened, for example because it is damaged or
   was written by a newer schema, the application stops with an error naming
   the cause instead of starting without its torrents.
@@ -1065,21 +1072,21 @@ peers can supply again.
   state while the gate is held. A viewing read that would release an
   unread hold and a viewing deletion return `503 engine-unavailable`.
 - The records are then replaced in one write transaction, matching torrents
-  by ID. Torrents the backup lacks are deleted as [Deletion](#deletion)
-  describes, their disk data included, even one with the info hash of a
-  torrent the backup holds under another ID, such as one added again since
-  the backup was written. The backup's torrents, profiles, and settings
-  take the place of the current ones, with their IDs and creation times, so
-  links, content URLs, and cursors carry over, and so do the device
-  profile's resume positions that televisions read. A failed write is an
-  `internal-error`, and nothing changes.
-- A torrent the backup holds in disk storage keeps its directory in the
-  download directory; every other entry named like a torrent ID is deleted,
-  as at startup.
+  by ID. The records of torrents the backup lacks are removed, even when
+  the same info hash appears in the backup under another ID. The backup's
+  torrents, profiles, and settings replace the current ones. The restored
+  records keep their IDs and creation times, so links, content URLs,
+  cursors, and the device profile's resume positions carry over. A failed
+  write returns `internal-error` and leaves the records intact.
+- In the background, TorrPlay sweeps entries named like torrent IDs,
+  including existing orphans. It attempts to remove directories and
+  resume bitfields outside the set of torrent IDs the backup records in
+  disk storage.
 - Configurations and the settings take new ETags, so a conditional request
-  from before the restore fails with `412`. The settings apply at once, as
-  a `PATCH`'s would: the DLNA media server, the DHT, the cache capacity, and
-  the log level follow them, and command-line overrides stay in effect.
+  from before the restore fails with `412`. The application publishes
+  the restored settings before responding. Engine settings and DHT
+  changes apply during the background restore. Command-line overrides
+  stay in effect.
 - The response, `204`, follows the write. The application then ends every
   stream, reader, preload, and viewing, forgets its temporary torrents, and
   restores the torrents as [Restarts](#restarts) describes: until it is
@@ -1101,9 +1108,9 @@ peers can supply again.
   its database alone. `torrplay backup create` writes the archive a
   download would to a file that must not exist yet, and refuses a data
   directory without a database. `torrplay backup restore` checks an
-  archive as the API does, then replaces the records in one transaction;
-  the next start adds the restored torrents and deletes the download
-  directory's entries of torrents not kept on disk, as at any startup.
+  archive as the API does, then replaces the records in one transaction.
+  On the next start, the startup sweep attempts to remove orphaned disk
+  data before TorrPlay adds the restored torrents.
   Both fail while the application runs, since it holds the database.
 
 ## Settings
@@ -1144,9 +1151,10 @@ log level. Overrides follow one rule:
 - The whole patch is validated, including that the per-torrent idle reader
   limit does not exceed the total, before anything changes. A change that
   shrinks the cache capacity is then applied before it is stored, since the
-  engine refuses a capacity below the piece length of a torrent it holds,
-  which is `422 validation-failed` naming `cache_capacity_bytes`. Any other
-  change is stored first, as [Persistence](#persistence) describes, and
+  engine refuses a capacity below the piece length of a memory torrent
+  registered in the cache. The response is `422 validation-failed` naming
+  `cache_capacity_bytes`. Any other change is stored first, as
+  [Persistence](#persistence) describes, and
   then applied, since applying it cannot be refused. A failed write is an
   `internal-error` that leaves the settings as they were: a change already
   applied is undone, although the pieces it evicted and the idle readers it
@@ -1167,9 +1175,9 @@ log level. Overrides follow one rule:
   bounded fallback does. Cache usage can remain above the new capacity while
   buffers await teardown, partial pieces are in progress, or active readers
   pin their current pieces. No new piece is admitted while usage exceeds
-  capacity, and streams stay byte-correct. A torrent added or retrieving
-  metadata while the capacity shrinks is checked against the new capacity,
-  as [Creation](#creation) describes for pieces longer than the cache.
+  capacity, and streams stay byte-correct. A memory torrent added or
+  retrieving metadata while the capacity shrinks is checked against the
+  new capacity, as [Creation](#creation) describes.
 - The temporary torrents' idle time and progress retention apply at the
   next check for unwatched torrents and expired progress, within 10
   seconds. The grace duration applies to future grace periods. A lower

@@ -1285,7 +1285,7 @@ pub struct Settings {
     ///Whether started torrents in disk storage download the pieces they lack while no reader exists. Applies at once: turned off, torrents request only the pieces readers need, and requests already sent finish; turned on, background downloads resume unless playback is active.
     #[serde(default)]
     pub background_downloads_enabled: bool,
-    ///The capacity of the global piece cache that every torrent in memory storage mode shares. The readahead budget is half of it. It must be at least the piece length of every torrent with metadata. Applies at once. Growing it admits the pieces waiting for room. Shrinking it evicts verified, unpinned pieces and releases idle readers when nothing else can be evicted. Cache usage can remain above the new capacity while buffers await teardown, partial pieces are in progress, or active readers pin their current pieces. No new piece is admitted while usage exceeds capacity.
+    ///The capacity of the global piece cache that every torrent in memory storage mode shares. The readahead budget is half of it. It must be at least the piece length of every memory torrent registered in the cache. Applies at once. Growing it admits the pieces waiting for room. Shrinking it evicts verified, unpinned pieces and releases idle readers when nothing else can be evicted. Cache usage can remain above the new capacity while buffers await teardown, partial pieces are in progress, or active readers pin their current pieces. No new piece is admitted while usage exceeds capacity.
     ///Constraint: minimum=4194304, maximum=68719476736
     #[serde(default)]
     pub cache_capacity_bytes: i64,
@@ -2047,7 +2047,7 @@ pub struct BackupTorrentConfiguration {
 pub type Year = i32;
 ///The title clients show instead of the metadata's name, or null to show the name. Normalized on write, as docs/lifecycle.md describes, to 1 to 1024 characters without control characters. It defaults to null.
 pub type Title = String;
-///Where a torrent keeps piece data. In memory storage it holds pieces in the global piece cache, which evicts them, downloads the pieces its readers need, and never uploads, because evicted pieces cannot be served. In disk storage it keeps verified pieces in files below the download directory and uploads them, and deleting the torrent deletes the files. Clients must handle values added later.
+///Where a torrent keeps piece data. In memory storage it holds pieces in the global piece cache, which evicts them, downloads the pieces its readers need, and never uploads, because evicted pieces cannot be served. In disk storage it keeps verified pieces in files below the download directory and uploads them. Deleting the torrent includes an attempt to remove its directory and resume bitfield. The startup sweep attempts to remove leftovers. Clients must handle values added later.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum StorageMode {
     #[default]

@@ -48,12 +48,11 @@ librqbit, at the fork's revision, behaves as follows:
   the torrent from the session and adding it again, which closes its peer
   connections and its file streams. The adapter already does this to
   restart a failed torrent.
-- Before a torrent starts, librqbit checks its data: it hashes every piece
-  through the storage, unless the session's fastresume supplies a bitfield,
-  which it then validates by hashing a sample of pieces. A full check of a
-  disk torrent reads all its data. Its files grow sparsely, so a single
-  piece near the end of a large file makes the check hash the zeros before
-  it.
+- Before a torrent starts, librqbit can use a bitfield supplied by
+  fastresume. It hashes a sample of the recorded pieces before deciding
+  whether to use the bitfield. A full check of a disk torrent reads all
+  its data. Its files grow sparsely, so a single piece near the end of a
+  large file makes the check hash the zeros before it.
 - Fastresume is available only with the session's persistence, which also
   persists the torrent list. TorrPlay's database holds that list.
 - librqbit's file storage writes to the paths the metadata names, below the
@@ -61,7 +60,8 @@ librqbit, at the fork's revision, behaves as follows:
   component, and duplicate paths. It does not reject names that Windows
   reserves or cannot hold, nor paths that differ only in case or Unicode
   normalization, which case-insensitive filesystems treat as one file.
-- Storage calls `on_piece_completed` once a piece passes its hash check.
+- The engine calls the storage hook `on_piece_completed` once a piece
+  passes its hash check.
 
 Go TorrPlay, the behavioral reference, writes a file-storage torrent's data
 below a configured path, at the torrent's name. Deleting such a torrent,
@@ -134,9 +134,9 @@ directories and their resume bitfields while TorrPlay is stopped. Use a
 directory dedicated to this TorrPlay instance. TorrPlay treats entries named
 like torrent IDs as its own and leaves other entries alone.
 
-Each disk torrent has one directory, named by its torrent ID (option A). It
-holds the torrent's files at the paths the API reports for them, so the
-first component is the torrent's name. The torrent's resume bitfield, which
+Each disk torrent has one directory, named by its torrent ID (option A).
+TorrPlay maps the API paths to platform-safe filenames below that
+directory. The torrent's resume bitfield, which
 [recovery](#restarts-and-recovery) uses, lives beside the directory, in a
 file named by the torrent ID with the extension `.have`, so no path from
 metadata can collide with it. TorrPlay owns both. While the application runs,
@@ -169,22 +169,22 @@ names the files.
 
 ### Retention and deletion
 
-A torrent's directory exists only while it uses disk storage, or while a
-transition to or from it is in progress.
+A torrent uses a disk directory while it uses disk storage or is
+transitioning to or from it. Failed cleanup can leave files for the
+[startup sweep](#restarts-and-recovery).
 
-- **Deleting a torrent in disk storage deletes its directory** (option A).
-  The contract states this in the deletion operation and in the storage
-  mode's description, so it is never an undocumented wipe. The record is
-  deleted first, and the directory afterward, so a crash in between leaves
-  an orphan directory, which [recovery](#restarts-and-recovery) removes. A
-  user who wants to keep the files copies them out first.
-- **A transition from `disk` to `memory` deletes the directory** once the
-  transition completes. Memory storage keeps nothing on disk.
-- Nothing else deletes disk data. In particular, pausing, failing, starting
-  again, a restart, and a change of cache capacity keep it.
+- **Deleting a disk torrent includes data cleanup** (option A). The
+  contract states this in the deletion operation and in the storage mode's
+  description. TorrPlay deletes the record first, then attempts to delete
+  the directory and resume bitfield. The startup sweep retries cleanup
+  of leftover files. To keep the files, copy them out first.
+- **A successful move from `disk` to `memory`** attempts to delete the
+  directory and resume bitfield before recording the new mode.
+- Pausing, failing, starting again, or changing cache capacity preserves
+  disk data. The startup sweep preserves data that still belongs to a
+  disk torrent or a pending storage transition.
 
-Deleting the directory closes the torrent's files first, because Windows
-cannot delete files that are open.
+TorrPlay closes the torrent's files before attempting cleanup.
 
 ### Requesting disk storage
 
@@ -208,9 +208,9 @@ configuration changes are:
 - A request for `memory` storage of a disk torrent whose pieces are longer
   than cache capacity is `unsupported-torrent`, since the piece cache could
   never hold one of its pieces.
-- A torrent still retrieving metadata can be set to `disk`. The checks
-  then run when its metadata arrives; if they fail, it goes back to
-  `memory`, as a failed transition does.
+- A torrent still retrieving metadata can be set to `disk`. TorrPlay
+  records the mode immediately and checks disk storage when metadata
+  arrives. The torrent keeps its selected mode if those checks fail.
 
 A change of storage mode is stored with the configuration and answered at
 once, like a change of desired state. The transition runs afterward, and
@@ -225,11 +225,11 @@ A transition deletes the torrent from the session and adds it again with
 the other storage (option A), keeping the torrent's ID, metadata, original
 metainfo bytes, configuration, and scheduler.
 
-Fork patch P10 lets the adapter give librqbit a torrent's bitfield of
-verified pieces when it adds the torrent. librqbit then validates it by
-sampling, as it validates fastresume data, instead of running the full
-check. Every transition and every restart of a disk torrent supplies one, so
-no transition rereads data it already knows.
+Fork patch P10 lets the adapter give librqbit an initial bitfield of
+verified pieces when it adds the torrent. Storage transitions supply a
+bitfield for the pieces they carry over. librqbit runs a full check if the
+bitfield has the wrong length or sets bits past the last piece. It also
+runs a full check if a sampled piece has a hash mismatch or cannot be read.
 
 **Memory to disk:**
 
@@ -247,23 +247,27 @@ no transition rereads data it already knows.
 
 **Disk to memory:**
 
-1. Read the verified pieces that the torrent's readers pin, and the rest of
-   their readahead windows as far as the readahead budget allows. Stage those
-   bytes while the torrent is still in disk storage. If detached buffers
-   being freed would cover the shortfall, wait up to five seconds for cache
-   capacity. If the wait expires, the torrent stays in disk storage.
+1. Use the scheduler's piece priorities to select verified pieces up to
+   the configured readahead budget before subtracting memory preload pins.
+   Stage those bytes while the torrent is still in disk storage. If
+   detached buffers being freed would cover the shortfall, wait up to
+   five seconds for cache capacity. If the wait expires, the torrent
+   stays in disk storage.
 2. Delete the torrent from the session, closing its peer connections. Add
    it again with memory storage, seed the cache with the staged pieces
    during initialization, and use their bitfield. The torrent stops
    uploading.
-3. Record the storage mode in effect as `memory`.
-4. Close and delete the torrent's directory.
+3. Attempt to delete the torrent's disk directory and resume bitfield.
+   The engine logs cleanup errors and leaves any remaining files for the
+   startup sweep.
+4. Record `memory` as the storage mode in effect in the database.
 
 In both directions, pieces completed between the copy and adding the
 torrent again are not carried over; they are downloaded again when read.
 
-**Active readers continue** (option C). The torrent's scheduler, with its
-readers, their positions, pins, and priorities, survives the transition.
+**Active readers continue** (option C). The torrent keeps its scheduler,
+readers, and their positions. The scheduler plans piece priorities and
+cache pins for the new storage mode.
 While the torrent is added again, reads wait, as for a missing piece, within
 the piece wait bound. Then each reader reopens its file stream on the new
 torrent at its position and continues, so a stream in progress delivers the
@@ -271,81 +275,99 @@ same bytes it would have. Idle readers continue the same way. The torrent's
 peers reconnect after the transition, which a reader waiting for a piece
 that was not carried over sees as latency.
 
-**Rollback.** A transition that fails, for example because the directory
-cannot be created, a copy or flush fails, or adding the torrent again fails,
-returns the torrent to the storage mode in effect:
+**Rollback.** A staging error, such as when the disk directory cannot
+be prepared or a copy or flush fails, can leave the original torrent in
+place. If adding the replacement fails after removing the original,
+TorrPlay attempts to add the torrent again in its previous mode:
 
 - From memory toward disk, the torrent stays in memory storage, or is added
-  again with it, and its directory is deleted. Pieces the cache lost while
-  the torrent was added again are downloaded again when read.
-- From disk toward memory, the torrent is added again with disk storage and
-  its resume bitfield, and its directory is kept.
-- The stored configuration's `storage_mode` returns to the storage mode in
-  effect, with a new version and ETag, so the configuration never names a
-  storage mode the torrent cannot reach. The torrent resource reports
-  `storage_failure`, with the target storage mode and a detail, until the
-  next change of storage mode or a restart.
-- Readers continue as during a transition. If rollback itself fails, the
-  torrent fails, with a `failure` detail, and its readers are canceled as
-  for any failure.
+  again with it. TorrPlay attempts to remove its disk directory and resume
+  bitfield. The startup sweep retries cleanup. Pieces the cache lost
+  while the torrent was added again are downloaded again when read.
+- From disk toward memory, the torrent keeps its directory. A failure
+  before leaving the session keeps the current disk torrent. If the
+  adapter already removed it, rollback adds it again with its resume
+  bitfield.
+- For a reported transition failure, TorrPlay attempts to revert the
+  configured `storage_mode`. If that write succeeds, the configuration
+  has a new version and ETag. The torrent resource reports
+  `storage_failure` with the target and a detail until the next storage
+  mode change or restart.
+- Readers continue after successful rollback. If adding the original
+  torrent again fails, the torrent reports a failure and its readers
+  are canceled.
 
-A failed transition is not retried on its own; the client asks again. Only
-a transition that a crash interrupted runs again, at startup.
+A session-removal error can interrupt the swap before rollback. If the
+engine switches successfully but the database write fails, TorrPlay
+logs the error and continues using the new mode for the current run.
+At startup, the stored mode determines restoration and any transition
+retry.
+
+When TorrPlay saves the reverted configuration after a transition fails,
+the client must request another attempt. If the rollback write fails,
+the configured and stored modes can still differ at startup. TorrPlay
+can then retry the transition, as it does after an interruption.
 
 ### Disk torrents and the piece cache
 
-A disk torrent's pieces never enter the piece cache, apart from the copy
-during a transition. Its readers keep their readahead windows and piece
-priorities, but pin nothing and do not share the readahead budget, which
-divides cache capacity among memory torrents' readers. Each reader's window
-is the whole readahead budget, the window a lone reader of a memory torrent
-gets. Cache capacity does not limit a disk torrent's piece length, since the
-cache never holds its pieces, and a smaller cache capacity is checked only
-against the piece lengths of memory torrents. Active playback includes disk
-torrents' readers, so they pause background downloads too.
+Memory readers share the readahead budget left after memory preload pins.
+Each disk torrent gets that same amount as a separate budget and divides
+it among its readers. Disk readers keep their readahead windows and piece
+priorities. Only memory readers pin cache pieces. Cache capacity limits
+piece length in memory storage. Active playback includes disk torrents'
+readers, so they pause background downloads too.
 
 ### Restarts and recovery
 
 The database records each torrent's storage mode in effect beside the
-configuration's, and the application records a clean shutdown. At startup,
-before `/readyz` reports ready:
+configuration's, and the application records a clean shutdown. Before
+`/readyz` reports ready, TorrPlay attempts the startup sweep and restores
+torrents in their recorded storage modes:
 
-1. **Orphans.** Every entry in the download directory named like a torrent
-   ID, with or without the `.have` extension, is deleted unless a torrent
-   with that ID uses disk storage or has a transition to or from it. This
-   finishes deletions and transitions that a crash interrupted.
-2. **Interrupted transitions.** A torrent whose configuration and storage
-   mode in effect differ, because a crash interrupted its transition, runs
-   it again from the start. After the restart, the cache is empty, so memory
-   to disk copies nothing. A directory left from the interrupted attempt is
-   reused only through a resume bitfield written in step 3; without one, it
-   is deleted and created again.
-3. **Disk torrents** are added with their resume bitfields, so they start
-   without rereading their data.
-4. **After an unclean shutdown**, the resume bitfields are not trusted. A
+1. **Orphans.** The sweep attempts to remove entries named like a torrent ID,
+   with or without the `.have` extension, when no disk torrent or pending
+   storage transition owns them.
+2. **After a clean shutdown**, TorrPlay supplies any available resume
+   bitfield when adding an existing disk torrent. An accepted bitfield
+   avoids a full check after the engine hashes a sample. If the bitfield
+   is missing or rejected, the engine checks existing files in full.
+3. **After an unclean shutdown**, the resume bitfields are not trusted. A
    process crash leaves the data and the bitfield in the operating system's
    cache, which writes both, but a power loss or an operating system crash
    can keep a bitfield newer than the data it describes. Disk torrents then
-   run the full check, and their readiness waits for it. The check is the
-   cost of never serving unverified bytes.
+   run a full check to rebuild the verified piece set from their files.
+   Readiness waits for that check.
 
-The resume bitfield is updated as pieces pass their hash check, after the
-piece's data is written, through the storage's `on_piece_completed`.
+After the restore, TorrPlay retries storage transitions in the background
+for successfully restored torrents whose configured and stored modes
+still differ. A retried move to disk can carry over only pieces fetched
+into the new cache. The retried copy replaces the resume bitfield with
+the pieces it stages.
+
+The engine calls storage's `on_piece_completed` after writing and verifying
+the piece data. The engine marks the piece complete only after storage
+successfully updates the resume bitfield.
 
 ### Failures and recovery at runtime
 
-- **A failed write** fails the torrent, as for memory storage, with a
-  `failure` detail that names the cause, such as a full filesystem.
-- **A failed read**, such as of a file emptied from outside, also fails the
-  torrent, and a stream that needs the data ends. A file deleted from
-  outside stays readable through the handle the torrent holds, on Unix,
-  until the torrent closes it.
-- Failed reads during a torrent's first check are expected, since its
-  files do not hold what it has not downloaded, and fail nothing.
-- **Starting a failed disk torrent again** runs the full check, ignoring its
-  resume bitfield, so it downloads again whatever went missing or changed.
-- A torrent's directory and data stay through a failure; only deletion and
-  a transition to memory delete them.
+- A runtime engine storage read, data write, or resume bitfield write
+  failure sets `observed_state` to `failed` and reports an engine failure
+  in `failure.detail`. The failure monitor then cancels streams, fails
+  preloads, and pauses the torrent in the engine to stop peer activity.
+  The configured `desired_state` stays in effect. On Unix, an externally
+  deleted file can remain readable through an open handle until TorrPlay
+  closes it.
+- A read error while staging data for a move to memory fails the storage
+  transition and is reported in `storage_failure`.
+- The first check can read missing data. TorrPlay starts recording runtime
+  storage failures after that check.
+- **Pausing and then starting a failed disk torrent** runs a full check
+  and marks missing or changed pieces for download.
+- A successful move from failed disk storage to memory uses the torrent's
+  configured desired state. When it is `started`, playback can open new
+  streams once the replacement starts.
+- A storage failure leaves the torrent's directory and data in place.
+  Deleting the torrent or moving it to memory can remove them.
 
 ### Upload
 
@@ -360,21 +382,20 @@ that has become a memory torrent.
 - The contract gains a writable `storage_mode` in the configuration and in
   creation requests, `storage_transition` and `storage_failure` in the
   torrent resource, and the `insufficient-storage` problem type. The
-  deletion operation states that it deletes a disk torrent's data.
-- The fork gains P10, a per-torrent initial bitfield that replaces the full
-  check. It is small and independent of TorrPlay's other patches.
+  deletion operation describes cleanup of disk data.
+- The fork gains P10, a per-torrent initial bitfield that skips the full
+  check when librqbit accepts the bitfield.
 - TorrPlay implements its own disk storage, with the path mapping and the
   resume bitfield, rather than librqbit's file storage.
-- The download directory must not hold anything else named like a torrent
-  ID, since startup deletes such entries.
+- Use a dedicated download directory. The startup sweep treats entries
+  named like torrent IDs as TorrPlay's data.
 - A transition costs one reconnection to the swarm, and pieces completed
   during the copy are downloaded again.
 - After an unclean shutdown, startup can take as long as reading every disk
   torrent's data.
 - Files are named by percent-encoded components where the platforms
   disagree, so a few names on disk differ from the paths the API reports.
-- Users cannot keep a disk torrent's files after deleting it, other than by
-  copying them out first.
+- Copy a disk torrent's files out before deleting it to keep them.
 
 ## Open questions
 

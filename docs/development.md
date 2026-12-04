@@ -1772,12 +1772,13 @@ The workspace has thirteen members:
   builds. It knows nothing of engines or HTTP frameworks.
 - `crates/torrplay-engine` holds `LibrqbitEngine`, which implements the
   `Engine` trait over librqbit, and beneath it the piece cache, its evictor
-  task, the librqbit storage over it, and the scheduler that turns readers
-  into piece priorities. Its tests run the engine against local seeders on
-  isolated loopback sessions, and keep milestone 2's experiments against
-  librqbit, one file per experiment, as ADR 2's capability report records.
-  Its `faults` feature lets tests make a torrent's storage fail; the
-  storage failure test needs it, so it runs only with `--all-features`.
+  task, memory and disk storage, and the scheduler that turns readers into
+  piece priorities. Its tests run the engine against local seeders on
+  isolated loopback sessions. Milestone 2's librqbit experiments remain one
+  file per experiment, as ADR 2's capability report records. The memory
+  storage failure integration test requires the `faults` feature. The
+  resume bitfield failure and disk cleanup regressions run as engine unit
+  tests.
 - `crates/torrplay-server` is the HTTP server: an axum router serving every
   operation of `api/openapi.yaml` over the `Engine` trait. Its tests start it
   on a loopback port with `FakeEngine`, check every exchange against the

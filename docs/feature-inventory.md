@@ -149,8 +149,9 @@ These differ from Go TorrPlay by decision; the linked documents record why.
 - Pausing and starting are a torrent's writable desired state, and storage
   mode transitions report their progress and failure on the torrent
   ([lifecycle](lifecycle.md)).
-- Deleting a disk torrent deletes its data; no other operation does, apart
-  from a transition to memory storage ([ADR 9](adr/0009-disk-storage.md)).
+- Deleting a disk torrent or moving it to memory includes an attempt to
+  remove its directory and resume bitfield. The startup sweep retries
+  cleanup ([ADR 9](adr/0009-disk-storage.md)).
 - Torrents in memory storage do not upload
   ([ADR 3](adr/0003-peer-behavior-for-evicted-pieces.md)).
 - A preload covers a byte offset, not a playback position, expires at a

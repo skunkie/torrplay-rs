@@ -127,8 +127,7 @@ pub enum EngineError {
         /// The free space where its files would go.
         available_bytes: u64,
     },
-    /// A storage mode transition failed and the torrent returned to the
-    /// storage mode in effect; the detail names the cause.
+    /// A storage mode transition failed. The detail names the cause.
     #[error("the storage mode transition failed: {detail}")]
     TransitionFailed {
         /// Why, for the torrent resource's `storage_failure`.
@@ -419,10 +418,10 @@ pub trait Engine: Send + Sync + 'static {
     /// Adds a torrent as [`add`](Self::add) does, in `storage_mode`. A
     /// torrent file in disk storage whose files the download directory
     /// cannot hold is [`SourceRejection::Unsupported`], and one with too
-    /// little free space for them [`EngineError::InsufficientStorage`];
-    /// nothing is added then. A disk torrent with data from before starts
-    /// from its resume bitfield. A magnet URI in disk storage is checked once
-    /// its metadata arrives.
+    /// little free space for them [`EngineError::InsufficientStorage`].
+    /// A disk torrent can start from a resume bitfield when the engine
+    /// accepts it and startup permits reuse. A magnet URI in disk storage
+    /// is checked once its metadata arrives.
     fn add_in(
         &self,
         id: &TorrentId,
@@ -455,13 +454,12 @@ pub trait Engine: Send + Sync + 'static {
         storage_mode: StorageMode,
     ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
-    /// Moves a torrent to `storage_mode`, as ADR 9 decides, and returns once
-    /// it is in effect. Its streams and readers continue across it. A
-    /// transition that fails returns the torrent to the storage mode it had
-    /// and is [`EngineError::TransitionFailed`]; one the engine's shutdown
-    /// interrupts is [`EngineError::Unavailable`] and is not undone. A
-    /// torrent without metadata changes at once, and uses the storage mode
-    /// once metadata arrives.
+    /// Moves a torrent to `storage_mode` and returns when the engine uses it.
+    /// Readers continue after a successful swap or rollback. If adding the
+    /// replacement fails, the engine tries to restore the previous mode.
+    /// If that also fails, it fails the torrent and cancels its streams.
+    /// A torrent without metadata records the mode for use when metadata
+    /// arrives.
     fn change_storage_mode(
         &self,
         id: &TorrentId,
@@ -496,22 +494,21 @@ pub trait Engine: Send + Sync + 'static {
     /// Removes a torrent, cancels its readers, stops metadata retrieval,
     /// closes its peer connections, and detaches its cached pieces without
     /// counting evictions. Detached buffers stay charged until background
-    /// teardown frees them. A torrent in disk storage also loses its
-    /// directory and resume bitfield once its files are closed.
+    /// teardown frees them. For disk storage, the engine closes its files
+    /// and attempts to remove the directory and resume bitfield.
     fn remove(&self, id: &TorrentId) -> impl Future<Output = Result<(), EngineError>> + Send;
 
-    /// Removes every torrent, as [`remove`](Self::remove) does, except that
-    /// the torrents of `keep` keep their directories and resume bitfields,
-    /// then deletes every entry of the download directory named like a
-    /// torrent ID outside `keep`, for a restore that adds torrents again.
+    /// Removes torrents for a restore, preserving directories and resume
+    /// bitfields for IDs in `keep`. It then attempts to remove remaining
+    /// entries named like torrent IDs outside `keep`.
     fn remove_all(
         &self,
         keep: &HashSet<TorrentId>,
     ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
-    /// Returns a torrent's metadata, once available, and failure. Retrieved
-    /// metadata whose piece length exceeds cache capacity fails the torrent,
-    /// with a detail naming both lengths.
+    /// Returns a torrent's metadata, once available, and failure. In memory
+    /// storage, metadata with pieces longer than the cache capacity fails
+    /// the torrent with a detail naming both lengths.
     fn status(
         &self,
         id: &TorrentId,

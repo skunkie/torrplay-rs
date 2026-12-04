@@ -1584,12 +1584,11 @@ pub async fn create_backup(
     .await??)
 }
 
-/// Restores the archive at `archive` to `store`, a stopped application's
-/// whose records are `stored`, as `PUT /api/v1/backup` would: the archive
-/// is checked whole, with `inspect` reading each torrent's source, before
-/// every record is replaced in one transaction. The next start adds the
-/// restored torrents and deletes the disk data of those no longer kept on
-/// disk.
+/// Restores `archive` into the stopped application's `store`. It checks
+/// the entire archive, using `inspect` for each torrent's source, before
+/// replacing the stored records in one transaction. On the next start,
+/// the application attempts to remove orphaned disk data and adds the
+/// restored torrents.
 pub async fn restore_backup(
     store: &Store,
     stored: &Contents,
