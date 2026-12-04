@@ -36,6 +36,7 @@ settings=/etc/torrplay/torrplay.env
 drop_in=/etc/systemd/system/torrplay.service.d
 client_help=/usr/share/doc/torrplay-client/help/index.html
 client_help_launcher=/usr/share/applications/org.torrplay.client.help.desktop
+client_help_icon=/usr/share/icons/hicolor/128x128/apps/org.torrplay.client.help.png
 holder=
 
 fail() {
@@ -171,6 +172,10 @@ install_client_package() {
   desktop-file-validate /usr/share/applications/org.torrplay.client.desktop "$client_help_launcher"
   grep -Fxq "Exec=xdg-open $client_help" "$client_help_launcher" ||
     fail "the help launcher does not open the installed reference"
+  if ! grep -Fxq 'Icon=org.torrplay.client.help' "$client_help_launcher" ||
+    ! cmp -s "$scripts/../desktop/icons/help.png" "$client_help_icon"; then
+    fail "the installed help launcher does not use the open-book icon"
+  fi
   python3 "$scripts/check-reference.py" --debian-client-help "$client_help" --version "$full_version"
 }
 
@@ -181,7 +186,8 @@ remove_package() {
   local path
   sudo DEBIAN_FRONTEND=noninteractive apt-get remove --yes torrplay-service
   for path in /usr/bin/torrplay /usr/bin/torrplay-client \
-    /usr/lib/systemd/system/torrplay.service "$client_help" "$client_help_launcher"; do
+    /usr/lib/systemd/system/torrplay.service "$client_help" "${client_help%/*}/ru/index.html" \
+    "$client_help_launcher" "$client_help_icon"; do
     [[ ! -e $path ]] || fail "removing the package left $path"
   done
   if dpkg-query --show torrplay-client >/dev/null 2>&1 &&

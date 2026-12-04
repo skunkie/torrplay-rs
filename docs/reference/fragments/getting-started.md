@@ -1,0 +1,76 @@
+<!--
+SPDX-FileCopyrightText: 2026 TorrPlay
+
+SPDX-License-Identifier: MIT
+-->
+
+## Add and play a torrent {#getting-started}
+
+Select **Add**, then paste a magnet link or choose a `.torrent` file.
+Choose **Play** to open the first video and keep the torrent temporarily.
+**Add to library** saves it so you can find it later. You can select a file
+or episode once the file list is available. A magnet link may take time
+to receive its file list from peers.
+
+![Torrent preview with the file list, Play and Add to library buttons, and storage options.](add.webp){#help-shot-add}
+
+To save a temporary torrent, open it from **Temporary torrents** on
+**Home**. In the torrent's **Download** panel, select **Add to library**.
+A temporary torrent can expire after it goes unwatched. Saved torrents
+appear in the **Library**.
+
+![Download panel with Add to library below the download status.](save.webp){#help-shot-save}
+
+## Playback {#playback}
+
+Use **Up next** on **Home** to resume a video or find the next episode.
+Switch profiles to keep playback positions separate.
+
+In the built-in player, open **Audio** to choose another audio track or
+**Subtitles** to choose a subtitle track. Select **Off** to turn subtitles
+off. These controls appear when the video has tracks to choose from.
+
+![Audio menu open above the player's Audio and Subtitles buttons.](audio.webp){#help-shot-audio}
+
+## Storage {#storage}
+
+Choose **In memory** for streaming with a shared piece cache. TorrPlay
+can download pieces again when it needs them. Choose **On disk** to keep
+downloaded files between runs. You can change a saved torrent's storage
+in its **Download** panel. Before deleting a disk torrent or moving it to
+memory, copy out any downloaded files you want to keep.
+
+Use **Settings → Playback and cache** to change how much memory TorrPlay
+allows for pieces and to enable background downloads for disk torrents.
+Playback pauses background downloads.
+
+## Watch on another device {#other-devices}
+
+To open TorrPlay in a browser on another device, use the server's network
+address and port. An address such as `127.0.0.1` only works on the server
+computer.
+
+In **Settings → Stremio**, choose an address other devices can reach, if
+offered. Copy the add-on link and paste it into Stremio's add-ons page.
+If TorrPlay has a password, create a link and copy it when it appears.
+You can revoke that link later in the same settings section.
+
+![Stremio address selector above the add-on link and Copy button.](stremio.webp){#help-shot-stremio}
+
+For a compatible TV, enable sharing in **Settings → Network and DLNA**.
+Open the TV's media browser and select TorrPlay by its network name.
+DLNA shares your library with devices on the local network without a
+password.
+
+## Playback and connection problems {#common-problems}
+
+- If a magnet link is still waiting for files, check whether its torrent has
+  peers. If playback stalls, check the **Download** panel for incoming data.
+- If the video is silent, check player volume and try another track under
+  **Audio**, if available.
+- If a TV cannot find TorrPlay, check that the server is running, that DLNA
+  is enabled, and that both devices are on the same local network.
+- To save your library, profiles, progress, and settings, use **Settings →
+  Backup**. The archive excludes downloaded media and the password.
+  Restoring replaces the library. TorrPlay deletes downloaded files for
+  torrents the restored library does not keep in disk storage.

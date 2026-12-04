@@ -144,6 +144,7 @@ jobs:
           cmp LICENSES/MIT.txt "$app/Contents/Resources/LICENSE.txt"
           cmp target/notices/THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
           cmp target/reference/macos/help/index.html "$app/Contents/Resources/help/index.html"
+          cmp target/reference/macos/help/ru/index.html "$app/Contents/Resources/help/ru/index.html"
           scripts/check-macos-icon.sh "$app"
           lipo "$app/Contents/MacOS/torrplay-desktop" -verify_arch arm64
           lipo "$app/Contents/MacOS/torrplay" -verify_arch arm64

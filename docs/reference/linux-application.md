@@ -4,6 +4,16 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 
+<!-- include: getting-started.md -->
+
+## Choose a player {#player-choice}
+
+In **Settings → Playback and cache**, use **Default player** to choose
+the built-in player, TorrPlayer, or an installed player. When the play
+action offers **Choose player**, you can pick a player for that video.
+TorrPlayer opens in its own window and uses the same audio and subtitle
+controls as the built-in player.
+
 ## Startup settings {#startup-settings}
 
 The standalone application runs its server while the window is open.

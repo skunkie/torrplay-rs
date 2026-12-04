@@ -120,6 +120,7 @@ English message.
 | Home | Главная | The page, in navigation |
 | Menu | Меню | The button holding profile, language, and sign-out |
 | Help | Справка | `Справка TorrPlay` for the macOS menu item and Windows application shortcut, `Справка по клиенту TorrPlay` for the Linux client launcher |
+| Open in browser / Cancel | Открыть в браузере / Отмена | Recovery dialog for the staged Help guide |
 | Show Package Contents | Показать содержимое пакета | The Finder context menu item for opening the app bundle |
 | Episodes (button) | Серии | Opens a series' title page |
 | Details (button) | Подробнее | Opens the title page of anything else |
@@ -172,6 +173,7 @@ English message.
 | Background download | Фоновая загрузка | |
 | Addon (Stremio) | Аддон | `Stremio` stays in Latin letters, as do `MCP`, `localhost`, and a local address |
 | Log / log record | Журнал / запись | Never `лог` |
+| Standard error (stderr) | Стандартный поток ошибок | Includes log messages written to stderr |
 | Build (of the application) | Сборка | Never `билд` |
 | Service (the service edition's system service) | Служба | Feminine: `Служба TorrPlay не отвечает`, `запустите её`; never `сервис`. Windows' list of them is `«Службы»` |
 | Log level: error, warn, info, debug, trace | Уровень журнала: error, warn, info, debug, trace | The names stay in Latin letters, as the records show them |

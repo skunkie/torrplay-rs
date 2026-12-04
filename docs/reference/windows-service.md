@@ -4,6 +4,8 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 
+<!-- include: getting-started.md -->
+
 ## Service administration {#service-administration}
 
 The installer registers the `torrplay` service. Use an elevated PowerShell

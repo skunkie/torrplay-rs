@@ -33,6 +33,8 @@ Source11:       icon.png
 Source12:       index.html
 Source13:       MIT.txt
 Source14:       THIRD-PARTY-NOTICES.txt
+Source15:       help-ru.html
+Source16:       help.png
 
 %description
 TorrPlay streams torrents to browsers, players, and televisions.
@@ -78,7 +80,9 @@ install -Dpm0644 "%{SOURCE8}" "%{buildroot}%{_mandir}/man1/torrplay-client.1.gz"
 install -Dpm0644 "%{SOURCE9}" "%{buildroot}%{_datadir}/applications/org.torrplay.client.desktop"
 install -Dpm0644 "%{SOURCE10}" "%{buildroot}%{_datadir}/applications/org.torrplay.client.help.desktop"
 install -Dpm0644 "%{SOURCE11}" "%{buildroot}%{_datadir}/icons/hicolor/512x512/apps/org.torrplay.client.png"
+install -Dpm0644 "%{SOURCE16}" "%{buildroot}%{_datadir}/icons/hicolor/128x128/apps/org.torrplay.client.help.png"
 install -Dpm0644 "%{SOURCE12}" "%{buildroot}%{_docdir}/torrplay-client/help/index.html"
+install -Dpm0644 "%{SOURCE15}" "%{buildroot}%{_docdir}/torrplay-client/help/ru/index.html"
 for package in torrplay-service torrplay-client; do
     install -Dpm0644 "%{SOURCE13}" "%{buildroot}%{_licensedir}/$package/MIT.txt"
     install -Dpm0644 "%{SOURCE14}" "%{buildroot}%{_licensedir}/$package/THIRD-PARTY-NOTICES.txt"
@@ -139,8 +143,11 @@ fi
 %{_datadir}/applications/org.torrplay.client.desktop
 %{_datadir}/applications/org.torrplay.client.help.desktop
 %{_datadir}/icons/hicolor/512x512/apps/org.torrplay.client.png
+%{_datadir}/icons/hicolor/128x128/apps/org.torrplay.client.help.png
 %{_mandir}/man1/torrplay-client.1*
 %dir %{_docdir}/torrplay-client
 %dir %{_docdir}/torrplay-client/help
 # The client opens this file at runtime, including on installs that omit docs.
 %{_docdir}/torrplay-client/help/index.html
+%dir %{_docdir}/torrplay-client/help/ru
+%{_docdir}/torrplay-client/help/ru/index.html

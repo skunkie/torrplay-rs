@@ -6,6 +6,7 @@
 """Verify the rendered references and their coverage of the packaged CLI."""
 
 import argparse
+import base64
 import gzip
 import os
 import re
@@ -25,10 +26,18 @@ SETTING_NAME = r"TORRPLAY_[A-Z0-9_]+"
 CLIENT_TITLE = "TorrPlay Client Help"
 CLIENT_SECTIONS = {"client-usage", "client-options", "client-connection", "troubleshooting"}
 APPLICATION_SECTIONS = {"startup-settings", "options", "commands", "example"}
-LINUX_APPLICATION_SECTIONS = APPLICATION_SECTIONS | {"offline-guide"}
-MACOS_SECTIONS = APPLICATION_SECTIONS | {"startup-recovery"}
+LINUX_APPLICATION_SECTIONS = APPLICATION_SECTIONS | {"offline-guide", "player-choice"}
+MACOS_SECTIONS = APPLICATION_SECTIONS | {"startup-recovery", "player-choice"}
 MSI_TITLE = "TorrPlay Service Help"
 MSI_SECTIONS = CLIENT_SECTIONS | {"service-administration", "startup-settings", "options", "commands"}
+GUIDE_SECTIONS = {"getting-started", "playback", "storage", "other-devices", "common-problems"}
+SCREENSHOTS = {"help-shot-add", "help-shot-save", "help-shot-audio", "help-shot-stremio"}
+EMBEDDED_FONT = re.compile(r"url\(data:font/woff2;base64,([A-Za-z0-9+/]+={0,2})\)")
+RUSSIAN_TITLES = {
+    "TorrPlay Help": "Справка TorrPlay",
+    MSI_TITLE: "Справка по службе TorrPlay",
+    CLIENT_TITLE: "Справка по клиенту TorrPlay",
+}
 
 
 @dataclass
@@ -50,15 +59,31 @@ class ReferenceHTML(HTMLParser):
         self.title = []
         self.header = []
         self.metadata = None
+        self.language = None
+        self.language_links = []
+        self.favicons = []
+        self.figure = None
+        self.screenshots = set()
         self.in_toc = False
         self.in_main = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        assert tag not in {"script", "iframe", "link", "object", "embed", "template"}, tag
-        assert not any(name in {"src", "srcset"} or name.startswith("on") for name in attrs), attrs
+        if tag == "link":
+            prefix = "data:image/png;base64,"
+            href = attrs.get("href") or ""
+            if (set(attrs) != {"rel", "type", "href"} or attrs["rel"] != "icon"
+                    or attrs["type"] != "image/png" or not href.startswith(prefix)):
+                raise ValueError("the favicon must be an embedded PNG")
+            self.favicons.append(base64.b64decode(href[len(prefix):], validate=True))
+            return
+        assert tag not in {"script", "iframe", "object", "embed", "template"}, tag
+        assert not any(name == "srcset" or name.startswith("on") for name in attrs), tag
+        assert "src" not in attrs or tag == "img", tag
         if tag == "nav":
             self.in_toc = True
+        if tag == "html":
+            self.language = attrs.get("lang")
         if tag == "title":
             self.metadata = self.title
         if tag == "header" and not self.in_main:
@@ -67,6 +92,8 @@ class ReferenceHTML(HTMLParser):
             self.in_main = True
         if self.in_main:
             assert "hidden" not in attrs, f"hidden reference content: {tag}"
+            if tag == "figure":
+                self.figure = attrs.get("id")
             if "style" in attrs:
                 # Pandoc represents Markdown table alignment as inline CSS.
                 style = (attrs["style"] or "").strip()
@@ -81,12 +108,28 @@ class ReferenceHTML(HTMLParser):
                     definition.terms.clear()
                 definition.tag = tag
                 definition.text = []
+        if tag == "img":
+            prefix = "data:image/webp;base64,"
+            source = attrs.get("src") or ""
+            if not source.startswith(prefix) or not (attrs.get("alt") or "").strip():
+                raise ValueError("screenshots require embedded WebP data and alt text")
+            data = base64.b64decode(source[len(prefix):], validate=True)
+            if len(data) < 16 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+                raise ValueError("invalid WebP screenshot")
+            if self.figure not in SCREENSHOTS or self.figure in self.screenshots:
+                raise ValueError(f"unexpected or repeated screenshot {self.figure!r}")
+            self.screenshots.add(self.figure)
         if "id" in attrs:
             anchor = attrs["id"]
             assert anchor not in self.ids, f"duplicate id {anchor}"
             self.ids.add(anchor)
         if "href" in attrs:
             link = attrs["href"]
+            if tag == "a" and (link, attrs.get("lang"), attrs.get("hreflang")) in {
+                ("ru/index.html", "ru", "ru"), ("../index.html", "en-US", "en-US"),
+            }:
+                self.language_links.append(link)
+                return
             assert link.startswith("#"), f"nonlocal link {link}"
             self.links.add(link[1:])
             if self.in_toc:
@@ -120,6 +163,8 @@ class ReferenceHTML(HTMLParser):
                 self.definition_lists.pop()
         if tag == "main":
             self.in_main = False
+        if tag == "figure":
+            self.figure = None
 
 
 def generate(directory, *args):
@@ -262,24 +307,53 @@ def check_man(directory, distribution, version, cli, client):
         check_fedora_man_content(service, settings)
 
 
-def check_html_file(path, title, label, version, sections):
+def check_html_file(path, title, label, version, sections, language):
     page = path.read_text(encoding="utf-8")
-    if re.search(r"@import|url\s*\(", page, re.IGNORECASE):
-        raise ValueError(f"{path}: CSS resource references are not allowed in offline help")
+    if re.search(r"@import|url\s*\(", EMBEDDED_FONT.sub("", page), re.IGNORECASE):
+        raise ValueError(f"{path}: CSS resource references must be embedded fonts in offline Help")
+    fonts = [base64.b64decode(data, validate=True) for data in EMBEDDED_FONT.findall(page)]
+    expected_fonts = [
+        (ROOT / "docs/reference/fonts" / f"onest-{subset}-wght-normal.woff2").read_bytes()
+        for subset in ("cyrillic", "latin")
+    ]
+    if fonts != expected_fonts:
+        raise ValueError(f"{path}: expected the two bundled Onest font subsets")
+    font_license = (ROOT / "LICENSES/OFL-1.1.txt").read_text(encoding="utf-8").rstrip()
+    if font_license not in page:
+        raise ValueError(f"{path}: missing the bundled Onest license notice")
     parsed = ReferenceHTML()
     parsed.feed(page)
     parsed.close()
+    if parsed.favicons != [(ROOT / "desktop/icons/help.png").read_bytes()]:
+        raise ValueError(f"{path}: expected one embedded TorrPlay Help favicon")
     if "".join(parsed.title).strip() != title:
         raise ValueError(f"{path}: expected title {title!r}")
     header = " ".join("".join(parsed.header).split())
-    expected_header = f"{title} Version {version} · {label}"
+    version_label = "Версия" if language == "ru" else "Version"
+    expected_header = f"{title} {version_label} {version} · {label}"
     if header != expected_header:
         raise ValueError(f"{path}: expected {expected_header!r}, found {header!r}")
     if missing_links := parsed.links - parsed.ids:
         raise ValueError(f"{path}: unresolved links {sorted(missing_links)}")
-    if missing_sections := sections - parsed.toc_links:
+    if missing_sections := (sections | GUIDE_SECTIONS) - parsed.toc_links:
         raise ValueError(f"{path}: missing sections {sorted(missing_sections)}")
+    if missing_screenshots := SCREENSHOTS - parsed.screenshots:
+        raise ValueError(f"{path}: missing screenshots {sorted(missing_screenshots)}")
+    if parsed.language != language:
+        raise ValueError(f"{path}: expected document language {language}")
+    language_link = "../index.html" if language == "ru" else "ru/index.html"
+    if parsed.language_links != [language_link]:
+        raise ValueError(f"{path}: expected one language link to {language_link}")
     return page, parsed
+
+
+def check_html_pair(path, title, label, version, sections):
+    english = check_html_file(path, title, label, version, sections, "en-US")
+    russian = check_html_file(path.parent / "ru/index.html", RUSSIAN_TITLES[title], label,
+                              version, sections, "ru")
+    if english[1].toc_links != russian[1].toc_links:
+        raise ValueError(f"{path}: English and Russian section anchors differ")
+    return english, russian
 
 
 def check_html(directory, target, title, label, sections, names, version, *, override=None):
@@ -292,17 +366,17 @@ def check_html(directory, target, title, label, sections, names, version, *, ove
     first, second = directory / "first", directory / "second"
     for output in (first, second):
         generate(output, *args)
-    generated = first / "help/index.html"
-    assert generated.read_bytes() == (second / "help/index.html").read_bytes(), target
-    page, parsed = check_html_file(generated, title, label, version, sections)
-    if edition == "application" or platform != "linux":
-        settings_links = {"allowed-hosts", "download-directory", "listen-address", "log-format"}
-        assert settings_links <= parsed.body_links, f"{target}: missing setting cross-links"
-    if platform != "linux":
-        for linux_detail in ("systemctl", "/etc/torrplay", "journalctl", "/var/lib/torrplay"):
-            assert linux_detail not in page, f"{target}: unexpected {linux_detail}"
-    assert str(ROOT) not in page, target
-    check_names(parsed.terms, names, target)
+    for path in ("help/index.html", "help/ru/index.html"):
+        assert (first / path).read_bytes() == (second / path).read_bytes(), (target, path)
+    for page, parsed in check_html_pair(first / "help/index.html", title, label, version, sections):
+        if edition == "application" or platform != "linux":
+            settings_links = {"allowed-hosts", "download-directory", "listen-address", "log-format"}
+            assert settings_links <= parsed.body_links, f"{target}: missing setting cross-links"
+        if platform != "linux":
+            for linux_detail in ("systemctl", "/etc/torrplay", "journalctl", "/var/lib/torrplay"):
+                assert linux_detail not in page, f"{target}: unexpected {linux_detail}"
+        assert str(ROOT) not in page, target
+        check_names(parsed.terms, names, (target, parsed.language))
 
 
 def check_debian_client_preflight(directory, version):
@@ -316,10 +390,26 @@ def check_debian_client_preflight(directory, version):
         fixture.write_text(page.replace("</head>", f"<style>{css}</style></head>", 1), encoding="utf-8")
         result = subprocess.run([*command, fixture], capture_output=True, encoding="utf-8", check=False)
         assert result.returncode == 1 and "CSS resource references" in result.stderr, css
+    fixture = directory / "missing-language/index.html"
+    fixture.parent.mkdir()
+    fixture.write_text(page, encoding="utf-8")
+    result = subprocess.run([*command, fixture], capture_output=True, encoding="utf-8", check=False)
+    assert result.returncode == 1 and str(fixture.parent / "ru/index.html") in result.stderr
+    russian = fixture.parent / "ru/index.html"
+    russian.parent.mkdir()
+    translation = (original.parent / "ru/index.html").read_text(encoding="utf-8")
+    russian.write_text(translation.replace(f"Версия {version} ·", "Версия 0.0.0 ·", 1), encoding="utf-8")
+    result = subprocess.run([*command, fixture], capture_output=True, encoding="utf-8", check=False)
+    assert result.returncode == 1 and str(russian) in result.stderr and "0.0.0" in result.stderr
+    for source in ('relative.webp', 'https://example.invalid/network.webp'):
+        fixture.write_text(re.sub(r'<img src="[^"]+"', f'<img src="{source}"', page, count=1),
+                           encoding="utf-8")
+        result = subprocess.run([*command, fixture], capture_output=True, encoding="utf-8", check=False)
+        assert result.returncode == 1 and "embedded WebP data" in result.stderr, source
 
 
 def check_fedora_references(directory, version):
-    check_html_file(directory / "help/index.html", CLIENT_TITLE, "Linux (Fedora)", version, CLIENT_SECTIONS)
+    check_html_pair(directory / "help/index.html", CLIENT_TITLE, "Linux (Fedora)", version, CLIENT_SECTIONS)
     pages = {}
     for name in ("torrplay.1", "torrplay.env.5", "torrplay-client.1"):
         with gzip.open(directory / "man" / f"{name}.gz", "rt", encoding="utf-8") as page:
@@ -335,6 +425,8 @@ def check_windows_unicode_path(directory, installer, version):
     installed = directory / "TorrPlay Média 雪/index.html"
     installed.parent.mkdir()
     installed.write_bytes(generated.read_bytes())
+    (installed.parent / "ru").mkdir()
+    (installed.parent / "ru/index.html").write_bytes((generated.parent / "ru/index.html").read_bytes())
     output = subprocess.check_output(
         [sys.executable, __file__, f"--{installer}-help", installed, "--version", version],
         env={**os.environ, "PYTHONIOENCODING": "cp1252:strict"},
@@ -382,7 +474,7 @@ def main():
             label, sections = ("macOS", MACOS_SECTIONS) if args.macos_help else (
                 "Windows (NSIS)", APPLICATION_SECTIONS)
             version = args.version or desktop_bundle_version(ROOT)
-        check_html_file(path, title, label, version, sections)
+        check_html_pair(path, title, label, version, sections)
         sys.stdout.reconfigure(errors="backslashreplace")
         print(f"Verified {label} help {version} at {path}.")
         return

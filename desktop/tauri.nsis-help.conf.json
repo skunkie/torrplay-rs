@@ -1,7 +1,9 @@
 {
   "bundle": {
     "resources": {
-      "../target/reference/nsis/help/index.html": "help/index.html"
+      "../target/reference/nsis/help/index.html": "help/index.html",
+      "../target/reference/nsis/help/ru/index.html": "help/ru/index.html",
+      "icons/help.ico": "help/help.ico"
     }
   }
 }

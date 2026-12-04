@@ -4,7 +4,14 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 
+<!-- include: getting-started.md -->
+
 <!-- include: client-usage.md -->
+
+## Open Help offline {#offline-guide}
+
+Choose **TorrPlay Client Help** from the applications menu to open the
+English guide. Select **Русский** at the top of the page to switch to Russian.
 
 ## Troubleshoot a local connection {#troubleshooting}
 

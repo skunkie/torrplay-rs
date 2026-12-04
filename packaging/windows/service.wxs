@@ -70,12 +70,16 @@ runs candle with the rest of its environment cleared.
         <DirectoryRef Id="INSTALLDIR">
             <Directory Id="TorrPlayServiceHelpDirectory" Name="help">
                 <Component Id="TorrPlayServiceHelp" Guid="*" Win64="$(var.Win64)">
-                    <File Id="TorrPlayServiceHelpFile" Name="index.html" Source="$(env.TAURI_TORRPLAY_SERVICE_HELP)" KeyPath="yes">
-                        <Shortcut Id="TorrPlayServiceHelpLink" Directory="ProgramMenuFolder" Name="TorrPlay Service Help"
-                            WorkingDirectory="INSTALLDIR" Advertise="yes" />
-                    </File>
+                    <File Id="TorrPlayServiceHelpFile" Name="index.html" Source="$(env.TAURI_TORRPLAY_SERVICE_HELP)" KeyPath="yes" />
                     <RemoveFolder Id="RemoveTorrPlayServiceHelpDirectory" On="uninstall" />
                 </Component>
+                <Directory Id="TorrPlayServiceHelpDirectoryRu" Name="ru">
+                    <Component Id="TorrPlayServiceHelpRu" Guid="*" Win64="$(var.Win64)">
+                        <File Id="TorrPlayServiceHelpFileRu" Name="index.html"
+                            Source="$(env.TAURI_TORRPLAY_SERVICE_HELP_RU)" KeyPath="yes" />
+                        <RemoveFolder Id="RemoveTorrPlayServiceHelpDirectoryRu" On="uninstall" />
+                    </Component>
+                </Directory>
             </Directory>
             <Component Id="TorrPlayService" Guid="07FE7E62-DEB3-4B80-8C9F-7E046D18FF87" Win64="$(var.Win64)">
                 <File Id="TorrPlayExe" Name="torrplay.exe" Source="$(env.TAURI_TORRPLAY_SERVICE_EXE)" KeyPath="yes" Checksum="yes">

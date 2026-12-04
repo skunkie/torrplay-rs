@@ -48,7 +48,9 @@ $desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'TorrPlay
 $license = Join-Path $installDirectory 'LICENSE.txt'
 $notices = Join-Path $installDirectory 'THIRD-PARTY-NOTICES.txt'
 $installed = @($application, $torrplay, $uninstaller, $shortcut, $desktopShortcut, $license, $notices,
-    (Join-Path $installDirectory 'help\index.html'))
+    (Join-Path $installDirectory 'help\index.html'),
+    (Join-Path $installDirectory 'help\ru\index.html'),
+    (Join-Path $installDirectory 'help\help.ico'))
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TorrPlay'
 $helpShortcutSubKey = 'Software\org.torrplay.desktop\OfflineHelp'
 $helpShortcutKey = "HKCU:\$helpShortcutSubKey"
@@ -181,7 +183,7 @@ function Assert-OfflineHelp([string] $Directory, [string] $Version, [string] $Wo
         if ($links.Count -ne 1) { Fail "expected one per-user Help shortcut, found $($links.Count)" }
         $expected = Get-PreferredHelpShortcut
         if ($links[0] -ne $expected) { Fail "expected the localized Help shortcut $expected, got $($links[0])" }
-        Assert-ShortcutTarget $links[0] $helpFile
+        Assert-ShortcutTarget $links[0] $helpFile -ExpectedIcon (Join-Path $Directory 'help\help.ico')
     }
 
     $output = Read-CliHelp (Join-Path $Directory 'torrplay.exe') $WorkingDirectory
@@ -190,7 +192,7 @@ function Assert-OfflineHelp([string] $Directory, [string] $Version, [string] $Wo
     }
 }
 
-function Invoke-StagedUninstaller([string] $Directory, [scriptblock] $AfterStart) {
+function Invoke-StagedUninstaller([string] $Directory, [scriptblock] $AfterStart, [int] $Expected = 0) {
     $remove = Join-Path $Directory 'uninstall.exe'
     $staging = [IO.Directory]::CreateTempSubdirectory('torrplay-uninstall-').FullName
     $process = $null
@@ -203,7 +205,17 @@ function Invoke-StagedUninstaller([string] $Directory, [scriptblock] $AfterStart
         $process = Start-Process -FilePath $copy -ArgumentList "/S _?=$Directory" -WorkingDirectory $staging -PassThru
         if ($AfterStart) { & $AfterStart $process }
         if (-not $process.WaitForExit(60000)) { Fail "the uninstaller at $remove did not exit" }
-        if ($process.ExitCode -ne 0) { Fail "the uninstaller at $remove exited with $($process.ExitCode)" }
+        if ($process.ExitCode -ne $Expected) { Fail "the uninstaller at $remove exited with $($process.ExitCode), expected $Expected" }
+        if ($Expected -ne 0) {
+            $log = Join-Path $env:TEMP "TorrPlay-help-setup-$($process.Id).log"
+            try {
+                if (-not (Select-String -LiteralPath $log -SimpleMatch 'Close it in the session where it is open and retry.')) {
+                    Fail "the uninstaller did not log why it left $Directory in place"
+                }
+            } finally {
+                Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+            }
+        }
     } finally {
         if ($process) {
             try {
@@ -486,6 +498,35 @@ try {
     $code = Invoke-Setup $customDirectory
     if ($code -ne 0) { Fail "the custom install exited with $code" }
     Assert-OfflineHelp $customDirectory $version $data
+
+    Write-Host '== reinstall keeps the existing Help shortcut when its icon cannot be written'
+    $protectedLink = Get-PreferredHelpShortcut
+    $shortcutHash = (Get-FileHash -LiteralPath $protectedLink).Hash
+    $linkReader = [IO.File]::Open($protectedLink, 'Open', 'Read', 'Read')
+    try {
+        $code = Invoke-Setup $customDirectory
+        if ($code -ne 0) { Fail "the install with a read-only Help shortcut handle exited with $code" }
+    } finally {
+        $linkReader.Dispose()
+    }
+    Assert-OfflineHelp $customDirectory $version $data
+    if ((Get-FileHash -LiteralPath $protectedLink).Hash -ne $shortcutHash) {
+        Fail 'setup replaced the Help shortcut while another process denied writes'
+    }
+
+    Write-Host '== uninstall refuses while Help cannot close'
+    $viewerExecutable = Join-Path $customDirectory 'torrplay-desktop.exe'
+    $lease = [IO.File]::Open($viewerExecutable, 'Open', 'ReadWrite', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try {
+        $lease.Lock(0, 1)
+        Invoke-StagedUninstaller $customDirectory -Expected 1
+    } finally {
+        $lease.Dispose()
+    }
+    Assert-OfflineHelp $customDirectory $version $data
+    if (Test-Path -LiteralPath (Join-Path $customDirectory 'torrplay-help.nsis-update')) {
+        Fail 'the failed NSIS uninstall left the Help launch marker'
+    }
 
     $loose = Join-Path $data 'loose'
     New-Item -ItemType Directory -Path $loose | Out-Null

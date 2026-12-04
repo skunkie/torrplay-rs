@@ -6,8 +6,6 @@
 
 #[cfg(feature = "engine")]
 use std::ffi::OsString;
-#[cfg(feature = "engine")]
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "engine")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,25 +31,34 @@ pub(crate) fn player_title_bar_theme() -> &'static str {
 }
 
 #[cfg(feature = "engine")]
-fn application_help_path(executable: &Path) -> Option<PathBuf> {
+fn application_help_candidate(executable: &Path) -> Option<PathBuf> {
     // Both the Debian installation and the AppImage put the executable in
     // usr/bin and the guide under the same usr directory.
-    let guide = executable
-        .parent()?
-        .parent()?
-        .join("share/doc/torrplay/help/index.html");
-    guide.is_file().then_some(guide)
+    Some(
+        executable
+            .parent()?
+            .parent()?
+            .join("share/doc/torrplay/help/index.html"),
+    )
 }
 
 #[cfg(feature = "engine")]
-fn packaged_help() -> Option<PathBuf> {
-    application_help_path(&std::env::current_exe().ok()?)
+pub(crate) fn packaged_help_candidate() -> Option<PathBuf> {
+    application_help_candidate(&std::env::current_exe().ok()?)
 }
 
 #[cfg(feature = "client")]
-fn packaged_help() -> Option<PathBuf> {
-    let path = PathBuf::from(CLIENT_HELP_PATH);
-    path.is_file().then_some(path)
+pub(crate) fn packaged_help_candidate() -> Option<PathBuf> {
+    Some(PathBuf::from(CLIENT_HELP_PATH))
+}
+
+pub(crate) fn packaged_help() -> Option<PathBuf> {
+    packaged_help_candidate().filter(|path| {
+        path.is_file()
+            || (crate::help_viewer::preview_launchers()
+                && std::env::var_os("APPDIR").is_none()
+                && crate::help_viewer::preferred_guide_path(path).is_some())
+    })
 }
 
 fn help_labels(locale: Option<&str>) -> (&'static str, &'static str) {
@@ -218,31 +225,28 @@ async fn launch_help<R: tauri::Runtime>(
 
 #[cfg(feature = "engine")]
 fn stage_appimage_help(source: &Path, home: &Path) -> anyhow::Result<PathBuf> {
-    use gtk::glib::{Bytes, ChecksumType, compute_checksum_for_bytes};
-
-    let guide = Bytes::from_owned(std::fs::read(source)?);
-    let checksum =
-        compute_checksum_for_bytes(ChecksumType::Sha256, &guide).context("hashing offline help")?;
+    let english = std::fs::read(source)?;
+    let russian = std::fs::read(source.with_file_name("ru").join("index.html"))?;
+    let checksum = crate::help_viewer::guide_checksum(&english, &russian)?;
     // A visible directory in the home folder is accessible to browsers with
     // a private /tmp or restricted access to hidden directories.
     let directory = home.join("TorrPlay Help");
     std::fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("TorrPlay Help-{checksum}.html"));
-    let mut copy = tempfile::NamedTempFile::new_in(&directory)?;
-    copy.write_all(&guide)?;
-    match copy.persist_noclobber(&path) {
-        Ok(_) => (),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            anyhow::ensure!(
-                std::fs::symlink_metadata(&path)?.is_file()
-                    && std::fs::read(&path)? == guide.as_ref(),
-                "an existing file differs from the offline guide at {}",
-                path.display(),
-            );
+    let pair = directory.join(checksum);
+    let copy = tempfile::tempdir_in(&directory)?;
+    std::fs::create_dir(copy.path().join("ru"))?;
+    std::fs::write(copy.path().join("index.html"), &english)?;
+    std::fs::write(copy.path().join("ru/index.html"), &russian)?;
+    if let Err(error) = std::fs::rename(copy.path(), &pair) {
+        // Another launch may have published the same complete pair.
+        if !std::fs::symlink_metadata(&pair).is_ok_and(|metadata| metadata.is_dir())
+            || std::fs::read(pair.join("index.html"))? != english
+            || std::fs::read(pair.join("ru/index.html"))? != russian
+        {
+            return Err(error).context("publishing the offline guides");
         }
-        Err(error) => return Err(error.into()),
     }
-    Ok(path)
+    Ok(pair.join("index.html"))
 }
 
 #[cfg(feature = "engine")]
@@ -326,20 +330,85 @@ fn host_help_environment(
     Ok(environment)
 }
 
+#[cfg(feature = "engine")]
+async fn offer_staged_help(
+    app: &AppHandle,
+    path: &Path,
+    language: crate::help_viewer::Language,
+) -> bool {
+    use crate::help_viewer::Language;
+    use tauri_plugin_dialog::MessageDialogButtons;
+
+    let (message, open, cancel) = match language {
+        Language::English => (
+            "Could not open the Help viewer. You can open this file in your browser.",
+            "Open in browser",
+            "Cancel",
+        ),
+        Language::Russian => (
+            "Не удалось открыть окно справки. Этот файл можно открыть в браузере.",
+            "Открыть в браузере",
+            "Отмена",
+        ),
+    };
+    let (decision, confirmed) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(format!("{message}\n\n{}", path.display()))
+        .title(language.title())
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            open.into(),
+            cancel.into(),
+        ))
+        .show(move |open| {
+            let _ = decision.send(open);
+        });
+    confirmed.await.unwrap_or(false)
+}
+
 fn open_help(app: &AppHandle, path: PathBuf) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         #[cfg(feature = "engine")]
         let mut path = path;
+        let preview = crate::help_viewer::preview_launchers();
         let result = async {
             #[cfg(feature = "engine")]
-            if std::env::var_os("APPDIR").is_some() {
+            if let Some(appdir) = std::env::var_os("APPDIR") {
                 let source = path.clone();
                 let home = app.path().home_dir()?;
                 path = tauri::async_runtime::spawn_blocking(move || {
                     stage_appimage_help(&source, &home)
                 })
                 .await??;
+                if preview {
+                    let checksum = path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                        .context("finding the staged Help checksum")?
+                        .to_owned();
+                    let environment =
+                        host_help_environment(Path::new(&appdir), std::env::vars_os())?;
+                    let retry = tauri::async_runtime::spawn_blocking(move || {
+                        crate::help_launch::reenter(&checksum, environment)
+                    })
+                    .await?;
+                    match retry {
+                        Ok(()) => return Ok(()),
+                        Err(error) => tracing::warn!(%error, "using the staged AppImage Help"),
+                    }
+                    let language = crate::help_viewer::preferred_language();
+                    if let Some(fallback) = crate::help_viewer::recovery_path(&path, language) {
+                        path = fallback;
+                    }
+                    if !offer_staged_help(&app, &path, language).await {
+                        return Ok(());
+                    }
+                }
+                return launch_help(&app, Path::new("xdg-open"), &path).await;
+            }
+            if preview {
+                return crate::help_viewer::launch_preview();
             }
             // The opener can stay running until the HTML handler exits.
             launch_help(&app, Path::new("xdg-open"), &path).await
@@ -378,10 +447,19 @@ mod tests {
             let usr = directory.path().join(layout).join("usr");
             let executable = usr.join("bin/torrplay-desktop");
             let guide = usr.join("share/doc/torrplay/help/index.html");
-            assert_eq!(application_help_path(&executable), None, "{layout}");
+            assert_eq!(
+                application_help_candidate(&executable).filter(|path| path.is_file()),
+                None,
+                "{layout}"
+            );
             std::fs::create_dir_all(usr.join("share/doc/torrplay/help"))?;
             std::fs::write(&guide, layout)?;
-            assert_eq!(application_help_path(&executable).as_ref(), Some(&guide));
+            assert_eq!(
+                application_help_candidate(&executable)
+                    .filter(|path| path.is_file())
+                    .as_ref(),
+                Some(&guide)
+            );
             tauri::async_runtime::block_on(launch_help(app.handle(), &launcher, &guide))?;
             assert_eq!(
                 std::fs::read_to_string(directory.path().join("test opener.opened"))?,
@@ -396,18 +474,29 @@ mod tests {
     fn appimage_help_copy_survives_removal_of_the_bundle() -> anyhow::Result<()> {
         let bundle = tempfile::tempdir()?;
         let source = bundle.path().join("index.html");
+        let russian = bundle.path().join("ru/index.html");
         let home = tempfile::tempdir()?;
         std::fs::write(&source, "first offline guide")?;
+        std::fs::create_dir(bundle.path().join("ru"))?;
+        std::fs::write(&russian, "first Russian guide")?;
         let guide = stage_appimage_help(&source, home.path())?;
         assert!(guide.starts_with(home.path().join("TorrPlay Help")));
         assert_eq!(stage_appimage_help(&source, home.path())?, guide);
 
-        std::fs::write(&source, "updated offline guide")?;
+        std::fs::write(&russian, "updated Russian guide")?;
         let updated = stage_appimage_help(&source, home.path())?;
         assert_ne!(guide, updated);
         bundle.close()?;
-        assert_eq!(std::fs::read_to_string(guide)?, "first offline guide");
-        assert_eq!(std::fs::read_to_string(updated)?, "updated offline guide");
+        assert_eq!(std::fs::read_to_string(&guide)?, "first offline guide");
+        assert_eq!(std::fs::read_to_string(&updated)?, "first offline guide");
+        assert_eq!(
+            std::fs::read_to_string(guide.with_file_name("ru").join("index.html"))?,
+            "first Russian guide",
+        );
+        assert_eq!(
+            std::fs::read_to_string(updated.with_file_name("ru").join("index.html"))?,
+            "updated Russian guide",
+        );
         Ok(())
     }
 

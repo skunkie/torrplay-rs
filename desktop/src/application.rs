@@ -555,7 +555,7 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
             });
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(crate::context())
         .context("starting the application")?;
     app.run(move |app, event| match event {
         RunEvent::ExitRequested {

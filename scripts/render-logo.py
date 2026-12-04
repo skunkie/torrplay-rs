@@ -27,6 +27,8 @@ also draws the installation artwork:
   icons, where the full-bleed icon.png looks larger;
 - desktop/icons/torrplayer.icns, the light grid and play mark sized to
   the same macOS icon grid;
+- desktop/icons/help.png and desktop/icons/help.ico, the open guide over
+  the same grid, for the Help viewer, shortcuts, and embedded favicon;
 - desktop/icons/icon.icon and desktop/icons/torrplayer.icon, layered
   light and dark icons for macOS 26 and later. Xcode's actool compiles
   each into its app's Assets.car.
@@ -36,6 +38,7 @@ Run it from the repository root with Pillow 11.3.0:
 """
 
 import json
+from math import comb
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -248,6 +251,37 @@ def player_tile(palette):
     return image.resize((MAC_TILE, MAC_TILE), Image.Resampling.LANCZOS)
 
 
+def help_tile(size):
+    """Draw an open book on the subdued grid used by TorrPlayer."""
+    scale = size * SUPERSAMPLE / TILE
+    image = bitmap(size * SUPERSAMPLE, rounded=True, palette=player_grid_palette(LIGHT),
+                   supersample=1)
+    draw = ImageDraw.Draw(image)
+    blue = LIGHT["downloaded"]
+
+    def scaled(points):
+        return [(x * scale, y * scale) for x, y in points]
+
+    def curve(points):
+        for step in range(13):
+            t = step / 12
+            weights = [comb(3, i) * t**i * (1 - t)**(3 - i) for i in range(4)]
+            yield tuple(sum(value * weight for value, weight in zip(axis, weights))
+                        for axis in zip(*points))
+
+    spine_top, spine_bottom = (60, 43), (60, 90)
+    page = [
+        *curve((spine_top, (50, 35), (36, 33), (23, 35))),
+        *curve(((23, 82), (37, 79), (50, 81), spine_bottom)),
+    ]
+    outline = page + [(TILE - x, y) for x, y in reversed(page)]
+    draw.polygon(scaled(outline), fill=blue)
+    # A narrow gutter stays visible at favicon and shortcut sizes.
+    draw.rounded_rectangle(scaled(((58, 46), (62, 83))), radius=2 * scale,
+                           fill=LIGHT["tile"])
+    return image.resize((size, size), Image.Resampling.LANCZOS)
+
+
 def mac_icon(tile):
     """Center a tile and its shadow on Apple's icon grid."""
     inset = (MAC_CANVAS - MAC_TILE) // 2
@@ -355,6 +389,11 @@ def main():
         DESKTOP / "icon.icns"
     )
     mac_icon(player_tile(LIGHT)).save(DESKTOP / "torrplayer.icns")
+    help_tile(128).save(DESKTOP / "help.png", optimize=True)
+    sizes = (16, 24, 32, 48, 64)
+    frames = [help_tile(size) for size in sizes]
+    frames[-1].save(DESKTOP / "help.ico", sizes=[(size, size) for size in sizes],
+                    append_images=frames[:-1])
     write_icon_composer(DESKTOP / "icon.icon", glyph, "pieces")
     write_icon_composer(
         DESKTOP / "torrplayer.icon", player_glyph, "grid and play", dark_background=True

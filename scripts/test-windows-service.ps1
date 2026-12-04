@@ -27,6 +27,9 @@ Add -Wizard to supply startup settings through MSI properties and verify that
 the wizard displays them, and to verify F1 in the installed client. This mode
 requires Node.js 24 and a logged-in English-language desktop with no retained
 service data.
+Add -PreviewHelpViewer when both MSI files were built with that option to
+verify the service-only viewer, Ctrl+F, and its all-users shortcut on a
+signed-in desktop.
 #>
 
 [CmdletBinding(DefaultParameterSetName = 'Binary')]
@@ -38,7 +41,9 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Package')]
     [string] $Upgrade,
     [Parameter(ParameterSetName = 'Package')]
-    [switch] $Wizard
+    [switch] $Wizard,
+    [Parameter(ParameterSetName = 'Package')]
+    [switch] $PreviewHelpViewer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -100,14 +105,22 @@ function Assert-InstalledHelp([string] $Version) {
         Fail "the MSI did not install $sharedHelpShortcut"
     }
     if (Test-Path -LiteralPath $userHelpShortcut) { Fail "the MSI installed a per-user Help shortcut" }
-    Assert-ShortcutTarget $sharedHelpShortcut $helpFile
+    $viewer = Join-Path $programDirectory 'torrplay-help.exe'
+    $icon = Join-Path $PSScriptRoot '../desktop/icons/help.ico'
+    if ($PreviewHelpViewer) {
+        if (-not (Test-Path -LiteralPath $viewer -PathType Leaf)) { Fail "the MSI did not install $viewer" }
+        Assert-ShortcutTarget $sharedHelpShortcut $viewer '--offline-help' -ExpectedIcon $icon
+    } else {
+        Assert-ShortcutTarget $sharedHelpShortcut $helpFile -ExpectedIcon $icon
+    }
     if ("Offline help: $helpFile" -cnotin (Read-CliHelp $executable $env:SystemRoot)) {
         Fail "the installed CLI did not print the absolute reference path $helpFile"
     }
 }
 
 function Assert-NoInstalledHelp {
-    foreach ($path in @($sharedHelpShortcut, $userHelpShortcut, (Join-Path $programDirectory 'help\index.html'))) {
+    foreach ($path in @($sharedHelpShortcut, $userHelpShortcut, (Join-Path $programDirectory 'help\index.html'),
+            (Join-Path $programDirectory 'help\ru\index.html'), (Join-Path $programDirectory 'torrplay-help.exe'))) {
         if (Test-Path -LiteralPath $path) { Fail "the service help still exists at $path" }
     }
 }
@@ -191,8 +204,12 @@ function Assert-HelpReadableByStandardUser {
                 Add-LocalGroupMember -SID $users -Member $account
             }
             Initialize-OfflineHelpInterop
-            [TorrPlaySmoke.StandardUserHelp]::CheckFiles($account.Name, $env:COMPUTERNAME, $password,
-                $account.SID.Value, $sharedHelpShortcut, (Join-Path $programDirectory 'help\index.html'))
+            $files = @('help\index.html', 'help\ru\index.html')
+            if ($PreviewHelpViewer) { $files += 'torrplay-help.exe' }
+            foreach ($file in $files) {
+                [TorrPlaySmoke.StandardUserHelp]::CheckFiles($account.Name, $env:COMPUTERNAME, $password,
+                    $account.SID.Value, $sharedHelpShortcut, (Join-Path $programDirectory $file))
+            }
         } finally {
             Remove-LocalUser -SID $account.SID
         }
@@ -309,7 +326,7 @@ function Assert-StartFails([int] $Code, [string] $Why) {
 # the code is the one expected, it prints what the log says of the action
 # that failed, which Windows Installer marks "Return value 3", and of the
 # errors it reports, since the log ends with its properties.
-function Invoke-Msi([string[]] $Arguments, [int] $Expected = 0) {
+function Invoke-Msi([string[]] $Arguments, [int] $Expected = 0, [string] $ExpectedMessage) {
     $log = New-TemporaryFile
     $process = Start-Process -FilePath msiexec.exe -Wait -PassThru `
         -ArgumentList ($Arguments + @('/qn', '/norestart', '/l*v', "`"$($log.FullName)`""))
@@ -320,8 +337,63 @@ function Invoke-Msi([string[]] $Arguments, [int] $Expected = 0) {
         } | Write-Host
         Select-String -Path $log -Pattern '^Error \d+\.' | ForEach-Object { $_.Line } | Write-Host
     }
-    Remove-Item -Path $log
+    try {
+        if ($ExpectedMessage -and -not (Select-String -LiteralPath $log -SimpleMatch $ExpectedMessage)) {
+            Fail "MSI log does not contain '$ExpectedMessage'"
+        }
+    } finally {
+        Remove-Item -Path $log
+    }
     $process.ExitCode
+}
+
+function Assert-HelpFindShortcut([Diagnostics.Process] $Viewer) {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($Viewer.MainWindowHandle)
+    $name = [System.Windows.Automation.AutomationElement]::NameProperty
+    $russian = $Viewer.MainWindowTitle -eq 'Справка по службе TorrPlay'
+    $languageLabel = if ($russian) { 'English' } else { 'Русский' }
+    $searchLabel = if ($russian) { 'Найти в справке' } else { 'Find in Help' }
+    $language = [System.Windows.Automation.PropertyCondition]::new($name, $languageLabel)
+    $find = [System.Windows.Automation.PropertyCondition]::new($name, $searchLabel)
+    $scope = [System.Windows.Automation.TreeScope]::Descendants
+    if (-not (Wait-Until { $null -ne $window.FindFirst($scope, $find) } 20)) {
+        Fail 'the Help search field was not available'
+    }
+    $link = $window.FindFirst($scope, $language)
+    if ($null -eq $link) { Fail 'the Help language link was not available' }
+    $link.SetFocus()
+    if (-not (Wait-Until { $link.Current.HasKeyboardFocus } 5)) {
+        Fail 'could not focus the language link before testing Ctrl+F'
+    }
+    $keyboard = New-Object -ComObject WScript.Shell
+    try {
+        $keyboard.SendKeys('^f')
+    } finally {
+        [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($keyboard)
+    }
+    if (-not (Wait-Until { $window.FindFirst($scope, $find).Current.HasKeyboardFocus } 5)) {
+        Fail 'Ctrl+F did not focus the TorrPlay Help search field'
+    }
+}
+
+function Invoke-MsiWithHelpOpen([string[]] $Arguments, [switch] $MissingEnglishGuide) {
+    $guide = Join-Path $programDirectory 'help\index.html'
+    if ($MissingEnglishGuide) { Remove-Item -LiteralPath $guide }
+    $viewer = Start-Process -FilePath (Join-Path $programDirectory 'torrplay-help.exe') `
+        -ArgumentList '--offline-help' -PassThru
+    try {
+        if (-not (Wait-Until { $viewer.Refresh(); $viewer.MainWindowTitle -in @('TorrPlay Service Help', 'Справка по службе TorrPlay') } 20)) {
+            Fail 'the service-only Help window did not open before setup'
+        }
+        if (-not $MissingEnglishGuide) { Assert-HelpFindShortcut $viewer }
+        $code = Invoke-Msi $Arguments
+        if ($code -ne 0) { Fail "the MSI operation with Help open exited with $code" }
+        if (-not $viewer.WaitForExit(5000)) { Fail 'setup did not close the service Help viewer' }
+    } finally {
+        if (-not $viewer.HasExited) { $viewer.Kill(); [void] $viewer.WaitForExit(10000) }
+        $viewer.Dispose()
+    }
 }
 
 function Install-TorrPlay([string] $From, [string] $InstallDirectory) {
@@ -548,7 +620,25 @@ try {
             Assert-Hostname 8642 'nas.home.arpa' '200'
             Assert-Hostname 8642 'other.example' '421'
         }
-        Install-TorrPlay $Upgrade -InstallDirectory $programDirectory
+        if ($PreviewHelpViewer) {
+            $arguments = @('/i', "`"$Upgrade`"", "INSTALLDIR=`"$programDirectory`"")
+            $viewerExecutable = Join-Path $programDirectory 'torrplay-help.exe'
+            $lease = [IO.File]::Open($viewerExecutable, 'Open', 'ReadWrite', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            try {
+                $lease.Lock(0, 1)
+                $code = Invoke-Msi $arguments -Expected 1603 -ExpectedMessage 'Close Help in the session where it is open and retry.'
+                if ($code -ne 1603) { Fail "the MSI update with an unresponsive Help reader exited with $code" }
+            } finally {
+                $lease.Dispose()
+            }
+            Assert-InstalledHelp $packageVersion
+            if (Test-Path -LiteralPath (Join-Path $programDirectory 'torrplay-help.msi-update')) {
+                Fail 'the failed MSI update left the Help launch marker'
+            }
+            Invoke-MsiWithHelpOpen $arguments
+        } else {
+            Install-TorrPlay $Upgrade -InstallDirectory $programDirectory
+        }
         if (-not (Wait-Until { Test-Ready 8642 } 60)) { Fail 'the upgraded service did not become ready' }
         if (Test-Path -Path $client) { Fail 'the upgrade added the client left out' }
         Assert-InstalledNotices $Upgrade
@@ -556,8 +646,12 @@ try {
         if ($Wizard -and (Get-FileHash -LiteralPath $settings).Hash -ne $wizardSettingsHash) {
             Fail 'the upgrade changed the wizard settings'
         }
-        $code = Invoke-Msi @('/x', "`"$Upgrade`"")
-        if ($code -notin @(0, 3010)) { Fail "removing the service alone exited with $code" }
+        if ($PreviewHelpViewer) {
+            Invoke-MsiWithHelpOpen @('/x', "`"$Upgrade`"") -MissingEnglishGuide
+        } else {
+            $code = Invoke-Msi @('/x', "`"$Upgrade`"")
+            if ($code -notin @(0, 3010)) { Fail "removing the service alone exited with $code" }
+        }
         if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Fail 'removal left the service registered' }
         Assert-NoInstalledHelp
         if (Test-Path -LiteralPath $programDirectory) { Fail "removal left $programDirectory" }

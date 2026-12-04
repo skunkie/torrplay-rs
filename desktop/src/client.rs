@@ -330,7 +330,7 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
             std::thread::spawn(move || open(&handle));
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(crate::context())
         .context("starting the client")?;
     app.run(|_app, _event| {
         // How macOS asks an application to open something, rather than a command line.

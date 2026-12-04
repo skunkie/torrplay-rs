@@ -14,14 +14,23 @@ use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 #[cfg(any(target_os = "macos", test))]
-fn bundle_help_path(executable: &Path) -> Option<PathBuf> {
+fn bundle_help_candidate(executable: &Path) -> Option<PathBuf> {
     let binary_dir = executable.parent()?;
     let contents = binary_dir.parent()?;
     if binary_dir.file_name()? != "MacOS" || contents.file_name()? != "Contents" {
         return None;
     }
-    let path = contents.join("Resources/help/index.html");
-    path.is_file().then_some(path)
+    Some(contents.join("Resources/help/index.html"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bundle_help_path(executable: &Path) -> Option<PathBuf> {
+    bundle_help_candidate(executable).filter(|path| path.is_file())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_help_candidate() -> Option<PathBuf> {
+    bundle_help_candidate(&std::env::current_exe().ok()?.canonicalize().ok()?)
 }
 
 #[cfg(all(target_os = "macos", feature = "engine"))]
@@ -37,8 +46,18 @@ fn windows_help_path(executable: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn bundled_help() -> Option<PathBuf> {
+pub(crate) fn bundled_help() -> Option<PathBuf> {
     windows_help_path(&std::env::current_exe().ok()?)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_help_candidate() -> Option<PathBuf> {
+    Some(
+        std::env::current_exe()
+            .ok()?
+            .parent()?
+            .join("help/index.html"),
+    )
 }
 
 #[cfg(any(windows, all(target_os = "macos", feature = "engine")))]
@@ -62,6 +81,15 @@ pub(crate) fn open_help(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         // The system opener can block while handing the file to the browser.
         let result = tauri::async_runtime::spawn_blocking(|| {
+            if crate::help_viewer::preview_launchers() {
+                #[cfg(windows)]
+                let path = windows_help_candidate();
+                #[cfg(target_os = "macos")]
+                let path = macos_help_candidate();
+                let path = path.context("finding bundled offline help")?;
+                crate::help_viewer::launch_preview()?;
+                return Ok(path);
+            }
             let path = bundled_help().context("finding bundled offline help")?;
             tauri_plugin_opener::open_path(&path, None::<&str>)
                 .with_context(|| format!("opening {}", path.display()))?;

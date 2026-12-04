@@ -82,7 +82,10 @@ fi
   --config tauri.bundle.conf.json \
   --config tauri.notices.conf.json \
   --config "{\"bundle\":{
-    \"resources\":{\"../target/reference/macos/help/index.html\":\"help/index.html\"},
+    \"resources\":{
+      \"../target/reference/macos/help/index.html\":\"help/index.html\",
+      \"../target/reference/macos/help/ru/index.html\":\"help/ru/index.html\"
+    },
     \"macOS\":{\"minimumSystemVersion\":\"$macos_version\",\"signingIdentity\":\"-\"}
   }}" \
   -- --locked)

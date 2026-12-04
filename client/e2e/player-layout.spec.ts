@@ -12,7 +12,18 @@ test("keeps the seek bar in place when the elapsed timestamp gains a digit", asy
   const video = page.locator("video");
   const elapsed = page.getByRole("time").first();
   const seek = page.locator("media-time-slider");
-  await expect(elapsed).not.toBeEmpty();
+  // The demo resumes this episode at 18 seconds. Let that seek finish before
+  // replacing the video's time properties for the layout assertions.
+  await expect
+    .poll(() =>
+      video.evaluate(
+        (element: HTMLVideoElement) =>
+          element.readyState >= element.HAVE_CURRENT_DATA &&
+          !element.seeking &&
+          element.currentTime >= 18,
+      ),
+    )
+    .toBe(true);
   await page.evaluate(() => document.fonts.ready);
 
   // Drive the player with a long timeline while reusing the demo's short video.

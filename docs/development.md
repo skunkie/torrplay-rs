@@ -95,6 +95,9 @@ with Xcode 26's `actool`, keeping the `.icns` for earlier macOS, and skips
 it, with an error in its log, where Xcode is older; a build run outside a
 bundle shows the `.icns`. The macOS application packaging job runs
 `scripts/check-macos-icon.sh` on the application inside the disk image.
+The same generator draws the open-book Help icon. The standalone HTML favicon
+and the Help viewer use `desktop/icons/help.png`. Windows Help shortcuts use
+`desktop/icons/help.ico`, and the Debian and Fedora Help launchers use the PNG.
 Never edit those files by hand. After changing the script, run it from the
 repository root with Pillow 11.3.0 and commit what it writes. It writes the
 same bytes on every run.
@@ -234,9 +237,9 @@ Reuse the shared UI icons in
 [`Icon.svelte`](../client/src/components/Icon.svelte). New icons use a
 `24 × 24` view box and inherit `currentColor`. Match the stroke weight of
 related icons. Outlined icons generally use a `1.4`-unit stroke with rounded
-caps and joins. The monitor, sun, and moon paths live in
-[`theme-icons.json`](../client/src/components/theme-icons.json), which both
-the Svelte component and the offline help generator read.
+caps and joins. The monitor, sun, moon, and search paths live in
+[`shared-icon-paths.json`](../client/src/components/shared-icon-paths.json),
+which both the Svelte component and the offline help generator read.
 
 The client's messages live in `client/src/lib/i18n`: `en.ts` in American
 English is the source, and its type requires `ru.ts` to have every message
@@ -973,15 +976,74 @@ python3 scripts/build-debian-client.py stage-help
 python3 scripts/build-fedora-rpms.py stage-references
 ```
 
-Each HTML command writes `help/index.html` under its output directory. The
-Debian and Fedora commands use `target/reference/debian` and
-`target/reference/fedora` and include the package release. Open the HTML
-file in a browser to check navigation, browser find, and copying examples
-offline.
+Each HTML command writes the English guide to `help/index.html` and the
+Russian guide to `help/ru/index.html` under its output directory. Keep both
+paths when copying a guide so the language links work. The Debian and Fedora
+commands use `target/reference/debian` and `target/reference/fedora` and
+include the package release. Open both guides in a browser to check section
+navigation, language links, browser find, and copying examples offline.
 The theme icon follows the system by default. Click it to cycle through
 **System**, **Light**, and **Dark**, or use the arrow keys when the control
 has keyboard focus. Check that the contents are accessible from the sidebar
 on wide screens and above the article on narrow screens.
+
+The standalone guides embed the Latin and Cyrillic Onest WOFF2 files from
+`@fontsource-variable/onest` (5.3.1) and retain its OFL notice. Keep the two
+checked-in subsets in sync when updating the client's Onest dependency.
+
+To exercise the standalone Help viewer during development, run the packaged
+desktop executable with `--offline-help`. It loads the bundled guides without
+launching the main window or starting its server. Test the language switcher
+and use **Ctrl+F** or **Command+F** to find text in Help.
+
+On Wayland, the desktop shell looks up the Help icon using the package's
+Help desktop entry. Debian and Fedora install the matching entry and icon.
+The AppImage includes the application edition's Help entry and icon for
+desktop integration. An unintegrated AppImage may show the shell's
+generic icon on Wayland.
+
+Set `TORRPLAY_PREVIEW_HELP=1` in the desktop application's environment to
+exercise its menu, F1 shortcut, or title-bar button with the viewer before
+the package rollout. The installed app normally opens the HTML guide during
+this validation. Launch the AppImage normally to test FUSE and with
+`APPIMAGE_EXTRACT_AND_RUN=1` from a writable directory to test independent
+extraction. Close the main window and verify that Help remains usable.
+Keep the app open while moving or replacing its outer AppImage, then open
+Help to check the staged HTML fallback. To run the FUSE smoke test, pass
+the packaged image path as `TORRPLAY_SMOKE_APPIMAGE` on a host with FUSE.
+### Testing the Windows Help viewer
+
+On a clean Windows 11 VM with a signed-in desktop, follow the
+[Windows MSI build and upgrade steps](#running-the-service-on-windows).
+Add `-PreviewHelpViewer` to both calls to `scripts/build-service-msi.ps1`,
+then run the smoke test with the same switch.
+
+```powershell
+scripts/test-windows-service.ps1 -Package target/msi/torrplay-service.msi -Upgrade $upgrade -PreviewHelpViewer
+```
+
+The smoke test omits the optional Client feature and checks that
+**Ctrl+F** focuses the Help search field. It also checks that setup
+refuses to proceed when a viewer cannot close, and that an upgrade closes
+a responsive viewer without requiring a restart.
+
+Help uses the WebView2 runtime already available to the signed-in user,
+including when the TorrPlay service is stopped. If the viewer cannot
+start, open the installed HTML path shown in the recovery dialog.
+To install or repair the runtime offline, download the **Evergreen
+Standalone Installer** for the device's architecture (**x64** or
+**ARM64**) on a connected computer and copy it to the offline machine.
+Run it as an administrator to make the runtime available to all users.
+[Microsoft WebView2 Runtime downloads](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
+
+In a Windows VM with two signed-in users, repeat the test with Help open
+in the other session. Try to reopen Help during both file-in-use
+validation and the deferred file changes. Cancel setup before it changes
+files and verify that Help can open again. MSI records a refusal in its
+installer log. NSIS writes `TorrPlay-help-setup-<process-id>.log` in the
+user's temporary directory on failure.
+
+### Reference versions
 
 With `scripts/build-reference.py`, `--version` overrides the default
 version. Standalone application guides and Windows service help use
@@ -998,11 +1060,12 @@ python3 scripts/build-reference.py html --platform linux --edition client \
   --distribution debian --version 0.1.0-2 target/reference/debian-preview
 ```
 
-Add `--markdown` to this command to preview `help/index.md` instead.
+Add `--markdown` to this command to preview `help/index.md` and
+`help/ru/index.md` instead.
 
 The Linux service package job checks deterministic generation, titles,
-versions, internal links, and applicable platform sections. It checks
-the reference entries in rendered HTML and man pages against the built
+versions, language links, embedded screenshots, and applicable platform
+sections. It checks the reference entries in HTML and man pages against the built
 executables and settings templates. To run the same checks locally, install
 `groff` (from `groff-base` on Debian and Ubuntu) and use the binaries from
 the package build above:

@@ -4,6 +4,19 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 
+<!-- include: getting-started.md -->
+
+## Choose a player {#player-choice}
+
+In **Settings → Playback and cache**, use **Default player** to choose
+the built-in player, an installed player, or TorrPlayer when available.
+When the play action offers **Choose player**, you can pick a player for
+that video.
+
+The Apple Silicon package for macOS 26 or later includes TorrPlayer.
+Select **TorrPlayer** in either player picker to open it in a separate
+window with the same audio and subtitle controls as the built-in player.
+
 ## Startup settings {#startup-settings}
 
 The application reads `torrplay.env` in

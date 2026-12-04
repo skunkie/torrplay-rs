@@ -71,8 +71,8 @@ def check_packages(service, client, arch, version):
                for provided in query("rpm", "-qp", "--provides", service).splitlines()):
         raise ValueError("the service RPM must provide its system account through sysusers.d")
     flags = query("rpm", "-qp", "--qf", "[%{FILENAMES}\t%{FILEFLAGS}\\n]", client)
-    help_entry = "/usr/share/doc/torrplay-client/help/index.html"
-    if f"{help_entry}\t0" not in flags.splitlines():
+    help_dir = "/usr/share/doc/torrplay-client/help"
+    if not {f"{help_dir}/index.html\t0", f"{help_dir}/ru/index.html\t0"}.issubset(flags.splitlines()):
         raise ValueError("the client help must be installed even with RPM documentation excluded")
 
 
@@ -86,7 +86,9 @@ def package(output, cargo_version, version, release, references, settings_templa
         "torrplay": ROOT / "target/release/torrplay",
         "torrplay-client": ROOT / "desktop/target/client/release/torrplay-desktop",
         "icon.png": ROOT / "desktop/icons/icon.png",
+        "help.png": ROOT / "desktop/icons/help.png",
         "index.html": references / "help/index.html",
+        "help-ru.html": references / "help/ru/index.html",
         "MIT.txt": ROOT / "LICENSES/MIT.txt",
         "THIRD-PARTY-NOTICES.txt": ROOT / "target/notices/THIRD-PARTY-NOTICES.txt",
         "torrplay.env": settings_template,

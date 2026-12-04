@@ -75,15 +75,21 @@ surface_version=$(/usr/bin/torrplayer --surface-version)
 [[ $surface_version == "libmpv client API "* ]] || fail "the GPUI player cannot load the system libmpv"
 python3 "$(dirname "$0")/check-mpv-surface.py" /usr/bin/torrplay-mpv-surface
 
-entry=$(dpkg-query --listfiles torrplay | grep '^/usr/share/applications/.*\.desktop$') ||
+help_entry=/usr/share/applications/org.torrplay.desktop.help.desktop
+help_icon=/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.help.png
+entry=$(dpkg-query --listfiles torrplay | grep '^/usr/share/applications/.*\.desktop$' | grep -Fxv "$help_entry") ||
   fail "the package installed no desktop entry"
 if command -v desktop-file-validate >/dev/null; then
-  desktop-file-validate "$entry"
+  desktop-file-validate "$entry" "$help_entry"
 fi
 grep -q '^Exec=torrplay-desktop %U$' "$entry" ||
   fail "the desktop entry does not pass files and links on"
 grep -q '^MimeType=.*x-scheme-handler/magnet;' "$entry" ||
   fail "the desktop entry does not open magnet links"
+cmp -s "$help_entry" "$(dirname "$0")/../packaging/linux/org.torrplay.desktop.help.desktop" ||
+  fail "the package did not install the Help desktop entry"
+cmp -s "$help_icon" "$(dirname "$0")/../desktop/icons/help.png" ||
+  fail "the package did not install the Help icon"
 
 if [[ -n $keep ]]; then
   echo "the package is installed"
@@ -93,7 +99,7 @@ fi
 echo "== removal"
 sudo DEBIAN_FRONTEND=noninteractive apt-get purge --yes torrplay
 for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplayer /usr/bin/torrplay-mpv-surface \
-  "$entry" /usr/share/doc/torrplay; do
+  "$entry" "$help_entry" "$help_icon" /usr/share/doc/torrplay; do
   [[ ! -e $path ]] || fail "removing the package left $path"
 done
 

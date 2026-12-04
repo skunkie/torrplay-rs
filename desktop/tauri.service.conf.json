@@ -20,6 +20,7 @@
         "componentRefs": [
           "TorrPlayService",
           "TorrPlayServiceHelp",
+          "TorrPlayServiceHelpRu",
           "TorrPlayData",
           "TorrPlayRetainedInstall",
           "TorrPlaySettings"

@@ -28,6 +28,16 @@ mod application;
 mod client;
 #[cfg(any(windows, all(target_os = "macos", feature = "engine"), test))]
 mod help;
+#[cfg(any(target_os = "macos", all(target_os = "linux", test)))]
+mod help_instance;
+#[cfg(all(target_os = "linux", feature = "engine"))]
+mod help_launch;
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    all(target_os = "macos", feature = "engine")
+))]
+mod help_viewer;
 #[cfg(target_os = "linux")]
 mod linux_title_bar;
 #[cfg(all(feature = "engine", target_os = "macos"))]
@@ -48,7 +58,23 @@ mod window;
 
 use std::process::ExitCode;
 
+fn context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 fn main() -> ExitCode {
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        all(target_os = "macos", feature = "engine")
+    ))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--offline-help")) {
+        return help_viewer::main();
+    }
+    #[cfg(all(target_os = "linux", feature = "engine"))]
+    if help_viewer::preview_launchers() {
+        help_launch::capture_appimage();
+    }
     #[cfg(feature = "engine")]
     return application::main();
     #[cfg(all(feature = "client", not(feature = "engine")))]
