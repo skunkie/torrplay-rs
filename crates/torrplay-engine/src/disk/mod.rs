@@ -24,7 +24,8 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Context;
 use librqbit::storage::{BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage};
@@ -178,7 +179,8 @@ impl StorageFactory for DiskStorageFactory {
             .context("the torrent was added for disk storage without a directory")?;
         Ok(DiskStorage {
             pending: Some(expected),
-            files: Mutex::new(None),
+            files: RwLock::new(None),
+            writes_closed: AtomicBool::new(false),
         })
     }
 
@@ -344,16 +346,37 @@ pub struct DiskStorage {
     // Taken by `init`.
     pending: Option<Expected>,
     // Absent until `init`, and once a later state of the torrent took them.
-    files: Mutex<Option<Arc<DiskFiles>>>,
+    files: RwLock<Option<Arc<DiskFiles>>>,
+    writes_closed: AtomicBool,
 }
 
 impl DiskStorage {
     fn files(&self) -> anyhow::Result<Arc<DiskFiles>> {
         self.files
-            .lock()
+            .read()
             .map_err(|_| anyhow::anyhow!("the storage was poisoned"))?
             .clone()
             .context("the storage is not open, or a later state of the torrent took it")
+    }
+
+    fn with_writable_files<T>(
+        &self,
+        operation: impl FnOnce(&DiskFiles) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        // Keep the read guard through the write. Handing storage to the
+        // resumed torrent must wait for every write to the old files.
+        let guard = self
+            .files
+            .read()
+            .map_err(|_| anyhow::anyhow!("the storage was poisoned"))?;
+        anyhow::ensure!(
+            !self.writes_closed.load(Ordering::Relaxed),
+            "disk writes are closed"
+        );
+        let files = guard
+            .as_ref()
+            .context("the storage is not open, or a later state of the torrent took it")?;
+        operation(files)
     }
 }
 
@@ -385,7 +408,7 @@ impl TorrentStorage for DiskStorage {
             .insert(expected.info_hash, files.clone());
         *self
             .files
-            .lock()
+            .write()
             .map_err(|_| anyhow::anyhow!("the storage was poisoned"))? = Some(files);
         Ok(())
     }
@@ -396,8 +419,7 @@ impl TorrentStorage for DiskStorage {
     }
 
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
-        let files = self.files()?;
-        files.record(files.write(file_id, offset, buf))
+        self.with_writable_files(|files| files.record(files.write(file_id, offset, buf)))
     }
 
     // TorrPlay deletes a torrent's directory itself, after closing its
@@ -411,24 +433,34 @@ impl TorrentStorage for DiskStorage {
     }
 
     fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
-        self.files()?.set_length(file_id, length)
+        self.with_writable_files(|files| files.set_length(file_id, length))
+    }
+
+    fn quiesce_writes(&self) {
+        let _guard = self
+            .files
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.writes_closed.store(true, Ordering::Relaxed);
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
         let files = self
             .files
-            .lock()
+            .write()
             .map_err(|_| anyhow::anyhow!("the storage was poisoned"))?
             .take()
             .context("the storage was already taken")?;
         Ok(Box::new(DiskStorage {
             pending: None,
-            files: Mutex::new(Some(files)),
+            files: RwLock::new(Some(files)),
+            writes_closed: AtomicBool::new(false),
         }))
     }
 
     fn on_piece_completed(&self, piece: ValidPieceIndex) -> anyhow::Result<()> {
-        Ok(self.files()?.bitfield().set(piece.get())?)
+        let files = self.files()?;
+        files.record(files.bitfield().set(piece.get()).map_err(Into::into))
     }
 }
 
@@ -499,6 +531,75 @@ mod tests {
             bitfield::load(&bitfield::path_for(&torrent), 3).unwrap(),
             Some(vec![0b1100_0000])
         );
+    }
+
+    #[test]
+    fn disk_handoff_orders_old_writes_before_resumed_writes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = DiskFiles::open(&dir.path().join("trr_x"), &metadata(), &[0]).unwrap();
+        let storage = DiskStorage {
+            pending: None,
+            files: RwLock::new(Some(Arc::new(files))),
+            writes_closed: AtomicBool::new(false),
+        };
+        std::thread::scope(|scope| {
+            let (entered, writing) = mpsc::channel();
+            let (release, waiting) = mpsc::channel();
+            let old_write = scope.spawn(|| {
+                storage.with_writable_files(move |files| {
+                    entered.send(())?;
+                    waiting.recv_timeout(Duration::from_secs(3))?;
+                    files.write(0, 0, &[1])
+                })
+            });
+            writing.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(matches!(
+                storage.files.try_write(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+
+            let handoff = scope.spawn(|| {
+                storage.quiesce_writes();
+                assert!(storage.pwrite_all(0, 0, &[3]).is_err());
+                storage.take()
+            });
+            release.send(()).unwrap();
+            old_write.join().unwrap().unwrap();
+            let resumed = handoff.join().unwrap().unwrap();
+            resumed.pwrite_all(0, 0, &[2]).unwrap();
+            assert!(storage.pwrite_all(0, 0, &[3]).is_err());
+            let mut value = [0];
+            resumed.pread_exact(0, 0, &mut value).unwrap();
+            assert_eq!(value, [2]);
+        });
+    }
+
+    #[test]
+    fn a_resume_bitfield_write_error_fails_the_disk_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("trr_x");
+        let mut files = DiskFiles::open(&torrent, &metadata(), &[0]).unwrap();
+        files
+            .bitfield
+            .reopen_read_only(&bitfield::path_for(&torrent))
+            .unwrap();
+        files.arm_failures();
+        let files = Arc::new(files);
+        let storage = DiskStorage {
+            pending: None,
+            files: RwLock::new(Some(files.clone())),
+            writes_closed: AtomicBool::new(false),
+        };
+        let piece = librqbit_core::lengths::Lengths::new(16_384, 16_384)
+            .unwrap()
+            .validate_piece_index(0)
+            .unwrap();
+        assert!(storage.on_piece_completed(piece).is_err());
+        assert!(files.has_failed());
+        assert_eq!(files.bitfield().bits(), [0]);
     }
 
     #[test]

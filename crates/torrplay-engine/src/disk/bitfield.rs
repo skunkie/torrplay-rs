@@ -104,9 +104,17 @@ impl ResumeBitfield {
                 format!("piece {piece} is past the bitfield"),
             )
         })?;
-        *byte |= 0x80 >> (piece % 8);
+        let updated = *byte | (0x80 >> (piece % 8));
         self.file
-            .write_all_at(&[*byte], (MAGIC.len() + index) as u64)
+            .write_all_at(&[updated], (MAGIC.len() + index) as u64)?;
+        *byte = updated;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn reopen_read_only(&mut self, path: &Path) -> io::Result<()> {
+        self.file = File::open(path)?;
+        Ok(())
     }
 
     /// Replaces the recorded pieces with `bits`, of the same length, as

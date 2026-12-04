@@ -12,18 +12,20 @@
 //! librqbit asks [`TorrentStorage::reserve_piece`] before it requests a
 //! piece, and the cache reserves the piece's room then or makes the request
 //! wait for the evictor. Eviction goes through librqbit's completion
-//! invalidation, which calls [`TorrentStorage::on_piece_invalidated`] under
-//! the torrent's state lock; the piece leaves the cache there, so a reader
-//! that finds it gone also finds it marked missing. A write to a piece
-//! nobody reserved may evict from the write path to cover any shortfall
-//! beyond the capacity already being released. If room is still unavailable,
-//! the write is dropped. The missing chunk causes the piece to fail its hash
-//! check and be fetched again.
+//! invalidation, which calls [`TorrentStorage::on_piece_invalidated_if`]
+//! under the state lock of the torrent whose piece is being evicted. A
+//! reader that races with invalidation retries its completion check.
+//! A write to an unreserved piece may evict verified pieces to cover a
+//! shortfall beyond the capacity already being released. The cache checks
+//! that the initiating writer is still active under the lock that removes
+//! the victim's piece. If room is still unavailable, the write is dropped.
+//! The missing chunk causes the piece to fail its hash check and be fetched
+//! again.
 //!
-//! A failed write fails the torrent in librqbit. The storage records the
-//! failure and reports the torrent's key to the factory's failure channel,
-//! so the engine can cancel the torrent's streams at once rather than when
-//! it next looks at the torrent.
+//! The storage reports write failures through the factory's failure channel
+//! so the engine can cancel the torrent's streams promptly. Revoking a
+//! storage instance during pause rejects its late writes without recording
+//! a storage failure.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -223,7 +225,7 @@ impl CachedTorrent {
     /// Evicts the given verified pieces through completion invalidation and
     /// returns how many the engine marked missing.
     pub fn evict(&self, pieces: &[u32]) -> anyhow::Result<usize> {
-        self.engine.invalidate(pieces)
+        self.engine.invalidate(pieces, None)
     }
 
     /// Whether the torrent's storage failed a write, which fails the torrent.
@@ -257,13 +259,17 @@ impl EngineTorrent for EngineHandle {
         }
     }
 
-    fn invalidate(&self, pieces: &[u32]) -> anyhow::Result<usize> {
+    fn invalidate(
+        &self,
+        pieces: &[u32],
+        writes_enabled: Option<&AtomicBool>,
+    ) -> anyhow::Result<usize> {
         let torrent = self.torrent.upgrade().context("the torrent was deleted")?;
         let pieces: Vec<_> = pieces
             .iter()
             .filter_map(|&piece| self.lengths.validate_piece_index(piece))
             .collect();
-        torrent.invalidate_pieces(&pieces)
+        torrent.invalidate_pieces_if(&pieces, writes_enabled)
     }
 }
 
@@ -317,6 +323,7 @@ impl StorageFactory for MemoryStorageFactory {
         };
         Ok(MemoryStorage {
             pieces: Mutex::new(Some(Arc::new(pieces))),
+            writes_enabled: AtomicBool::new(true),
         })
     }
 
@@ -391,36 +398,50 @@ impl TorrentPieces {
         piece_length: usize,
         offset: usize,
         data: &[u8],
+        writes_enabled: &AtomicBool,
     ) -> anyhow::Result<()> {
         #[cfg(feature = "faults")]
         if self.health.fail_writes.load(Ordering::Acquire) {
             anyhow::bail!("an injected storage failure");
         }
         for _ in 0..EVICTION_ROUNDS {
-            match self
-                .cache
-                .write(self.key, piece, piece_length, offset, data)
-            {
+            match self.cache.write_from_storage(
+                self.key,
+                piece,
+                piece_length,
+                offset,
+                data,
+                writes_enabled,
+            ) {
                 Err(CacheError::CapacityExceeded { needed_bytes, .. }) => {
-                    let batches = self.cache.write_eviction_candidates(needed_bytes)?;
+                    let batches = self
+                        .cache
+                        .write_eviction_candidates(needed_bytes, writes_enabled)?;
                     if batches.is_empty() {
                         break;
                     }
                     for batch in batches {
+                        if !writes_enabled.load(Ordering::Acquire) {
+                            return Err(CacheError::StorageTaken.into());
+                        }
                         // A torrent that cannot invalidate, for example
                         // because it was deleted, frees nothing; the next
                         // round picks other pieces, and the last write
                         // reports the shortfall.
-                        let _ = batch.engine.invalidate(&batch.pieces);
+                        let _ = batch.engine.invalidate(&batch.pieces, Some(writes_enabled));
                     }
                 }
                 result => return Ok(result?),
             }
         }
-        match self
-            .cache
-            .write(self.key, piece, piece_length, offset, data)
-        {
+        match self.cache.write_from_storage(
+            self.key,
+            piece,
+            piece_length,
+            offset,
+            data,
+            writes_enabled,
+        ) {
             Err(CacheError::CapacityExceeded {
                 usage_bytes,
                 capacity_bytes,
@@ -452,6 +473,7 @@ pub struct MemoryStorage {
     // `take` moves the pieces to a new storage when librqbit pauses the
     // torrent, which leaves this one unusable, as the trait requires.
     pieces: Mutex<Option<Arc<TorrentPieces>>>,
+    writes_enabled: AtomicBool,
 }
 
 impl MemoryStorage {
@@ -488,9 +510,13 @@ impl TorrentStorage for MemoryStorage {
             file_id,
             offset,
             buf.len(),
-            |piece, length, in_piece, range| pieces.write(piece, length, in_piece, &buf[range]),
+            |piece, length, in_piece, range| {
+                pieces.write(piece, length, in_piece, &buf[range], &self.writes_enabled)
+            },
         );
-        if result.is_err() {
+        if let Err(error) = &result
+            && error.downcast_ref::<CacheError>() != Some(&CacheError::StorageTaken)
+        {
             pieces.failed();
         }
         result
@@ -509,14 +535,15 @@ impl TorrentStorage for MemoryStorage {
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
-        let pieces = self
+        let mut slot = self
             .pieces
             .lock()
-            .map_err(|_| anyhow::anyhow!("the storage was poisoned"))?
-            .take()
-            .context("the storage was already taken")?;
+            .map_err(|_| anyhow::anyhow!("the storage was poisoned"))?;
+        let pieces = slot.as_ref().context("the storage was already taken")?;
+        pieces.cache.revoke_storage_writes(&self.writes_enabled)?;
         Ok(Box::new(MemoryStorage {
-            pieces: Mutex::new(Some(pieces)),
+            pieces: Mutex::new(slot.take()),
+            writes_enabled: AtomicBool::new(true),
         }))
     }
 
@@ -526,8 +553,18 @@ impl TorrentStorage for MemoryStorage {
     }
 
     fn on_piece_invalidated(&self, piece: ValidPieceIndex) -> anyhow::Result<()> {
+        self.on_piece_invalidated_if(piece, None)
+    }
+
+    fn on_piece_invalidated_if(
+        &self,
+        piece: ValidPieceIndex,
+        writes_enabled: Option<&AtomicBool>,
+    ) -> anyhow::Result<()> {
         let pieces = self.pieces()?;
-        Ok(pieces.cache.evict(pieces.key, piece.get())?)
+        Ok(pieces
+            .cache
+            .evict_if_writable(pieces.key, piece.get(), writes_enabled)?)
     }
 
     fn reserve_piece(&self, piece: ValidPieceIndex) -> bool {
@@ -555,6 +592,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_revoked_write_cannot_evict_a_piece_from_another_torrent() {
+        struct RevokingVictim {
+            cache: Weak<PieceCache>,
+            key: TorrentKey,
+        }
+
+        impl EngineTorrent for RevokingVictim {
+            fn invalidate(
+                &self,
+                pieces: &[u32],
+                writes_enabled: Option<&AtomicBool>,
+            ) -> anyhow::Result<usize> {
+                let cache = self.cache.upgrade().context("the cache was released")?;
+                let active = writes_enabled.context("a write must carry its permission")?;
+                // Simulate pause after selection and the writer's early
+                // check, before the victim gets to drop the piece.
+                cache.revoke_storage_writes(active)?;
+                for &piece in pieces {
+                    cache.evict_if_writable(self.key, piece, writes_enabled)?;
+                }
+                Ok(pieces.len())
+            }
+
+            fn reselect(&self) {}
+        }
+
+        let cache = PieceCache::new(16);
+        let victim = cache.register_torrent(16).unwrap();
+        cache.seed(victim, 0, &[3; 16]).unwrap();
+        cache
+            .attach_engine(
+                victim,
+                Arc::new(RevokingVictim {
+                    cache: Arc::downgrade(&cache),
+                    key: victim,
+                }),
+            )
+            .unwrap();
+        let writer = TorrentPieces {
+            key: cache.register_torrent(16).unwrap(),
+            cache: cache.clone(),
+            lengths: Lengths::new(16, 16).unwrap(),
+            file_offsets: vec![0],
+            health: Arc::default(),
+            failures: None,
+        };
+        let active = AtomicBool::new(true);
+        let error = writer.write(0, 16, 0, &[1], &active).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&CacheError::StorageTaken));
+        assert_eq!(cache.verified_pieces(victim).unwrap(), [0]);
+        assert_eq!(cache.audit().unwrap().eviction_count, 0);
+    }
+
+    #[test]
     fn a_late_write_preserves_verified_pieces_when_teardown_covers_the_shortfall() {
         struct TestTorrent {
             cache: Weak<PieceCache>,
@@ -562,10 +653,14 @@ mod tests {
         }
 
         impl EngineTorrent for TestTorrent {
-            fn invalidate(&self, pieces: &[u32]) -> anyhow::Result<usize> {
+            fn invalidate(
+                &self,
+                pieces: &[u32],
+                writes_enabled: Option<&AtomicBool>,
+            ) -> anyhow::Result<usize> {
                 let cache = self.cache.upgrade().context("the cache was released")?;
                 for &piece in pieces {
-                    cache.evict(self.key, piece)?;
+                    cache.evict_if_writable(self.key, piece, writes_enabled)?;
                 }
                 Ok(pieces.len())
             }
@@ -600,13 +695,17 @@ mod tests {
             health: Arc::default(),
             failures: None,
         };
-        pieces.write(0, 40, 0, &[2; 40]).unwrap();
+        pieces
+            .write(0, 40, 0, &[2; 40], &AtomicBool::new(true))
+            .unwrap();
         assert_eq!(cache.verified_pieces(verified).unwrap(), [0]);
         assert!(!cache.is_resident(writer, 0).unwrap());
         assert_eq!(cache.audit().unwrap().eviction_count, 0);
 
         cache.drain_teardown().unwrap();
-        pieces.write(0, 40, 0, &[2; 40]).unwrap();
+        pieces
+            .write(0, 40, 0, &[2; 40], &AtomicBool::new(true))
+            .unwrap();
         let mut data = [0; 40];
         cache.read(writer, 0, 0, &mut data).unwrap();
         assert_eq!(data, [2; 40]);
@@ -629,10 +728,12 @@ mod tests {
             failures: None,
         };
         assert_eq!(cache.reserve(key, 0, 100).unwrap(), Reservation::Reserved);
-        pieces.write(0, 100, 0, &[1]).unwrap();
+        pieces
+            .write(0, 100, 0, &[1], &AtomicBool::new(true))
+            .unwrap();
 
         pieces
-            .write(1, 100, 0, &[1])
+            .write(1, 100, 0, &[1], &AtomicBool::new(true))
             .expect("a write without room is dropped, not failed");
         assert!(!pieces.health.failed.load(Ordering::Acquire));
         let mut buf = [0];

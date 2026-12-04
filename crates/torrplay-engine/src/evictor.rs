@@ -120,7 +120,7 @@ fn reconcile(cache: &PieceCache, playback: Option<&Playback>) -> Result<bool, Ca
         for batch in batches {
             // A torrent that cannot invalidate, for example because it is
             // being deleted, frees nothing. Its reservation keeps waiting.
-            let _ = batch.engine.invalidate(&batch.pieces);
+            let _ = batch.engine.invalidate(&batch.pieces, None);
         }
     }
     for torrent in cache.take_admissible()? {
@@ -148,7 +148,11 @@ mod tests {
     }
 
     impl EngineTorrent for ObservedTorrent {
-        fn invalidate(&self, pieces: &[u32]) -> anyhow::Result<usize> {
+        fn invalidate(
+            &self,
+            pieces: &[u32],
+            _writes_enabled: Option<&std::sync::atomic::AtomicBool>,
+        ) -> anyhow::Result<usize> {
             let cache = self.cache.upgrade().context("the cache was released")?;
             for &piece in pieces {
                 cache.evict(self.key, piece)?;
