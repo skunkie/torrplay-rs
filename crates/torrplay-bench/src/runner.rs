@@ -9,12 +9,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use reqwest::Client;
 use serde::Serialize;
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::fixtures::FixtureDir;
@@ -95,8 +95,8 @@ pub async fn run<T: Target + 'static>(
 ) -> anyhow::Result<RunRecord> {
     let ticks = sampler::ticks_per_second()?;
     let start = Instant::now();
-    let stop = Arc::new(AtomicBool::new(false));
-    let sampling = tokio::spawn(sample(target.clone(), pid, ticks, start, stop.clone()));
+    let (stop, stopping) = oneshot::channel();
+    let sampling = tokio::spawn(sample(target.clone(), pid, ticks, start, stopping));
 
     let mut torrents = BTreeMap::new();
     let mut records = BTreeMap::new();
@@ -172,7 +172,7 @@ pub async fn run<T: Target + 'static>(
             record.metadata_ms = ready.ok();
         }
     }
-    stop.store(true, Ordering::Release);
+    let _ = stop.send(());
     let samples = sampling.await??;
     requests.sort_by(|a, b| (&a.reader, a.index).cmp(&(&b.reader, b.index)));
 
@@ -203,28 +203,44 @@ async fn wait_for_metadata<T: Target>(target: &T, torrent: &T::Torrent) -> anyho
     .context("metadata did not arrive")?
 }
 
-async fn sample<T: Target>(
+pub(crate) async fn sample<T: Target>(
     target: Arc<T>,
     pid: u32,
     ticks: f64,
     start: Instant,
-    stop: Arc<AtomicBool>,
+    mut stop: oneshot::Receiver<()>,
 ) -> anyhow::Result<Vec<Sample>> {
     let mut samples = Vec::new();
     let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    while !stop.load(Ordering::Acquire) {
-        interval.tick().await;
-        let process = sampler::read(pid, ticks)?;
-        samples.push(Sample {
-            t_ms: start.elapsed().as_secs_f64() * 1000.0,
-            rss_bytes: process.rss_bytes,
-            user_seconds: process.user_seconds,
-            system_seconds: process.system_seconds,
-            cache: target.cache().await.ok(),
-        });
+    loop {
+        let sample = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            sample = async {
+                interval.tick().await;
+                let mut sample = process_sample(pid, ticks, start)?;
+                sample.cache = target.cache().await.ok();
+                Ok::<_, anyhow::Error>(sample)
+            } => sample?,
+        };
+        samples.push(sample);
     }
+    // Account for CPU through the end of the run without starting a
+    // network request after cancellation.
+    samples.push(process_sample(pid, ticks, start)?);
     Ok(samples)
+}
+
+fn process_sample(pid: u32, ticks: f64, start: Instant) -> anyhow::Result<Sample> {
+    let process = sampler::read(pid, ticks)?;
+    Ok(Sample {
+        t_ms: start.elapsed().as_secs_f64() * 1000.0,
+        rss_bytes: process.rss_bytes,
+        user_seconds: process.user_seconds,
+        system_seconds: process.system_seconds,
+        cache: None,
+    })
 }
 
 /// The distinct bytes of `fixture` the requests consumed, over all its
@@ -308,6 +324,70 @@ mod tests {
             stalls: Vec::new(),
             error: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stopping_the_sampler_cancels_an_in_flight_cache_request() -> anyhow::Result<()> {
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        use crate::target::TorrPlay;
+
+        let entered = Arc::new(Notify::new());
+        let released = Arc::new(Notify::new());
+        let handler_entered = entered.clone();
+        let handler_released = released.clone();
+        let router = Router::new().route(
+            "/api/v1/cache/statistics",
+            get(move || async move {
+                handler_entered.notify_one();
+                handler_released.notified().await;
+                "{}"
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target = Arc::new(TorrPlay::new(
+            Client::new(),
+            format!("http://{}", listener.local_addr()?),
+        ));
+        let (shutdown, shutting_down) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = shutting_down.await;
+                })
+                .await
+        });
+        let (stop, stopping) = oneshot::channel();
+        let sampling = tokio::spawn(sample(
+            target,
+            std::process::id(),
+            sampler::ticks_per_second()?,
+            Instant::now(),
+            stopping,
+        ));
+
+        let wait = Duration::from_secs(5);
+        let checked = async {
+            tokio::time::timeout(wait, entered.notified())
+                .await
+                .context("the cache request should be in flight")?;
+            let _ = stop.send(());
+            let samples = tokio::time::timeout(wait, sampling)
+                .await
+                .context("the sampler should stop before the cache responds")???;
+            assert_eq!(samples.len(), 1, "only the final process sample completed");
+            assert!(samples[0].cache.is_none());
+            anyhow::Ok(())
+        }
+        .await;
+
+        released.notify_one();
+        let _ = shutdown.send(());
+        tokio::time::timeout(wait, server).await???;
+        checked
     }
 
     #[test]

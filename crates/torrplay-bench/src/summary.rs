@@ -75,6 +75,19 @@ fn measurements(run: &Value) -> BTreeMap<&'static str, Vec<f64>> {
         }
     };
     let record = &run["run"];
+    add("grace_idle_wait_ms", record["idle_wait_ms"].as_f64());
+    add(
+        "grace_resume_first_byte_ms",
+        record["resume"]["time_to_first_byte_ms"].as_f64(),
+    );
+    add(
+        "grace_resume_duration_ms",
+        record["resume"]["duration_ms"].as_f64(),
+    );
+    add(
+        "grace_redownloaded_bytes",
+        record["redownloaded_bytes"].as_f64(),
+    );
     let empty = Vec::new();
     let torrents = record["torrents"].as_array().unwrap_or(&empty);
     let requests = record["requests"].as_array().unwrap_or(&empty);
@@ -120,9 +133,11 @@ fn measurements(run: &Value) -> BTreeMap<&'static str, Vec<f64>> {
             stall_ms += stall["duration_ms"].as_f64().unwrap_or(0.0);
         }
     }
-    add("stall_count", Some(stalls));
-    add("stall_total_ms", Some(stall_ms));
-    add("request_errors", Some(errors));
+    if record["requests"].is_array() {
+        add("stall_count", Some(stalls));
+        add("stall_total_ms", Some(stall_ms));
+        add("request_errors", Some(errors));
+    }
     let summary = &record["summary"];
     add(
         "cpu_seconds",
@@ -216,6 +231,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn grace_summaries_measure_resume_separately_from_warmup_and_idle() {
+        let run = serde_json::json!({
+            "trace": "grace",
+            "implementation": "torrplay",
+            "run": {
+                "idle_wait_ms": 60_000,
+                "warmup": {"time_to_first_byte_ms": 18, "duration_ms": 29},
+                "resume": {"time_to_first_byte_ms": 45, "duration_ms": 53},
+                "redownloaded_bytes": 4_194_304
+            }
+        });
+        let groups = summarize(&[run]);
+        let metrics = &groups[0].metrics;
+        assert_eq!(metrics["grace_idle_wait_ms"].median, 60_000.0);
+        assert_eq!(metrics["grace_resume_first_byte_ms"].median, 45.0);
+        assert_eq!(metrics["grace_resume_duration_ms"].median, 53.0);
+        assert!(!metrics.contains_key("stall_count"));
+    }
 
     #[test]
     fn distributions_use_nearest_rank_percentiles() {

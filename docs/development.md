@@ -1582,6 +1582,27 @@ cache usage, transferred bytes, and throughput. The harness's Go adapter
 and `compare` command can reproduce the
 [milestone 5 feasibility results](adr/0007-feasibility-decision.md).
 
+### Temporary torrent grace
+
+With the same fixtures, tracker, and seeders running, use a TorrPlay server
+build that supports temporary torrent grace:
+
+```bash
+target/release/torrplay-bench run --scenario grace --dir target/bench \
+  --torrplay target/release/torrplay --out grace-1.json \
+  --label "revision=$(cat target/release/torrplay.revision)" --label profile=loopback
+```
+
+The harness streams and verifies 4 MiB, waits for the 60-second idle timeout
+and the next retention sweep, then verifies that grace has no readers or
+cached pieces. It requests the original URL and checks that it downloads the
+same bytes again. The run records the idle wait separately from the resumed
+request's time to first byte and time to read the full range. Use
+`torrplay-bench summarize --out summary-grace.json grace-[0-9]*.json` to compare
+those measurements across runs.
+
+### Shaped networks
+
 The protocol's shaped network needs root. `scripts/bench-netns.sh up fast`
 or `up slow` creates a client namespace and three seeder namespaces, seeder
 N at `10.77.N.2`, with each link shaped both ways; `down` removes them, and
