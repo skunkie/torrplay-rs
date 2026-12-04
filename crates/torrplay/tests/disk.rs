@@ -11,11 +11,16 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::{
+    io::{Read, Seek, SeekFrom, Write},
+    path::PathBuf,
+    time::Duration,
+};
 
-use common::{MIB, Running, eventually, expected, json, set_desired_state, upload};
+use common::{MIB, Running, bounded, eventually, expected, json, set_desired_state, upload};
 use reqwest::{Client, StatusCode};
 use torrplay::ShutdownTimings;
+use torrplay_core::engine::Engine as _;
 use torrplay_engine::EngineConfig;
 use torrplay_engine::test_support::Seeder;
 use torrplay_fixtures::catalog;
@@ -305,6 +310,107 @@ async fn startup_finishes_interrupted_transitions_and_sweeps_orphans() -> anyhow
 
     running.stop().await?;
     seeder.stop().await;
+    Ok(())
+}
+
+/// After a clean shutdown, the single saved piece is always sampled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clean_restart_rejects_a_changed_disk_piece() -> anyhow::Result<()> {
+    let spec = torrplay_fixtures::FixtureSpec {
+        layout: torrplay_fixtures::Layout::SingleFile {
+            size_bytes: 16 * common::KIB,
+        },
+        ..catalog::single_small()
+    };
+    let metainfo = spec.metainfo();
+    assert_eq!(metainfo.piece_count, 1);
+    let seeder = Seeder::start(&spec, &metainfo.bytes).await?;
+    let downloads = tempfile::tempdir()?;
+    let tune = |config: &mut EngineConfig| {
+        config.download_dir = downloads.path().to_owned();
+        config.piece_wait = Duration::from_secs(5);
+    };
+    let client = Client::new();
+    let running = Running::start(vec![seeder.addr], ShutdownTimings::default(), tune).await?;
+    let (id, path, content) = create_on_disk(&running, &client, &spec).await?;
+    stream_file(&running, &client, &spec, &content[0], 0).await?;
+
+    seeder.stop().await;
+    let running = running.restart(tune).await?;
+    stream_file(&running, &client, &spec, &content[0], 0).await?;
+
+    let directory = downloads.path().join(id);
+    let file = directory.join(&spec.torrent_name);
+    let running = running
+        .restart_after(tune, async |data| {
+            let (store, contents) = torrplay_store::Store::open(data)?;
+            assert!(contents.clean_shutdown);
+            // Opening the store marks it unclean until it records shutdown.
+            store.record_clean_shutdown().await?;
+            store.close().await?;
+            let bits = torrplay_engine::disk::bitfield::load(&directory.with_extension("have"), 1)?;
+            assert_eq!(bits.as_deref(), Some([0x80].as_slice()));
+
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&file)?;
+            let mut byte = [0];
+            file.read_exact(&mut byte)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&[byte[0] ^ 1])?;
+            assert_eq!(file.metadata()?.len(), spec.total_size_bytes());
+            Ok(())
+        })
+        .await?;
+
+    let statistics = eventually("the piece map after initialization", async || {
+        let stats = json(
+            client
+                .get(running.url(&format!("{path}/statistics")))
+                .send()
+                .await?,
+        )
+        .await?;
+        Ok((stats["pieces"]["piece_count"] == 1).then_some(stats))
+    })
+    .await?;
+    let timed_out_before = running
+        .engine
+        .engine_statistics()
+        .await?
+        .piece_waits
+        .timed_out
+        .count;
+    let streamed_chunk = bounded("the stream's first chunk", async {
+        match client.get(running.url(&content[0])).send().await {
+            Ok(mut response) if response.status().is_success() => response.chunk().await,
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+    .await?;
+    let timed_out_after = running
+        .engine
+        .engine_statistics()
+        .await?
+        .piece_waits
+        .timed_out
+        .count;
+    running.stop().await?;
+    assert_eq!(
+        (
+            statistics["pieces"]["verified"].as_str(),
+            matches!(streamed_chunk, Ok(Some(_))),
+        ),
+        (Some("00"), false),
+        "the changed piece is missing and serves no bytes"
+    );
+    assert_eq!(
+        timed_out_after,
+        timed_out_before + 1,
+        "the request reached the reader and timed out waiting for the missing piece"
+    );
     Ok(())
 }
 
