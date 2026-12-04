@@ -110,6 +110,7 @@ export function overallStatistics(members: Partial<Statistics> = {}): Statistics
     torrent_count: 3,
     torrent_counts_by_observed_state: {
       retrieving_metadata: 0,
+      in_grace: 0,
       downloading: 2,
       paused: 1,
       failed: 0,

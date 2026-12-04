@@ -140,6 +140,11 @@ describe("the library", () => {
     expect((await torrentOf(backend, TEMPORARY)).id).toBe(TEMPORARY);
 
     advance(1);
+    expect((await torrentOf(backend, TEMPORARY)).observed_state).toBe("in_grace");
+    const { data, etag: settingsTag } = await backend.getSettings();
+    if (!settingsTag) throw new Error("missing settings tag");
+    await backend.updateSettings({ temporary_grace_seconds: 0 }, settingsTag);
+    advance(data.temporary_grace_seconds * 1000);
     const expired = await backend.listTorrents(query, { etag: temporary.etag });
     if (expired.unchanged) throw new Error("the temporary listing changed");
     expect(expired.data.items).toEqual([]);
@@ -180,7 +185,7 @@ describe("the library", () => {
     advance(idle - 1);
     expect((await torrentOf(backend, TEMPORARY)).id).toBe(TEMPORARY);
     advance(1);
-    await expect(backend.getTorrent(TEMPORARY)).rejects.toMatchObject({ type: "not-found" });
+    expect((await torrentOf(backend, TEMPORARY)).observed_state).toBe("in_grace");
   });
 
   it("evicts the longest-idle temporary torrent when making room for a new one", async () => {
@@ -225,7 +230,7 @@ describe("the library", () => {
     );
   });
 
-  it("evicts idle torrents after lowering the limit even if the addition is refused", async () => {
+  it("keeps idle torrents when the addition needs more victims than are available", async () => {
     const { backend } = start();
     const idle = await backend.createTorrent({ magnetUri: MAGNET }, { retention: "temporary" });
     const release = await playFirstFile(backend, TEMPORARY);
@@ -237,10 +242,10 @@ describe("the library", () => {
         backend.createTorrent({ magnetUri: BASE32_A }, { retention: "temporary" }),
       ).rejects.toMatchObject({ status: 409, type: "too-many-temporary-torrents" });
 
-      await expect(backend.getTorrent(idle.id)).rejects.toMatchObject({ type: "not-found" });
+      expect((await torrentOf(backend, idle.id)).id).toBe(idle.id);
       expect(
         (await listedTorrents(backend, { retention: "temporary" })).map(({ id }) => id),
-      ).toEqual([TEMPORARY]);
+      ).toEqual(expect.arrayContaining([TEMPORARY, idle.id]));
     } finally {
       release();
     }
@@ -1270,7 +1275,7 @@ describe("a preload", () => {
     expect((await backend.getTorrentStatistics(disk)).downloaded_bytes).toBeGreaterThan(
       before.downloaded_bytes,
     );
-    await expect(backend.getTorrent(TEMPORARY)).rejects.toMatchObject({ type: "not-found" });
+    expect((await torrentOf(backend, TEMPORARY)).observed_state).toBe("in_grace");
   });
 
   it("retries a timed-out piece when the browser seeks within it", async () => {
@@ -1753,6 +1758,8 @@ describe("progress and up next", () => {
 
   it("resumes a temporary torrent re-added after expiry until its progress expires", async () => {
     const { backend, advance } = start();
+    const { etag: graceTag } = await backend.getSettings();
+    await backend.updateSettings({ temporary_grace_seconds: 0 }, graceTag);
     const { temporary_idle_seconds: idle, temporary_progress_seconds: retention } = (
       await backend.getSettings()
     ).data;
@@ -1820,6 +1827,8 @@ describe("progress and up next", () => {
     "restores only matching temporary progress when adding %s",
     async (_, first, second, positions) => {
       const { backend, advance } = start();
+      const { etag: graceTag } = await backend.getSettings();
+      await backend.updateSettings({ temporary_grace_seconds: 0 }, graceTag);
       const keeping = { retention: "temporary" } as const;
       const original = await backend.createTorrent(first, keeping);
       advance(3000);
@@ -1956,6 +1965,24 @@ describe("progress and up next", () => {
   });
 });
 
+it("keeps a torrent from grace and changes its configuration version", async () => {
+  const { backend, advance } = start();
+  const { data, etag: settingsTag } = await backend.getSettings();
+  await backend.updateSettings({ temporary_idle_seconds: 60 }, settingsTag);
+  const previous = await backend.getConfiguration(TEMPORARY);
+  advance(60_000);
+  expect((await torrentOf(backend, TEMPORARY)).observed_state).toBe("in_grace");
+
+  await backend.keepTorrent(TEMPORARY, "memory");
+
+  const kept = await backend.getConfiguration(TEMPORARY);
+  expect(kept.data.retention).toBe("persisted");
+  expect(kept.etag).not.toBe(previous.etag);
+  expect((await torrentOf(backend, TEMPORARY)).observed_state).toBe("downloading");
+  advance((data.temporary_grace_seconds + 1) * 1000);
+  expect((await torrentOf(backend, TEMPORARY)).id).toBe(TEMPORARY);
+});
+
 describe("settings", () => {
   it("resets the temporary idle timeout to its default without expiring torrents early", async () => {
     const { backend, advance } = start();
@@ -1969,7 +1996,7 @@ describe("settings", () => {
     advance(idle * 1000 - 1);
     expect((await torrentOf(backend, TEMPORARY)).id).toBe(TEMPORARY);
     advance(1);
-    await expect(backend.getTorrent(TEMPORARY)).rejects.toMatchObject({ type: "not-found" });
+    expect((await torrentOf(backend, TEMPORARY)).observed_state).toBe("in_grace");
   });
 
   it("stores a change and refuses one made from an old copy", async () => {

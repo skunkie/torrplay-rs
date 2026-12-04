@@ -111,6 +111,7 @@ interface Held {
   players: Set<DemoReader>;
   /** The most recent activity of a temporary torrent. */
   idleSince: number;
+  grace?: { started: number; deadline: number };
   /** When a magnet link's metadata arrives, if it has yet to. */
   metadataAt: number | undefined;
   /** The files and details that arrive with the metadata. */
@@ -122,6 +123,7 @@ interface Held {
   /** The magnet's info hash or a fingerprint of the uploaded torrent file. */
   identity: string;
   version: number;
+  configurationVersion?: number;
 }
 
 interface DemoReader {
@@ -374,9 +376,12 @@ export function demoBackend(now: () => number = Date.now): Backend {
 
     const idle = temporary
       .filter((item) => readersOf(item).length === 0)
-      .sort((a, b) => a.idleSince - b.idleSince || a.torrent.id.localeCompare(b.torrent.id));
-    // Like the server, evict idle torrents even if active ones still fill the limit.
-    for (const item of idle.slice(0, needed)) removeTorrent(item.torrent.id);
+      .sort(
+        (a, b) =>
+          Number(!a.grace) - Number(!b.grace) ||
+          (a.grace?.started ?? a.idleSince) - (b.grace?.started ?? b.idleSince) ||
+          a.torrent.id.localeCompare(b.torrent.id),
+      );
     if (idle.length < needed) {
       throw refused(
         409,
@@ -384,22 +389,46 @@ export function demoBackend(now: () => number = Date.now): Backend {
         "There is no room for another temporary torrent.",
       );
     }
+    for (const item of idle.slice(0, needed)) removeTorrent(item.torrent.id);
   }
 
   /** Checks expiry on access, without keeping a timer across demo visits. */
   function expire(item: Held, at: number): boolean {
-    if (
-      item.torrent.retention !== "temporary" ||
-      readersOf(item).length > 0 ||
-      at - item.idleSince < settings.temporary_idle_seconds * 1000
-    )
-      return false;
+    if (item.torrent.retention !== "temporary" || readersOf(item).length > 0) return false;
+    if (item.grace) {
+      if (at < item.grace.deadline) return false;
+    } else {
+      const deadline = item.idleSince + settings.temporary_idle_seconds * 1000;
+      if (at < deadline) return false;
+      if (
+        settings.temporary_grace_seconds > 0 &&
+        item.metadataAt === undefined &&
+        item.torrent.observed_state !== "failed"
+      ) {
+        item.grace = { started: at, deadline: at + settings.temporary_grace_seconds * 1000 };
+        item.torrent.observed_state = "in_grace";
+        item.verifiedPieces.clear();
+        for (const [id, preload] of preloads) {
+          if (preload.item === item) preloads.delete(id);
+        }
+        reconcileTransfers(at);
+        changed(item);
+        return false;
+      }
+    }
     const id = item.torrent.id;
     removeTorrent(id);
     log("info", "torrplay_server::app", "an unwatched temporary torrent was deleted", {
       torrent_id: id,
     });
     return true;
+  }
+
+  function leaveGrace(item: Held): void {
+    if (!item.grace) return;
+    delete item.grace;
+    item.torrent.observed_state = item.paused ? "paused" : "downloading";
+    changed(item);
   }
 
   function read(id: string): Held {
@@ -1146,7 +1175,9 @@ export function demoBackend(now: () => number = Date.now): Backend {
     return entries.sort((a, b) => b.last_active_at.localeCompare(a.last_active_at));
   }
 
-  return {
+  const configurationTag = (item: Held) => `"c-${item.configurationVersion ?? 1}"`;
+
+  const backend: Backend = {
     getReadiness: async () => true,
 
     async listTorrents(query, page) {
@@ -1281,10 +1312,11 @@ export function demoBackend(now: () => number = Date.now): Backend {
     async keepTorrent(torrentId, storageMode) {
       const item = read(torrentId);
       if (item.torrent.retention !== "temporary") return;
-      promoteProgress(item);
-      item.torrent.retention = "persisted";
-      changeStorageMode(item, storageMode);
-      changed(item);
+      await backend.updateConfiguration(
+        torrentId,
+        { retention: "persisted", storage_mode: storageMode },
+        configurationTag(item),
+      );
     },
 
     async deleteTorrent(torrentId) {
@@ -1329,6 +1361,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
           retrieving_metadata: inState("retrieving_metadata"),
           downloading: inState("downloading"),
           paused: inState("paused"),
+          in_grace: inState("in_grace"),
           failed: inState("failed"),
         },
         active_reader_count: sum((statistics) => statistics.readers.length),
@@ -1405,12 +1438,12 @@ export function demoBackend(now: () => number = Date.now): Backend {
 
     async getConfiguration(torrentId) {
       const item = read(torrentId);
-      return { data: configurationOf(item), etag: `"c-${item.version}"` };
+      return { data: configurationOf(item), etag: configurationTag(item) };
     },
 
     async updateConfiguration(torrentId, patch, etag) {
       const item = read(torrentId);
-      if (etag !== `"c-${item.version}"`) {
+      if (etag !== configurationTag(item)) {
         throw refused(412, "precondition-failed", "The torrent has changed since it was read.");
       }
       const { torrent } = item;
@@ -1422,7 +1455,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
         torrent.failure = null;
         item.paused = patch.desired_state === "paused";
         // Without its metadata, it can only wait for that, paused or not.
-        if (item.metadataAt === undefined) {
+        if (item.metadataAt === undefined && !item.grace) {
           torrent.observed_state = item.paused ? "paused" : "downloading";
         }
         if (item.paused) {
@@ -1440,6 +1473,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
       if (patch.retention) {
         if (torrent.retention === "temporary" && patch.retention === "persisted") {
           promoteProgress(item);
+          leaveGrace(item);
         }
         torrent.retention = patch.retention;
       }
@@ -1456,6 +1490,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
       if (patch.description !== undefined) torrent.description = patch.description;
       if (patch.categories !== undefined) torrent.categories = patch.categories ?? [];
       if (patch.genres !== undefined) torrent.genres = patch.genres ?? [];
+      item.configurationVersion = (item.configurationVersion ?? 1) + 1;
       changed(item);
     },
 
@@ -1615,6 +1650,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
         pinBytes += pieceLength(item, piece);
         return { index: piece, length };
       });
+      leaveGrace(item);
       item.idleSince = at;
       const id = `prl_${String(nextId()).padStart(26, "a")}`;
       preloads.set(id, {
@@ -1641,7 +1677,8 @@ export function demoBackend(now: () => number = Date.now): Backend {
       const index = item.files.findIndex((file) => file.id === fileId);
       const size = item.files[index]?.size_bytes;
       if (!size) throw notFound();
-      if (item.torrent.observed_state !== "downloading") return;
+      if (item.paused || !["downloading", "in_grace"].includes(item.torrent.observed_state)) return;
+      leaveGrace(item);
 
       const at = now();
       advanceTransfers(at);
@@ -1824,4 +1861,5 @@ export function demoBackend(now: () => number = Date.now): Backend {
 
     playbackGrant: async () => undefined,
   };
+  return backend;
 }

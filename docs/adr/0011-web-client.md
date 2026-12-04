@@ -250,10 +250,17 @@ the tokens.
   library has the torrent, the hero
   opens its title instead of adding it again. Add to library chooses the
   storage mode, and keeps a torrent that is already there as a temporary one;
-  Play uses a temporary torrent, which disappears when it goes unwatched, as
-  retention describes, and the player's top bar offers to add it to the library,
+  Play uses a temporary torrent that can resume during grace, as
+  [Retention](../lifecycle.md#retention) describes. The player's top bar
+  offers to add it to the library,
   also when the video ends. That keeps it in memory without disturbing playback;
   the title page's Download section then moves it to disk.
+- **Playing temporary torrents.** Direct watch links, history, and reloads
+  wait for Play or Resume, including while the engine is still running.
+  Opening the player chooser leaves playback idle. The built-in player's
+  episode buttons and countdown can start another episode directly.
+  The standalone demo follows the same rules and exposes the server's grace
+  duration in Settings.
 - **Finding temporary torrents.** Home shows up to three temporary torrents
   between **Up next** and **Recently added**. The row appears when there are
   temporary torrents. **See all** opens **Temporary torrents** when more

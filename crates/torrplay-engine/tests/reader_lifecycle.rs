@@ -83,6 +83,51 @@ async fn sequential_ranges_continue_the_idle_reader() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grace_releases_verified_pieces_and_resumes_the_registration() -> anyhow::Result<()> {
+    let spec = catalog::single_small();
+    let seeder = Seeder::start(&spec, &spec.metainfo().bytes).await?;
+    let started = start(vec![seeder.addr], 8 * MIB, Duration::from_secs(30)).await?;
+    let engine = &started.engine;
+    let torrent = id(1);
+    engine
+        .add(&torrent, &upload(&spec), DesiredState::Started)
+        .await?;
+
+    let expected = expected(&spec, 0, 0, 100_000);
+    assert_eq!(read(engine, &torrent, 0, 0, 100_000).await?, expected);
+    let mut downloaded = engine.torrent_statistics(&torrent).await?.downloaded_bytes;
+    for _ in 0..2 {
+        engine.pause_for_grace(&torrent).await?;
+        let paused = engine.torrent_statistics(&torrent).await?;
+        assert_eq!(paused.peer_count, 0);
+        assert_eq!(paused.download_rate_bytes_per_second, 0);
+        assert_eq!(paused.completion_ratio.unwrap().get(), 0.0);
+        assert!(paused.readers.is_empty());
+        assert!(paused.downloaded_bytes >= downloaded);
+        assert_eq!(engine.cache_statistics().await?.pinned_bytes, 0);
+        let pieces = paused.pieces.unwrap();
+        assert!(
+            pieces
+                .verified
+                .iter()
+                .chain(&pieces.partial)
+                .all(|&byte| byte == 0)
+        );
+        engine.resume_from_grace(&torrent).await?;
+        assert_eq!(read(engine, &torrent, 0, 0, 100_000).await?, expected);
+        downloaded = engine.torrent_statistics(&torrent).await?.downloaded_bytes;
+        assert!(
+            downloaded > paused.downloaded_bytes,
+            "the same range was downloaded again"
+        );
+    }
+
+    engine.shutdown().await?;
+    seeder.stop().await;
+    Ok(())
+}
+
 /// RDR-02: an idle reader is released after the idle timeout with its pins
 /// and priorities, and active playback ends with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

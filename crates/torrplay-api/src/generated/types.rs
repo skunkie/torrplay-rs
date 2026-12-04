@@ -930,7 +930,7 @@ pub struct TorrentFailure {
     ///An explanation of the failure.
     pub detail: String,
 }
-///Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server, and is deleted with its library members and poster once it has gone unwatched for the temporary_idle_seconds setting, or when the application restarts. Its files' progress is kept by its info hash for the temporary_progress_seconds setting. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
+///Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server. A healthy temporary torrent with metadata enters grace after temporary_idle_seconds unwatched if grace is enabled and the pause and cache eviction succeed. Removal discards its library members and poster, including on grace expiry or restart. Its files' progress is kept by info hash for temporary_progress_seconds. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum Retention {
     #[default]
@@ -957,7 +957,7 @@ impl AsRef<str> for Retention {
         self.as_str()
     }
 }
-///The state the engine reports for a torrent. Clients must handle values added later.
+///The torrent's current state. In grace, a temporary torrent keeps its metadata and URLs while its engine registration is paused and its pieces are evicted. Clients must handle values added later.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum ObservedState {
     #[default]
@@ -967,6 +967,8 @@ pub enum ObservedState {
     Downloading,
     #[serde(rename = "paused")]
     Paused,
+    #[serde(rename = "in_grace")]
+    InGrace,
     #[serde(rename = "failed")]
     Failed,
 }
@@ -976,6 +978,7 @@ impl ObservedState {
             Self::RetrievingMetadata => "retrieving_metadata",
             Self::Downloading => "downloading",
             Self::Paused => "paused",
+            Self::InGrace => "in_grace",
             Self::Failed => "failed",
         }
     }
@@ -1243,6 +1246,14 @@ pub struct SettingsPatch {
         deserialize_with = "tri_state_serde::deserialize"
     )]
     pub piece_wait_seconds: Option<Option<i32>>,
+    ///The new grace duration in seconds, or null for the default, 1800.
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub temporary_grace_seconds: Option<Option<i32>>,
     ///The new value, or null for the default, 600.
     ///Constraint: minimum=60, maximum=86400
     #[serde(
@@ -1317,7 +1328,11 @@ pub struct Settings {
     ///Constraint: minimum=1, maximum=600
     #[serde(default)]
     pub piece_wait_seconds: i32,
-    ///How long a temporary torrent may go unwatched before it is deleted: with no response streaming its content, counted from its last stream's end, its last preload's creation, or its own creation. Applies at once, to the time each torrent has already gone unwatched.
+    ///How long a healthy temporary torrent with metadata stays available in grace, measured from when its idle pause starts. Zero selects ordinary removal when the idle timeout is reached. Changes apply to future grace periods.
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(default)]
+    pub temporary_grace_seconds: i32,
+    ///How long a temporary torrent may go unwatched before grace or idle removal: with no response streaming its content, counted from its last stream's end, its last preload's creation, or its own creation. Applies at once, to the time each torrent has already gone unwatched.
     ///Constraint: minimum=60, maximum=86400
     #[serde(default)]
     pub temporary_idle_seconds: i32,
@@ -1325,7 +1340,7 @@ pub struct Settings {
     ///Constraint: minimum=86400, maximum=31536000
     #[serde(default)]
     pub temporary_progress_seconds: i32,
-    ///The most temporary torrents the application holds. Adding one more deletes the one unwatched longest, or fails with too-many-temporary-torrents while every one is streaming. Applies to torrents added afterward.
+    ///The most temporary torrents the application holds, including grace records and pending cleanup. Adding one more first makes room using the oldest grace records, then the longest idle torrents. If too few are eligible, it fails with too-many-temporary-torrents and leaves the existing torrents in place.
     ///Constraint: minimum=1, maximum=64
     #[serde(default)]
     pub temporary_torrent_limit: i32,
@@ -2146,6 +2161,10 @@ pub struct BackupSettings {
     ///Constraint: minimum=1, maximum=600
     #[serde(skip_serializing_if = "Option::is_none")]
     pub piece_wait_seconds: Option<i32>,
+    ///The temporary_grace_seconds value set explicitly, as Settings names it.
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temporary_grace_seconds: Option<i32>,
     ///The temporary_idle_seconds value set explicitly, as Settings names it.
     ///Constraint: minimum=60, maximum=86400
     #[serde(skip_serializing_if = "Option::is_none")]

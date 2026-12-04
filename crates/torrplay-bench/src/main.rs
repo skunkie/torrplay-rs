@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,6 +17,7 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use torrplay_bench::environment::Environment;
 use torrplay_bench::fixtures::{self, FixtureDir};
+use torrplay_bench::grace::{self, GraceRun};
 use torrplay_bench::runner::{self, RunRecord};
 use torrplay_bench::target::{GoTorrPlay, TorrPlay};
 use torrplay_bench::{seed, summary, trace, tracker};
@@ -29,12 +30,13 @@ Usage:
       Serves a tracker that answers every announce with the given seeders.
   torrplay-bench seed --dir <DIR> --listen <ADDRESS>
       Seeds every fixture from <DIR>'s content.
-  torrplay-bench run --trace <FILE> --dir <DIR> --out <FILE>
+  torrplay-bench run (--trace <FILE> | --scenario grace) --dir <DIR> --out <FILE>
                      (--torrplay <BINARY> | --go-torrplay <BINARY>) [--label <KEY=VALUE>]...
                      [--server-log-filter <TARGETS>]
       Starts a fresh server of either implementation, replays the trace
-      once, stops it, and writes the run's measurements as JSON. The
-      server's logs go to standard error; --server-log-filter passes
+      once, stops it, and writes the run's measurements as JSON.
+      The grace scenario requires a native server that supports grace.
+      The server's logs go to standard error; --server-log-filter passes
       TorrPlay's --log-filter, as in librqbit=debug, for diagnosis.
   torrplay-bench compare --baseline <IMPLEMENTATION> --candidate <IMPLEMENTATION>
                          --out <FILE> [--traces <DIR>] <RUN>...
@@ -80,6 +82,13 @@ impl Options {
             Some(_) => anyhow::bail!("--{name} is given more than once"),
             None => anyhow::bail!("--{name} is required"),
         }
+    }
+
+    fn optional(&self, name: &str) -> anyhow::Result<Option<&str>> {
+        self.0
+            .contains_key(name)
+            .then(|| self.one(name))
+            .transpose()
     }
 
     fn all(&self, name: &str) -> &[String] {
@@ -252,7 +261,14 @@ struct RunFile {
     started_unix_ms: u128,
     environment: Environment,
     server: ServerRecord,
-    run: RunRecord,
+    run: Measurement,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Measurement {
+    Trace(RunRecord),
+    Grace(GraceRun),
 }
 
 #[derive(Serialize)]
@@ -312,6 +328,7 @@ enum Implementation {
 async fn run(options: &Options) -> anyhow::Result<()> {
     options.only(&[
         "trace",
+        "scenario",
         "dir",
         "torrplay",
         "go-torrplay",
@@ -319,9 +336,20 @@ async fn run(options: &Options) -> anyhow::Result<()> {
         "label",
         "server-log-filter",
     ])?;
-    let trace_path = PathBuf::from(options.one("trace")?);
-    let trace = trace::parse(&std::fs::read_to_string(&trace_path)?)
-        .with_context(|| format!("reading {}", trace_path.display()))?;
+    let (name, trace) = match (options.optional("trace")?, options.optional("scenario")?) {
+        (Some(path), None) => {
+            let path = Path::new(path);
+            let trace = trace::parse(&std::fs::read_to_string(path)?)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let name = path
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned());
+            (name.unwrap_or_default(), Some(trace))
+        }
+        (None, Some("grace")) => ("grace".to_owned(), None),
+        (None, Some(name)) => anyhow::bail!("unknown scenario {name}"),
+        _ => anyhow::bail!("give exactly one of --trace and --scenario"),
+    };
     let labels = options
         .all("label")
         .iter()
@@ -338,6 +366,9 @@ async fn run(options: &Options) -> anyhow::Result<()> {
         (Err(_), Ok(binary)) => (Implementation::GoTorrPlay, binary.to_owned()),
         _ => anyhow::bail!("give exactly one of --torrplay and --go-torrplay"),
     };
+    if trace.is_none() && implementation != Implementation::TorrPlay {
+        anyhow::bail!("the grace scenario requires --torrplay");
+    }
     let log_filter = options.one("server-log-filter").ok();
     if log_filter.is_some() && implementation == Implementation::GoTorrPlay {
         anyhow::bail!("--server-log-filter applies to TorrPlay only");
@@ -406,21 +437,28 @@ async fn run(options: &Options) -> anyhow::Result<()> {
     wait_ready(&client, &format!("{base}{ready_path}"), &mut child).await?;
     let ready_ms = launched.elapsed().as_secs_f64() * 1000.0;
 
-    let record = match implementation {
-        Implementation::TorrPlay => {
+    let record = match (implementation, trace.as_ref()) {
+        (Implementation::TorrPlay, Some(trace)) => {
             let target = Arc::new(TorrPlay::new(client.clone(), base));
             match target.configure(trace.cache_capacity_bytes).await {
-                Ok(()) => runner::run(target, client.clone(), pid, &trace, &fixtures).await,
+                Ok(()) => runner::run(target, client.clone(), pid, trace, &fixtures)
+                    .await
+                    .map(Measurement::Trace),
                 Err(error) => Err(error),
             }
         }
-        Implementation::GoTorrPlay => {
+        (Implementation::GoTorrPlay, Some(trace)) => {
             let target = Arc::new(GoTorrPlay::new(client.clone(), base));
             match target.configure(trace.cache_capacity_bytes).await {
-                Ok(()) => runner::run(target, client.clone(), pid, &trace, &fixtures).await,
+                Ok(()) => runner::run(target, client.clone(), pid, trace, &fixtures)
+                    .await
+                    .map(Measurement::Trace),
                 Err(error) => Err(error),
             }
         }
+        (_, None) => grace::run(base, &client, pid, &fixtures)
+            .await
+            .map(Measurement::Grace),
     };
     let stopping = Instant::now();
     let exit_success = stop(&mut child, pid).await?;
@@ -436,10 +474,7 @@ async fn run(options: &Options) -> anyhow::Result<()> {
     let record = record?;
 
     let file = RunFile {
-        trace: trace_path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        trace: name,
         implementation,
         labels,
         started_unix_ms,

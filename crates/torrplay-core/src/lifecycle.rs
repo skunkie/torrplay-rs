@@ -101,8 +101,7 @@ impl StorageMode {
     }
 }
 
-/// The read-only state the engine reports for a torrent, derived from the
-/// other state dimensions by [`ObservedState::derive`].
+/// The read-only state of a torrent, including server-managed grace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ObservedState {
     /// Started without metadata.
@@ -111,16 +110,19 @@ pub enum ObservedState {
     Downloading,
     /// Paused, without a failure.
     Paused,
+    /// A temporary torrent paused with its pieces evicted.
+    InGrace,
     /// Failed; the torrent's failure describes why.
     Failed,
 }
 
 impl ObservedState {
     /// Every observed state, in the contract's order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::RetrievingMetadata,
         Self::Downloading,
         Self::Paused,
+        Self::InGrace,
         Self::Failed,
     ];
 
@@ -145,6 +147,7 @@ impl ObservedState {
             Self::RetrievingMetadata => "retrieving_metadata",
             Self::Downloading => "downloading",
             Self::Paused => "paused",
+            Self::InGrace => "in_grace",
             Self::Failed => "failed",
         }
     }

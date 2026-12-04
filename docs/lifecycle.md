@@ -21,8 +21,8 @@ A torrent's state has independent dimensions, each exposed separately:
 |---|---|---|---|
 | Metadata | unavailable, available | `name`, `size_bytes`, and `file_count` are `null` until available | the engine, once, from an upload or from peers |
 | Desired state | `started`, `paused` | `desired_state` in the configuration resource | the client |
-| Observed state | `retrieving_metadata`, `downloading`, `paused`, `failed` | `observed_state` in the torrent resource | the engine |
-| Failure | none, or a failure detail | `failure` in the torrent resource | the engine |
+| Observed state | `retrieving_metadata`, `downloading`, `paused`, `in_grace`, `failed` | `observed_state` in the torrent resource | the application and engine |
+| Failure | none, or a failure detail | `failure` in the torrent resource | the application and engine |
 | Storage mode | `memory`, `disk` | `storage_mode` in the configuration resource; the storage mode in effect in the torrent resource | the client, through a [storage mode transition](#storage-mode-transitions) |
 | Retention | `persisted`, `temporary` | `retention` in the configuration and torrent resources | the client, once, from temporary to persisted |
 
@@ -384,10 +384,9 @@ cannot recover this way: the application that launched the player does.
 
 ## Retention
 
-A temporary torrent is one to play without keeping. It streams like any
-other, through the same content URLs, but the application forgets it once
-it goes unwatched. A torrent is created temporary with `retention:
-temporary`; every other torrent is persisted.
+A temporary torrent streams through the usual content URLs. After it goes
+idle, grace can keep those URLs available for another playback request.
+Create one with `retention: temporary`. Torrents are persisted by default.
 
 - A temporary torrent lives in memory storage only and is never stored in
   the database. A restart forgets it, and its URLs answer `not-found`.
@@ -410,15 +409,30 @@ temporary`; every other torrent is persisted.
   out, and the device profile
   infers nothing for them. Background downloads, which apply to disk
   storage, never fetch its pieces.
-- It is deleted once it has gone `temporary_idle_seconds` unwatched: with
-  no response streaming its content, here or through the DLNA media
-  server. The time counts from when its last stream ended, from its last
-  preload's creation, or from its own creation, whichever is latest. The
-  application looks for unwatched torrents every 10 seconds. Deletion
-  follows [Deletion](#deletion), so a later request is `not-found`.
-- At most `temporary_torrent_limit` temporary torrents exist. Adding one
-  more deletes the one unwatched longest; if every one is streaming, the
-  creation is `409 too-many-temporary-torrents` and nothing changes.
+- After `temporary_idle_seconds` without a stream, a healthy torrent with
+  metadata enters grace. Idle time counts from the latest stream end, preload
+  creation, or torrent creation. The application pauses the registration,
+  releases its readers and preloads, and verifies that the cache and engine
+  no longer hold its pieces. If the check fails or grace is disabled, the
+  application uses ordinary removal and tracks cleanup through settlement.
+- In grace, the same ID, file URLs, poster, and metadata remain available.
+  The torrent reports `in_grace`. Its statistics show no readers, peers,
+  transfer rate, or pieces, and retain the cumulative download count.
+  A valid content GET or explicit preload request can resume it in place.
+  HEAD, conditional hits, and requests rejected before a resume attempt
+  leave it in grace. If the application cannot confirm a safe resume, it uses
+  ordinary removal. Pause and Resume update the desired state. Playback
+  requires `desired_state: started`.
+- The retention sweep runs on a 10-second interval and removes a grace
+  record on the first sweep that claims it at or after its deadline. The
+  grace duration comes from `temporary_grace_seconds` when the pause
+  starts. It defaults to 1,800 seconds and accepts 0 to 86,400.
+  Zero selects ordinary idle removal. Setting changes affect future periods.
+- The temporary limit counts active and grace records, pending additions,
+  and unconfirmed temporary cleanup. Additions evict the oldest eligible
+  grace records first, then the longest idle torrents. An addition that
+  cannot reserve enough victims returns `409 too-many-temporary-torrents`.
+  Unconfirmed cleanup blocks addition of the same info hash.
 - A configuration change to `retention: persisted` keeps the torrent: it is
   stored with its source, ID, configuration, and poster before the response, as
   [Persistence](#persistence) describes, and from then on it is an ordinary
@@ -751,7 +765,9 @@ A viewing estimates as the device profile's viewings do:
 - Each `GET` of the content link with its `viewing_id` is one of the
   viewing's streams, if the file is served with an `audio/` or `video/`
   media type. `HEAD` and other content requests are not. A `viewing_id`
-  that names no viewing of the file, or an expired one, is `404`.
+  that names no viewing of the file, or an expired one, is `404`. Once
+  a request claims a valid viewing, the expiry sweep keeps it while the
+  application opens its reader.
 - The position is the latest playing stream's start time plus the lesser
   of the time since it started, until it ended, and the media time it
   delivered, through the file's seek index. It is never backed off, and
@@ -761,10 +777,11 @@ A viewing estimates as the device profile's viewings do:
 
 Viewings are kept in memory:
 
-- A viewing expires 24 hours after its last activity, a stream that was
-  open, or after its creation before any. At most 256 are kept; creating
-  one past that drops the one inactive longest, preferring those without
-  an open stream.
+- A viewing expires 24 hours after its last stream ended, or 24 hours
+  after creation if it has never streamed. At the limit of 256 viewings,
+  creation replaces the oldest idle viewing that has no open stream or
+  pending stream admission. If all slots are in use, creation returns
+  `503 engine-unavailable`.
 - Deleting the viewing, deleting its torrent, or a restart removes it.
   Streams of its content link that are open continue.
 - A viewing whose stream ended, and which nobody has read since, keeps its
@@ -1041,6 +1058,10 @@ peers can supply again.
   member of `backup.json` at fault, or the torrent or profile whose file is
   missing or invalid; a body that is not a zip archive, or lacks
   `backup.json`, has a `detail` alone.
+- After validation, the restore claims the admission gate and waits for
+  conflicting work within a bound. Lookups use published metadata and
+  state while the gate is held. A viewing read that would release an
+  unread hold and a viewing deletion return `503 engine-unavailable`.
 - The records are then replaced in one write transaction, matching torrents
   by ID. Torrents the backup lacks are deleted as [Deletion](#deletion)
   describes, their disk data included, even one with the info hash of a
@@ -1064,7 +1085,9 @@ peers can supply again.
   as [Engine availability](#engine-availability) lists them, return
   `engine-unavailable`. A torrent in disk storage whose data is missing, as
   on another computer, checks its files and downloads again; one the engine
-  does not accept is restored as `failed`.
+  does not accept is restored as `failed`. If teardown cannot be confirmed,
+  the response to the restore remains `204`, and `/readyz` reports that
+  the backup committed and a restart is required.
 - A restore needs the engine, so it is `engine-unavailable` while the engine
   is unavailable, while torrents are restored, and during shutdown. A crash
   during its write leaves either the records before it or the backup's.
@@ -1088,8 +1111,8 @@ the idle timeout, the idle reader limits per torrent and in total, the drain
 period, the peer limit per torrent, the cache capacity, whether
 background downloads run, whether the DLNA media server is on and its name,
 whether torrents use the DHT, the log level, and the
-[temporary torrents'](#retention) idle time, limit, and progress
-retention. The contract gives each one's bounds and default.
+[temporary torrents'](#retention) idle time, grace duration, torrent limit,
+and progress retention. The contract gives each setting's bounds and default.
 
 Startup configuration includes the listen address, allowed hosts, peer port,
 data directory, download directory, and log format. The
@@ -1147,9 +1170,10 @@ log level. Overrides follow one rule:
   as [Creation](#creation) describes for pieces longer than the cache.
 - The temporary torrents' idle time and progress retention apply at the
   next check for unwatched torrents and expired progress, within 10
-  seconds. The temporary torrent limit applies to the next creation of a
-  temporary torrent: a lower limit deletes none at once, and that creation
-  deletes the ones unwatched longest until there is room.
+  seconds. The grace duration applies to future grace periods. A lower
+  temporary torrent limit takes effect on the next temporary creation.
+  The application removes the oldest eligible grace records first, then
+  the longest idle torrents, until there is room.
 - Turning background downloads off applies at once: torrents then request
   only the pieces readers need, and requests already sent finish. Turning
   them on resumes them at once unless playback is active.

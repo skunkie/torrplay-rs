@@ -34,7 +34,8 @@ it("shows the stored values in their units", async () => {
   show(fakeBackend());
 
   expect(await screen.findByLabelText("Memory for pieces")).toHaveValue("256");
-  expect(screen.getByLabelText("Remove when unwatched for")).toHaveValue("10");
+  expect(screen.getByLabelText("Time without playback")).toHaveValue("10");
+  expect(screen.getByLabelText("Grace period")).toHaveValue("30");
   expect(screen.getByRole("switch", { name: "Download in the background" })).toHaveAttribute(
     "aria-checked",
     "true",
@@ -58,6 +59,24 @@ it("offers saving only once something changed, and saves only that", async () =>
     );
   });
   expect(await screen.findByText("Saved")).toBeInTheDocument();
+});
+
+it.each([
+  ["45", 2700],
+  ["0", 0],
+])("saves a grace period of %s minutes in seconds", async (minutes, seconds) => {
+  const backend = fakeBackend();
+  show(backend);
+
+  await type("Grace period", minutes);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => {
+    expect(backend.updateSettings).toHaveBeenCalledWith(
+      { temporary_grace_seconds: seconds },
+      '"s"',
+    );
+  });
 });
 
 it("reads the settings again after saving", async () => {

@@ -217,7 +217,7 @@ These scenarios accept the lifecycle's application viewings.
 | VWG-04 | Stream with an unknown `viewing_id`, another file's, and with `HEAD` | `404`, `404`, and `HEAD` ignores it |
 | VWG-05 | Let a viewing go 24 hours without activity | It is `404`, and its content link too |
 | VWG-06 | Delete a viewing, then read it and stream its link | `204`, then `404` and `404` |
-| VWG-07 | Stream a temporary torrent through a viewing past the idle time, then read it | The torrent stays until the viewing is read, then expires |
+| VWG-07 | Let a temporary torrent with an unread ended viewing pass the idle timeout, then read the viewing within an hour of the stream ending | The unread viewing holds the torrent. After the read, the next eligible sweep can move it into grace |
 | VWG-08 | Delete a torrent with a viewing | The viewing is `404` |
 | VWG-09 | Create, read, and delete viewings while the engine is unavailable, then read and delete one during shutdown | Creating is `503 engine-unavailable`, reading `200`, deleting `204`; during shutdown both are `503 engine-unavailable` |
 
@@ -245,8 +245,8 @@ mode (M6).
 | TMP-01 | Create a torrent with `retention: temporary`, read it, its configuration, and its files, and stream a file | `201`; `retention` is `temporary` in both resources; it streams like a persisted torrent (M7) |
 | TMP-02 | List torrents with no `retention`, then with `temporary` and `any` | The default page and its facets leave the temporary torrent out; the others include it (M7) |
 | TMP-03 | Create a temporary torrent with disk storage, or switch an existing temporary torrent to disk | `422 validation-failed` and `409 lifecycle-conflict`, respectively (M7) |
-| TMP-04 | Let a temporary torrent go past `temporary_idle_seconds` unwatched, counting from its last stream, and keep another streaming | The idle one is deleted and `404`; the streaming one stays (M7) |
-| TMP-05 | Add temporary torrents past `temporary_torrent_limit`, first with one idle, then with every one streaming | The one idle longest is deleted; then `409 too-many-temporary-torrents` and nothing changes (M7) |
+| TMP-04 | Let a temporary torrent go past `temporary_idle_seconds` unwatched, counting from its last stream, and keep another streaming | The idle one reports `in_grace`; the streaming one stays |
+| TMP-05 | Add past `temporary_torrent_limit` with grace and idle candidates, then with every torrent streaming | The oldest eligible grace record is deleted first; then `409 too-many-temporary-torrents` and nothing changes |
 | TMP-06 | Patch a temporary torrent to `retention: persisted`, restart; patch a persisted torrent to `temporary` | It survives the restart with its ID and URLs; the second patch is `422` (M7) |
 | TMP-07 | Restart with a temporary torrent | It is gone and `404` (M7) |
 | TMP-08 | Browse the DLNA tree and fetch a temporary torrent's DLNA media URL | The torrent is absent and its media URL is `404` (M7) |
@@ -255,6 +255,9 @@ mode (M6).
 | TMP-11 | Patch a temporary torrent with progress to `retention: persisted`, then restart | The progress is ordinary progress, listed in up next, and survives the restart |
 | TMP-12 | Let `temporary_progress_seconds` pass after the last save | The progress is gone |
 | TMP-13 | Create a temporary torrent with library members, patch its description, upload a poster, and promote it | The temporary listing shows its title and poster. A failed promotion leaves them available in memory. After successful promotion and a restart, its ID, library members, and poster are preserved |
+| TMP-14 | Let a temporary torrent enter grace; issue HEAD, a conditional GET, and an unsatisfiable range; then GET the original playback URL | The first three requests leave it in grace; the last resumes the same registration and returns the requested bytes |
+| TMP-15 | Pause a grace torrent in configuration, request playback, then set it to started | The paused request returns `409 lifecycle-conflict`; starting it leaves it in grace until playback |
+| TMP-16 | Change `temporary_grace_seconds` to zero while one torrent is in grace and another is idle | The existing deadline stands; the next idle transition removes its torrent |
 
 ### Backup and restore
 

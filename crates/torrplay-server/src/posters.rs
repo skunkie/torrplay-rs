@@ -88,6 +88,7 @@ pub(crate) async fn set<E: Engine>(
     request: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     record(&app, &id)?;
     app.require_running()?;
     let if_none_match = EntityTags::parse(&request, &header::IF_NONE_MATCH)
@@ -100,7 +101,9 @@ pub(crate) async fn set<E: Engine>(
         })?;
     let (image_type, bytes) = images::read_upload(&app, &request, body).await?;
     let poster = ImageInfo::of(image_type, &bytes, SystemTime::now());
+    let mutation = app.mutation(generation)?;
     app.complete_write(move |app, lane| async move {
+        let _mutation = mutation;
         let _lane = lane;
         let current = app.registry()?.get(&id).ok_or_else(torrents::not_found)?;
         if let (Some(condition), Some(existing)) = (&if_none_match, &current.poster)
@@ -136,9 +139,12 @@ pub(crate) async fn delete<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path(id): Path<String>,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     record(&app, &id)?;
     app.require_running()?;
+    let mutation = app.mutation(generation)?;
     app.complete_write(move |app, lane| async move {
+        let _mutation = mutation;
         let _lane = lane;
         let current = record(&app, &id)?;
         if current.poster.is_none() {

@@ -15,6 +15,7 @@
 pub mod compare;
 pub mod environment;
 pub mod fixtures;
+pub mod grace;
 pub mod player;
 pub mod runner;
 pub mod sampler;

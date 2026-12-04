@@ -427,6 +427,7 @@ export function settingsFixture(): Settings {
     peer_limit: 50,
     cache_capacity_bytes: 256 * MIB,
     temporary_idle_seconds: 600,
+    temporary_grace_seconds: 1800,
     temporary_torrent_limit: 16,
     temporary_progress_seconds: 2_592_000,
     background_downloads_enabled: true,

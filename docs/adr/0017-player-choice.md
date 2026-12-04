@@ -408,9 +408,10 @@ An authorized content `GET` that would open a reader or a valid explicit
 preload request can reopen the same file. Do the usual authorization,
 file, playback-state, conditional, range, and applicable viewing checks
 before trying to resume. Lookups, duplicate checks, `HEAD`, `304`, and
-rejected requests leave the record idle. `HEAD` uses retained metadata
-and does not wait for pause or eviction. Listing preloads for a grace
-record returns an empty collection. An old preload ID returns `404`.
+requests rejected before a resume attempt leave the record in grace. `HEAD`
+uses retained metadata and does not wait for pause or eviction. Listing
+preloads for a grace record returns an empty collection. An old preload
+ID returns `404`.
 
 Direct watch links, history navigation, and reloads wait for **Play** or
 **Resume** for temporary torrents, even when the lookup sees a live
@@ -764,10 +765,11 @@ Verify direct external launches avoid built-in readers and preloads.
   setting uses the default. Check oldest-first grace eviction, the
   shared limit, and cache-shrink rejection for both an eligible grace
   record and an in-flight memory attachment.
-- Keep an unread viewing through the idle timeout, then read it and let
-  the next sweep pause the torrent. Reopen through the same viewing and
-  verify position and duration still update. Deliver an old seek-index
-  result after reopen and verify it cannot overwrite the current result.
+- Keep an unread ended viewing through the idle timeout. Read it within
+  an hour of the stream ending and let the next eligible sweep move the
+  torrent into grace. Reopen through the same viewing and verify position
+  and duration still update. Deliver an old seek-index result after reopen
+  and verify it cannot overwrite the current result.
 - Race expiry with promotion before and after its write claim. Check
   same-ID promotion and disk preflight, and force a write failure to
   verify rollback to the original deadline. Stop the process after a

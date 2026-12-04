@@ -10,7 +10,7 @@ import App from "../App.svelte";
 import type { Backend, Profile, Progress, Torrent, TorrentFile } from "../lib/backend";
 import { demoBackend } from "../lib/demo/backend";
 import { torrentId } from "../lib/demo/fixtures";
-import { location, navigate } from "../lib/navigation.svelte";
+import { location, navigate, navigatePlayback } from "../lib/navigation.svelte";
 import type * as Audio from "../lib/player/audio";
 import type { AudioTrack } from "../lib/player/audio";
 import type * as Media from "../lib/player/media";
@@ -127,6 +127,7 @@ beforeAll(async () => {
 }, 60_000);
 
 beforeEach(() => {
+  navigate("/");
   resetProfiles();
   localStorage.clear();
   probed.tracks = [];
@@ -277,8 +278,11 @@ it("stops the demo player when a temporary torrent expires during a pause", asyn
     throw new Error("the demo temporary torrent cannot be played");
   }
   const fake = backend(read.data, files);
+  fake.getTorrent = demo.getTorrent;
+  const { etag } = await demo.getSettings();
+  await demo.updateSettings({ temporary_grace_seconds: 0 }, etag);
   fake.beginPlayback = beginPlayback;
-  navigate(watchPath(id, first.id));
+  navigatePlayback(watchPath(id, first.id));
   render(App, { backend: fake });
   const media = await video();
   await fireEvent.play(media);
@@ -423,9 +427,40 @@ it("offers the player's own controls", async () => {
 const temporary = torrent(2, { title: "Harbor Lights", retention: "temporary" });
 const film = file(temporary, "Harbor Lights.mkv");
 
-it("adds a temporary torrent to the library without disturbing playback", async () => {
+it("waits for Play on a direct temporary watch link", async () => {
   const fake = backend(temporary, [film]);
   navigate(watchPath(temporary.id, film.id));
+  render(App, { backend: fake });
+
+  const play = await screen.findByRole("button", { name: /^Play$/ });
+  expect(fake.createPreload).not.toHaveBeenCalled();
+  expect(document.querySelector("video")).toBeNull();
+
+  await fireEvent.click(play);
+  await video();
+  expect(fake.createPreload).toHaveBeenCalledOnce();
+});
+
+it("plays adjacent temporary episodes without another Play click", async () => {
+  const temporaryShow = { ...show, retention: "temporary" as const };
+  const fake = backend(temporaryShow, [e1, e2]);
+  navigatePlayback(watchPath(temporaryShow.id, e1.id));
+  render(App, { backend: fake });
+  await video();
+
+  await fireEvent.click(await screen.findByRole("button", { name: "Next episode" }));
+  await waitFor(() => expect(fake.createPreload).toHaveBeenCalledTimes(2));
+  expect(location.path).toBe(watchPath(temporaryShow.id, e2.id));
+  await video();
+
+  await fireEvent.click(await screen.findByRole("button", { name: "Previous episode" }));
+  await waitFor(() => expect(fake.createPreload).toHaveBeenCalledTimes(3));
+  expect(location.path).toBe(watchPath(temporaryShow.id, e1.id));
+});
+
+it("adds a temporary torrent to the library without disturbing playback", async () => {
+  const fake = backend(temporary, [film]);
+  navigatePlayback(watchPath(temporary.id, film.id));
   render(App, { backend: fake });
   const playing = await video();
 
@@ -444,7 +479,7 @@ it("adds a temporary torrent to the library without disturbing playback", async 
 it("holds the button back while the torrent is being added", async () => {
   const fake = backend(temporary, [film]);
   fake.keepTorrent = vi.fn(() => new Promise<void>(() => {}));
-  navigate(watchPath(temporary.id, film.id));
+  navigatePlayback(watchPath(temporary.id, film.id));
   render(App, { backend: fake });
   await video();
 
@@ -461,7 +496,7 @@ it("says why a torrent could not be added, and offers it again", async () => {
   fake.keepTorrent = vi.fn(async () => {
     throw new TypeError("offline");
   });
-  navigate(watchPath(temporary.id, film.id));
+  navigatePlayback(watchPath(temporary.id, film.id));
   render(App, { backend: fake });
   await video();
 
@@ -473,7 +508,7 @@ it("says why a torrent could not be added, and offers it again", async () => {
 });
 
 it("still offers the library when the video ends", async () => {
-  navigate(watchPath(temporary.id, film.id));
+  navigatePlayback(watchPath(temporary.id, film.id));
   render(App, { backend: backend(temporary, [film]) });
 
   await fireEvent.ended(await video());

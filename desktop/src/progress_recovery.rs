@@ -564,6 +564,28 @@ mod tests {
         Ok(())
     }
 
+    async fn start_test_companion(
+        player: &Path,
+        origin: &Url,
+    ) -> Result<crate::player_session::Companion> {
+        // A concurrent test can briefly inherit a script's write descriptor
+        // between fork and exec, even when the creating test closed it.
+        for _ in 0..5 {
+            match crate::player_session::Companion::start(player, origin.as_str(), 0.0, None).await
+            {
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::ExecutableFileBusy) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                result => return result,
+            }
+        }
+        crate::player_session::Companion::start(player, origin.as_str(), 0.0, None).await
+    }
+
     #[tokio::test]
     async fn an_open_companion_retries_a_dropped_completion_without_more_samples() -> Result<()> {
         check_open_companion_retry(false).await
@@ -575,13 +597,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn companion_retries_with_a_fresh_grant_and_offers_add_after_removal() -> Result<()> {
+        check_companion_grace_recovery(FailedDuring::Playback).await
+    }
+
+    #[tokio::test]
+    async fn companion_recovers_before_its_first_playback_sample() -> Result<()> {
+        check_companion_grace_recovery(FailedDuring::Launch).await
+    }
+
+    #[tokio::test]
+    async fn companion_offers_add_if_the_torrent_is_removed_during_an_episode_switch() -> Result<()>
+    {
+        check_companion_grace_recovery(FailedDuring::EpisodeSwitch).await
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FailedDuring {
+        Launch,
+        Playback,
+        EpisodeSwitch,
+    }
+
+    async fn check_companion_grace_recovery(failure: FailedDuring) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::sync::{mpsc, oneshot, watch};
+
+        use crate::player_session::{
+            EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let player = directory.path().join("player");
+        let header = "#!/bin/sh\nset -eu\nread -r url\n";
+        let sample = r#"printf '%s\n' '{"event":"position","position":12,"duration":100}'"#;
+        let recover = r#"printf '%s\n' '{"event":"failed"}'
+test "$(dd bs=1 count=1 2>/dev/null)" = y
+printf '%s\n' '{"event":"retry"}'
+IFS= read -r command
+case "$command" in l*token=fresh-grant*'"start_at":EXPECTED_START'*) ;; *) exit 2 ;; esac
+printf '%s\n' '{"event":"failed","sequence":1}'
+test "$(dd bs=1 count=1 2>/dev/null)" = a
+printf '%s\n' '{"event":"add","sequence":1}'
+"#;
+        let switch = r#"IFS= read -r buttons
+case "$buttons" in b*) ;; *) exit 2 ;; esac
+printf '%s\n' '{"event":"switch","direction":"next"}'
+test "$(dd bs=1 count=1 2>/dev/null)" = a
+printf '%s\n' '{"event":"add"}'
+"#;
+        let script = match failure {
+            FailedDuring::Launch => recover.replace("EXPECTED_START", "31.0"),
+            FailedDuring::Playback => {
+                format!("{sample}\n{}", recover.replace("EXPECTED_START", "12.0"))
+            }
+            FailedDuring::EpisodeSwitch => format!("{sample}\n{switch}"),
+        };
+        fs::write(&player, format!("{header}{script}"))?;
+        fs::set_permissions(&player, fs::Permissions::from_mode(0o700))?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let origin: Url = format!("http://{}/", listener.local_addr()?).parse()?;
+        let server = tokio::task::spawn_blocking(move || -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            if failure != FailedDuring::EpisodeSwitch {
+                let (mut inspect, (line, _, _)) = next_request(&listener, deadline)?;
+                assert!(line.starts_with("GET /api/v1/torrents/old-torrent "));
+                reply(&mut inspect, json!({}))?;
+            }
+
+            let (mut issue, (line, _, request)) = next_request(&listener, deadline)?;
+            assert!(line.starts_with("POST /api/v1/playback-tokens "));
+            assert_eq!(request["torrent_id"], "old-torrent");
+            if failure == FailedDuring::EpisodeSwitch {
+                issue.write_all(
+                    b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )?;
+            } else {
+                reply(
+                    &mut issue,
+                    json!({
+                        "token": "fresh-grant",
+                        "expires_at": "2026-12-05T00:00:00Z"
+                    }),
+                )?;
+            }
+            drop(issue);
+
+            let (mut missing, (line, _, _)) = next_request(&listener, deadline)?;
+            assert!(line.starts_with("GET /api/v1/torrents/old-torrent "));
+            missing.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )?;
+            Ok(())
+        });
+
+        let fixture = pending(false);
+        let playback = FilePlayback {
+            key: fixture.key,
+            torrent_id: fixture.torrent_id,
+            credential: (failure == FailedDuring::EpisodeSwitch)
+                .then(|| "test-credential".to_owned()),
+            start_at: Some(31.0),
+            title: None,
+            series: failure == FailedDuring::EpisodeSwitch,
+        };
+        let companion = start_test_companion(&player, &origin).await?;
+        let (_action, stop) = watch::channel(SessionAction::Play);
+        let (_focus, focus) = mpsc::channel(1);
+        let (ready, started) = oneshot::channel();
+        let (file, _current) = watch::channel(playback.key.file_id.clone());
+        let mut recovery = ProgressRecovery::new(origin.clone(), directory.path())?;
+        let order = if playback.series {
+            EpisodeOrder::from_numbered(vec![
+                ((1, 1), playback.key.file_id.clone()),
+                ((1, 2), "next-episode".to_owned()),
+            ])
+        } else {
+            EpisodeOrder::default()
+        };
+        let mut navigation = EpisodeNavigation::new(order, origin, file);
+        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called = Arc::clone(&opened);
+        navigation.set_open_add(move || {
+            called.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        let session = companion.run(
+            &mut recovery,
+            playback,
+            navigation,
+            SessionControl {
+                action: stop,
+                focus,
+                ready,
+                unconfirmed: Arc::default(),
+                authority: ProgressIdentity::default().authority(),
+            },
+        );
+        let (session, ready, server) = tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::join!(session, started, server)
+        })
+        .await?;
+        ready??;
+        server??;
+        session?;
+        assert!(opened.load(std::sync::atomic::Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn graceful_finish_saves_the_close_position_after_a_pending_save() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
         use tokio::sync::{mpsc, oneshot, watch};
 
         use crate::player_session::{
-            Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
+            EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
         };
 
         let directory = tempfile::tempdir()?;
@@ -645,7 +817,7 @@ mod tests {
             title: None,
             series: false,
         };
-        let companion = Companion::start(&player, origin.as_str(), 0.0, None).await?;
+        let companion = start_test_companion(&player, &origin).await?;
         let (_focus, focus) = mpsc::channel(1);
         let (ready, started) = oneshot::channel();
         let (file, _current) = watch::channel(playback.key.file_id.clone());
@@ -704,7 +876,7 @@ mod tests {
         use tokio::sync::{mpsc, oneshot, watch};
 
         use crate::player_session::{
-            Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
+            EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
         };
 
         let directory = tempfile::tempdir()?;
@@ -790,7 +962,7 @@ mod tests {
             title: None,
             series: false,
         };
-        let companion = Companion::start(&player, origin.as_str(), 0.0, None).await?;
+        let companion = start_test_companion(&player, &origin).await?;
         let (action, stop) = watch::channel(SessionAction::Play);
         let (_focus, focus) = mpsc::channel(1);
         let (ready, started) = oneshot::channel();

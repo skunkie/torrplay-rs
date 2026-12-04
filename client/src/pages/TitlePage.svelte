@@ -46,6 +46,7 @@ SPDX-License-Identifier: MIT
   const backend = useBackend();
 
   let torrent = $state.raw<Torrent>();
+  let desiredPaused = $state<boolean>();
   let files = $state.raw<TorrentFile[]>();
   let progress = $state.raw<Progress[]>([]);
   let missing = $state(false);
@@ -89,16 +90,19 @@ SPDX-License-Identifier: MIT
    * known, and the profile's progress, which playback elsewhere changes. */
   async function refresh(id: string, profileId: string | undefined, mine: number): Promise<void> {
     if (missing) return;
-    /** Whether the torrent answered, so what is not found after it is something else. */
-    let found = false;
+    let torrentAvailable = false;
     try {
       const read = await backend.getTorrent(id, etag);
-      found = true;
       if (mine !== generation) return;
       if (!read.unchanged) {
         torrent = read.data;
         etag = read.etag;
       }
+      const desired =
+        torrent?.observed_state === "in_grace" ? await backend.getConfiguration(id) : undefined;
+      if (mine !== generation) return;
+      desiredPaused = desired && desired.data.desired_state === "paused";
+      torrentAvailable = true;
       await readStatistics(id, mine);
       if (torrent?.observed_state === "retrieving_metadata") return;
       const [listed, held] = await Promise.all([
@@ -112,9 +116,9 @@ SPDX-License-Identifier: MIT
     } catch (failure) {
       if (mine !== generation) return;
       if (failure instanceof ApiError && failure.type === "not-found") {
-        // Never there, or gone since: a temporary torrent expires by itself. Past the
-        // torrent, it is the profile that was deleted elsewhere; choose again.
-        if (found) await loadProfiles(backend);
+        // A torrent can expire between reading it and its configuration.
+        // Once those reads finish, a missing profile can explain a 404.
+        if (torrentAvailable) await loadProfiles(backend);
         else missing = true;
       } else if (!(failure instanceof ApiError && failure.type === "lifecycle-conflict")) {
         // A lifecycle conflict means the metadata is not known yet.
@@ -168,6 +172,7 @@ SPDX-License-Identifier: MIT
   {actionError}
   {statistics}
   busy={busy || engine.status !== "ready"}
+  {desiredPaused}
   {piecesOpen}
   ontogglepieces={() => (piecesOpen = !piecesOpen)}
   fileNameOf={(fileId) => {

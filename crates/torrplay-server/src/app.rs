@@ -16,16 +16,17 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::MutexGuard as LaneGuard;
-use tokio::sync::{OwnedMutexGuard, watch};
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, watch};
+use tokio::task::JoinHandle;
 use torrplay_core::credentials::{AllowedHosts, AttemptLimiter, Credentials};
 use torrplay_core::engine::{CacheStatistics, Engine, EngineError, Source};
-use torrplay_core::id::{FileId, ProfileId, TorrentId, random_torrent_id_bytes};
-use torrplay_core::lifecycle::{Failure, ObservedState, Readiness, StorageMode};
+use torrplay_core::id::{FileId, InfoHashV1, ProfileId, TorrentId, random_torrent_id_bytes};
+use torrplay_core::lifecycle::{DesiredState, Failure, ObservedState, Readiness, StorageMode};
 use torrplay_core::metadata::Metadata;
 use torrplay_core::profiles::{
     self, DEVICE_PROFILE_NAME, DURATION_MAX_MS, PROFILE_NAME_DEFAULT, Profile, ProfileKind,
@@ -43,9 +44,21 @@ use tracing::Instrument;
 
 use crate::inference::{Due, EngineSource, INDEX_TIMEOUT, Inference, PendingIndex};
 use crate::problem::Problem;
+use crate::retention::{Activity, Grace, Lanes};
 
 /// How often unwatched temporary torrents are looked for.
 const RETENTION_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) const LIFECYCLE_WAIT: Duration = Duration::from_secs(5);
+
+pub(crate) fn lifecycle_busy() -> Problem {
+    Problem::engine_unavailable("The torrent lifecycle operation is still settling.", None)
+}
+
+type GraceTask = JoinHandle<Result<(), EngineError>>;
+
+struct Cleanup {
+    temporary: bool,
+}
 
 /// Where tests take files' seek indexes from instead of reading them.
 pub type SeekIndexes = Arc<dyn Fn(&TorrentId, &FileId) -> Option<SeekIndex> + Send + Sync>;
@@ -72,6 +85,13 @@ pub struct App<E> {
     /// Serializes writing backups, so one temporary archive exists at a
     /// time.
     backup_writes: tokio::sync::Mutex<()>,
+    restore_gate: Arc<RwLock<()>>,
+    restore_generation: AtomicU64,
+    restore_restart_required: AtomicBool,
+    torrent_lanes: Lanes<TorrentId>,
+    pub(crate) add_lanes: Lanes<InfoHashV1>,
+    pub(crate) temporary_adds: Arc<tokio::sync::Mutex<()>>,
+    cleanup: Mutex<HashMap<InfoHashV1, Cleanup>>,
     /// Reports the data directory's free space instead of its filesystem,
     /// for tests.
     data_free_bytes: Mutex<Option<FreeBytes>>,
@@ -140,6 +160,8 @@ struct Observation {
     /// Why retrieved metadata cannot be served. Pausing and starting the
     /// torrent clears it.
     metadata_failure: Option<Failure>,
+    /// The desired state failed to apply after a promotion was committed.
+    promotion_failure: Option<Failure>,
     /// Why the engine refused the stored torrent at startup; only deletion
     /// clears it.
     restore_failure: Option<Failure>,
@@ -155,12 +177,16 @@ struct Observation {
 pub(crate) struct TorrentView {
     pub(crate) record: TorrentRecord,
     pub(crate) failure: Option<Failure>,
+    pub(crate) in_grace: bool,
     pub(crate) transition: Option<StorageMode>,
     pub(crate) storage_failure: Option<(StorageMode, String)>,
 }
 
 impl TorrentView {
     pub(crate) fn observed_state(&self) -> ObservedState {
+        if self.in_grace && self.failure.is_none() {
+            return ObservedState::InGrace;
+        }
         ObservedState::derive(
             self.record.configuration.desired_state(),
             self.record.metadata.is_some(),
@@ -185,6 +211,13 @@ impl<E: Engine> App<E> {
             store,
             writes: Arc::new(tokio::sync::Mutex::new(())),
             backup_writes: tokio::sync::Mutex::new(()),
+            restore_gate: Arc::default(),
+            restore_generation: AtomicU64::new(0),
+            restore_restart_required: AtomicBool::new(false),
+            torrent_lanes: Lanes::default(),
+            add_lanes: Lanes::default(),
+            temporary_adds: Arc::default(),
+            cleanup: Mutex::default(),
             data_free_bytes: Mutex::new(None),
             body_timeout: BODY_TIMEOUT_DEFAULT,
             observations: Mutex::new(Observations::default()),
@@ -371,9 +404,15 @@ impl<E: Engine> App<E> {
     /// [`spawn_inference`](Self::spawn_inference) starts calls it every 5
     /// seconds.
     pub async fn infer_progress(&self) {
+        let Ok(_gate) = self.lifecycle() else {
+            return;
+        };
         for pending in self.inference.pending_indexes() {
-            let index = self.read_seek_index(&pending).await;
-            self.inference.set_index(pending.key, index);
+            if !self.temporaries.in_grace(&pending.key.0)
+                && let Ok(index) = self.read_seek_index(&pending).await
+            {
+                self.inference.publish_index(pending, index);
+            }
         }
         let Some(device) = self.viewing().ok().and_then(Viewing::device) else {
             return;
@@ -381,9 +420,6 @@ impl<E: Engine> App<E> {
         for due in self.inference.due(self.now()) {
             if let Err(error) = self.save_inferred(&device.id, &due).await {
                 tracing::warn!(?error, "inferred progress could not be saved");
-            }
-            if due.last {
-                self.inference.close(&due.key);
             }
         }
     }
@@ -407,23 +443,27 @@ impl<E: Engine> App<E> {
         })
     }
 
-    async fn read_seek_index(&self, pending: &PendingIndex) -> Option<SeekIndex> {
+    async fn read_seek_index(&self, pending: &PendingIndex) -> Result<Option<SeekIndex>, ()> {
         let (torrent, file) = &pending.key;
         if let Some(indexes) = &self.seek_indexes {
-            return indexes(torrent, file);
+            return Ok(indexes(torrent, file));
         }
         let mut source =
             EngineSource::new(&*self.engine, torrent.clone(), pending.file, pending.size);
         let read = torrplay_media::read_index(&mut source, &pending.name);
         match tokio::time::timeout(INDEX_TIMEOUT, read).await {
-            Ok(Ok(index)) => index,
+            Ok(Ok(index)) => Ok(index),
             Ok(Err(error)) => {
                 tracing::debug!(torrent_id = %torrent, file_id = %file, %error, "the file's seek index could not be read");
-                None
+                if matches!(error, torrplay_media::IndexError::Read(_)) {
+                    Err(())
+                } else {
+                    Ok(None)
+                }
             }
             Err(_) => {
                 tracing::debug!(torrent_id = %torrent, file_id = %file, "reading the file's seek index timed out");
-                None
+                Err(())
             }
         }
     }
@@ -438,9 +478,10 @@ impl<E: Engine> App<E> {
         let position_ms = u64::try_from(due.position.as_millis())
             .unwrap_or(u64::MAX)
             .min(duration_ms);
+        let _torrent = self.torrent_lane(torrent).await?;
         let _lane = self.write_lane().await;
         // A deletion of the torrent or its progress may have come first.
-        if !self.inference.is_viewing(&due.key) {
+        if !self.inference.current(due) {
             return Ok(());
         }
         if self.registry()?.get(torrent.as_str()).is_none() {
@@ -456,15 +497,19 @@ impl<E: Engine> App<E> {
         };
         let now = self.now();
         let progress = profiles::apply_update(previous.as_ref(), update, now);
-        self.store
+        let saved = self
+            .store
             .set_progress(&StoredProgress {
                 profile: device.clone(),
                 torrent: torrent.clone(),
                 file: file.clone(),
                 progress,
             })
-            .await
-            .map_err(store_failed)?;
+            .await;
+        if due.last {
+            self.inference.close(&due.key);
+        }
+        saved.map_err(store_failed)?;
         viewing.set_progress(device, torrent, file, progress);
         if progress.viewed_at == Some(now) {
             self.inference.finish(&due.key);
@@ -472,37 +517,195 @@ impl<E: Engine> App<E> {
         Ok(())
     }
 
-    /// Marks torrent `id` active until the guard drops, if it is temporary.
-    pub(crate) fn activity(&self, id: &TorrentId) -> Option<crate::retention::Activity> {
-        self.temporaries.activity(id, &self.clock)
+    /// Claims work that must settle before the next backup restore.
+    pub(crate) fn lifecycle(&self) -> Result<OwnedRwLockReadGuard<()>, Problem> {
+        Arc::clone(&self.restore_gate)
+            .try_read_owned()
+            .map_err(|_| lifecycle_busy())
     }
 
-    /// Deletes the temporary torrents that have gone the
-    /// `temporary_idle_seconds` setting without a reader, unless an
-    /// application viewing of them ended unread within the last hour. The task
-    /// [`spawn_retention`](Self::spawn_retention) starts calls it every 10
-    /// seconds.
-    pub async fn expire_temporaries(&self) {
+    /// Identifies the records observed before reading a request body.
+    pub(crate) fn restore_generation(&self) -> u64 {
+        self.restore_generation.load(Ordering::SeqCst)
+    }
+
+    /// Claims a mutation after validating its input. A body prepared against
+    /// the old records cannot target the records a restore installed.
+    pub(crate) fn mutation(&self, generation: u64) -> Result<OwnedRwLockReadGuard<()>, Problem> {
+        let guard = self.lifecycle()?;
+        self.require_running()?;
+        if self.restore_generation() != generation {
+            return Err(lifecycle_busy());
+        }
+        Ok(guard)
+    }
+
+    pub(crate) async fn torrent_lane(
+        &self,
+        id: &TorrentId,
+    ) -> Result<OwnedMutexGuard<()>, Problem> {
+        tokio::time::timeout(LIFECYCLE_WAIT, self.torrent_lanes.lane(id).lock_owned())
+            .await
+            .map_err(|_| lifecycle_busy())
+    }
+
+    pub(crate) fn try_torrent_lane(&self, id: &TorrentId) -> Option<OwnedMutexGuard<()>> {
+        self.torrent_lanes.try_claim(id)
+    }
+
+    fn cleanup(&self) -> MutexGuard<'_, HashMap<InfoHashV1, Cleanup>> {
+        self.cleanup.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn cleaning(&self, hash: &InfoHashV1) -> bool {
+        self.cleanup().contains_key(hash)
+    }
+
+    pub(crate) fn temporary_count(&self) -> usize {
+        let cleanup = self.cleanup();
+        self.temporaries.len() + cleanup.values().filter(|entry| entry.temporary).count()
+    }
+
+    /// Claims idle transitions and grace expirations. Active streams and an
+    /// unread application viewing keep an idle transition from starting.
+    pub async fn expire_temporaries(self: &Arc<Self>) {
+        let Ok(gate) = self.lifecycle() else {
+            return;
+        };
         let settings = self.effective_settings();
-        let limit = settings.temporary_idle;
         let now = self.now();
         self.expire_temporary_progress(now, settings.temporary_progress)
             .await;
-        for id in self.temporaries.expired(now, limit) {
-            // The application that launched the player has yet to read
-            // where it stopped.
-            if self.inference.holds(&id, now) {
+        drop(gate);
+        let mut candidates: HashSet<_> = self
+            .temporaries
+            .expired(now, settings.temporary_idle)
+            .into_iter()
+            .collect();
+        candidates.extend(self.temporaries.grace_records());
+        for id in candidates {
+            let Ok(gate) = self.lifecycle() else {
+                return;
+            };
+            let Some(lane) = self.try_torrent_lane(&id) else {
+                continue;
+            };
+            let now = self.now();
+            let settings = self.effective_settings();
+            let expired = self
+                .temporaries
+                .is_expired(&id, now, settings.temporary_idle);
+            if !self.temporaries.in_grace(&id) && (!expired || self.inference.holds(&id, now)) {
                 continue;
             }
-            match self.remove_torrent(&id).await {
-                Ok(()) => {
-                    tracing::info!(torrent_id = %id, "an unwatched temporary torrent was deleted")
-                }
-                Err(problem) => {
-                    tracing::warn!(torrent_id = %id, problem = problem.detail(), "an unwatched temporary torrent could not be deleted");
+            let app = Arc::clone(self);
+            let task = tokio::spawn(async move {
+                let (_gate, _lane) = (gate, lane);
+                app.settle_idle(&id, settings.temporary_grace, expired)
+                    .await
+            });
+            if let Err(error) = task.await {
+                tracing::error!(%error, "a temporary torrent lifecycle task stopped");
+            }
+        }
+    }
+
+    async fn settle_idle(self: &Arc<Self>, id: &TorrentId, duration: Duration, expired: bool) {
+        if self.temporaries.in_grace(id) && !expired {
+            let status = tokio::time::timeout(LIFECYCLE_WAIT, self.engine.status(id)).await;
+            match status {
+                Ok(Ok(status)) if status.failure.is_some() => {}
+                Ok(Err(EngineError::UnknownTorrent)) => {}
+                _ => return,
+            }
+        }
+        let mut pending = None;
+        if !self.temporaries.in_grace(id) && !duration.is_zero() {
+            let prepared = async {
+                let record = self
+                    .registry()?
+                    .get(id.as_str())
+                    .ok_or_else(crate::torrents::not_found)?;
+                let view = self.observe(record).await?;
+                Ok::<_, Problem>(view.failure.is_none() && view.record.metadata.is_some())
+            };
+            if matches!(
+                tokio::time::timeout(LIFECYCLE_WAIT, prepared).await,
+                Ok(Ok(true))
+            ) {
+                let started = self.now();
+                self.inference.discard_pending_indexes(id);
+                let engine = Arc::clone(&self.engine);
+                let torrent = id.clone();
+                let mut pause = tokio::spawn(async move { engine.pause_for_grace(&torrent).await });
+                match tokio::time::timeout(LIFECYCLE_WAIT, &mut pause).await {
+                    Ok(Ok(Ok(()))) => {
+                        if let Ok(Ok(statistics)) =
+                            tokio::time::timeout(LIFECYCLE_WAIT, self.engine.torrent_statistics(id))
+                                .await
+                        {
+                            self.temporaries.set_grace(
+                                id,
+                                Some(Grace {
+                                    started,
+                                    deadline: started + duration,
+                                    statistics,
+                                }),
+                            );
+                            return;
+                        }
+                    }
+                    Err(_) => pending = Some(pause),
+                    Ok(_) => {}
                 }
             }
         }
+        if let Err(problem) = self.remove_claimed(id, pending).await {
+            tracing::warn!(torrent_id = %id, problem = problem.detail(), "temporary torrent removal has not settled");
+        }
+    }
+
+    pub(crate) async fn begin_playback(
+        self: &Arc<Self>,
+        id: &TorrentId,
+        gate: OwnedRwLockReadGuard<()>,
+        validate: impl FnOnce() -> Result<(), Problem> + Send,
+    ) -> Result<Playback<E>, Problem> {
+        let lane = self.torrent_lane(id).await?;
+        self.require_engine()?;
+        let record = self
+            .registry()?
+            .get(id.as_str())
+            .ok_or_else(crate::torrents::not_found)?;
+        if record.configuration.desired_state() == DesiredState::Paused {
+            return Err(EngineError::NotStarted.into());
+        }
+        validate()?;
+        let grace = self.temporaries.in_grace(id);
+        let mut playback = Playback {
+            app: Arc::clone(self),
+            id: id.clone(),
+            guard: Some((gate, lane)),
+            grace,
+            pending: None,
+            failed: false,
+        };
+        if grace {
+            let engine = Arc::clone(&self.engine);
+            let torrent = id.clone();
+            let task = playback.pending.insert(tokio::spawn(async move {
+                engine.resume_from_grace(&torrent).await
+            }));
+            let result = tokio::time::timeout(LIFECYCLE_WAIT, task)
+                .await
+                .map_err(|_| lifecycle_busy())?;
+            playback.pending = None;
+            if !matches!(result, Ok(Ok(()))) {
+                playback.failed = true;
+                return Err(lifecycle_busy());
+            }
+        }
+        Ok(playback)
     }
 
     /// Deletes the progress of temporary torrents' files last saved more
@@ -525,8 +728,8 @@ impl<E: Engine> App<E> {
         }
     }
 
-    /// Starts the task that deletes unwatched temporary torrents. The
-    /// caller keeps its handle and aborts it at shutdown.
+    /// Starts the temporary torrent retention sweep. The caller keeps its
+    /// handle and aborts it at shutdown.
     pub fn spawn_retention(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let app = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -544,36 +747,81 @@ impl<E: Engine> App<E> {
         })
     }
 
-    /// Deletes torrent `id` as `DELETE` does: the deletion is stored, for a
-    /// persisted torrent, and the torrent unregistered first, so a write that
-    /// fails leaves it whole, in the engine too.
-    pub(crate) async fn remove_torrent(&self, id: &TorrentId) -> Result<(), Problem> {
-        {
+    /// Removes the public record and transfers teardown to the server.
+    pub(crate) async fn remove_torrent(self: &Arc<Self>, id: &TorrentId) -> Result<(), Problem> {
+        let gate = self.lifecycle()?;
+        let lane = self.torrent_lane(id).await?;
+        let app = Arc::clone(self);
+        let id = id.clone();
+        tokio::spawn(async move {
+            let (_gate, _lane) = (gate, lane);
+            app.remove_claimed(&id, None).await
+        })
+        .await
+        .map_err(|_| Problem::internal())?
+    }
+
+    /// The caller owns the torrent lane. The cleanup reservation takes the
+    /// public record's place before the registry releases its info hash.
+    pub(crate) async fn remove_claimed(
+        self: &Arc<Self>,
+        id: &TorrentId,
+        pending: Option<GraceTask>,
+    ) -> Result<(), Problem> {
+        let record = {
             let _lane = self.write_lane().await;
             let registry = self.registry()?;
-            if registry.get(id.as_str()).is_none() {
-                return Err(Problem::not_found("The torrent does not exist."));
-            }
-            if !self.temporaries.contains(id) {
+            let record = registry
+                .get(id.as_str())
+                .ok_or_else(crate::torrents::not_found)?;
+            let temporary = self.temporaries.contains(id);
+            if !temporary {
                 self.store.delete(id).await.map_err(store_failed)?;
             }
+            {
+                let mut cleanup = self.cleanup();
+                cleanup.insert(record.info_hash, Cleanup { temporary });
+                self.temporaries.remove(id);
+            }
             registry.remove(id.as_str());
-            self.temporaries.remove(id);
             self.inference.forget_torrent(id);
             self.viewing()?.forget_torrent(id);
-        }
-        self.forget(id);
-        match self.engine.remove(id).await {
-            // The engine may not hold a torrent whose creation is still adding
-            // it; unregistering makes that creation's torrent unreachable.
-            Ok(()) | Err(EngineError::UnknownTorrent) => {}
-            // The torrent is deleted and unreachable; the engine releases what
-            // it still holds of it when it stops.
-            Err(error) => tracing::error!(
-                error = %torrplay_core::redact::redact(&error.to_string()),
-                torrent_id = %id,
-                "the engine did not remove a deleted torrent"
-            ),
+            self.forget(id);
+            record
+        };
+
+        let mut task = tokio::spawn({
+            let app = Arc::clone(self);
+            async move {
+                if let Some(pending) = pending {
+                    let _ = pending.await;
+                }
+                loop {
+                    match app.engine.remove(&record.id).await {
+                        Ok(()) | Err(EngineError::UnknownTorrent) => {
+                            app.cleanup().remove(&record.info_hash);
+                            return;
+                        }
+                        Err(error) => tracing::warn!(
+                            error = %torrplay_core::redact::redact(&error.to_string()),
+                            torrent_id = %record.id,
+                            "torrent cleanup remains pending"
+                        ),
+                    }
+                    if app.shutting_down.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    tokio::time::sleep(RETENTION_INTERVAL).await;
+                    if !app.cleaning(&record.info_hash) {
+                        return;
+                    }
+                }
+            }
+        });
+        // DELETE has removed the public record even if private cleanup
+        // continues. Capacity and same-hash adds still see the reservation.
+        if let Ok(Err(error)) = tokio::time::timeout(LIFECYCLE_WAIT, &mut task).await {
+            tracing::error!(%error, "a torrent cleanup task stopped");
         }
         Ok(())
     }
@@ -844,6 +1092,20 @@ impl<E: Engine> App<E> {
         restored: crate::backup::Restored,
         images: ImageReader,
     ) -> Result<(), Problem> {
+        let app = Arc::clone(self);
+        tokio::spawn(async move { app.commit_restore(restored, images).await })
+            .await
+            .map_err(|_| Problem::internal())?
+    }
+
+    async fn commit_restore(
+        self: &Arc<Self>,
+        restored: crate::backup::Restored,
+        images: ImageReader,
+    ) -> Result<(), Problem> {
+        let restore = tokio::time::timeout(LIFECYCLE_WAIT, self.restore_gate.clone().write_owned())
+            .await
+            .map_err(|_| lifecycle_busy())?;
         let _lane = self.write_lane().await;
         // Another restore, or shutdown, may have begun meanwhile.
         self.require_engine()?;
@@ -875,6 +1137,7 @@ impl<E: Engine> App<E> {
             .await
             .map_err(store_failed)?;
         self.restoring.store(true, Ordering::SeqCst);
+        self.restore_generation.fetch_add(1, Ordering::SeqCst);
         for record in self.registry.list() {
             self.registry.remove(record.id.as_str());
             self.inference.forget_torrent(&record.id);
@@ -897,8 +1160,28 @@ impl<E: Engine> App<E> {
             .collect();
         let app = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(error) = app.engine.remove_all(&keep).await {
-                tracing::error!(%error, "the engine did not remove the torrents a restore replaced");
+            let _restore = restore;
+            let mut cleanup = tokio::spawn({
+                let app = Arc::clone(&app);
+                async move {
+                    let wait = async {
+                        while !app.cleanup().is_empty() {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    };
+                    if tokio::time::timeout(LIFECYCLE_WAIT, wait).await.is_err() {
+                        return Err(EngineError::Unavailable { retry_after: None });
+                    }
+                    app.engine.remove_all(&keep).await
+                }
+            });
+            if !matches!(
+                tokio::time::timeout(LIFECYCLE_WAIT, &mut cleanup).await,
+                Ok(Ok(Ok(())))
+            ) {
+                app.restore_restart_required.store(true, Ordering::SeqCst);
+                tracing::error!("backup committed but torrent teardown did not finish");
+                return;
             }
             // The engine holds no torrent now, so it refuses no capacity.
             if let Err(error) = app
@@ -957,10 +1240,12 @@ impl<E: Engine> App<E> {
     /// `engine-unavailable`.
     pub(crate) fn registry(&self) -> Result<&Registry, Problem> {
         if self.restoring.load(Ordering::SeqCst) {
-            return Err(Problem::engine_unavailable(
-                "The stored torrents are being restored.",
-                None,
-            ));
+            let detail = if self.restore_restart_required.load(Ordering::SeqCst) {
+                "The backup committed, but torrent cleanup could not be confirmed. Restart the application."
+            } else {
+                "The stored torrents are being restored."
+            };
+            return Err(Problem::engine_unavailable(detail, None));
         }
         Ok(&self.registry)
     }
@@ -1062,10 +1347,12 @@ impl<E: Engine> App<E> {
     /// that read its state, which shutdown leaves served.
     pub(crate) fn require_engine_ready(&self) -> Result<(), Problem> {
         if self.restoring.load(Ordering::SeqCst) {
-            return Err(Problem::engine_unavailable(
-                "The stored torrents are being restored.",
-                None,
-            ));
+            let detail = if self.restore_restart_required.load(Ordering::SeqCst) {
+                "The backup committed, but torrent cleanup could not be confirmed. Restart the application."
+            } else {
+                "The stored torrents are being restored."
+            };
+            return Err(Problem::engine_unavailable(detail, None));
         }
         match self.engine.readiness() {
             Readiness::Ready => Ok(()),
@@ -1083,46 +1370,67 @@ impl<E: Engine> App<E> {
     /// stands.
     pub(crate) async fn observe(&self, record: TorrentRecord) -> Result<TorrentView, Problem> {
         let mut record = record;
-        match self.engine.status(&record.id).await {
-            Ok(status) => {
-                let mut metadata_failure = None;
-                if record.metadata.is_none()
-                    && let Some(reported) = status.metadata
-                {
-                    match Metadata::identify(&reported) {
-                        Ok(metadata) => {
-                            let metadata = Arc::new(metadata);
-                            if self.record_metadata(&record.id, &metadata).await? {
-                                record.metadata = self
-                                    .registry
-                                    .get(record.id.as_str())
-                                    .and_then(|current| current.metadata)
-                                    .or(Some(metadata));
+        let generation = self.restore_generation.load(Ordering::SeqCst);
+        if !self.temporaries.in_grace(&record.id)
+            && self.lifecycle().is_ok()
+            && !self.restoring.load(Ordering::SeqCst)
+        {
+            let status = self.engine.status(&record.id).await;
+            if let Ok(_gate) = self.lifecycle()
+                && generation == self.restore_generation.load(Ordering::SeqCst)
+                && !self.temporaries.in_grace(&record.id)
+                && self
+                    .registry
+                    .get(record.id.as_str())
+                    .is_some_and(|current| {
+                        current.created_at == record.created_at
+                            && current.info_hash == record.info_hash
+                            && current.configuration.version() == record.configuration.version()
+                    })
+            {
+                match status {
+                    Ok(status) => {
+                        let mut metadata_failure = None;
+                        if record.metadata.is_none()
+                            && let Some(reported) = status.metadata
+                        {
+                            match Metadata::identify(&reported) {
+                                Ok(metadata) => {
+                                    let metadata = Arc::new(metadata);
+                                    if self.record_metadata(&record.id, &metadata).await? {
+                                        record.metadata = self
+                                            .registry
+                                            .get(record.id.as_str())
+                                            .and_then(|current| current.metadata)
+                                            .or(Some(metadata));
+                                    }
+                                }
+                                Err(error) => {
+                                    metadata_failure = Some(Failure {
+                                        detail: error.to_string(),
+                                    });
+                                }
                             }
                         }
-                        Err(error) => {
-                            metadata_failure = Some(Failure {
-                                detail: error.to_string(),
-                            });
+                        // A torrent deleted meanwhile must not be observed again.
+                        // Deletion unregisters before it forgets, and this checks the
+                        // registry under the observations lock, so either the check
+                        // fails or the forgetting follows the update. The registry's
+                        // lock is only ever taken inside this one, never around it.
+                        let mut observations = self.observations();
+                        if self.registry.get(record.id.as_str()).is_some() {
+                            let observation =
+                                observations.torrents.entry(record.id.clone()).or_default();
+                            observation.engine_failure = status.failure;
+                            if metadata_failure.is_some() {
+                                observation.metadata_failure = metadata_failure;
+                            }
                         }
                     }
-                }
-                // A torrent deleted meanwhile must not be observed again.
-                // Deletion unregisters before it forgets, and this checks the
-                // registry under the observations lock, so either the check
-                // fails or the forgetting follows the update. The registry's
-                // lock is only ever taken inside this one, never around it.
-                let mut observations = self.observations();
-                if self.registry.get(record.id.as_str()).is_some() {
-                    let observation = observations.torrents.entry(record.id.clone()).or_default();
-                    observation.engine_failure = status.failure;
-                    if metadata_failure.is_some() {
-                        observation.metadata_failure = metadata_failure;
-                    }
+                    Err(EngineError::Unavailable { .. } | EngineError::UnknownTorrent) => {}
+                    Err(error) => return Err(error.into()),
                 }
             }
-            Err(EngineError::Unavailable { .. } | EngineError::UnknownTorrent) => {}
-            Err(error) => return Err(error.into()),
         }
         let observation = self
             .observations()
@@ -1132,9 +1440,11 @@ impl<E: Engine> App<E> {
             .unwrap_or_default();
         let failure = observation
             .restore_failure
+            .or(observation.promotion_failure)
             .or(observation.metadata_failure)
             .or(observation.engine_failure);
         Ok(TorrentView {
+            in_grace: self.temporaries.in_grace(&record.id),
             record,
             failure,
             transition: observation.transition,
@@ -1181,12 +1491,19 @@ impl<E: Engine> App<E> {
             .unwrap_or(false))
     }
 
-    /// Clears a failure the server derived from retrieved metadata, when a
-    /// paused torrent is started again.
-    pub(crate) fn clear_metadata_failure(&self, id: &TorrentId) {
+    /// Clears server-recorded failures after a successful restart.
+    pub(crate) fn clear_start_failure(&self, id: &TorrentId) {
         if let Some(observation) = self.observations().torrents.get_mut(id) {
             observation.metadata_failure = None;
+            observation.promotion_failure = None;
         }
+    }
+
+    pub(crate) fn promotion_failed(&self, id: &TorrentId) -> bool {
+        self.observations()
+            .torrents
+            .get(id)
+            .is_some_and(|observation| observation.promotion_failure.is_some())
     }
 
     /// Whether torrent `id` has a storage mode transition in progress.
@@ -1200,18 +1517,30 @@ impl<E: Engine> App<E> {
     /// Runs torrent `id`'s transition to `target` in the background, the
     /// configuration already stored, and records its outcome: the storage
     /// mode in effect when it completes; the configuration returned to the
-    /// storage mode in effect, and `storage_failure`, when it fails. One the
-    /// engine's shutdown interrupts changes nothing, so the next start runs
-    /// it again.
+    /// storage mode in effect, and `storage_failure`, when it fails.
+    /// Shutdown leaves an interrupted target pending for the next start.
     pub(crate) fn start_transition(self: &Arc<Self>, id: TorrentId, target: StorageMode) {
         {
             let mut observations = self.observations();
             let observation = observations.torrents.entry(id.clone()).or_default();
+            if observation.promotion_failure.is_some() {
+                return;
+            }
             observation.transition = Some(target);
             observation.storage_failure = None;
         }
         let app = Arc::clone(self);
+        let generation = self.restore_generation.load(Ordering::SeqCst);
         tokio::spawn(async move {
+            let _gate = app.restore_gate.clone().read_owned().await;
+            if generation != app.restore_generation.load(Ordering::SeqCst)
+                || app.require_engine().is_err()
+            {
+                return;
+            }
+            if app.registry.get(id.as_str()).is_none() {
+                return;
+            }
             let result = app.engine.change_storage_mode(&id, target).await;
             let _lane = app.write_lane().await;
             let failure = match result {
@@ -1263,6 +1592,30 @@ impl<E: Engine> App<E> {
         self.store.record_clean_shutdown().await
     }
 
+    pub(crate) async fn failed_promotion(
+        &self,
+        id: &TorrentId,
+        target: Option<StorageMode>,
+        error: EngineError,
+    ) {
+        tracing::warn!(
+            torrent_id = %id,
+            error = %torrplay_core::redact::redact(&error.to_string()),
+            "a promoted torrent could not apply its desired state"
+        );
+        let detail = "The engine could not start the promoted torrent.".to_owned();
+        let _lane = self.write_lane().await;
+        if target.is_some() {
+            self.revert_storage_mode(id).await;
+        }
+        let mut observations = self.observations();
+        let observation = observations.torrents.entry(id.clone()).or_default();
+        observation.promotion_failure = Some(Failure {
+            detail: detail.clone(),
+        });
+        observation.storage_failure = target.map(|target| (target, detail));
+    }
+
     /// Returns torrent `id`'s configured storage mode to the one in effect,
     /// after a failed transition, under the write lane.
     async fn revert_storage_mode(&self, id: &TorrentId) {
@@ -1305,6 +1658,80 @@ impl<E: Engine> App<E> {
         self.observations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Holds the lifecycle claim until the reader or preload is published. A
+/// rejected or canceled request settles its provisional resume first.
+pub(crate) struct Playback<E: Engine> {
+    app: Arc<App<E>>,
+    id: TorrentId,
+    guard: Option<(OwnedRwLockReadGuard<()>, OwnedMutexGuard<()>)>,
+    grace: bool,
+    pending: Option<GraceTask>,
+    failed: bool,
+}
+
+impl<E: Engine> Playback<E> {
+    pub(crate) fn admit_stream(mut self) -> Option<Activity> {
+        let activity = self.app.temporaries.activity(&self.id, &self.app.clock);
+        self.admit();
+        activity
+    }
+
+    pub(crate) fn admit_preload(mut self) {
+        self.app.temporaries.touch(&self.id, self.app.now());
+        self.admit();
+    }
+
+    fn admit(&mut self) {
+        if self.grace {
+            self.app.temporaries.set_grace(&self.id, None);
+            self.grace = false;
+        }
+    }
+}
+
+impl<E: Engine> Drop for Playback<E> {
+    fn drop(&mut self) {
+        if !self.grace {
+            return;
+        }
+        let claims = self.guard.take();
+        let (app, id, failed, pending) = (
+            Arc::clone(&self.app),
+            self.id.clone(),
+            self.failed,
+            self.pending.take(),
+        );
+        tokio::spawn(async move {
+            let _claims = claims;
+            let mut unfinished = pending;
+            let ready = if let Some(task) = unfinished.as_mut() {
+                match tokio::time::timeout(LIFECYCLE_WAIT, task).await {
+                    Ok(result) => {
+                        unfinished = None;
+                        matches!(result, Ok(Ok(())))
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                !failed
+            };
+            if ready {
+                let engine = Arc::clone(&app.engine);
+                let torrent = id.clone();
+                let mut pause = tokio::spawn(async move { engine.pause_for_grace(&torrent).await });
+                match tokio::time::timeout(LIFECYCLE_WAIT, &mut pause).await {
+                    Ok(Ok(Ok(()))) => return,
+                    Err(_) => unfinished = Some(pause),
+                    Ok(_) => {}
+                }
+            }
+            if let Err(problem) = app.remove_claimed(&id, unfinished).await {
+                tracing::warn!(torrent_id = %id, problem = problem.detail(), "provisional playback could not be removed");
+            }
+        });
     }
 }
 

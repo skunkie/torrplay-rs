@@ -25,7 +25,7 @@ use crate::images::{self, Images};
 use crate::{StoreError, StoredTorrent};
 
 /// The schema version this build creates and migrates to.
-pub(crate) const VERSION: u32 = 19;
+pub(crate) const VERSION: u32 = 20;
 
 /// The schema at each version, applied in order to reach the next one.
 const MIGRATIONS: [&str; VERSION as usize] = [
@@ -295,6 +295,9 @@ const MIGRATIONS: [&str; VERSION as usize] = [
     ) STRICT;
     CREATE INDEX progress_write_permits_torrent_idx ON progress_write_permits (info_hash);
     CREATE INDEX progress_write_permits_expiry_idx ON progress_write_permits (touched_at_ns);",
+    // Version 20: temporary-torrent grace, with NULL for the default.
+    "ALTER TABLE settings ADD COLUMN temporary_grace_seconds INTEGER
+        CHECK (temporary_grace_seconds BETWEEN 0 AND 86400);",
 ];
 
 /// Opens the database at `path`, takes its lock, and migrates it.
@@ -572,7 +575,7 @@ pub(crate) fn settings(connection: &Connection) -> Result<Stored, StoreError> {
         .query_row(
             "SELECT version, piece_wait_seconds, idle_reader_timeout_seconds, idle_reader_limit_per_torrent,
                     idle_reader_limit, drain_period_seconds, peer_limit, cache_capacity_bytes,
-                    temporary_idle_seconds, temporary_torrent_limit, temporary_progress_seconds,
+                    temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit, temporary_progress_seconds,
                     background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, log_level
              FROM settings WHERE id = 1",
             [],
@@ -643,6 +646,7 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
         explicit.peer_limit,
         explicit.cache_capacity_bytes,
         explicit.temporary_idle_seconds,
+        explicit.temporary_grace_seconds,
         explicit.temporary_torrent_limit,
         explicit.temporary_progress_seconds,
     ]) {
@@ -660,6 +664,7 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
         peers,
         capacity,
         temporary_idle,
+        temporary_grace,
         temporary_limit,
         temporary_progress,
     ] = values;
@@ -667,11 +672,11 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
         "INSERT INTO settings (id, version, piece_wait_seconds, idle_reader_timeout_seconds,
                                idle_reader_limit_per_torrent, idle_reader_limit,
                                drain_period_seconds, peer_limit, cache_capacity_bytes,
-                               temporary_idle_seconds, temporary_torrent_limit,
+                               temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit,
                                temporary_progress_seconds,
                                background_downloads_enabled, dlna_enabled, dlna_name,
                                dht_enabled, log_level)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT (id) DO UPDATE SET
              version = excluded.version,
              piece_wait_seconds = excluded.piece_wait_seconds,
@@ -682,6 +687,7 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
              peer_limit = excluded.peer_limit,
              cache_capacity_bytes = excluded.cache_capacity_bytes,
              temporary_idle_seconds = excluded.temporary_idle_seconds,
+             temporary_grace_seconds = excluded.temporary_grace_seconds,
              temporary_torrent_limit = excluded.temporary_torrent_limit,
              temporary_progress_seconds = excluded.temporary_progress_seconds,
              background_downloads_enabled = excluded.background_downloads_enabled,
@@ -699,6 +705,7 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
             peers,
             capacity,
             temporary_idle,
+            temporary_grace,
             temporary_limit,
             temporary_progress,
             explicit.background_downloads_enabled,

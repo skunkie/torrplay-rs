@@ -178,12 +178,14 @@ pub fn source(source: &Source) -> Result<Inspection, EngineError> {
             Ok(Inspection {
                 info_hash: inspected.info_hash,
                 metadata: Some(Arc::new(inspected.metadata)),
+                piece_length: Some(inspected.piece_length),
                 trackers: inspected.trackers,
             })
         }
         Source::MagnetUri(uri) => Ok(Inspection {
             info_hash: magnet_uri(uri)?,
             metadata: None,
+            piece_length: None,
             trackers: magnet_trackers(uri),
         }),
     }

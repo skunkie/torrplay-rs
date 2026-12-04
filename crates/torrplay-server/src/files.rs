@@ -162,13 +162,14 @@ pub(crate) async fn head_content<E: Engine>(
 /// A file's content, streamed when `stream`, feeding `watcher`'s viewing.
 /// HEAD feeds none.
 pub(crate) async fn content<E: Engine>(
-    app: &App<E>,
+    app: &Arc<App<E>>,
     id: &str,
     file_id: &str,
     headers: &HeaderMap,
     stream: bool,
     watcher: Watcher<'_>,
 ) -> Result<Response, Problem> {
+    let gate = stream.then(|| app.lifecycle()).transpose()?;
     let (view, metadata) = with_metadata(app, id).await?;
     let (position, file) = metadata.file(file_id).ok_or_else(unknown_file)?;
     let key = (view.record.id.clone(), file.id().clone());
@@ -183,10 +184,11 @@ pub(crate) async fn content<E: Engine>(
                 .ok_or_else(unknown_viewing)?,
         )),
     };
-    if matches!(
-        view.observed_state(),
-        ObservedState::Paused | ObservedState::Failed
-    ) {
+    if view.observed_state() == ObservedState::Failed
+        || (view.record.configuration.desired_state()
+            == torrplay_core::lifecycle::DesiredState::Paused
+            && (stream || !view.in_grace))
+    {
         return Err(Problem::new(
             ProblemType::LifecycleConflict,
             "The torrent is not started; start it to stream its files.",
@@ -234,17 +236,26 @@ pub(crate) async fn content<E: Engine>(
     };
     let range = range.ok_or_else(Problem::internal)?;
 
-    // A temporary torrent stays while its content streams.
-    let activity = if stream {
-        app.activity(&view.record.id)
-    } else {
-        None
-    };
-    let body = if stream {
+    let mut activity = None;
+    let mut viewing_admission = None;
+    let body = if let Some(gate) = gate {
+        let playback = app
+            .begin_playback(&view.record.id, gate, || {
+                if let Some(Owner::App(id)) = &owner {
+                    viewing_admission = Some(
+                        app.inference()
+                            .claim_app(id, &key, app.now())
+                            .ok_or_else(unknown_viewing)?,
+                    );
+                }
+                Ok(())
+            })
+            .await?;
         let reader = app
             .engine()
             .open_reader(&view.record.id, file.index(), range)
             .await?;
+        activity = Some(playback);
         // A read failure after the headers ends the stream; it never
         // becomes a second response.
         let streamed = app.telemetry().streamed();
@@ -257,10 +268,6 @@ pub(crate) async fn content<E: Engine>(
         )
     } else {
         Body::empty()
-    };
-    let body = match activity {
-        Some(activity) => Body::new(ActiveBody::new(body, activity)),
-        None => body,
     };
     // Only media plays.
     let played = media_type.starts_with("video/") || media_type.starts_with("audio/");
@@ -275,8 +282,14 @@ pub(crate) async fn content<E: Engine>(
             app.clock(),
         )
     });
+    drop(viewing_admission);
     let body = match watched {
         Some(watched) => Body::new(WatchedBody::new(body, watched)),
+        None if played && matches!(watcher, Watcher::App(_)) => return Err(unknown_viewing()),
+        None => body,
+    };
+    let body = match activity.and_then(crate::app::Playback::admit_stream) {
+        Some(activity) => Body::new(ActiveBody::new(body, activity)),
         None => body,
     };
     let mut response = (status, body).into_response();

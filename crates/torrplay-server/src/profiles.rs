@@ -160,6 +160,7 @@ pub(crate) async fn create<E: Engine>(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
     app.viewing()?;
     if MediaType::of_request(&headers).is_none_or(|media| media.essence != JSON) {
@@ -178,7 +179,7 @@ pub(crate) async fn create<E: Engine>(
     )
     .await?;
     let name = name_body(parse_json(&bytes)?, true)?.ok_or_else(Problem::internal)?;
-    app.require_running()?;
+    let _mutation = app.mutation(generation)?;
     let id = ProfileId::from_random_bytes(random_torrent_id_bytes().map_err(|error| {
         tracing::error!(%error, "no random bytes for a profile ID");
         Problem::internal()
@@ -240,6 +241,7 @@ pub(crate) async fn update<E: Engine>(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
     find(&app, &id)?;
     if MediaType::of_request(&headers).is_none_or(|media| media.essence != MERGE_PATCH) {
@@ -267,7 +269,7 @@ pub(crate) async fn update<E: Engine>(
     )
     .await?;
     let name = name_body(parse_json(&bytes)?, false)?;
-    app.require_running()?;
+    let _mutation = app.mutation(generation)?;
     let _lane = app.write_lane().await;
     let mut profile = find(&app, &id)?;
     let current = profile_etag(&representation::profile(&profile))?;
@@ -299,8 +301,9 @@ pub(crate) async fn delete<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path(id): Path<String>,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     find(&app, &id)?;
-    app.require_running()?;
+    let _mutation = app.mutation(generation)?;
     let _lane = app.write_lane().await;
     let profile = find(&app, &id)?;
     let viewing = app.viewing()?;
@@ -375,9 +378,10 @@ pub(crate) async fn set_avatar<E: Engine>(
     request: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     find(&app, &id)?;
-    app.require_running()?;
     let (image_type, bytes) = images::read_upload(&app, &request, body).await?;
+    let _mutation = app.mutation(generation)?;
     let avatar = ImageInfo::of(image_type, &bytes, SystemTime::now());
     let (profile, replaced) = {
         let _lane = app.write_lane().await;
@@ -401,8 +405,9 @@ pub(crate) async fn delete_avatar<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path(id): Path<String>,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     find(&app, &id)?;
-    app.require_running()?;
+    let _mutation = app.mutation(generation)?;
     let _lane = app.write_lane().await;
     let mut profile = find(&app, &id)?;
     if profile.avatar.is_none() {

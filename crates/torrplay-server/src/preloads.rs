@@ -39,7 +39,7 @@ async fn resolve<E: Engine>(
     app: &App<E>,
     id: &str,
     file_id: &str,
-) -> Result<(TorrentId, FileIndex), Problem> {
+) -> Result<(TorrentId, FileIndex, u64), Problem> {
     let record = app.registry()?.get(id).ok_or_else(torrents::not_found)?;
     let view = app.observe(record).await?;
     let metadata: Arc<Metadata> = view.record.metadata.clone().ok_or_else(|| {
@@ -51,7 +51,7 @@ async fn resolve<E: Engine>(
     let (_, file) = metadata
         .file(file_id)
         .ok_or_else(|| Problem::not_found("The torrent has no file with this ID."))?;
-    Ok((view.record.id.clone(), file.index()))
+    Ok((view.record.id.clone(), file.index(), file.size_bytes()))
 }
 
 fn representation(torrent: &TorrentId, file_id: &str, status: &PreloadStatus) -> api::Preload {
@@ -110,12 +110,15 @@ pub(crate) async fn list<E: Engine>(
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
     negotiate(&headers, JSON)?;
-    let (torrent, file) = resolve(&app, &id, &file_id).await?;
-    let preloads = app
-        .engine()
-        .preloads(&torrent, file)
-        .await
-        .map_err(problem)?;
+    let (torrent, file, _) = resolve(&app, &id, &file_id).await?;
+    let preloads = if app.temporaries().in_grace(&torrent) {
+        Vec::new()
+    } else {
+        app.engine()
+            .preloads(&torrent, file)
+            .await
+            .map_err(problem)?
+    };
     let body = api::PreloadPage {
         items: preloads
             .iter()
@@ -138,6 +141,7 @@ pub(crate) async fn create<E: Engine>(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
     if MediaType::of_request(&headers).is_none_or(|media| media.essence != JSON) {
         return Err(Problem::new(
@@ -155,19 +159,23 @@ pub(crate) async fn create<E: Engine>(
     )
     .await?;
     let request = parse_request(parse_json(&bytes)?)?;
+    let gate = app.mutation(generation)?;
     app.require_engine()?;
-    let (torrent, file) = resolve(&app, &id, &file_id).await?;
+    let (torrent, file, size) = resolve(&app, &id, &file_id).await?;
+    if size == 0 || request.offset_bytes.is_some_and(|offset| offset >= size) {
+        return Err(problem(EngineError::RangeOutOfBounds));
+    }
     let preload = PreloadId::from_random_bytes(random_torrent_id_bytes().map_err(|error| {
         tracing::error!(%error, "no random bytes for a preload ID");
         Problem::internal()
     })?);
+    let playback = app.begin_playback(&torrent, gate, || Ok(())).await?;
     let status = app
         .engine()
         .create_preload(&torrent, file, preload, request)
         .await
         .map_err(problem)?;
-    // A preload restarts a temporary torrent's idle time.
-    app.temporaries().touch(&torrent, app.now());
+    playback.admit_preload();
     let body = representation(&torrent, &file_id, &status);
     let location =
         HeaderValue::try_from(body.links.self_field.clone()).map_err(|_| Problem::internal())?;
@@ -229,7 +237,7 @@ pub(crate) async fn get<E: Engine>(
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
     negotiate(&headers, JSON)?;
-    let (torrent, file) = resolve(&app, &id, &file_id).await?;
+    let (torrent, file, _) = resolve(&app, &id, &file_id).await?;
     let status = app
         .engine()
         .preloads(&torrent, file)
@@ -249,8 +257,13 @@ pub(crate) async fn delete<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path((id, file_id, preload_id)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
+    let _gate = app.lifecycle()?;
     app.require_engine()?;
-    let (torrent, file) = resolve(&app, &id, &file_id).await?;
+    let (torrent, file, _) = resolve(&app, &id, &file_id).await?;
+    let _lane = app.torrent_lane(&torrent).await?;
+    if app.temporaries().in_grace(&torrent) {
+        return Err(problem(EngineError::UnknownPreload));
+    }
     // IDs are opaque: one of another shape names no preload.
     let preload = app
         .engine()

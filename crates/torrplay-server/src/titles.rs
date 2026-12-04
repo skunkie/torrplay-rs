@@ -237,6 +237,7 @@ pub(crate) async fn set<E: Engine>(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
     let key = key(&title)?;
     let profile = profile_routes::find(&app, &profile)?;
@@ -259,7 +260,7 @@ pub(crate) async fn set<E: Engine>(
     )
     .await?;
     let (update, played) = update(&app, parse_json(&bytes)?)?;
-    app.require_running()?;
+    let _mutation = app.mutation(generation)?;
     let (title, created) = {
         let _lane = app.write_lane().await;
         let viewing = app.viewing()?;
@@ -305,9 +306,10 @@ pub(crate) async fn delete<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path((profile, title)): Path<(String, String)>,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     let key = key(&title)?;
     let profile = profile_routes::find(&app, &profile)?;
-    app.require_running()?;
+    let _mutation = app.mutation(generation)?;
     let _lane = app.write_lane().await;
     let viewing = app.viewing()?;
     if viewing.title(&profile.id, key.as_str()).is_none() {

@@ -17,7 +17,7 @@ use bytes::Bytes;
 use serde_json::{Map, Value};
 use torrplay_api as api;
 use torrplay_core::engine::{Engine, EngineError, Source, SourceRejection};
-use torrplay_core::id::InfoHashV1;
+use torrplay_core::id::{InfoHashV1, TorrentId};
 use torrplay_core::library::{self as core_library, Kind, Library, TextError};
 use torrplay_core::lifecycle::{DesiredState, EntityTag, ObservedState, Retention, StorageMode};
 use torrplay_core::metadata::{Metadata, ReportedMetadata};
@@ -31,7 +31,7 @@ use torrplay_core::registry::{
 use torrplay_core::search::{Query as SearchQuery, SEARCH_MAX_CHARS};
 use torrplay_store::StoredTorrent;
 
-use crate::app::{App, TorrentView, store_failed};
+use crate::app::{App, LIFECYCLE_WAIT, TorrentView, lifecycle_busy, store_failed};
 use crate::body::{FORM_MAX_BYTES, JSON_MAX_BYTES, METAINFO_MAX_BYTES, parse_form, read_limited};
 use crate::headers::{EntityTags, MediaType, negotiate};
 use crate::library::{self, LibraryPatch};
@@ -364,15 +364,10 @@ pub(crate) async fn create<E: Engine>(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
     let media_type = MediaType::of_request(&headers);
-    let Creation {
-        source,
-        desired_state,
-        storage_mode,
-        retention,
-        library,
-    } = match media_type.as_ref().map(|media| media.essence.as_str()) {
+    let creation = match media_type.as_ref().map(|media| media.essence.as_str()) {
         Some(JSON) => {
             let bytes = read_limited(
                 &headers,
@@ -401,29 +396,71 @@ pub(crate) async fn create<E: Engine>(
         }
     };
 
+    let gate = app.mutation(generation)?;
     app.require_engine()?;
     let inspection = app
         .engine()
-        .inspect(&source)
+        .inspect(&creation.source)
         .await
-        .map_err(|error| source_problem(error, &source))?;
+        .map_err(|error| source_problem(error, &creation.source))?;
     let metadata = inspection
         .metadata
-        .map(|reported| identify(&reported, &source).map(Arc::new))
+        .map(|reported| identify(&reported, &creation.source).map(Arc::new))
         .transpose()?;
-    // Room is made before the lane is taken, since deleting takes it too; a
-    // duplicate needs none.
-    if retention == Retention::Temporary
-        && !app
-            .registry()?
-            .list()
-            .iter()
-            .any(|record| record.info_hash == inspection.info_hash)
-    {
-        make_room_for_temporary(&app).await?;
-    }
+    let hash = inspection.info_hash;
+    let piece_length = inspection.piece_length;
+    let hash_lane = tokio::time::timeout(LIFECYCLE_WAIT, app.add_lanes.lane(&hash).lock_owned())
+        .await
+        .map_err(|_| lifecycle_busy())?;
+    tokio::spawn(async move {
+        let (_gate, _hash) = (gate, hash_lane);
+        register_torrent(&app, creation, hash, metadata, piece_length).await
+    })
+    .await
+    .map_err(|_| Problem::internal())?
+}
+
+async fn register_torrent<E: Engine>(
+    app: &Arc<App<E>>,
+    creation: Creation,
+    hash: InfoHashV1,
+    metadata: Option<Arc<Metadata>>,
+    piece_length: Option<u32>,
+) -> Result<Response, Problem> {
+    let Creation {
+        source,
+        desired_state,
+        storage_mode,
+        retention,
+        library,
+    } = creation;
+    let duplicate = {
+        let _lane = app.write_lane().await;
+        if app.cleaning(&hash) {
+            return Err(lifecycle_busy());
+        }
+        app.registry()?.contains_info_hash(&hash)
+    };
+    let new_temporary = retention == Retention::Temporary && !duplicate;
+    let _memory = if new_temporary {
+        piece_length
+            .map(|length| app.engine().reserve_memory(length))
+            .transpose()
+            .map_err(|error| source_problem(error, &source))?
+    } else {
+        None
+    };
+    let _capacity = if new_temporary {
+        let capacity = tokio::time::timeout(LIFECYCLE_WAIT, app.temporary_adds.lock())
+            .await
+            .map_err(|_| lifecycle_busy())?;
+        make_room_for_temporary(app).await?;
+        Some(capacity)
+    } else {
+        None
+    };
     let new = NewTorrent {
-        info_hash: inspection.info_hash,
+        info_hash: hash,
         metadata: metadata.clone(),
         desired_state,
         storage_mode,
@@ -431,8 +468,11 @@ pub(crate) async fn create<E: Engine>(
         library,
         created_at: SystemTime::now(),
     };
-    let record = {
+    let (record, _torrent_lane) = {
         let _lane = app.write_lane().await;
+        if app.cleaning(&hash) {
+            return Err(lifecycle_busy());
+        }
         let prepared = app.registry()?.prepare(new).map_err(|error| {
             tracing::error!(%error, "a torrent could not be registered");
             Problem::internal()
@@ -442,8 +482,25 @@ pub(crate) async fn create<E: Engine>(
                 existing,
                 supplies_metadata,
             } => {
-                let supplied = match (&source, &metadata) {
-                    (Source::Metainfo(bytes), Some(metadata)) if supplies_metadata => {
+                drop(_lane);
+                if supplies_metadata
+                    && let (Source::Metainfo(bytes), Some(metadata)) = (&source, &metadata)
+                {
+                    let _torrent = app.torrent_lane(&existing).await?;
+                    if app.cleaning(&hash) {
+                        return Err(lifecycle_busy());
+                    }
+                    let current = app
+                        .registry()?
+                        .get(existing.as_str())
+                        .filter(|record| record.info_hash == hash)
+                        .ok_or_else(lifecycle_busy)?;
+                    if current.metadata.is_none() {
+                        app.engine()
+                            .supply_metadata(&existing, bytes)
+                            .await
+                            .map_err(|error| source_problem(error, &source))?;
+                        let _lane = app.write_lane().await;
                         if !app.temporaries().record_metainfo(&existing, bytes.clone()) {
                             app.store()
                                 .set_metainfo(&existing, bytes.clone())
@@ -452,24 +509,21 @@ pub(crate) async fn create<E: Engine>(
                         }
                         app.registry()?
                             .record_metadata(existing.as_str(), Arc::clone(metadata))
-                            .unwrap_or(false)
+                            .map_err(|_| lifecycle_busy())?;
                     }
-                    _ => false,
-                };
-                drop(_lane);
-                if supplied && let Source::Metainfo(bytes) = &source {
-                    app.engine()
-                        .supply_metadata(&existing, bytes)
-                        .await
-                        .map_err(|error| source_problem(error, &source))?;
                 }
                 return Err(Problem::duplicate(torrent_path(&existing)));
             }
             Prepared::New(record) if retention == Retention::Temporary => {
                 // A concurrent creation may have taken the room made above.
-                if app.temporaries().len() >= app.effective_settings().temporary_torrent_limit {
-                    return Err(too_many_temporary(&app));
+                if _capacity.is_none()
+                    || app.temporary_count() >= app.effective_settings().temporary_torrent_limit
+                {
+                    return Err(lifecycle_busy());
                 }
+                let lane = app
+                    .try_torrent_lane(&record.id)
+                    .ok_or_else(lifecycle_busy)?;
                 app.temporaries()
                     .insert(record.id.clone(), source.clone(), app.now());
                 app.registry()?.insert(record.clone()).map_err(|error| {
@@ -477,9 +531,12 @@ pub(crate) async fn create<E: Engine>(
                     tracing::error!(%error, "a temporary torrent could not be registered");
                     Problem::internal()
                 })?;
-                record
+                (record, lane)
             }
             Prepared::New(record) => {
+                let lane = app
+                    .try_torrent_lane(&record.id)
+                    .ok_or_else(lifecycle_busy)?;
                 app.store()
                     .insert(stored(&record, &source))
                     .await
@@ -488,7 +545,7 @@ pub(crate) async fn create<E: Engine>(
                     tracing::error!(%error, "a stored torrent could not be registered");
                     Problem::internal()
                 })?;
-                record
+                (record, lane)
             }
         }
     };
@@ -511,6 +568,7 @@ pub(crate) async fn create<E: Engine>(
     let view = TorrentView {
         record,
         failure: None,
+        in_grace: false,
         transition: None,
         storage_failure: None,
     };
@@ -521,23 +579,31 @@ pub(crate) async fn create<E: Engine>(
     Ok(response)
 }
 
-/// Deletes the temporary torrent idle longest while the temporary torrents
-/// are at their limit, or fails with too-many-temporary-torrents when every
-/// one is active.
-async fn make_room_for_temporary<E: Engine>(app: &App<E>) -> Result<(), Problem> {
+/// Claims enough idle victims before removing any.
+async fn make_room_for_temporary<E: Engine>(app: &Arc<App<E>>) -> Result<(), Problem> {
     let limit = app.effective_settings().temporary_torrent_limit;
-    while app.temporaries().len() >= limit {
-        let Some(id) = app.temporaries().longest_idle() else {
-            return Err(too_many_temporary(app));
-        };
-        match app.remove_torrent(&id).await {
-            Ok(()) => tracing::info!(torrent_id = %id, "a temporary torrent made room for another"),
-            // Deleted meanwhile.
-            Err(problem) if problem.problem_type() == ProblemType::NotFound => {
-                app.temporaries().remove(&id);
-            }
-            Err(problem) => return Err(problem),
-        }
+    let needed = (app.temporary_count() + 1).saturating_sub(limit);
+    if needed == 0 {
+        return Ok(());
+    }
+    let victims: Vec<_> = app
+        .temporaries()
+        .eviction_order()
+        .into_iter()
+        .filter_map(|id| {
+            let lane = app.try_torrent_lane(&id)?;
+            app.temporaries().is_idle(&id).then_some((id, lane))
+        })
+        .take(needed)
+        .collect();
+    if victims.len() != needed {
+        return Err(too_many_temporary(app));
+    }
+    for (id, _lane) in victims {
+        app.remove_claimed(&id, None).await?;
+    }
+    if app.temporary_count() >= limit {
+        return Err(lifecycle_busy());
     }
     Ok(())
 }
@@ -547,8 +613,8 @@ fn too_many_temporary<E: Engine>(app: &App<E>) -> Problem {
     Problem::new(
         ProblemType::TooManyTemporaryTorrents,
         format!(
-            "All {limit} temporary torrents are streaming; stop one, or add this torrent as a \
-             persisted one."
+            "There is no room within the temporary torrent limit of {limit}. Remove a \
+             temporary torrent or add this one to the library."
         ),
     )
 }
@@ -931,8 +997,9 @@ pub(crate) async fn update_configuration<E: Engine>(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
-    let record = app.registry()?.get(&id).ok_or_else(not_found)?;
+    app.registry()?.get(&id).ok_or_else(not_found)?;
     if MediaType::of_request(&headers).is_none_or(|media| media.essence != MERGE_PATCH) {
         return Err(Problem::new(
             ProblemType::UnsupportedMediaType,
@@ -958,131 +1025,228 @@ pub(crate) async fn update_configuration<E: Engine>(
     )
     .await?;
     let patch = configuration_patch(parse_json(&bytes)?)?;
-    let stale = || {
-        Problem::new(
-            ProblemType::PreconditionFailed,
-            "The configuration changed since the ETag was issued.",
-        )
+    let gate = app.mutation(generation)?;
+    let record = app.registry()?.get(&id).ok_or_else(not_found)?;
+    let validate_etag = |record: &TorrentRecord| {
+        let current = configuration_etag(&record.configuration);
+        if if_match
+            .as_ref()
+            .is_ok_and(|tags| tags.matches_strongly(current.opaque()))
+        {
+            Ok(())
+        } else {
+            Err(stale_configuration())
+        }
     };
-    let current = configuration_etag(&record.configuration);
-    if !if_match.is_ok_and(|tags| tags.matches_strongly(current.opaque())) {
-        return Err(stale());
-    }
-    let temporary = record.configuration.retention() == Retention::Temporary;
-    if !temporary && patch.retention == Some(Retention::Temporary) {
-        return Err(Problem::invalid_body(vec![InvalidValue::pointer(
-            "/retention",
-            "Must be persisted; a persisted torrent cannot become temporary.",
-        )]));
-    }
-    let persist = temporary && patch.retention == Some(Retention::Persisted);
-    if temporary && !persist && patch.storage_mode == Some(StorageMode::Disk) {
-        return Err(Problem::new(
-            ProblemType::LifecycleConflict,
-            "The torrent is temporary; set its retention to persisted to use disk storage.",
-        ));
-    }
-    // Library members need no engine, so they change in any lifecycle
-    // state; the desired state and storage mode go through the engine.
-    if patch.desired_state.is_some() || patch.storage_mode.is_some() {
+    let preflight_promotion = record.configuration.retention() == Retention::Temporary
+        && patch.retention == Some(Retention::Persisted)
+        && patch.storage_mode == Some(StorageMode::Disk);
+    // Expiry may win during preflight. Check the record and ETag under
+    // its lane before using the result.
+    let promotion_preflight = if preflight_promotion {
+        validate_etag(&record)?;
         app.require_engine()?;
-        if let Some(failure) = app.restore_failure(&record.id) {
-            return Err(Problem::new(
-                ProblemType::LifecycleConflict,
-                format!(
-                    "The torrent could not be restored: {} Delete it.",
-                    failure.detail
-                ),
-            ));
-        }
+        Some(check_storage_mode(app.engine(), &record.id, StorageMode::Disk).await)
     } else {
-        app.require_running()?;
-    }
-
-    let new_storage_mode = patch
-        .storage_mode
-        .filter(|&mode| mode != record.configuration.storage_mode());
-    if new_storage_mode.is_some() {
-        if app.in_transition(&record.id) {
+        None
+    };
+    let torrent_lane = app.torrent_lane(&record.id).await?;
+    let record = app.registry()?.get(&id).ok_or_else(not_found)?;
+    validate_etag(&record)?;
+    tokio::spawn(async move {
+        let (_gate, _torrent_lane) = (gate, torrent_lane);
+        let temporary = record.configuration.retention() == Retention::Temporary;
+        if !temporary && patch.retention == Some(Retention::Temporary) {
+            return Err(Problem::invalid_body(vec![InvalidValue::pointer(
+                "/retention",
+                "Must be persisted; a persisted torrent cannot become temporary.",
+            )]));
+        }
+        let persist = temporary && patch.retention == Some(Retention::Persisted);
+        if temporary && !persist && patch.storage_mode == Some(StorageMode::Disk) {
             return Err(Problem::new(
                 ProblemType::LifecycleConflict,
-                "The torrent's storage mode transition is in progress.",
+                "The torrent is temporary; set its retention to persisted to use disk storage.",
             ));
         }
-        let mode = new_storage_mode.unwrap_or_default();
-        app.engine()
-            .check_storage_mode(&record.id, mode)
-            .await
-            .map_err(|error| match error {
-                EngineError::Rejected(SourceRejection::Unsupported { detail }) => {
-                    Problem::new(ProblemType::UnsupportedTorrent, detail)
-                }
-                error => error.into(),
-            })?;
-    }
-
-    // The engine takes the change before it is stored, so a change the
-    // engine refuses leaves the configuration and its ETag untouched.
-    let previous = record.configuration.desired_state();
-    let desired_state = patch.desired_state.unwrap_or(previous);
-    if desired_state != previous {
-        app.engine()
-            .set_desired_state(&record.id, desired_state)
-            .await?;
-    }
-    app.complete_write(move |app, lane| async move {
-        let update = match store_configuration(
-            &app,
-            &id,
-            Change {
-                desired_state,
-                storage_mode: new_storage_mode,
-                persist,
-                library: &patch.library,
-            },
-            &record.configuration.etag(),
-        )
-        .await
-        {
-            Ok(update) => update,
-            Err(error) => {
-                drop(lane);
-                // Restore the engine state if this request changed it before
-                // a concurrent write won or the store failed.
-                if desired_state != previous
-                    && let Ok(registry) = app.registry()
-                    && let Some(current) = registry.get(&id)
-                {
-                    let _ = app
-                        .engine()
-                        .set_desired_state(&record.id, current.configuration.desired_state())
-                        .await;
-                }
-                return Err(match error {
-                    Stored::Registry(ConfigurationError::NotFound) => not_found(),
-                    Stored::Registry(ConfigurationError::PreconditionFailed { .. }) => stale(),
-                    Stored::Failed(problem) => problem,
-                });
+        // Library members need no engine, so they change in any lifecycle
+        // state; the desired state and storage mode go through the engine.
+        if patch.desired_state.is_some() || patch.storage_mode.is_some() {
+            app.require_engine()?;
+            if let Some(failure) = app.restore_failure(&record.id) {
+                return Err(Problem::new(
+                    ProblemType::LifecycleConflict,
+                    format!(
+                        "The torrent could not be restored: {} Delete it.",
+                        failure.detail
+                    ),
+                ));
             }
-        };
-        if update.changed
-            && previous == DesiredState::Paused
-            && desired_state == DesiredState::Started
-        {
-            app.clear_metadata_failure(&record.id);
+        } else {
+            app.require_running()?;
         }
-        if let Some(mode) = new_storage_mode
-            && update.configuration.storage_mode() == mode
-        {
-            app.start_transition(record.id.clone(), mode);
+
+        if patch.storage_mode == Some(StorageMode::Disk) && app.promotion_failed(&record.id) {
+            return Err(Problem::new(
+                ProblemType::LifecycleConflict,
+                "Start the failed torrent successfully before moving it to disk storage.",
+            ));
         }
-        let body = representation::configuration(&record.id, &update.configuration);
-        with_etag(
-            json(StatusCode::OK, &body)?,
-            &configuration_etag(&update.configuration),
-        )
+        let new_storage_mode = patch
+            .storage_mode
+            .filter(|&mode| mode != record.configuration.storage_mode());
+        if let Some(mode) = new_storage_mode {
+            if app.in_transition(&record.id) {
+                return Err(Problem::new(
+                    ProblemType::LifecycleConflict,
+                    "The torrent's storage mode transition is in progress.",
+                ));
+            }
+            match promotion_preflight.filter(|_| persist) {
+                Some(result) => result?,
+                None => check_storage_mode(app.engine(), &record.id, mode).await?,
+            }
+        }
+
+        // The engine takes the change before it is stored, so a change the
+        // engine refuses leaves the configuration and its ETag untouched.
+        let previous = record.configuration.desired_state();
+        let desired_state = patch.desired_state.unwrap_or(previous);
+        let in_grace = app.temporaries().in_grace(&record.id);
+        if desired_state != previous && !in_grace {
+            app.engine()
+                .set_desired_state(&record.id, desired_state)
+                .await?;
+        }
+        app.complete_write(move |app, lane| async move {
+            let update = match store_configuration(
+                &app,
+                &id,
+                Change {
+                    desired_state,
+                    storage_mode: new_storage_mode,
+                    persist,
+                    library: &patch.library,
+                },
+                &record.configuration.etag(),
+            )
+            .await
+            {
+                Ok(update) => update,
+                Err(error) => {
+                    drop(lane);
+                    // Restore the engine state if this request changed it before
+                    // a concurrent write won or the store failed.
+                    if desired_state != previous
+                        && !in_grace
+                        && let Ok(registry) = app.registry()
+                        && let Some(current) = registry.get(&id)
+                    {
+                        let _ = app
+                            .engine()
+                            .set_desired_state(&record.id, current.configuration.desired_state())
+                            .await;
+                    }
+                    if persist
+                        && in_grace
+                        && app.temporaries().is_expired(
+                            &record.id,
+                            app.now(),
+                            app.effective_settings().temporary_idle,
+                        )
+                    {
+                        let _ = app.remove_claimed(&record.id, None).await;
+                    }
+                    return Err(match error {
+                        Stored::Registry(ConfigurationError::NotFound) => not_found(),
+                        Stored::Registry(ConfigurationError::PreconditionFailed { .. }) => {
+                            stale_configuration()
+                        }
+                        Stored::Failed(problem) => problem,
+                    });
+                }
+            };
+            let restarting = update.changed
+                && !in_grace
+                && previous == DesiredState::Paused
+                && desired_state == DesiredState::Started;
+            let promotion_failed = app.promotion_failed(&record.id);
+            if (in_grace && persist) || (restarting && promotion_failed) {
+                drop(lane);
+            }
+            let engine_applied = if in_grace && persist {
+                let result = match desired_state {
+                    DesiredState::Started => app.engine().resume_from_grace(&record.id).await,
+                    DesiredState::Paused => app.engine().pause_for_grace(&record.id).await,
+                };
+                if let Err(error) = result {
+                    app.failed_promotion(&record.id, new_storage_mode, error)
+                        .await;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+            let recovered_promotion = if restarting && promotion_failed {
+                if app
+                    .engine()
+                    .status(&record.id)
+                    .await
+                    .is_ok_and(|status| status.failure.is_none())
+                {
+                    app.clear_start_failure(&record.id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                if restarting {
+                    app.clear_start_failure(&record.id);
+                }
+                false
+            };
+            let target = update.configuration.storage_mode();
+            if engine_applied
+                && (new_storage_mode == Some(target)
+                    || (recovered_promotion && target != record.storage_mode))
+            {
+                app.start_transition(record.id.clone(), target);
+            }
+            let body = representation::configuration(&record.id, &update.configuration);
+            with_etag(
+                json(StatusCode::OK, &body)?,
+                &configuration_etag(&update.configuration),
+            )
+        })
+        .await
     })
     .await
+    .map_err(|_| Problem::internal())?
+}
+
+fn stale_configuration() -> Problem {
+    Problem::new(
+        ProblemType::PreconditionFailed,
+        "The configuration changed since the ETag was issued.",
+    )
+}
+
+async fn check_storage_mode(
+    engine: &impl Engine,
+    id: &TorrentId,
+    mode: StorageMode,
+) -> Result<(), Problem> {
+    engine
+        .check_storage_mode(id, mode)
+        .await
+        .map_err(|error| match error {
+            EngineError::Rejected(SourceRejection::Unsupported { detail }) => {
+                Problem::new(ProblemType::UnsupportedTorrent, detail)
+            }
+            error => error.into(),
+        })
 }
 
 /// Why a desired state was not stored.
@@ -1230,7 +1394,10 @@ pub(crate) async fn get_statistics<E: Engine>(
     negotiate(&headers, JSON)?;
     let record = app.registry()?.get(&id).ok_or_else(not_found)?;
     app.require_engine_ready()?;
-    let statistics = app.engine().torrent_statistics(&record.id).await?;
+    let statistics = match app.temporaries().grace_statistics(&record.id) {
+        Some(held) => held,
+        None => app.engine().torrent_statistics(&record.id).await?,
+    };
     // Only readers need the file IDs, and a torrent with readers has metadata.
     let metadata = if statistics.readers.is_empty() {
         None
@@ -1289,6 +1456,231 @@ mod tests {
 
     fn bytes(value: Value) -> Bytes {
         Bytes::from(serde_json::to_vec(&value).unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_seek_index_read_stays_pending_for_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, contents) = Store::open(directory.path()).unwrap();
+        let engine = Arc::new(FakeEngine::with_catalog());
+        let app = App::new(Arc::clone(&engine), store);
+        app.restore(contents.torrents).await.unwrap();
+        let fixture = torrplay_fixtures::catalog::single_small();
+        let id = torrplay_core::id::TorrentId::from_random_bytes([7; 16]);
+        engine
+            .add(
+                &id,
+                &Source::Metainfo(fixture.metainfo().bytes),
+                DesiredState::Started,
+            )
+            .await
+            .unwrap();
+        let size = fixture.total_size_bytes();
+        let key = (id, torrplay_core::id::FileId::derive(&["Fixture.mkv"]));
+        let stream = app
+            .inference()
+            .begin(
+                crate::inference::Owner::Device,
+                key,
+                torrplay_core::metadata::FileIndex(0),
+                "Fixture.mkv".into(),
+                size,
+                0,
+                app.clock(),
+            )
+            .unwrap();
+
+        engine.inject_fault(Some("the seek reader was interrupted"));
+        app.infer_progress().await;
+        assert_eq!(app.inference().pending_indexes().len(), 1);
+
+        engine.inject_fault(None);
+        app.infer_progress().await;
+        assert!(
+            app.inference().pending_indexes().is_empty(),
+            "the returned bytes have no index"
+        );
+        drop(stream);
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_application_viewing_deleted_while_queued_cannot_resume_grace() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, contents) = Store::open(directory.path()).unwrap();
+        let engine = Arc::new(FakeEngine::with_catalog());
+        let offset = Arc::new(AtomicU64::new(0));
+        let now = SystemTime::now();
+        let clock = {
+            let offset = Arc::clone(&offset);
+            Arc::new(move || now + Duration::from_secs(offset.load(Ordering::Relaxed)))
+        };
+        let app = Arc::new(App::new(Arc::clone(&engine), store).with_clock(clock));
+        app.restore(contents.torrents).await.unwrap();
+        let fixture = torrplay_fixtures::catalog::media_names();
+        let hash = fixture.metainfo().info_hash;
+        engine.set_metadata_retrievable(InfoHashV1::from_bytes(hash), true);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(JSON));
+        let created = create(
+            State(Arc::clone(&app)),
+            headers,
+            Body::from(bytes(json!({
+                "magnet_uri": fixture.magnet_uri(&hash),
+                "retention": "temporary"
+            }))),
+        )
+        .await
+        .unwrap();
+        let (_, torrent) = created.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .rsplit_once('/')
+            .unwrap();
+        let (view, metadata) = crate::files::with_metadata(&app, torrent).await.unwrap();
+        let file = metadata
+            .files()
+            .iter()
+            .find(|file| representation::file_name(file).ends_with(".mkv"))
+            .unwrap();
+        let file_id = file.id().as_str();
+        offset.store(601, Ordering::Relaxed);
+        app.expire_temporaries().await;
+        assert!(app.temporaries().in_grace(&view.record.id));
+
+        let created = crate::viewings::create(
+            State(Arc::clone(&app)),
+            Path((torrent.to_owned(), file_id.to_owned())),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let (_, id) = created.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .rsplit_once('/')
+            .unwrap();
+        let lane = app.torrent_lane(&view.record.id).await.unwrap();
+        let mut removal = pin!(crate::viewings::delete(
+            State(Arc::clone(&app)),
+            Path((torrent.to_owned(), file_id.to_owned(), id.to_owned())),
+        ));
+        let headers = HeaderMap::new();
+        let mut stream = pin!(crate::files::content(
+            &app,
+            torrent,
+            file_id,
+            &headers,
+            true,
+            crate::files::Watcher::App(id),
+        ));
+        assert!(
+            removal
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(
+            stream
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        // A resume after the viewing disappears would fail and remove the
+        // torrent instead of returning the viewing's 404.
+        engine
+            .inject_failure(&view.record.id, "a resume would fail")
+            .unwrap();
+        drop(lane);
+        assert_eq!(removal.await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            stream.await.unwrap_err().into_response().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(app.temporaries().in_grace(&view.record.id));
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_patch_with_a_pending_body_cannot_change_a_restored_torrent() {
+        use axum::http::Method;
+        use axum::response::IntoResponse;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, contents) = Store::open(directory.path()).unwrap();
+        let app = Arc::new(App::new(Arc::new(FakeEngine::with_catalog()), store));
+        app.restore(contents.torrents).await.unwrap();
+        let fixture = torrplay_fixtures::catalog::single_small();
+        let headers = |media_type| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(media_type));
+            headers
+        };
+        let created = create(
+            State(Arc::clone(&app)),
+            headers(JSON),
+            Body::from(bytes(json!({
+                "magnet_uri": fixture.magnet_uri(&fixture.metainfo().info_hash),
+                "title": "Saved title"
+            }))),
+        )
+        .await
+        .unwrap();
+        let (_, id) = created.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .rsplit_once('/')
+            .unwrap();
+        let backup = crate::backup::get(State(Arc::clone(&app)), Method::GET, HeaderMap::new())
+            .await
+            .unwrap();
+
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let body = Body::from_stream(futures_util::stream::once(receive));
+        let mut patch_headers = headers(MERGE_PATCH);
+        patch_headers.insert(header::IF_MATCH, HeaderValue::from_static("*"));
+        let mut patch = pin!(update_configuration(
+            State(Arc::clone(&app)),
+            Path(id.to_owned()),
+            patch_headers,
+            body,
+        ));
+        assert!(
+            patch
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        crate::backup::set(
+            State(Arc::clone(&app)),
+            headers("application/zip"),
+            backup.into_body(),
+        )
+        .await
+        .unwrap();
+        // Wait for the replacement to be usable so only its generation
+        // rejects the request.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.require_engine().is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        send.send(bytes(json!({ "title": "Stale title" }))).unwrap();
+        let status = match patch.await {
+            Ok(response) => response.status(),
+            Err(problem) => problem.into_response().status(),
+        };
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let record = app.registry().unwrap().get(id).unwrap();
+        assert_eq!(
+            record.configuration.library().title.as_deref(),
+            Some("Saved title")
+        );
+        app.close_store().await.unwrap();
     }
 
     #[tokio::test]
@@ -1364,7 +1756,9 @@ mod tests {
             upload("image/jpeg", jpeg).await.unwrap().status(),
             StatusCode::NO_CONTENT
         );
-        let transition_started = app.in_transition(&record.id);
+        tokio::time::timeout(Duration::from_secs(5), engine.wait_for_transition())
+            .await
+            .expect("the accepted promotion starts its storage transition");
         transition.notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
             while app.in_transition(&record.id) {
@@ -1382,10 +1776,6 @@ mod tests {
         let poster = restored.store().poster(&torrent.id).await.unwrap().unwrap();
         restored.close_store().await.unwrap();
         assert_eq!(poster.1, jpeg, "the poster replacement survives restart");
-        assert!(
-            transition_started,
-            "promotion started the bundled transition"
-        );
         assert_eq!(torrent.configuration.retention(), Retention::Persisted);
         assert_eq!(torrent.storage_mode, StorageMode::Disk);
     }

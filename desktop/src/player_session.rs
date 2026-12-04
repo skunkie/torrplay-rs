@@ -41,6 +41,9 @@ enum EventType {
     Completed,
     Closed,
     Switch,
+    Failed,
+    Retry,
+    Add,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -162,6 +165,7 @@ pub(crate) struct EpisodeNavigation {
     order: EpisodeOrder,
     origin: Url,
     current: watch::Sender<String>,
+    open_add: Option<Box<dyn Fn() -> Result<()> + Send + Sync>>,
 }
 
 impl EpisodeNavigation {
@@ -170,7 +174,53 @@ impl EpisodeNavigation {
             order,
             origin,
             current,
+            open_add: None,
         }
+    }
+    pub(crate) fn with_window(mut self, window: Option<tauri::WebviewWindow>) -> Self {
+        if let Some(window) = window {
+            let origin = self.origin.clone();
+            self.set_open_add(move || {
+                anyhow::ensure!(
+                    window.url()?.origin() == origin.origin(),
+                    "the main window changed"
+                );
+                window.navigate(origin.join("/add")?)?;
+                window.show()?;
+                window.set_focus()?;
+                Ok(())
+            });
+        }
+        self
+    }
+
+    pub(crate) fn set_open_add(&mut self, open: impl Fn() -> Result<()> + Send + Sync + 'static) {
+        self.open_add = Some(Box::new(open));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryAction {
+    Retry,
+    Add,
+}
+
+async fn recovery_action(
+    recovery: &ProgressRecovery,
+    playback: &FilePlayback,
+) -> Option<RecoveryAction> {
+    let path = format!("/api/v1/torrents/{}", playback.torrent_id);
+    let request = recovery
+        .server_request(Method::GET, &path, playback.credential.as_deref())
+        .ok()?;
+    let response = timeout(Duration::from_secs(5), request.send())
+        .await
+        .ok()?
+        .ok()?;
+    match response.status() {
+        reqwest::StatusCode::OK => Some(RecoveryAction::Retry),
+        reqwest::StatusCode::NOT_FOUND => Some(RecoveryAction::Add),
+        _ => None,
     }
 }
 
@@ -254,7 +304,25 @@ impl Companion {
         Ok(())
     }
 
-    /// Calls `ready` once the child reports its first valid playback sample.
+    async fn offer_recovery(
+        &mut self,
+        recovery: &ProgressRecovery,
+        playback: &FilePlayback,
+        navigation: &EpisodeNavigation,
+        playing: impl Fn() -> bool,
+    ) -> Result<Option<RecoveryAction>> {
+        let command = match recovery_action(recovery, playback).await {
+            Some(RecoveryAction::Retry) if playing() => (RecoveryAction::Retry, b"y"),
+            Some(RecoveryAction::Add) if playing() && navigation.open_add.is_some() => {
+                (RecoveryAction::Add, b"a")
+            }
+            _ => return Ok(None),
+        };
+        self.send(command.1).await?;
+        Ok(Some(command.0))
+    }
+
+    /// Calls `ready` after the first playback sample or when recovery is available.
     /// All subsequent progress writes and close-time writes share this task.
     pub async fn run(
         mut self,
@@ -275,15 +343,24 @@ impl Companion {
             _ = action.changed() => None,
             event = timeout(START_TIMEOUT, self.next()) => event.ok().and_then(Result::ok).flatten(),
         };
-        let Some(mut sample) = first
+        let lifecycle = action.clone();
+        let playing = || *lifecycle.borrow() == SessionAction::Play && authority.admits_write();
+        let first = first.filter(|event| event.sequence == 0);
+        let mut sample = first
             .as_ref()
-            .filter(|event| event.event == EventType::Position && event.sequence == 0)
-            .and_then(Event::sample)
-        else {
+            .filter(|event| event.event == EventType::Position)
+            .and_then(Event::sample);
+        let mut recovery_offer = None;
+        if first.is_some_and(|event| event.event == EventType::Failed) {
+            recovery_offer = self
+                .offer_recovery(recovery, &playback, &navigation, playing)
+                .await?;
+        }
+        if sample.is_none() && recovery_offer.is_none() {
             self.reap().await?;
             let _ = ready.send(Err(anyhow::anyhow!("TorrPlayer did not start")));
             return Ok(());
-        };
+        }
         if ready.send(Ok(())).is_err() {
             self.reap().await?;
             return Ok(());
@@ -298,8 +375,6 @@ impl Companion {
         let mut suspended = unconfirmed.load(Ordering::Acquire);
         let mut changed = false;
         let mut outgoing_unconfirmed = VecDeque::new();
-        let lifecycle = action.clone();
-        let playing = || *lifecycle.borrow() == SessionAction::Play && authority.admits_write();
         // A save already in preparation may settle during a graceful close.
         // An identity change still prevents it from proceeding to submission.
         let may_finish =
@@ -364,6 +439,56 @@ impl Companion {
                 if event.sequence != sequence {
                     continue;
                 }
+                match event.event {
+                    EventType::Failed => {
+                        recovery_offer = self.offer_recovery(recovery, &playback, &navigation, playing).await?;
+                        continue;
+                    }
+                    EventType::Retry if recovery_offer == Some(RecoveryAction::Retry) && playing() => {
+                        let url = timeout(START_TIMEOUT, playback_url(recovery, &navigation.origin, &playback)).await;
+                        if !playing() {
+                            break;
+                        }
+                        if let Ok(Ok(url)) = url {
+                            let load = LoadEpisode {
+                                url: url.as_str(),
+                                start_at: if completed {
+                                    0.0
+                                } else {
+                                    sample.as_ref().map_or(
+                                        playback.start_at.unwrap_or_default(),
+                                        |sample| sample.position_seconds,
+                                    )
+                                },
+                                sequence: sequence + 1,
+                                buttons: navigation.order.buttons(&playback.key.file_id),
+                            };
+                            self.send_command(b'l', &load).await?;
+                            sequence = load.sequence;
+                            recovery_offer = None;
+                        } else {
+                            let missing = recovery_action(recovery, &playback).await == Some(RecoveryAction::Add);
+                            if !playing() {
+                                break;
+                            }
+                            if missing && navigation.open_add.is_some() {
+                                recovery_offer = Some(RecoveryAction::Add);
+                                self.send(b"a").await?;
+                            } else {
+                                self.send(b"y").await?;
+                            }
+                        }
+                        continue;
+                    }
+                    EventType::Add if recovery_offer == Some(RecoveryAction::Add) && playing() => {
+                        if let Some(open) = &navigation.open_add {
+                            open()?;
+                            break;
+                        }
+                    }
+                    EventType::Add | EventType::Retry => continue,
+                    _ => {}
+                }
                 if event.event == EventType::Switch {
                     let Some(file_id) = event.direction.and_then(|direction| {
                         navigation.order.adjacent(&playback.key.file_id, direction)
@@ -373,11 +498,10 @@ impl Companion {
                     };
                     let mut incoming = playback.clone();
                     incoming.key.file_id = file_id.to_owned();
-                    incoming.start_at = None;
                     if let Some(position) = event.sample()
                         && (!completed || !event.completed)
                     {
-                        sample = position;
+                        sample = Some(position);
                         changed = true;
                         completed = event.completed;
                     }
@@ -387,7 +511,17 @@ impl Companion {
                         url = playback_url(recovery, &navigation.origin, &incoming) => url,
                     };
                     let Ok(url) = url else {
-                        self.send(b"r").await?;
+                        let missing = navigation.open_add.is_some()
+                            && recovery_action(recovery, &incoming).await == Some(RecoveryAction::Add);
+                        if !playing() {
+                            break;
+                        }
+                        if missing {
+                            recovery_offer = Some(RecoveryAction::Add);
+                            self.send(b"a").await?;
+                        } else {
+                            self.send(b"r").await?;
+                        }
                         continue;
                     };
                     if suspended && *action.borrow() == SessionAction::Play {
@@ -411,13 +545,14 @@ impl Companion {
                     if changed
                         && (!suspended || completed)
                         && *action.borrow() == SessionAction::Play
+                        && let Some(sample) = sample.clone()
                     {
                         suspended = recovery
                             .save(
                                 &playback.key,
                                 &playback.torrent_id,
                                 credential,
-                                sample.clone(),
+                                sample,
                                 completed,
                                 may_finish,
                             )
@@ -469,12 +604,14 @@ impl Companion {
                     if *action.borrow() != SessionAction::Play {
                         break;
                     }
+                    let start_at = recovered
+                        .ok()
+                        .flatten()
+                        .map_or(0.0, |progress| progress.position_seconds);
+                    incoming.start_at = Some(start_at);
                     let load = LoadEpisode {
                         url: url.as_str(),
-                        start_at: recovered
-                            .ok()
-                            .flatten()
-                            .map_or(0.0, |progress| progress.position_seconds),
+                        start_at,
                         sequence: sequence + 1,
                         buttons: navigation.order.buttons(file_id),
                     };
@@ -488,6 +625,7 @@ impl Companion {
                     navigation
                         .current
                         .send_replace(playback.key.file_id.clone());
+                    sample = None;
                     changed = false;
                     completed = false;
                     next_save = Instant::now() + SAVE_INTERVAL;
@@ -498,7 +636,7 @@ impl Companion {
                 };
                 if event.event == EventType::Closed {
                     if !completed {
-                        sample = position;
+                        sample = Some(position);
                         changed = true;
                     }
                     break;
@@ -507,7 +645,7 @@ impl Companion {
                 if completed && terminal {
                     continue;
                 }
-                sample = position;
+                sample = Some(position.clone());
                 completed = terminal;
                 changed = true;
                 if terminal || Instant::now() >= next_save {
@@ -530,7 +668,7 @@ impl Companion {
                                 &playback.key,
                                 &playback.torrent_id,
                                 credential,
-                                sample.clone(),
+                                position,
                                 terminal,
                                 may_finish,
                             )
@@ -568,7 +706,7 @@ impl Companion {
             if let Ok(Ok(Some((event, position)))) = closing
                 && !completed
             {
-                sample = position;
+                sample = Some(position);
                 completed = event == EventType::Completed;
                 changed = true;
             }
@@ -580,7 +718,11 @@ impl Companion {
                 .await
                 .is_err();
         }
-        if *action.borrow() != SessionAction::Cancel && changed && (!suspended || completed) {
+        if *action.borrow() != SessionAction::Cancel
+            && changed
+            && (!suspended || completed)
+            && let Some(sample) = sample
+        {
             let result = recovery
                 .save(
                     &playback.key,

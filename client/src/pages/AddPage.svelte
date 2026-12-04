@@ -21,7 +21,7 @@ SPDX-License-Identifier: MIT
   import { firstVideo } from "../lib/episodes";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
   import { type Magnet, parseMagnet } from "../lib/magnet";
-  import { navigate } from "../lib/navigation.svelte";
+  import { navigate, navigatePlayback } from "../lib/navigation.svelte";
   import { playbackAction } from "../lib/player/choice.svelte";
   import { poll } from "../lib/poll";
   import { titlePath, watchPath } from "../lib/routes";
@@ -175,8 +175,7 @@ SPDX-License-Identifier: MIT
     }, WAIT_MS);
   }
 
-  /** Deletes a temporary torrent that went unused. Its idle timeout removes it
-   * anyway if this fails. */
+  /** Deletes an unused temporary torrent. Retention handles it if deletion fails. */
   async function discard(torrentId: string): Promise<void> {
     await backend.deleteTorrent(torrentId).catch(() => undefined);
   }
@@ -190,7 +189,7 @@ SPDX-License-Identifier: MIT
   /** Goes to a page that uses the temporary torrent, which then stays. */
   function open(path: string): void {
     temporary = undefined;
-    navigate(path);
+    navigatePlayback(path);
   }
 
   /** Reads what is being added, as far as it can be read before adding it. */

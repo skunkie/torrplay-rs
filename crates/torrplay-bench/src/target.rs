@@ -8,7 +8,7 @@
 use std::future::Future;
 
 use anyhow::Context;
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::Value;
 
 use crate::trace::Source;
@@ -72,6 +72,19 @@ impl TorrPlay {
 
     /// Sets the cache capacity setting and checks that the cache took it.
     pub async fn configure(&self, cache_capacity_bytes: u64) -> anyhow::Result<()> {
+        self.update_settings(serde_json::json!({ "cache_capacity_bytes": cache_capacity_bytes }))
+            .await?;
+        let cache = self.json("/api/v1/cache/statistics").await?;
+        anyhow::ensure!(
+            cache["capacity_bytes"].as_u64() == Some(cache_capacity_bytes),
+            "the cache capacity is {} rather than {cache_capacity_bytes}",
+            cache["capacity_bytes"]
+        );
+        Ok(())
+    }
+
+    /// Applies native settings using the current ETag.
+    pub(crate) async fn update_settings(&self, patch: Value) -> anyhow::Result<()> {
         let path = "/api/v1/settings";
         let current = self
             .client
@@ -93,7 +106,7 @@ impl TorrPlay {
                 "application/merge-patch+json",
             )
             .header(reqwest::header::IF_MATCH, etag)
-            .body(serde_json::json!({ "cache_capacity_bytes": cache_capacity_bytes }).to_string())
+            .body(patch.to_string())
             .send()
             .await?;
         let status = response.status();
@@ -102,16 +115,31 @@ impl TorrPlay {
             "updating settings: {status}: {}",
             response.text().await?
         );
-        let cache = self.json("/api/v1/cache/statistics").await?;
-        anyhow::ensure!(
-            cache["capacity_bytes"].as_u64() == Some(cache_capacity_bytes),
-            "the cache capacity is {} rather than {cache_capacity_bytes}",
-            cache["capacity_bytes"]
-        );
         Ok(())
     }
 
-    async fn json(&self, path: &str) -> anyhow::Result<Value> {
+    /// Creates a temporary torrent from metainfo for the grace benchmark.
+    pub(crate) async fn create_temporary(&self, metainfo: &[u8]) -> anyhow::Result<String> {
+        let (media_type, body) = upload_form(metainfo, true);
+        let request = self.client.post(format!("{}/api/v1/torrents", self.base));
+        Self::send_creation(request.header("content-type", media_type).body(body)).await
+    }
+
+    async fn send_creation(request: RequestBuilder) -> anyhow::Result<String> {
+        let response = request.send().await?;
+        let status = response.status();
+        let body: Value = serde_json::from_slice(&response.bytes().await?)?;
+        anyhow::ensure!(
+            status == StatusCode::CREATED,
+            "creating a torrent: {status}: {body}"
+        );
+        body["links"]["self"]
+            .as_str()
+            .map(str::to_owned)
+            .context("the created torrent has no self link")
+    }
+
+    pub(crate) async fn json(&self, path: &str) -> anyhow::Result<Value> {
         let response = self
             .client
             .get(format!("{}{path}", self.base))
@@ -126,7 +154,7 @@ impl TorrPlay {
 
 /// The multipart body of a creation request for `metainfo`, with its
 /// media type.
-fn upload_form(metainfo: &[u8]) -> (String, Vec<u8>) {
+fn upload_form(metainfo: &[u8], temporary: bool) -> (String, Vec<u8>) {
     const BOUNDARY: &str = "torrplay-bench-boundary";
     let mut body = format!(
         "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"metainfo\"; \
@@ -134,6 +162,12 @@ fn upload_form(metainfo: &[u8]) -> (String, Vec<u8>) {
     )
     .into_bytes();
     body.extend_from_slice(metainfo);
+    if temporary {
+        body.extend_from_slice(
+            format!("\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"retention\"\r\n\r\ntemporary")
+                .as_bytes(),
+        );
+    }
     body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
     (format!("multipart/form-data; boundary={BOUNDARY}"), body)
 }
@@ -151,24 +185,14 @@ impl Target for TorrPlay {
         let request = self.client.post(format!("{}/api/v1/torrents", self.base));
         let request = match source {
             Source::Upload => {
-                let (content_type, body) = upload_form(metainfo);
+                let (content_type, body) = upload_form(metainfo, false);
                 request.header("content-type", content_type).body(body)
             }
             Source::Magnet => request
                 .header("content-type", "application/json")
                 .body(serde_json::json!({ "magnet_uri": magnet_uri }).to_string()),
         };
-        let response = request.send().await?;
-        let status = response.status();
-        let body: Value = serde_json::from_slice(&response.bytes().await?)?;
-        anyhow::ensure!(
-            status == StatusCode::CREATED,
-            "creating a torrent: {status}: {body}"
-        );
-        body["links"]["self"]
-            .as_str()
-            .map(str::to_owned)
-            .context("the created torrent has no self link")
+        Self::send_creation(request).await
     }
 
     async fn has_metadata(&self, torrent: &String) -> anyhow::Result<bool> {

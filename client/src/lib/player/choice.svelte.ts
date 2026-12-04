@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { t } from "../i18n/index.svelte";
-import { location, navigate } from "../navigation.svelte";
+import { location, navigate, navigatePlayback } from "../navigation.svelte";
 import { profiles } from "../profile.svelte";
 import { demo, match, pagePath } from "../routes";
 import { session } from "../session.svelte";
@@ -239,7 +239,7 @@ export function explicitPlayback(
         if (!sameAction()) return;
         if (!playerChoice.options) throw new Error("Player options are unavailable");
         if (!explicitPlayback(path, player, handoff, authorized, onAccepted, onLaunched)) {
-          navigate(path);
+          navigatePlayback(path);
         }
       })
       .catch(() => {
@@ -314,7 +314,7 @@ export function explicitPlayback(
   void Promise.race([launched, acknowledgement])
     .then(() => {
       if (!sameAction()) return;
-      if (selected === "built_in") navigate(path);
+      if (selected === "built_in") navigatePlayback(path);
       else if (acknowledged) onLaunched?.();
     })
     .catch(async () => {

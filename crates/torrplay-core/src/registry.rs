@@ -282,6 +282,11 @@ impl Registry {
         Ok(Registration::Created(record))
     }
 
+    /// Whether a registration already owns this info hash.
+    pub fn contains_info_hash(&self, hash: &InfoHashV1) -> bool {
+        self.lock().by_info_hash.contains_key(hash)
+    }
+
     /// Returns the torrent with the given ID.
     pub fn get(&self, id: &str) -> Option<TorrentRecord> {
         self.lock()
