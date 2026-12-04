@@ -272,8 +272,9 @@ Return to a crates.io release once one contains these fixes.
 
 The patches live on the `torrplay/patches` branch of the
 [skunkie/rqbit](https://github.com/skunkie/rqbit) fork, cut from that
-revision with one commit per patch, and torrplay-rs pins an exact commit of
-that branch. `docs/development.md` describes how to update it.
+revision with one commit per patch. TorrPlay pins
+`0b26fe18bd308a8070acb5adfec25d1ae9020ac6` from that branch.
+`docs/development.md` describes how to update the pin.
 
 ## Upstream work after 9.0.1
 
@@ -627,7 +628,7 @@ outside the prototype's scope.
 
 ### Patch set
 
-The fork's `torrplay/patches` branch holds thirty commits on upstream
+The fork's `torrplay/patches` branch holds 33 commits on upstream
 `57e95d16`, each small enough to propose on its own:
 
 | Commit | Patch | Purpose |
@@ -653,6 +654,9 @@ The fork's `torrplay/patches` branch holds thirty commits on upstream
 | `27b6c6ec` | Fix | Log a failure at debug level when its task's token is already cancelled, so a task running through a pause, such as a peer finding the chunk tracker gone, logs no false error (milestone 7) |
 | `fb2e14e9` | P15 | Read the bytes received of pieces still in progress, counted by chunk, so a preload's progress moves within a large piece (milestone 7) |
 | `ee41be64` | P16 | Wake an idle peer when it announces a newly available piece needed for playback or selected downloads |
+| `a86834b7` | Fix | Preserve downloaded chunks while a piece is downloading or being verified during file reselection |
+| `96e3b432` | Fix | Serialize piece completion with pause so storage records completion before the engine publishes the piece |
+| `0b26fe18` | Fix | Reject a resume bitfield when a sampled piece has a hash mismatch or read error, and fall back to the full check |
 
 Two more patches remain candidates. Setting `TCP_NODELAY` on peer sockets
 cut the time to first byte after a reconnect from about 43 ms to about

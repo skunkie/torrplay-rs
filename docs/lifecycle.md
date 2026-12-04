@@ -981,9 +981,11 @@ local filesystem, as [ADR 8](adr/0008-database.md) requires.
   metadata; one without starts retrieving it if its desired state is
   `started`. The piece cache starts empty, so a memory torrent's content is
   downloaded again.
-- A disk torrent starts from its resume bitfield, which the engine checks by
-  sampling, so its content is not read in full or downloaded again. After an
-  unclean shutdown the bitfields are not trusted, and disk torrents check
+- A disk torrent starts by sampling the pieces claimed by its resume
+  bitfield. If every sampled piece passes its hash check, startup uses the
+  bitfield and skips the full check. If a sampled piece has a hash mismatch
+  or cannot be read, the engine runs the full check and marks any invalid
+  pieces as missing. After an unclean shutdown, disk torrents always check
   their data in full before `/readyz` reports ready.
 - A transition that a crash interrupted runs again from the start. Entries
   in the download directory named like a torrent ID that belong to no disk
