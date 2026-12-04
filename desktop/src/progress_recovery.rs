@@ -571,7 +571,14 @@ mod tests {
         // A concurrent test can briefly inherit a script's write descriptor
         // between fork and exec, even when the creating test closed it.
         for _ in 0..5 {
-            match crate::player_session::Companion::start(player, origin.as_str(), 0.0, None).await
+            match crate::player_session::Companion::start(
+                player,
+                origin.as_str(),
+                0.0,
+                None,
+                |command| Ok(command.spawn()?),
+            )
+            .await
             {
                 Err(error)
                     if error
@@ -583,7 +590,10 @@ mod tests {
                 result => return result,
             }
         }
-        crate::player_session::Companion::start(player, origin.as_str(), 0.0, None).await
+        crate::player_session::Companion::start(player, origin.as_str(), 0.0, None, |command| {
+            Ok(command.spawn()?)
+        })
+        .await
     }
 
     #[tokio::test]

@@ -1542,6 +1542,16 @@ export function demoBackend(now: () => number = Date.now): Backend {
       };
     },
 
+    async getFile(torrentId, fileId) {
+      const item = read(torrentId);
+      if (item.metadataAt !== undefined) {
+        throw refused(409, "lifecycle-conflict", "The metadata is not known yet.");
+      }
+      const file = item.files.find(({ id }) => id === fileId);
+      if (!file) throw refused(404, "not-found", "The file is not in the torrent.");
+      return structuredClone(file);
+    },
+
     async listFiles(torrentId) {
       const item = read(torrentId);
       if (item.metadataAt !== undefined) {

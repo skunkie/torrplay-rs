@@ -239,7 +239,13 @@ pub(crate) struct Companion {
 }
 
 impl Companion {
-    pub async fn start(path: &Path, url: &str, start_at: f64, title: Option<&str>) -> Result<Self> {
+    pub async fn start(
+        path: &Path,
+        url: &str,
+        start_at: f64,
+        title: Option<&str>,
+        spawn: impl FnOnce(&mut Command) -> Result<Child>,
+    ) -> Result<Self> {
         let mut command = Command::new(path);
         command
             .arg("--desktop-session")
@@ -250,13 +256,12 @@ impl Companion {
             "TORRPLAY_TITLE_BAR_THEME",
             crate::linux_title_bar::player_title_bar_theme(),
         );
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("starting TorrPlayer")?;
+            .kill_on_drop(true);
+        let mut child = spawn(&mut command)?;
         let mut input = child.stdin.take().context("opening the player's input")?;
         let sent = timeout(CLOSE_TIMEOUT, async {
             input.write_all(url.as_bytes()).await?;

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { fakeBackend, preload } from "../../testing";
 import { ApiError } from "../api/http";
+import type { Preload } from "../backend";
 import { PlaybackPreload, resumeOffset } from "./preload.svelte";
 
 beforeEach(() => {
@@ -149,4 +150,47 @@ it("reads no progress when playback started before the preload was created", asy
   expect(backend.getPreload).not.toHaveBeenCalled();
   held.destroy();
   vi.useRealTimers();
+});
+
+function pendingPreload() {
+  let resolve!: (result: Preload) => void;
+  const promise = new Promise<Preload>((complete) => (resolve = complete));
+  return { promise, resolve };
+}
+
+it("ends a bounded creation wait without retrying and can cancel a late reply", async () => {
+  const created = pendingPreload();
+  const backend = fakeBackend({ createPreload: vi.fn(() => created.promise) });
+  const held = new PlaybackPreload(backend, "t", "f", undefined, true);
+
+  await vi.advanceTimersByTimeAsync(9_999);
+  expect(held.settled).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await held.waiting;
+  held.abandon();
+  created.resolve(preload("queued", 0));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(backend.createPreload).toHaveBeenCalledOnce();
+  expect(backend.deletePreload).toHaveBeenCalledOnce();
+  expect(backend.getPreload).not.toHaveBeenCalled();
+});
+
+it("ends a bounded readiness wait at the server expiry even if polling hangs", async () => {
+  const queued = { ...preload("queued", 0), expires_at: new Date(Date.now() + 1000).toISOString() };
+  const read = pendingPreload();
+  const backend = fakeBackend({
+    createPreload: vi.fn(async () => queued),
+    getPreload: vi.fn(() => read.promise),
+  });
+  const held = new PlaybackPreload(backend, "t", "f", undefined, true);
+
+  await vi.advanceTimersByTimeAsync(999);
+  expect(held.settled).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await held.waiting;
+
+  read.resolve(preload("ready", 32));
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(held.current).toEqual(queued);
+  expect(backend.getPreload).toHaveBeenCalledOnce();
 });

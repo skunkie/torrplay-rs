@@ -279,12 +279,13 @@ the tokens.
   kind, category, and genre filters apply to those torrents. A hard-drive
   icon on the poster marks disk storage, with room for a state badge
   alongside it.
-- **Preloading.** Before a file plays, the player creates a preload for where
-  playback starts and shows its progress in tiles over the title's art, with
-  **Play now** to go ahead without waiting. Playback starts when the preload is
-  ready, and also when it expires, fails, or cannot be created, since a player
-  can still read the file without it. Leaving first cancels the preload. There
-  is no way to start a preload by hand: only the player creates them.
+- **Preloading.** Before a file plays, the built-in player creates a preload
+  for where playback starts and shows its progress in tiles over the title's
+  art, with **Play now** to go ahead without waiting. Playback starts when the
+  preload is ready, and also when it expires, fails, or cannot be created,
+  since a player can still read the file without it. Leaving first cancels the
+  preload. The desktop app also prepares files for
+  [external players](0017-player-choice.md#external-player-preload).
 - **Playing.** The player resumes from the profile's progress, saves
   progress as it plays and when it closes, and at the end of an episode
   offers the next one. Codecs the browser lacks go through the Mediabunny

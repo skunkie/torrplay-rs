@@ -2,11 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
+import { createHttp, unwrap } from "../api/http";
+import { httpBackend } from "../backend";
 import { t } from "../i18n/index.svelte";
 import { location, navigate, navigatePlayback } from "../navigation.svelte";
 import { profiles } from "../profile.svelte";
 import { demo, match, pagePath } from "../routes";
 import { session } from "../session.svelte";
+import { PlaybackPreload, resumeOffset } from "./preload.svelte";
 import type { Sample } from "./progress";
 
 export type Player = "built_in" | "torrplay" | "installed";
@@ -51,7 +54,22 @@ interface PlayTarget {
   credential: string | undefined;
 }
 
-export type PlaybackHandoff = (joined?: boolean) => Promise<number | undefined>;
+interface LaunchPreparation {
+  begin: () => Promise<void>;
+  finish: () => Promise<void>;
+}
+
+export type PlaybackHandoff = (
+  joined?: boolean,
+  preparation?: LaunchPreparation,
+) => Promise<number | undefined>;
+
+export interface OutgoingPlayback {
+  release: Promise<void>;
+  startAt?: number;
+  offset?: number | undefined;
+  onCancel?: () => void;
+}
 type InvokeChoice = (choice: Choice, before?: PlaybackHandoff) => Promise<Options | null>;
 
 declare global {
@@ -62,10 +80,18 @@ declare global {
   }
 }
 
+export interface ExternalPreparation {
+  torrentId: string;
+  fileId: string;
+  preload: PlaybackPreload;
+  cancel: () => void;
+}
+
 export const playerChoice = $state({
   supported: !demo && typeof window.__TORRPLAY_PLAYER_CHOICE__ === "function",
   options: undefined as Options | undefined,
   pending: false,
+  preparing: undefined as ExternalPreparation | undefined,
   reservingVisit: undefined as number | undefined,
   changingIdentity: false,
   failed: false,
@@ -117,6 +143,67 @@ export function preservingOutgoingPlayback(visit = location.visit): boolean {
 let builtInSaves = Promise.resolve();
 let identityChanges = Promise.resolve();
 const HANDOFF_TIMEOUT_MS = 15_000;
+// The shell gives the same reservation 20 seconds to dispatch after preparation.
+const DISPATCH_MS = 20_000;
+
+let cancelStalePreparation: (() => void) | undefined;
+
+export function checkLaunchPreparation(): void {
+  cancelStalePreparation?.();
+}
+
+/** Use the saved start as an estimate; the native session still resolves progress at launch. */
+async function savedResumeOffset(
+  http: ReturnType<typeof createHttp>,
+  { profile_id, torrent_id, file_id }: PlayTarget,
+  cancellation: AbortSignal,
+): Promise<number | undefined> {
+  const signal = AbortSignal.any([cancellation, AbortSignal.timeout(1_000)]);
+  try {
+    const [file, progress] = await Promise.all([
+      http
+        .GET("/api/v1/torrents/{torrent_id}/files/{file_id}", {
+          params: { path: { torrent_id, file_id } },
+          signal,
+        })
+        .then(unwrap),
+      http
+        .GET("/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}", {
+          params: { path: { profile_id, torrent_id, file_id } },
+          signal,
+        })
+        .then(unwrap),
+    ]);
+    return resumeOffset(progress.position_seconds, progress.duration_seconds, file.size_bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+async function checkPlayable(
+  http: ReturnType<typeof createHttp>,
+  torrent_id: string,
+  file_id: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const torrentPath = { params: { path: { torrent_id } }, cache: "no-store" as const, signal };
+  const [torrent, configuration] = await Promise.all([
+    http.GET("/api/v1/torrents/{torrent_id}", torrentPath).then(unwrap),
+    http.GET("/api/v1/torrents/{torrent_id}/configuration", torrentPath).then(unwrap),
+    http
+      .GET("/api/v1/torrents/{torrent_id}/files/{file_id}", {
+        ...torrentPath,
+        params: { path: { torrent_id, file_id } },
+      })
+      .then(unwrap),
+  ]);
+  if (
+    configuration.desired_state !== "started" ||
+    (torrent.observed_state !== "downloading" && torrent.observed_state !== "in_grace")
+  ) {
+    throw new Error("The torrent does not admit playback");
+  }
+}
 
 export function saveBuiltIn(
   torrent_id: string,
@@ -206,7 +293,7 @@ export function followPlaybackAction(path: string, useSelection: boolean): boole
 export function explicitPlayback(
   path: string,
   player?: Player,
-  handoff?: () => { release: Promise<void>; startAt?: number },
+  handoff?: () => OutgoingPlayback,
   invoke?: InvokeChoice,
   onAccepted?: () => void,
   onLaunched?: () => void,
@@ -218,6 +305,7 @@ export function explicitPlayback(
   const profile_id = profiles.current?.id;
   if (!torrent_id || !file_id || !profile_id) return false;
   const credential = session.token;
+  const playTarget = { profile_id, torrent_id, file_id, credential };
   const visit = location.visit;
   const sameAction = () =>
     location.visit === visit &&
@@ -271,7 +359,15 @@ export function explicitPlayback(
     acknowledgementTimer = setTimeout(() => reject(timeout()), HANDOFF_TIMEOUT_MS);
   });
 
-  async function ready(joined = false): Promise<number | undefined> {
+  let preload: PlaybackPreload | undefined;
+  let preparedForDispatch = false;
+  let dismissed = false;
+  let restoreAfterCancel: (() => void) | undefined;
+
+  async function ready(
+    joined = false,
+    preparation?: LaunchPreparation,
+  ): Promise<number | undefined> {
     const remaining = expires - performance.now();
     if (remaining <= 0) throw timeout();
     if (!sameAction()) throw new Error("Playback request changed");
@@ -291,22 +387,82 @@ export function explicitPlayback(
     try {
       const outgoing = selected === "built_in" ? undefined : handoff?.();
       handingOff = !!outgoing;
+      restoreAfterCancel = outgoing?.onCancel;
       playerChoice.reservingVisit = undefined;
       await Promise.race([Promise.all([builtInSaves, outgoing?.release]), deadline]);
       if (!sameAction()) throw new Error("Playback request changed");
       if (performance.now() >= expires) throw timeout();
+      clearTimeout(handoffTimer);
+      if (preparation) await prepareExternal(preparation, outgoing);
       return outgoing?.startAt;
     } finally {
       clearTimeout(handoffTimer);
     }
   }
+  async function prepareExternal(
+    preparation: LaunchPreparation,
+    outgoing: OutgoingPlayback | undefined,
+  ): Promise<void> {
+    await preparation.begin();
+    if (!sameAction()) throw new Error("Playback request changed");
+    // Capture the original credential so even late cancellation goes to the same server and identity.
+    const { torrent_id, file_id } = playTarget;
+    const http = createHttp({
+      baseUrl: window.location.origin,
+      token: () => credential,
+      unauthorized: () => {},
+    });
+    const abort = new AbortController();
+    const cancel = () => {
+      if (preparedForDispatch) return;
+      abort.abort();
+      preload?.abandon();
+    };
+    cancelStalePreparation = () => {
+      if (!sameAction()) cancel();
+    };
+    window.addEventListener("pagehide", cancel);
+    try {
+      let offset: number | Promise<number | undefined> | undefined;
+      if (selected === "torrplay") {
+        offset =
+          outgoing?.startAt === undefined
+            ? savedResumeOffset(http, playTarget, abort.signal)
+            : outgoing.offset;
+      }
+      preload = new PlaybackPreload(httpBackend(http), torrent_id, file_id, offset, true);
+      playerChoice.preparing = {
+        torrentId: torrent_id,
+        fileId: file_id,
+        preload,
+        cancel: () => {
+          dismissed = true;
+          cancel();
+        },
+      };
+      await preload.waiting;
+      playerChoice.preparing = undefined;
+      if (!sameAction() || abort.signal.aborted) throw new Error("Playback request changed");
+      await preparation.finish();
+      const dispatchSignal = AbortSignal.any([abort.signal, AbortSignal.timeout(DISPATCH_MS)]);
+      await checkPlayable(http, torrent_id, file_id, dispatchSignal);
+      if (!sameAction() || dispatchSignal.aborted) throw new Error("Playback request changed");
+      preparedForDispatch = true;
+    } finally {
+      if (!preparedForDispatch) abort.abort();
+      window.removeEventListener("pagehide", cancel);
+      cancelStalePreparation = undefined;
+      playerChoice.preparing = undefined;
+    }
+  }
+
   const launched = updateChoice(
     {
       action: "launch",
       player: selected,
       generation: current.generation,
       stopped_installed,
-      target: { profile_id, torrent_id, file_id, credential },
+      target: playTarget,
     },
     ready,
     authorized,
@@ -317,8 +473,11 @@ export function explicitPlayback(
       if (selected === "built_in") navigatePlayback(path);
       else if (acknowledged) onLaunched?.();
     })
-    .catch(async () => {
-      if (!sameAction()) return;
+    .catch(async (error: unknown) => {
+      if (!preparedForDispatch || (error instanceof Error && error.name === "LaunchRejected")) {
+        preload?.abandon();
+      }
+      if (dismissed || !sameAction()) return;
       // A failed acknowledgement can leave an outstanding installed-player
       // handoff. Refresh it before offering to start built-in playback.
       if (acknowledged) await updateChoice({ action: "options" }).catch(() => {});
@@ -331,6 +490,7 @@ export function explicitPlayback(
       clearTimeout(acknowledgementTimer);
       playerChoice.reservingVisit = undefined;
       playerChoice.pending = false;
+      if (dismissed && sameAction()) restoreAfterCancel?.();
     });
   return true;
 }

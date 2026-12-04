@@ -155,9 +155,10 @@ and restores focus to its trigger. The chooser uses the client's English
 and Russian labels and follows its keyboard and remote navigation conventions.
 
 The desktop shell reserves an external launch before the client exits
-fullscreen or releases the built-in playback and preload. The client
-dispatches the reservation after the outgoing progress save and handoff
-settle. A reservation the client abandons expires, and identity changes
+fullscreen or releases the built-in playback and preload. For a new
+launch, the client settles the outgoing built-in handoff and completes
+the [preload step](#external-player-preload) before dispatching the
+reservation. A reservation the client abandons expires, and identity changes
 and shutdown invalidate any uncommitted reservation. Show that a launch is
 in progress and require a new action for a different playback request after
 the launch resolves. While the reservation or GPUI startup is pending,
@@ -225,14 +226,14 @@ handoff. The local server stops on desktop shutdown.
 
 ### Playback handoff
 
-A direct external launch uses the selected file's content URL without
-starting a built-in media element or preload. When authentication is
-required, issue a torrent-scoped playback token for that launch with
-a lifetime of at most 24 hours. The web client requests a library-wide
-grant with the same 24-hour lifetime. Keep the API access token in
-TorrPlay. Keep the playback URL and its token out of
-TorrPlay's logs and persisted settings. When the user retries after
-expiry, issue a fresh token.
+A direct external launch prepares the selected file through the shared
+[preload step](#external-player-preload) and hands its content URL to
+the player. When authentication is required, issue a torrent-scoped
+playback token for that launch with a lifetime of at most 24 hours. The
+web client requests a library-wide grant with the same 24-hour lifetime.
+Keep the API access token in TorrPlay. Keep the playback URL and its
+token out of TorrPlay's logs and persisted settings. When the user
+retries after expiry, issue a fresh token.
 
 GPUI resumes at the profile's saved position, or at the current
 position when switching from the watch page. Bind the playback session
@@ -339,6 +340,76 @@ The planned Android handoff in [ADR 11](0011-web-client.md#flows) uses the
 existing [application-viewing API](../lifecycle.md#viewings). Settings
 explains the desktop behavior, and the primary action says **Play** when
 this choice is the default.
+
+#### External-player preload
+
+Use one preparation policy for TorrPlayer and installed-player launches
+where [availability](#availability) permits them. The client that owns
+the launch uses the existing [file preload API](../lifecycle.md#preloads)
+with its own API credentials. The external player receives the usual
+content URL. The launch uses no built-in media element or reader.
+
+The owner of a new explicit launch creates one preload after reserving
+the launch and settling any outgoing built-in playback, including its
+progress save, reader, and preload. The TorrPlay desktop uses its shell
+reservation. Keep the existing timeout for acknowledging the reservation
+and settling the built-in handoff. Start the bounded preload phase after
+that handoff completes. The shell stops an existing TorrPlayer session
+that is being replaced during dispatch, before starting the new player.
+Other clients can use their own pending-launch state. Choosing a player
+sets up the next explicit playback action. Passive Watch navigation
+follows the [launch and recovery rules](#launch-and-recovery). Bringing
+forward an existing TorrPlayer session reuses its current playback.
+
+Use the file's head and tail for installed players, which choose their
+own starting position. For TorrPlayer, use `offset_bytes` when the
+requested starting position has a usable byte offset. Otherwise use the
+head and tail. Use the existing preload expiry. A valid preload can
+resume a torrent in grace through normal playback admission.
+
+Follow the [built-in player's preload behavior](0011-web-client.md#flows)
+for an external launch. Wait for the preload to reach `ready` before
+dispatching the launch. Show the same full-screen preload view as the
+built-in player while the current page stays in place. **Back** or
+Escape cancels the pending external launch. **Play now** skips the wait.
+Bound the wait for preload creation and use the preload's `expires_at`
+as the deadline for readiness. If creation fails, the creation wait
+expires, a preload status request fails, or the preload fails or expires
+before it is ready, stop waiting and check whether playback can proceed.
+The status API can report the same `404` when a preload is gone and when
+its torrent or file was removed.
+
+Before submitting the launch, including after **Play now**, read the
+torrent, its configuration, and the selected file on the originating
+server. Require current authorization, readable file metadata, a
+configured `desired_state` of `started`, and an `observed_state` that
+permits playback. A torrent in grace can pass this check. A failed
+torrent blocks launch even when its file metadata remains available.
+If the checks fail or cannot finish within the dispatch window, use the
+existing recovery flow. Keep creation, polling, and metadata checks
+outside the lock that orders the final identity check and OS submission.
+
+Stop polling when the wait ends. **Play now** lets preload creation or
+download continue during handoff. The player's first content request
+follows normal playback admission if a preload is still resuming the
+torrent from grace. It can briefly wait for that transition. Use one
+POST and one launch attempt, including when the creation reply arrives
+late. Keep the same reservation valid through the bounded preload phase
+and a dispatch window of the usual reservation lifetime starting when
+preparation ends. This gives the owner time to dispatch even when
+preparation ends at its deadline. Joined requests share the owner's
+deadlines and launch result, including when the wait exceeds the ordinary
+reservation lifetime. Polling and joining do not extend either deadline.
+Abandoned reservations expire, and identity changes or shutdown
+invalidate them before dispatch.
+
+If the launch is canceled, superseded before submission, or definitively
+fails, attempt to cancel its preload on the originating server while its
+credentials are still valid. A late creation reply provides the ID for
+that cleanup. Let the preload expire if the response is lost, credentials
+are no longer valid, or cancellation fails. After submission succeeds
+or may have succeeded, let the preload expire as usual. OS acceptance
+alone does not confirm the player has started reading the file.
 
 ### Temporary-torrent grace
 
@@ -704,7 +775,33 @@ response is lost. Restart the desktop with each record unresolved and
 verify that saving stays suspended until recovery, then resumes. Deliver
 an old request after a newer save and verify that it cannot overwrite
 the newer position.
-Verify direct external launches avoid built-in readers and preloads.
+Verify that an explicit external launch creates one preload without a
+built-in reader or media element. Cover a warm file, a cold file, and a
+torrent in grace. Check head and tail preparation for installed players
+and preparation at a known resume offset for TorrPlayer. Exercise
+immediate readiness, a preload that takes longer than the usual launch
+reservation to become ready, and **Play now** during creation and polling.
+Check creation timeout, a failed or missing preload status lookup,
+preload failure, and expiry while waiting. Verify that the owner can
+dispatch when the preload expires and that a joined request shares the
+result after the ordinary reservation lifetime has passed. Verify that
+dispatch after the dispatch window expires is rejected. Verify that
+**Play now** during grace admission leads to one launch, with its content
+request using the ordinary admission path.
+Verify that a missing preload for a playable file permits dispatch,
+while an identical preload `404` after file or torrent removal blocks
+it. Check that an explicit torrent pause or loss of authorization during
+preparation also prevents dispatch, including when the viewer selects
+**Play now** before the next status poll. Check a failed torrent with
+`desired_state: started` and readable file metadata. Exercise a metadata
+check that cannot finish before the dispatch window ends.
+Check that repeated Play on the same page creates one preload and one
+launch. Verify that matching installed-player requests that reach the
+shell join the original preparation. Check that cancellation releases a
+known preload even when its ID arrives late, and that a lost response or
+revoked credentials leave it to expire. Verify that an accepted handoff
+lets the preload expire. Compare time from pressing Play to the first
+frame with and without preload, including the wait in the measurement.
 
 ### Temporary-torrent grace acceptance
 
@@ -856,11 +953,9 @@ resolution](../development.md#linux-application-packages) for both packages.
 Verify installed-player reload, identity changes after OS submission,
 and shutdown against a controllable launcher on both platforms.
 
-The native desktop watch page already links to **Add** when the torrent
-lookup returns `404`. Browser and demo watch pages still need that
-action. Temporary-torrent grace also needs the server lifecycle change,
-an API contract, and browser and desktop handling for records in grace
-and records removed while a playback session is open.
+The standalone desktop uses the shared preload step for TorrPlayer and
+installed-player launches. Verify the launch and first-frame latency on
+the supported desktop platforms.
 
 ### TorrPlayer keyboard input on Linux
 

@@ -13,7 +13,9 @@ import { torrentId } from "../lib/demo/fixtures";
 import { location, navigate, navigatePlayback } from "../lib/navigation.svelte";
 import type * as Audio from "../lib/player/audio";
 import type { AudioTrack } from "../lib/player/audio";
+import { playerChoice } from "../lib/player/choice.svelte";
 import type * as Media from "../lib/player/media";
+import { PlaybackPreload } from "../lib/player/preload.svelte";
 import { loadProfiles, resetProfiles } from "../lib/profile.svelte";
 import { watchPath } from "../lib/routes";
 import { fakeBackend, file, preload, profile, progress, torrent } from "../testing";
@@ -339,6 +341,37 @@ it("preloads the file before playing it, showing how far it got", async () => {
   current = preload("ready", 32);
   await video();
   expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+});
+
+it("shows only preload status on Watch until the external player is opening", async () => {
+  const fake = backend(show, [e1, e2]);
+  const queued = async () => preload("queued", 0);
+  const external = fakeBackend({ createPreload: queued, getPreload: queued });
+  const pending = new PlaybackPreload(external, show.id, e1.id, undefined);
+  navigate(watchPath(show.id, e1.id));
+  playerChoice.supported = true;
+  playerChoice.pending = true;
+  try {
+    render(App, { backend: fake });
+    expect(await screen.findByText("Opening player…")).toBeInTheDocument();
+
+    playerChoice.preparing = {
+      torrentId: show.id,
+      fileId: e1.id,
+      preload: pending,
+      cancel: vi.fn(),
+    };
+    await screen.findByText("Waiting for other preloads");
+    expect(screen.queryByText("Opening player…")).not.toBeInTheDocument();
+
+    playerChoice.preparing = undefined;
+    expect(await screen.findByText("Opening player…")).toBeInTheDocument();
+  } finally {
+    playerChoice.preparing = undefined;
+    playerChoice.pending = false;
+    playerChoice.supported = false;
+    pending.destroy();
+  }
 });
 
 it("preloads where playback resumes", async () => {

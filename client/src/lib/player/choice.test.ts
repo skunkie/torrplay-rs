@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { location } from "../navigation.svelte";
 import {
   changePlaybackIdentity,
+  checkLaunchPreparation,
   explicitPlayback,
   playbackAction,
   playerChoice,
@@ -25,6 +26,7 @@ afterEach(() => {
   playerChoice.failed = false;
   playerChoice.reservingVisit = undefined;
   playerChoice.holdAfterFailure = false;
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -487,4 +489,232 @@ it("keeps a completed installed-player handoff when an older poll returns", asyn
 
   expect(playerChoice.options?.installed_active).toBe(true);
   expect(playerChoice.options?.external).toBe(true);
+});
+
+function externalLaunch(
+  player: "installed" | "torrplay",
+  options: {
+    observedState?: string;
+    desiredState?: string;
+    fileStatus?: number;
+    createGate?: Promise<void>;
+    preloadStatus?: number;
+    useSavedProgress?: boolean;
+    rejectLaunch?: boolean;
+  } = {},
+) {
+  const status = {
+    player,
+    torrplay: true,
+    installed: "Example",
+    external: false,
+    generation: 0,
+    installed_active: false,
+    launch_pending: false,
+    torrplay_starting: false,
+    installed_starting: false,
+    unconfirmed: false,
+  };
+  const submitted = vi.fn();
+  const begin = vi.fn(async () => {});
+  const finish = vi.fn(async () => {});
+  type Bridge = NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>;
+  const bridge: Bridge = Object.assign(
+    async (...[choice, before]: Parameters<Bridge>) => {
+      if (choice.action === "launch") {
+        submitted(await before?.(false, { begin, finish }));
+        if (options.rejectLaunch) {
+          const error = new Error("The OS rejected the launch");
+          error.name = "LaunchRejected";
+          throw error;
+        }
+      }
+      return status;
+    },
+    { playbackAction: () => undefined },
+  );
+  const create = vi.fn();
+  const cancel = vi.fn();
+  const checks = vi.fn();
+  let ready = false;
+  const preload = () => ({
+    id: "preload",
+    state: ready ? "ready" : "downloading",
+    expires_at: new Date(Date.now() + 120_000).toISOString(),
+  });
+  const read = vi.fn(preload);
+  vi.stubGlobal("fetch", async (request: Request) => {
+    const path = new URL(request.url).pathname;
+    switch (request.method) {
+      case "POST":
+        create(await request.json());
+        await options.createGate;
+        return Response.json(preload());
+      case "DELETE":
+        cancel(path);
+        return new Response(null, { status: 204 });
+      default:
+        if (path.endsWith("/preloads/preload")) {
+          const data = read();
+          return Response.json(data, { status: options.preloadStatus ?? 200 });
+        }
+        if (path.includes("/progress/")) {
+          return Response.json({ position_seconds: 20, duration_seconds: 100 });
+        }
+        checks(path);
+        if (path.endsWith("/configuration")) {
+          return Response.json({ desired_state: options.desiredState ?? "started" });
+        }
+        if (path.endsWith("/files/file")) {
+          return Response.json(
+            { id: "file", size_bytes: 1000 },
+            { status: options.fileStatus ?? 200 },
+          );
+        }
+        return Response.json({ observed_state: options.observedState ?? "in_grace" });
+    }
+  });
+  window.__TORRPLAY_PLAYER_CHOICE__ = bridge;
+  playerChoice.supported = true;
+  playerChoice.options = status;
+  const release = gate();
+  const launch = () =>
+    explicitPlayback(
+      "/watch/torrent/file",
+      player,
+      options.useSavedProgress
+        ? undefined
+        : () => ({ release: release.pending, startAt: 30, offset: 400 }),
+    );
+  return {
+    launch,
+    release,
+    submitted,
+    begin,
+    finish,
+    create,
+    cancel,
+    checks,
+    read,
+    ready: () => (ready = true),
+  };
+}
+
+it("waits past the outgoing handoff deadline for the TorrPlayer preload to become ready", async () => {
+  vi.useFakeTimers();
+  const flow = externalLaunch("torrplay");
+  expect(flow.launch()).toBe(true);
+  expect(flow.begin).not.toHaveBeenCalled();
+  flow.release.open();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(flow.begin).toHaveBeenCalledOnce();
+  expect(flow.create).toHaveBeenCalledExactlyOnceWith({
+    expires_in_seconds: 120,
+    offset_bytes: 400,
+  });
+  await vi.advanceTimersByTimeAsync(21_000);
+  expect(flow.submitted).not.toHaveBeenCalled();
+  expect(flow.checks).not.toHaveBeenCalled();
+
+  flow.ready();
+  await vi.advanceTimersByTimeAsync(500);
+  expect(flow.finish).toHaveBeenCalledOnce();
+  expect(flow.checks).toHaveBeenCalledTimes(3);
+  expect(flow.submitted).toHaveBeenCalledExactlyOnceWith(30);
+  expect(flow.cancel).not.toHaveBeenCalled();
+});
+
+it("lets an installed player play now during head-and-tail preload creation", async () => {
+  vi.useFakeTimers();
+  const creating = gate();
+  const flow = externalLaunch("installed", { createGate: creating.pending });
+  flow.launch();
+  flow.release.open();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(flow.create).toHaveBeenCalledExactlyOnceWith({ expires_in_seconds: 120 });
+  playerChoice.preparing?.preload.skip();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(flow.submitted).toHaveBeenCalledOnce();
+  creating.open();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(flow.read).not.toHaveBeenCalled();
+  expect(flow.cancel).not.toHaveBeenCalled();
+});
+
+it("cancels a dismissed external preload without opening the failure screen", async () => {
+  vi.useFakeTimers();
+  const flow = externalLaunch("installed");
+  flow.launch();
+  flow.release.open();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(flow.create).toHaveBeenCalledOnce();
+  playerChoice.preparing?.cancel();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(flow.finish).not.toHaveBeenCalled();
+  expect(flow.submitted).not.toHaveBeenCalled();
+  expect(flow.cancel).toHaveBeenCalledOnce();
+  expect(playerChoice.failed).toBe(false);
+  expect(playerChoice.pending).toBe(false);
+});
+
+it.each([{ observedState: "failed" }, { desiredState: "paused" }, { fileStatus: 404 }])(
+  "checks playability after a missing preload status (%j)",
+  async (unplayable) => {
+    vi.useFakeTimers();
+    const flow = externalLaunch("installed", { ...unplayable, preloadStatus: 404 });
+    flow.launch();
+    flow.release.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flow.checks).toHaveBeenCalledTimes(3);
+    expect(flow.submitted).not.toHaveBeenCalled();
+    expect(flow.cancel).toHaveBeenCalledOnce();
+    expect(playerChoice.failed).toBe(true);
+  },
+);
+
+it("cancels a late creation reply after navigation invalidates the launch", async () => {
+  vi.useFakeTimers();
+  const creating = gate();
+  const flow = externalLaunch("installed", { createGate: creating.pending });
+  const visit = location.visit;
+  try {
+    flow.launch();
+    flow.release.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flow.create).toHaveBeenCalledOnce();
+    location.visit++;
+    checkLaunchPreparation();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flow.finish).not.toHaveBeenCalled();
+    expect(flow.submitted).not.toHaveBeenCalled();
+    creating.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flow.cancel).toHaveBeenCalledOnce();
+    expect(flow.read).not.toHaveBeenCalled();
+  } finally {
+    location.visit = visit;
+  }
+});
+
+it("preloads near the saved position for a TorrPlayer Resume action", async () => {
+  vi.useFakeTimers();
+  const flow = externalLaunch("torrplay", { useSavedProgress: true });
+  flow.ready();
+  flow.launch();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(flow.create).toHaveBeenCalledExactlyOnceWith({
+    expires_in_seconds: 120,
+    offset_bytes: 200,
+  });
+  expect(flow.submitted).toHaveBeenCalledExactlyOnceWith(undefined);
+});
+
+it("launches a playable file after a missing preload and cancels if the OS rejects it", async () => {
+  vi.useFakeTimers();
+  const flow = externalLaunch("installed", { preloadStatus: 404, rejectLaunch: true });
+  flow.launch();
+  flow.release.open();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(flow.submitted).toHaveBeenCalledOnce();
+  expect(flow.cancel).toHaveBeenCalledOnce();
 });

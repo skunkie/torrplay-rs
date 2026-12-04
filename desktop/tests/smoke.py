@@ -884,6 +884,12 @@ class PlayerTests(unittest.TestCase):
         os.chmod(player, stat.S_IRWXU)
         self.environment.variables["TORRPLAY_GPUI_PLAYER"] = player
 
+    def skip_external_preload(self, driver):
+        # These synthetic torrents have metadata and no seeders.
+        driver.click(
+            "//dialog[@aria-labelledby='external-preloading']//button[normalize-space()='Play now']"
+        )
+
     def upload_video(self, credential=None, episode_names=None):
         def ready():
             try:
@@ -972,6 +978,7 @@ class PlayerTests(unittest.TestCase):
             driver.click(TITLE_PLAYER_CHOOSER)
             driver.click("//ul[@popover]//button[normalize-space()='TorrPlayer']")
             driver.click("//a[@data-playback-choice]")
+            self.skip_external_preload(driver)
             wait_until(
                 lambda: os.path.isfile(self.player_started),
                 10,
@@ -980,6 +987,81 @@ class PlayerTests(unittest.TestCase):
             self.assertFalse(driver.script(
                 "return document.body.innerText.includes('The selected player could not start.')"
             ))
+        finally:
+            driver.stop()
+
+    def test_escape_cancels_external_preload_without_leaving_watch(self):
+        driver = Driver(self.environment)
+        try:
+            torrent = self.upload_video()
+            driver.go("/titles/" + torrent["id"])
+            watch = wait_until(
+                lambda: driver.script(
+                    "return document.querySelector('a[data-playback][data-focus-start]')?.pathname"
+                ),
+                15,
+                "the Watch link",
+            )
+            driver.go(watch)
+            driver.click("//*[@id='preloading']/../button[normalize-space()='Play now']")
+            wait_until(
+                lambda: driver.script("return !!document.querySelector('video')"),
+                10,
+                "the built-in video element",
+            )
+            chooser = wait_until(
+                lambda: driver._find(WATCH_PLAYER_CHOOSER),
+                10,
+                "the Watch player chooser",
+            )
+            driver._call("POST", f"{driver.session}/element/{chooser}/value", {"text": "\ue007"})
+            driver.click(WATCH_PLAYER_MENU + "//button[normalize-space()='TorrPlayer']")
+            driver.click(
+                WATCH_PLAYER_CHOOSER
+                + "/parent::div/parent::div/button[normalize-space()='Play' or normalize-space()='Resume']"
+            )
+
+            dialog = "dialog[aria-labelledby='external-preloading']"
+            wait_until(
+                lambda: driver.script(
+                    "return document.querySelector(arguments[0])?.contains(document.activeElement)",
+                    dialog,
+                ),
+                10,
+                "keyboard focus within the external preload screen",
+            )
+            driver._call("POST", f"{driver.session}/actions", {
+                "actions": [{
+                    "type": "key",
+                    "id": "keyboard",
+                    "actions": [
+                        {"type": "keyDown", "value": "\ue00c"},
+                        {"type": "keyUp", "value": "\ue00c"},
+                    ],
+                }],
+            })
+            wait_until(
+                lambda: not driver.script("return !!document.querySelector(arguments[0])", dialog),
+                10,
+                "Escape to close the preload screen",
+            )
+            self.assertEqual(driver.script("return location.pathname"), watch)
+            wait_until(
+                lambda: driver.script(
+                    "return window.__TORRPLAY_PLAYER_CHOICE__({action:'options'})"
+                    ".then(options => !options.launch_pending);"
+                ),
+                10,
+                "Escape to release the native launch reservation",
+            )
+            wait_until(
+                lambda: driver.script(
+                    "return document.activeElement.matches('main button[popovertarget]')"
+                ),
+                10,
+                "Escape to restore focus to the Watch player chooser",
+            )
+            self.assertFalse(os.path.exists(self.player_started))
         finally:
             driver.stop()
 
@@ -1064,6 +1146,7 @@ class PlayerTests(unittest.TestCase):
             driver.click(TITLE_PLAYER_CHOOSER)
             driver.click("//ul[@popover]//button[normalize-space()='TorrPlayer']")
             driver.click("//a[@data-playback-choice]")
+            self.skip_external_preload(driver)
             wait_until(
                 lambda: os.path.exists(self.player_started),
                 10,
@@ -1181,6 +1264,7 @@ event('completed', 2, 100)
             driver.go(f"/titles/{torrent['id']}")
             driver.click("//button[@id='season-tab-1']")
             driver.click(f"//li/a[@href='/watch/{torrent['id']}/{first}']")
+            self.skip_external_preload(driver)
 
             def command(name):
                 try:
@@ -1328,6 +1412,7 @@ event('completed', 2, 100)
             driver.click(TITLE_PLAYER_CHOOSER)
             driver.click("//ul[@popover]//button[normalize-space()='TorrPlayer']")
             driver.click("//a[@data-playback-choice]")
+            self.skip_external_preload(driver)
             wait_until(lambda: os.path.exists(started), 10, "the starting companion")
             with open(started, encoding="utf-8") as source:
                 pid = int(source.read())
@@ -1481,6 +1566,7 @@ event('completed', 2, 100)
                 "the primary playback action",
             )
             driver.click(play)
+            self.skip_external_preload(driver)
             with urllib.request.urlopen(ORIGIN + "/api/v1/profiles", timeout=10) as response:
                 profile = next(
                     profile for profile in json.load(response)["items"]
@@ -1536,6 +1622,7 @@ event('completed', 2, 100)
             driver.click(TITLE_PLAYER_CHOOSER)
             driver.click("//ul[@popover]//button[normalize-space()='TorrPlayer']")
             driver.click("//a[@data-playback-choice]")
+            self.skip_external_preload(driver)
 
             def started_pids():
                 if not os.path.isfile(self.player_started):
@@ -1632,7 +1719,8 @@ event('completed', 2, 100)
                             const request = { action: 'launch', player: 'installed', generation,
                                               stopped_installed: false, target };
                             let joined;
-                            const leader = send(request, async () => {
+                            const leader = send(request, async (_, preparation) => {
+                                await preparation.begin();
                                 let ready;
                                 const acknowledged = new Promise(resolve => { ready = resolve; });
                                 joined = repeat(request, isJoined => {
@@ -1648,6 +1736,7 @@ event('completed', 2, 100)
                                     target: { ...target, file_id: 'fil_' + 'a'.repeat(26) },
                                 }, () => { throw new Error('a different file should stay blocked'); });
                                 if (busy !== null) throw new Error('expected a busy launch response');
+                                await preparation.finish();
                             });
                             const original = await leader;
                             const { result, error } = await joined;
@@ -1674,6 +1763,7 @@ event('completed', 2, 100)
                 driver.click(TITLE_PLAYER_CHOOSER)
                 driver.click("//ul[@popover]//button[normalize-space()='Sample Media App']")
                 driver.click("//a[@data-playback-choice]")
+                self.skip_external_preload(driver)
             wait_until(lambda: os.path.getsize(capture_path) if os.path.exists(capture_path) else
                        0, 15, "the installed app to receive the media URI")
             with open(capture_path, encoding="utf-8") as received:
