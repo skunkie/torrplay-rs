@@ -193,6 +193,19 @@ export function navigate(target: string): void {
   }
 }
 
+let playbackVisit: number | undefined;
+
+/** Takes explicit playback intent into a single navigation, without saving it in history. */
+export function navigatePlayback(target: string): void {
+  const previous = location.visit;
+  navigate(target);
+  if (location.visit !== previous) playbackVisit = location.visit;
+}
+
+export function hasPlaybackIntent(visit: number): boolean {
+  return playbackVisit === visit;
+}
+
 /** Where this history entry was reached from within the client, if it was. */
 function cameFrom(): string | undefined {
   const from = (window.history.state as { from?: unknown } | null)?.from;
@@ -308,11 +321,11 @@ export function startNavigation(
     event.preventDefault();
     if (!mayLeaveFor(link.pathname)) return;
     const target = link.pathname + link.search + link.hash;
-    if (
-      link.hasAttribute("data-playback") &&
-      onPlayback?.(target, link.hasAttribute("data-playback-choice"))
-    )
+    if (link.hasAttribute("data-playback")) {
+      if (!onPlayback?.(target, link.hasAttribute("data-playback-choice")))
+        navigatePlayback(target);
       return;
+    }
     // Links that lead back to where a page was reached from say so.
     if (link.hasAttribute("data-returns")) returnTo(target);
     else navigate(target);

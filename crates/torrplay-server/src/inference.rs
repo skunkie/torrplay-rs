@@ -108,6 +108,21 @@ struct AppViewing {
     last_ended: Option<SystemTime>,
     /// Whether a stream ended since it was last read.
     unread: bool,
+    admissions: usize,
+}
+
+/// Keeps a validated viewing present until a reader is published or refused.
+pub(crate) struct ViewingAdmission {
+    inference: Inference,
+    id: ViewingId,
+}
+
+impl Drop for ViewingAdmission {
+    fn drop(&mut self) {
+        if let Some(viewing) = self.inference.lock().apps.get_mut(&self.id) {
+            viewing.admissions -= 1;
+        }
+    }
 }
 
 impl AppViewing {
@@ -145,6 +160,7 @@ pub(crate) struct AppStatus {
 #[derive(Clone)]
 enum IndexState {
     Pending {
+        stream: u64,
         file: FileIndex,
         name: String,
         size: u64,
@@ -204,6 +220,7 @@ struct Stream {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Due {
     pub(crate) key: FileKey,
+    stream: u64,
     pub(crate) position: Duration,
     pub(crate) duration: Duration,
     /// Whether the viewing ended, so [`Inference::close`] follows the save.
@@ -213,6 +230,7 @@ pub(crate) struct Due {
 /// A file whose seek index is to be read.
 pub(crate) struct PendingIndex {
     pub(crate) key: FileKey,
+    stream: u64,
     pub(crate) file: FileIndex,
     pub(crate) name: String,
     pub(crate) size: u64,
@@ -277,9 +295,15 @@ impl Inference {
             streams.pop_front();
         }
         if !state.indexes.entries.contains_key(&key) {
-            state
-                .indexes
-                .insert(key.clone(), IndexState::Pending { file, name, size });
+            state.indexes.insert(
+                key.clone(),
+                IndexState::Pending {
+                    stream: number,
+                    file,
+                    name,
+                    size,
+                },
+            );
         }
         Some(Watched {
             inference: self.clone(),
@@ -293,70 +317,95 @@ impl Inference {
 
     fn end(&self, owner: &Owner, key: &FileKey, number: u64, now: SystemTime) {
         let mut state = self.lock();
-        let streams = match owner {
-            Owner::Device => state.viewings.get_mut(key).map(|viewing| {
-                viewing.idle_since = viewing.idle_since.max(now);
-                &mut viewing.streams
-            }),
-            Owner::App(id) => state.apps.get_mut(id).map(|viewing| {
-                viewing.last_ended = Some(viewing.last_ended.map_or(now, |last| last.max(now)));
-                viewing.unread = true;
-                &mut viewing.streams
-            }),
-        };
-        if let Some(stream) = streams
-            .into_iter()
-            .flatten()
-            .find(|stream| stream.number == number)
-        {
+        let end = |streams: &mut VecDeque<Stream>| {
+            let Some(stream) = streams.iter_mut().find(|stream| stream.number == number) else {
+                return false;
+            };
             stream.ended_at = Some(now);
+            true
+        };
+        match owner {
+            Owner::Device => {
+                if let Some(viewing) = state.viewings.get_mut(key)
+                    && end(&mut viewing.streams)
+                {
+                    viewing.idle_since = viewing.idle_since.max(now);
+                }
+            }
+            Owner::App(id) => {
+                if let Some(viewing) = state.apps.get_mut(id)
+                    && viewing.file == *key
+                    && end(&mut viewing.streams)
+                {
+                    viewing.last_ended = Some(viewing.last_ended.map_or(now, |last| last.max(now)));
+                    viewing.unread = true;
+                }
+            }
         }
     }
 
-    /// Creates an application viewing of the file, dropping the one inactive
-    /// longest past [`APP_VIEWING_LIMIT`].
-    pub(crate) fn create(&self, id: ViewingId, key: FileKey, now: SystemTime) -> AppStatus {
+    /// Creates an application viewing of the file, dropping the oldest idle
+    /// viewing at [`APP_VIEWING_LIMIT`]. Open streams and admissions keep
+    /// their viewing.
+    pub(crate) fn create(
+        &self,
+        id: ViewingId,
+        key: FileKey,
+        now: SystemTime,
+    ) -> Result<AppStatus, crate::problem::Problem> {
         let mut state = self.lock();
+        if state.apps.len() >= APP_VIEWING_LIMIT {
+            let oldest = state
+                .apps
+                .iter()
+                .filter(|(_, viewing)| viewing.admissions == 0 && !viewing.streaming())
+                .min_by_key(|(_, viewing)| viewing.expires_at(now))
+                .map(|(id, _)| id.clone())
+                .ok_or_else(crate::app::lifecycle_busy)?;
+            state.apps.remove(&oldest);
+        }
         let viewing = AppViewing {
             file: key,
             streams: VecDeque::new(),
             created_at: now,
             last_ended: None,
             unread: false,
+            admissions: 0,
         };
         let status = app_status(&viewing, None, now);
         state.apps.insert(id, viewing);
-        while state.apps.len() > APP_VIEWING_LIMIT {
-            let oldest = state
-                .apps
-                .iter()
-                .min_by_key(|(_, viewing)| (viewing.streaming(), viewing.expires_at(now)))
-                .map(|(id, _)| id.clone());
-            match oldest {
-                Some(oldest) => state.apps.remove(&oldest),
-                None => break,
-            };
-        }
-        status
+        Ok(status)
     }
 
     /// Reports the file's application viewing `id`, `None` unless it is one
     /// of the file. Reading it when no stream is open marks it read.
-    pub(crate) fn read(&self, id: &str, key: &FileKey, now: SystemTime) -> Option<AppStatus> {
+    pub(crate) fn read(
+        &self,
+        id: &str,
+        key: &FileKey,
+        now: SystemTime,
+        release_hold: bool,
+    ) -> Result<Option<AppStatus>, crate::problem::Problem> {
         let mut guard = self.lock();
         let state = &mut *guard;
-        let viewing = state
+        let Some(viewing) = state
             .apps
             .get_mut(id)
-            .filter(|viewing| viewing.file == *key && viewing.expires_at(now) > now)?;
-        let index = match state.indexes.entries.get(key) {
-            Some(IndexState::Ready(index)) => Some(Arc::clone(index)),
-            _ => None,
+            .filter(|viewing| viewing.file == *key && viewing.expires_at(now) > now)
+        else {
+            return Ok(None);
         };
-        if !viewing.streaming() {
+        if !viewing.streaming() && viewing.unread {
+            if !release_hold {
+                return Err(crate::app::lifecycle_busy());
+            }
             viewing.unread = false;
         }
-        Some(app_status(viewing, index.as_deref(), now))
+        let index = match state.indexes.entries.get(key) {
+            Some(IndexState::Ready(index)) => Some(index.as_ref()),
+            _ => None,
+        };
+        Ok(Some(app_status(viewing, index, now)))
     }
 
     /// The file's application viewing `id`, unless it expired.
@@ -371,6 +420,26 @@ impl Inference {
             .get_key_value(id)
             .filter(|(_, viewing)| viewing.file == *key && viewing.expires_at(now) > now)
             .map(|(id, _)| id.clone())
+    }
+
+    /// Validates the viewing under the torrent lane and keeps it through
+    /// admission. An expired viewing cannot claim a new reader.
+    pub(crate) fn claim_app(
+        &self,
+        id: &ViewingId,
+        key: &FileKey,
+        now: SystemTime,
+    ) -> Option<ViewingAdmission> {
+        let mut state = self.lock();
+        let viewing = state
+            .apps
+            .get_mut(id)
+            .filter(|viewing| viewing.file == *key && viewing.expires_at(now) > now)?;
+        viewing.admissions += 1;
+        Some(ViewingAdmission {
+            inference: self.clone(),
+            id: id.clone(),
+        })
     }
 
     /// Removes the file's application viewing `id`. Returns whether there
@@ -409,8 +478,17 @@ impl Inference {
     }
 
     /// Whether the file has a viewing whose positions are still saved.
-    pub(crate) fn is_viewing(&self, key: &FileKey) -> bool {
+    #[cfg(test)]
+    fn is_viewing(&self, key: &FileKey) -> bool {
         self.lock().viewings.contains_key(key)
+    }
+
+    pub(crate) fn current(&self, due: &Due) -> bool {
+        self.lock()
+            .viewings
+            .get(&due.key)
+            .and_then(|viewing| viewing.streams.back())
+            .is_some_and(|stream| stream.number == due.stream)
     }
 
     /// Removes a viewing once its last position is saved, unless a stream
@@ -445,8 +523,14 @@ impl Inference {
             .entries
             .iter()
             .filter_map(|(key, state)| match state {
-                IndexState::Pending { file, name, size } => Some(PendingIndex {
+                IndexState::Pending {
+                    stream,
+                    file,
+                    name,
+                    size,
+                } => Some(PendingIndex {
                     key: key.clone(),
+                    stream: *stream,
                     file: *file,
                     name: name.clone(),
                     size: *size,
@@ -456,12 +540,33 @@ impl Inference {
             .collect()
     }
 
-    /// Records a file's seek index, or that it has none.
-    pub(crate) fn set_index(&self, key: FileKey, index: Option<SeekIndex>) {
-        let state = index.map_or(IndexState::Missing, |index| {
-            IndexState::Ready(Arc::new(index))
-        });
-        self.lock().indexes.insert(key, state);
+    /// Forgets unfinished reads before storage is paused. Completed indexes
+    /// describe the original file and remain usable after eviction.
+    pub(crate) fn discard_pending_indexes(&self, torrent: &TorrentId) {
+        let mut state = self.lock();
+        let indexes = &mut state.indexes;
+        indexes
+            .entries
+            .retain(|(id, _), entry| id != torrent || !matches!(entry, IndexState::Pending { .. }));
+        indexes
+            .order
+            .retain(|key| indexes.entries.contains_key(key));
+    }
+
+    /// Publishes a read only while the activity that requested it still owns
+    /// the pending entry.
+    pub(crate) fn publish_index(&self, pending: PendingIndex, index: Option<SeekIndex>) {
+        let mut state = self.lock();
+        if matches!(state.indexes.entries.get(&pending.key),
+            Some(IndexState::Pending { stream, .. }) if *stream == pending.stream)
+        {
+            state.indexes.insert(pending.key, index_state(index));
+        }
+    }
+
+    #[cfg(test)]
+    fn set_index(&self, key: FileKey, index: Option<SeekIndex>) {
+        self.lock().indexes.insert(key, index_state(index));
     }
 
     /// The positions due to be saved at `now`, ending the viewings past the
@@ -476,7 +581,7 @@ impl Inference {
             indexes,
             ..
         } = &mut *state;
-        apps.retain(|_, viewing| viewing.expires_at(now) > now);
+        apps.retain(|_, viewing| viewing.admissions > 0 || viewing.expires_at(now) > now);
         let mut due = Vec::new();
         viewings.retain(|key, viewing| {
             if viewing.ended {
@@ -504,7 +609,9 @@ impl Inference {
                 });
             let estimated = estimate(index, &viewing.streams, now)
                 .filter(|position| ended || viewing.last_position != Some(*position));
-            let Some(mut position) = estimated.filter(|_| save_now) else {
+            let Some((mut position, latest)) =
+                estimated.filter(|_| save_now).zip(viewing.streams.back())
+            else {
                 return !ended;
             };
             viewing.last_position = Some(position);
@@ -516,6 +623,7 @@ impl Inference {
             viewing.ended = ended;
             due.push(Due {
                 key: key.clone(),
+                stream: latest.number,
                 position,
                 duration,
                 last: ended,
@@ -524,6 +632,12 @@ impl Inference {
         });
         due
     }
+}
+
+fn index_state(index: Option<SeekIndex>) -> IndexState {
+    index.map_or(IndexState::Missing, |index| {
+        IndexState::Ready(Arc::new(index))
+    })
 }
 
 fn app_status(viewing: &AppViewing, index: Option<&SeekIndex>, now: SystemTime) -> AppStatus {
@@ -812,7 +926,10 @@ mod tests {
     fn an_application_viewing_estimates_without_saving() {
         let harness = Harness::new();
         let id = viewing(1);
-        let created = harness.inference.create(id.clone(), key(), harness.now());
+        let created = harness
+            .inference
+            .create(id.clone(), key(), harness.now())
+            .unwrap();
         assert_eq!(created.position, None);
         assert_eq!(created.last_active_at, None);
         assert_eq!(created.expires_at, harness.now() + APP_VIEWING_EXPIRY);
@@ -823,7 +940,8 @@ mod tests {
         assert!(harness.positions().is_empty(), "nothing is saved");
         let read = harness
             .inference
-            .read(id.as_str(), &key(), harness.now())
+            .read(id.as_str(), &key(), harness.now(), true)
+            .unwrap()
             .unwrap();
         assert_eq!(
             read.position,
@@ -835,7 +953,8 @@ mod tests {
         harness.advance(600);
         let ended = harness
             .inference
-            .read(id.as_str(), &key(), harness.now())
+            .read(id.as_str(), &key(), harness.now(), true)
+            .unwrap()
             .unwrap();
         assert_eq!(
             ended.position,
@@ -857,14 +976,18 @@ mod tests {
     fn streams_join_only_their_files_application_viewings() {
         let harness = Harness::new();
         let id = viewing(1);
-        harness.inference.create(id.clone(), key(), harness.now());
+        harness
+            .inference
+            .create(id.clone(), key(), harness.now())
+            .unwrap();
         let other = (key().0, FileId::derive(&["Other.mkv"]));
         assert!(harness.app_stream(&id, other.clone(), 0).is_none());
         assert!(harness.app_stream(&viewing(2), key(), 0).is_none());
         assert!(
             harness
                 .inference
-                .read(id.as_str(), &other, harness.now())
+                .read(id.as_str(), &other, harness.now(), true)
+                .unwrap()
                 .is_none()
         );
         assert!(!harness.inference.remove(id.as_str(), &other));
@@ -872,7 +995,8 @@ mod tests {
         assert!(
             harness
                 .inference
-                .read(id.as_str(), &key(), harness.now())
+                .read(id.as_str(), &key(), harness.now(), true)
+                .unwrap()
                 .is_none()
         );
     }
@@ -881,7 +1005,10 @@ mod tests {
     fn an_unread_ended_viewing_holds_its_torrent_until_read_or_an_hour() {
         let harness = Harness::new();
         let id = viewing(1);
-        harness.inference.create(id.clone(), key(), harness.now());
+        harness
+            .inference
+            .create(id.clone(), key(), harness.now())
+            .unwrap();
         assert!(
             !harness.inference.holds(&key().0, harness.now()),
             "never streamed"
@@ -893,7 +1020,10 @@ mod tests {
         );
         drop(stream);
         assert!(harness.inference.holds(&key().0, harness.now()));
-        harness.inference.read(id.as_str(), &key(), harness.now());
+        harness
+            .inference
+            .read(id.as_str(), &key(), harness.now(), true)
+            .unwrap();
         assert!(!harness.inference.holds(&key().0, harness.now()), "read");
 
         drop(harness.app_stream(&id, key(), 1000));
@@ -907,12 +1037,84 @@ mod tests {
     }
 
     #[test]
+    fn a_viewing_can_finish_admission_after_its_expiry() {
+        let harness = Harness::new();
+        let id = viewing(1);
+        harness
+            .inference
+            .create(id.clone(), key(), harness.now())
+            .unwrap();
+        let admission = harness
+            .inference
+            .claim_app(&id, &key(), harness.now())
+            .unwrap();
+
+        harness.advance(APP_VIEWING_EXPIRY.as_secs());
+        harness.inference.due(harness.now());
+        assert!(
+            harness
+                .inference
+                .claim_app(&id, &key(), harness.now())
+                .is_none()
+        );
+        let stream = harness.app_stream(&id, key(), 0).unwrap();
+        drop(admission);
+        let status = harness
+            .inference
+            .read(id.as_str(), &key(), harness.now(), true)
+            .unwrap()
+            .unwrap();
+        assert!(status.streaming);
+        drop(stream);
+    }
+
+    #[test]
+    fn a_full_viewing_table_keeps_its_open_streams() {
+        let harness = Harness::new();
+        let streams: Vec<_> = (0..APP_VIEWING_LIMIT)
+            .map(|number| {
+                let mut bytes = [2; torrplay_core::id::TORRENT_ID_RANDOM_BYTES];
+                bytes[..8].copy_from_slice(&(number as u64).to_be_bytes());
+                let id = ViewingId::from_random_bytes(bytes);
+                harness
+                    .inference
+                    .create(id.clone(), key(), harness.now())
+                    .unwrap();
+                harness.app_stream(&id, key(), 0).unwrap()
+            })
+            .collect();
+        assert!(
+            harness
+                .inference
+                .create(viewing(1), key(), harness.now())
+                .is_err()
+        );
+        assert!(
+            harness
+                .inference
+                .lock()
+                .apps
+                .values()
+                .all(AppViewing::streaming)
+        );
+        drop(streams);
+        assert!(
+            harness
+                .inference
+                .create(viewing(1), key(), harness.now())
+                .is_ok()
+        );
+        assert_eq!(harness.inference.lock().apps.len(), APP_VIEWING_LIMIT);
+    }
+
+    #[test]
     fn application_viewings_expire_and_are_bounded() {
         let harness = Harness::new();
         let first = viewing(1);
         harness
             .inference
-            .create(first.clone(), key(), harness.now());
+            .create(first.clone(), key(), harness.now())
+            .unwrap();
         harness.advance(1);
         drop(harness.app_stream(&first, key(), 1000));
         for n in 0..APP_VIEWING_LIMIT {
@@ -920,7 +1122,8 @@ mod tests {
             bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
             harness
                 .inference
-                .create(ViewingId::from_random_bytes(bytes), key(), at(1000));
+                .create(ViewingId::from_random_bytes(bytes), key(), at(1000))
+                .unwrap();
         }
         assert!(
             harness
@@ -946,7 +1149,8 @@ mod tests {
 
         harness
             .inference
-            .create(first.clone(), key(), harness.now());
+            .create(first.clone(), key(), harness.now())
+            .unwrap();
         harness.inference.forget_torrent(&key().0);
         assert!(
             !harness
@@ -1068,6 +1272,75 @@ mod tests {
         harness.inference.set_index(other, None);
         assert!(harness.inference.pending_indexes().is_empty());
         assert!(harness.positions().is_empty(), "no index, no estimate");
+    }
+
+    #[test]
+    fn grace_preserves_completed_indexes_and_rejects_late_reads() {
+        let harness = Harness::new();
+        let held = (key().0, FileId::derive(&["Other.mkv"]));
+        let start = || {
+            harness
+                .inference
+                .begin(
+                    Owner::Device,
+                    held.clone(),
+                    FileIndex(1),
+                    "Other.mkv".into(),
+                    1000,
+                    0,
+                    &harness.clock,
+                )
+                .unwrap()
+        };
+
+        let playing = start();
+        let old = harness.inference.pending_indexes().pop().unwrap();
+        drop(playing);
+        harness.inference.discard_pending_indexes(&held.0);
+        let _resumed = start();
+        harness.inference.publish_index(old, None);
+        let current = harness.inference.pending_indexes().pop().unwrap();
+        assert_eq!(current.key, held);
+        harness.inference.publish_index(current, Some(index()));
+        harness.inference.discard_pending_indexes(&held.0);
+
+        let state = harness.inference.lock();
+        assert!(matches!(
+            state.indexes.entries.get(&held),
+            Some(IndexState::Ready(_))
+        ));
+        assert!(matches!(
+            state.indexes.entries.get(&key()),
+            Some(IndexState::Ready(_))
+        ));
+    }
+
+    #[test]
+    fn a_restored_viewing_ignores_the_old_stream_end() {
+        let harness = Harness::new();
+        let id = viewing(1);
+        harness
+            .inference
+            .create(id.clone(), key(), harness.now())
+            .unwrap();
+        let old = harness.app_stream(&id, key(), 1).unwrap();
+        harness.inference.forget_torrent(&key().0);
+        harness
+            .inference
+            .create(id.clone(), key(), harness.now())
+            .unwrap();
+        drop(old);
+
+        assert!(!harness.inference.holds(&key().0, harness.now()));
+        assert!(
+            harness
+                .inference
+                .read(id.as_str(), &key(), harness.now(), false)
+                .unwrap()
+                .unwrap()
+                .last_active_at
+                .is_none()
+        );
     }
 
     #[test]

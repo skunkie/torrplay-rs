@@ -123,7 +123,7 @@ export interface paths {
         put?: never;
         /**
          * Create a torrent
-         * @description Creates a torrent from a magnet URI in JSON or from an uploaded torrent file in a multipart form. The torrent exists as soon as this returns; a persisted torrent is stored so that it survives restarts with its ID, while a temporary one lives in memory until it goes unwatched, as retention describes. Metadata for a magnet URI is retrieved in the background. Retrying is safe: a client whose request timed out receives either 201 or a duplicate-torrent problem that links to the torrent its first attempt created. A torrent created in disk storage keeps its files in the download directory, as docs/adr/0009-disk-storage.md describes. The request may also set the configuration's library members for either retention mode; a poster is uploaded afterward. Temporary torrents keep both in memory and save them when promoted to persisted.
+         * @description Creates a torrent from a magnet URI in JSON or from an uploaded torrent file in a multipart form. The torrent exists as soon as this returns; a persisted torrent is stored so that it survives restarts with its ID. A temporary torrent lives in memory and can resume from the same URL during grace after it goes idle. Metadata for a magnet URI is retrieved in the background. Retrying is safe: a client whose request timed out receives either 201 or a duplicate-torrent problem that links to the torrent its first attempt created. A torrent created in disk storage keeps its files in the download directory, as docs/adr/0009-disk-storage.md describes. The request may also set the configuration's library members for either retention mode; a poster is uploaded afterward. Temporary torrents keep both in memory and save them when promoted to persisted.
          */
         post: operations["createTorrent"];
         delete?: never;
@@ -357,7 +357,7 @@ export interface paths {
         };
         /**
          * Stream a file's content
-         * @description Streams a file's bytes, whole or as a single byte range. Audio, video, raster image, and WebVTT files are served inline with their own media type; every other file is served as application/octet-stream for download. A Range header with more than one range is ignored. The request is a lifecycle-conflict while metadata is unavailable or the torrent is paused or failed.
+         * @description Streams a file's bytes, whole or as a single byte range. Audio, video, raster image, and WebVTT files are served inline with their own media type; every other file is served as application/octet-stream for download. A Range header with more than one range is ignored. The request is a lifecycle-conflict while metadata is unavailable or the torrent is paused or failed. In grace, a GET that would open a reader resumes the same registration if desired_state is started. HEAD, conditional hits, and requests rejected before a resume attempt leave it idle. If the server cannot confirm a safe resume, it uses ordinary removal.
          */
         get: operations["getTorrentFileContent"];
         put?: never;
@@ -366,7 +366,7 @@ export interface paths {
         options?: never;
         /**
          * Read a file's content headers
-         * @description Returns the headers and status a GET would return, without a body. It never creates readers or prefetches piece data.
+         * @description Returns the file's content headers without a body. It never creates readers or prefetches piece data. In grace it uses retained file metadata without resuming the torrent, even when desired_state is paused and GET would return lifecycle-conflict.
          */
         head: operations["headTorrentFileContent"];
         patch?: never;
@@ -392,13 +392,13 @@ export interface paths {
         };
         /**
          * List a file's preloads
-         * @description Returns the file's preloads in creation order: those queued, downloading, or ready, and those that expired or failed in the last 5 minutes, at most 16 of them. The collection is never paginated. Preloads are not stored, so a restart empties it.
+         * @description Returns the file's preloads in creation order: those queued, downloading, or ready, and those that expired or failed in the last 5 minutes, at most 16 of them. The collection is never paginated. Preloads are not stored, so a restart empties it. In grace the collection is empty and former preload IDs return not-found.
          */
         get: operations["listFilePreloads"];
         put?: never;
         /**
          * Preload part of a file
-         * @description Creates a preload of the file, which fetches its head and tail, or with offset_bytes its first and last pieces and a window around that offset, before playback starts. An admitted preload can be returned as ready immediately if all its pieces are already verified and, in memory storage, the preload holds pins on them. docs/lifecycle.md describes what a preload covers, how it queues, pins, and ranks against readers, and when it expires or fails. The torrent must be started.
+         * @description Creates a preload of the file, which fetches its head and tail, or with offset_bytes its first and last pieces and a window around that offset, before playback starts. An admitted preload can be returned as ready immediately if all its pieces are already verified and, in memory storage, the preload holds pins on them. docs/lifecycle.md describes what a preload covers, how it queues, pins, and ranks against readers, and when it expires or fails. The desired state must be started. A valid request resumes a torrent in grace.
          */
         post: operations["createFilePreload"];
         delete?: never;
@@ -995,7 +995,7 @@ export interface paths {
         get: operations["getBackup"];
         /**
          * Restore a backup
-         * @description Replaces the application's records with a backup's, as docs/lifecycle.md describes. The whole archive is checked before anything changes, and the records are replaced in one write: torrents the backup lacks are deleted with their data, and the backup's torrents, profiles, and settings take the place of the current ones, matched by ID, and the settings apply at once. The password, access tokens, the key that signs playback tokens, and the DLNA device UUID stay as they are, so a restore never takes another installation's media server identity. The response follows the write; the application then restores the torrents as it does at startup, answering engine-unavailable for torrents and profiles, and /readyz reports when it is done.
+         * @description Replaces the application's records with a backup's, as docs/lifecycle.md describes. The whole archive is checked before anything changes, and the records are replaced in one write: torrents the backup lacks are deleted with their data, and the backup's torrents, profiles, and settings take the place of the current ones, matched by ID, and the settings apply at once. The password, access tokens, the key that signs playback tokens, and the DLNA device UUID stay as they are, so a restore never takes another installation's media server identity. The response follows the write; the application then restores the torrents as it does at startup, answering engine-unavailable for torrents and profiles, and /readyz reports when it is done. A restore blocks new conflicting work before the write. If old torrent teardown cannot be confirmed after the write, /readyz stays unavailable and reports that a restart is required.
          */
         put: operations["setBackup"];
         post?: never;
@@ -1156,7 +1156,7 @@ export interface paths {
         };
         /**
          * Check readiness
-         * @description Reports whether the application can serve API requests. It reports unavailable while the engine is starting, while stored torrents are restored after a start, and while the application shuts down.
+         * @description Reports whether the application can serve API requests. It reports unavailable while the engine is starting, while stored torrents are restored after a start or backup restore, and while the application shuts down. If a backup committed but cleanup could not be confirmed, the response explains that a restart is required.
          */
         get: operations["getReadiness"];
         put?: never;
@@ -1369,11 +1369,11 @@ export interface components {
          */
         DesiredState: "started" | "paused";
         /**
-         * @description The state the engine reports for a torrent. Clients must handle values added later.
+         * @description The torrent's current state. In grace, a temporary torrent keeps its metadata and URLs while its engine registration is paused and its pieces are evicted. Clients must handle values added later.
          * @example downloading
          * @enum {string}
          */
-        ObservedState: "retrieving_metadata" | "downloading" | "paused" | "failed";
+        ObservedState: "retrieving_metadata" | "downloading" | "paused" | "in_grace" | "failed";
         /** @description The input that creates a torrent from a magnet URI. */
         TorrentCreation: {
             /**
@@ -1540,7 +1540,7 @@ export interface components {
          */
         CreationDesiredState: "started" | "paused";
         /**
-         * @description Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server, and is deleted with its library members and poster once it has gone unwatched for the temporary_idle_seconds setting, or when the application restarts. Its files' progress is kept by its info hash for the temporary_progress_seconds setting. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
+         * @description Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server. A healthy temporary torrent with metadata enters grace after temporary_idle_seconds unwatched if grace is enabled and the pause and cache eviction succeed. Removal discards its library members and poster, including on grace expiry or restart. Its files' progress is kept by info hash for temporary_progress_seconds. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
          * @example temporary
          * @enum {string}
          */
@@ -1985,14 +1985,21 @@ export interface components {
             cache_capacity_bytes: number;
             /**
              * Format: int32
-             * @description How long a temporary torrent may go unwatched before it is deleted: with no response streaming its content, counted from its last stream's end, its last preload's creation, or its own creation. Applies at once, to the time each torrent has already gone unwatched.
+             * @description How long a temporary torrent may go unwatched before grace or idle removal: with no response streaming its content, counted from its last stream's end, its last preload's creation, or its own creation. Applies at once, to the time each torrent has already gone unwatched.
              * @default 600
              * @example 600
              */
             temporary_idle_seconds: number;
             /**
              * Format: int32
-             * @description The most temporary torrents the application holds. Adding one more deletes the one unwatched longest, or fails with too-many-temporary-torrents while every one is streaming. Applies to torrents added afterward.
+             * @description How long a healthy temporary torrent with metadata stays available in grace, measured from when its idle pause starts. Zero selects ordinary removal when the idle timeout is reached. Changes apply to future grace periods.
+             * @default 1800
+             * @example 1800
+             */
+            temporary_grace_seconds: number;
+            /**
+             * Format: int32
+             * @description The most temporary torrents the application holds, including grace records and pending cleanup. Adding one more first makes room using the oldest grace records, then the longest idle torrents. If too few are eligible, it fails with too-many-temporary-torrents and leaves the existing torrents in place.
              * @default 16
              * @example 16
              */
@@ -2117,6 +2124,14 @@ export interface components {
              * @example null
              */
             temporary_idle_seconds?: number | null;
+            /**
+             * Format: int32
+             * @description The new grace duration in seconds, or null for the default, 1800.
+             * @example 1800
+             * @example 0
+             * @example null
+             */
+            temporary_grace_seconds?: number | null;
             /**
              * Format: int32
              * @description The new limit of temporary torrents, or null for the default, 16.
@@ -2316,6 +2331,13 @@ export interface components {
                  * @example 600
                  */
                 temporary_idle_seconds?: number;
+                /**
+                 * Format: int32
+                 * @description The temporary_grace_seconds value set explicitly, as Settings names it.
+                 * @example 1800
+                 * @example 0
+                 */
+                temporary_grace_seconds?: number;
                 /**
                  * Format: int32
                  * @description The temporary_torrent_limit value set explicitly, as Settings names it.
@@ -3046,6 +3068,7 @@ export interface components {
              *       "retrieving_metadata": 0,
              *       "downloading": 2,
              *       "paused": 1,
+             *       "in_grace": 0,
              *       "failed": 0
              *     }
              */
@@ -4056,7 +4079,7 @@ export interface components {
                 "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description A torrent with the same info hash already exists, or a temporary torrent cannot be added because every temporary torrent the application allows is streaming. */
+        /** @description A torrent with the same info hash already exists, or a temporary torrent cannot be added because too few existing torrents are eligible for eviction within the temporary torrent limit. */
         CreationConflict: {
             headers: {
                 [name: string]: unknown;

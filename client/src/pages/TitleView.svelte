@@ -39,6 +39,7 @@ SPDX-License-Identifier: MIT
     missing: boolean;
     error: string | undefined;
     canResume: boolean;
+    desiredPaused?: boolean | undefined;
     selectedPlayer: (path: string) => Player | undefined;
     onselectplayer: (path: string, player: Player) => void;
     /** Why the last change failed. */
@@ -70,6 +71,7 @@ SPDX-License-Identifier: MIT
     missing,
     error,
     canResume,
+    desiredPaused,
     selectedPlayer,
     onselectplayer,
     actionError,
@@ -279,6 +281,7 @@ SPDX-License-Identifier: MIT
         >
           <DownloadPanel
             {torrent}
+            {desiredPaused}
             {statistics}
             {busy}
             {onpause}

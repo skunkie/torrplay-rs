@@ -275,7 +275,9 @@ pub(crate) async fn issue_write_permit<E: Engine>(
     Path((profile, torrent, file_id)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
+    let _mutation = app.mutation(generation)?;
     let mut resolved = resolve(&app, &profile, &torrent).await?;
     let file = file(&resolved.metadata, &file_id)?;
     if resolved.profile.kind == ProfileKind::Device {
@@ -393,6 +395,7 @@ pub(crate) async fn set<E: Engine>(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
     let mut resolved = resolve(&app, &profile, &torrent).await?;
     let file = file(&resolved.metadata, &file_id)?;
@@ -416,9 +419,11 @@ pub(crate) async fn set<E: Engine>(
     .await?;
     let update = update(parse_json(&bytes)?)?;
     let permit = write_permit(&headers)?;
+    let mutation = app.mutation(generation)?;
     // Once accepted, finish updating both the store and the in-memory view
     // even if the HTTP client disconnects before receiving its response.
     let (resolved, file, progress, created) = tokio::spawn(async move {
+        let _mutation = mutation;
         let _lane = app.write_lane().await;
         app.require_running()?;
         // The torrent can be removed or promoted while the body is arriving.
@@ -488,6 +493,8 @@ pub(crate) async fn delete<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path((profile, torrent, file_id)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
+    let _mutation = app.mutation(generation)?;
     let mut resolved = resolve(&app, &profile, &torrent).await?;
     let file = file(&resolved.metadata, &file_id)?;
     let (profile, torrent) = (resolved.profile.clone(), resolved.torrent.clone());

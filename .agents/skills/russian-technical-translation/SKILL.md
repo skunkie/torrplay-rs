@@ -93,6 +93,8 @@ English message.
 
 | Glossary term | Russian | Notes |
 | :--- | :--- | :--- |
+| Grace period | Срок хранения после простоя | Server setting for temporary torrents |
+| In grace | Ждёт воспроизведения | A temporary torrent kept available for playback |
 | Library | Библиотека | The page and the persisted torrents in it |
 | Demo | Демо | Indeclinable: `Выйти из демо` |
 | Avatar | Аватар | Not «изображение профиля» |

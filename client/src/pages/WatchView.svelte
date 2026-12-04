@@ -72,6 +72,7 @@ SPDX-License-Identifier: MIT
     onmedia: (media: HTMLMediaElement | undefined) => void;
     /** Moves to an adjacent episode in the built-in player. */
     onwatchepisode: (href: string) => void;
+    onmediaerror?: () => void;
     /** Handles an explicit Play now action when the desktop owns playback. */
     onplaynext: (href: string) => boolean;
     /** The viewer asked to leave, with a remote's back key or Escape. */
@@ -107,6 +108,7 @@ SPDX-License-Identifier: MIT
     onsubtitles,
     onmedia,
     onwatchepisode,
+    onmediaerror,
     onplaynext,
     onback,
   }: Props = $props();
@@ -396,6 +398,7 @@ SPDX-License-Identifier: MIT
     </div>
   {:else if url}
     <video
+      onerror={onmediaerror}
       bind:this={video}
       autoplay
       playsinline

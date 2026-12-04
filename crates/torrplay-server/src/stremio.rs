@@ -218,7 +218,7 @@ pub(crate) async fn head_play<E: Engine>(
 }
 
 async fn play<E: Engine>(
-    app: &App<E>,
+    app: &Arc<App<E>>,
     params: &HashMap<String, String>,
     headers: &HeaderMap,
     stream: bool,

@@ -45,7 +45,10 @@ export function torrentDetails(torrent: Torrent): (string | undefined)[] {
  * watching, such as "Paused", or `undefined` for the others. */
 export function stateLabel(torrent: Torrent): string | undefined {
   const state = torrent.observed_state;
-  return state === "retrieving_metadata" || state === "paused" || state === "failed"
+  return state === "retrieving_metadata" ||
+    state === "paused" ||
+    state === "in_grace" ||
+    state === "failed"
     ? t().states[state]
     : undefined;
 }

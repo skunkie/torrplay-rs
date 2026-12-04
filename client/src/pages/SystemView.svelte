@@ -77,6 +77,7 @@ SPDX-License-Identifier: MIT
     const counts = statistics?.torrent_counts_by_observed_state ?? {};
     const names = {
       retrieving_metadata: t().states.retrieving_metadata,
+      in_grace: t().states.in_grace,
       downloading: t().system.downloading,
       paused: t().states.paused,
       failed: t().states.failed,

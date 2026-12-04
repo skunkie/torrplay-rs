@@ -128,6 +128,7 @@ fn observed_state(value: ObservedState) -> api::ObservedState {
         ObservedState::RetrievingMetadata => api::ObservedState::RetrievingMetadata,
         ObservedState::Downloading => api::ObservedState::Downloading,
         ObservedState::Paused => api::ObservedState::Paused,
+        ObservedState::InGrace => api::ObservedState::InGrace,
         ObservedState::Failed => api::ObservedState::Failed,
     }
 }

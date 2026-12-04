@@ -108,12 +108,16 @@ export const en = {
         hint: "How long streams may go on after TorrPlay is told to stop. Applies at the next stop.",
       },
       temporary_idle_seconds: {
-        label: "Remove when unwatched for",
-        hint: "A torrent outside the library is deleted after going unwatched this long.",
+        label: "Time without playback",
+        hint: "After this long without playback, TorrPlay clears the torrent’s cached pieces or removes the torrent.",
+      },
+      temporary_grace_seconds: {
+        label: "Grace period",
+        hint: "How long the same playback link stays available after the idle timeout. Set this to zero to remove the torrent when that timeout expires. Changes apply to future grace periods.",
       },
       temporary_torrent_limit: {
-        label: "Most at once",
-        hint: "Adding one more deletes the one unwatched longest.",
+        label: "Temporary torrent limit",
+        hint: "When it needs room, TorrPlay removes the oldest torrents in grace first, then those idle longest.",
       },
       temporary_progress_seconds: {
         label: "Keep their progress for",
@@ -160,7 +164,12 @@ export const en = {
     dismiss: "Got it",
   },
   kinds: { movie: "Movie", series: "Series", other: "Other" },
-  states: { retrieving_metadata: "Finding files", paused: "Paused", failed: "Failed" },
+  states: {
+    retrieving_metadata: "Finding files",
+    paused: "Paused",
+    in_grace: "In grace",
+    failed: "Failed",
+  },
   progress: {
     viewed: "Viewed",
     resume: "Resume",
@@ -267,7 +276,8 @@ export const en = {
     storage: "Storage",
     memory: "In memory",
     disk: "On disk",
-    temporaryHint: "Playing keeps nothing: the torrent goes away once it is no longer watched.",
+    temporaryHint:
+      "Play starts a temporary torrent. Its link can stay available after playback stops.",
     peersTitle: "Waiting for peers to send the file list",
     peersHint:
       "You need not wait: Play opens the first video as soon as it is known, and Add to library opens the title, which fills in the same way.",
@@ -531,12 +541,12 @@ export const en = {
     "duplicate-profile": "Another profile has this name.",
     "too-many-profiles": "TorrPlay keeps at most 32 profiles. Delete one first.",
     "too-many-temporary-torrents":
-      "There’s no room for another temporary torrent. Stop playback or add this torrent to the library.",
+      "There’s no room for another temporary torrent. Remove a temporary torrent or add this one to the library.",
     "content-too-large": "The request is too large.",
     "unsupported-media-type": "This file is not an image TorrPlay can use.",
     "invalid-credentials": "The password is not correct.",
     "too-many-attempts": "Too many attempts. Wait a moment and try again.",
-    "engine-unavailable": "TorrPlay is starting or stopping. Try again in a moment.",
+    "engine-unavailable": "TorrPlay is temporarily unavailable. Try again in a moment.",
     "internal-error": "Something went wrong in TorrPlay.",
   },
 };

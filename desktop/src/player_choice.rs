@@ -784,7 +784,12 @@ impl NativePlayers {
         follower.result().await
     }
 
-    async fn launch_reserved(&self, id: u64, start_at: Option<f64>) -> Result<()> {
+    async fn launch_reserved(
+        &self,
+        id: u64,
+        start_at: Option<f64>,
+        window: Option<WebviewWindow>,
+    ) -> Result<()> {
         let (mut request, application_id) = self.launch_reservations().take(id, Instant::now())?;
         request.target.start_at = start_at;
         let dispatch = LaunchDispatch { players: self, id };
@@ -795,6 +800,7 @@ impl NativePlayers {
                     request.stopped_installed,
                     request.generation,
                     dispatch,
+                    window,
                 )
                 .await
             }
@@ -1024,6 +1030,7 @@ impl NativePlayers {
         stopped_installed: bool,
         generation: u64,
         dispatch: LaunchDispatch<'_>,
+        window: Option<WebviewWindow>,
     ) -> Result<()> {
         let authority = self.progress_identity.authority();
         let mut ready = {
@@ -1075,7 +1082,7 @@ impl NativePlayers {
                         _ = stop.changed() => return,
                         prepared = prepare(&recovery, &origin, requested) => prepared,
                     };
-                    let (playback, url) = match prepared {
+                    let (mut playback, url) = match prepared {
                         Ok(prepared) => prepared,
                         Err(_) => {
                             let _ = send.send(Some(false));
@@ -1113,6 +1120,7 @@ impl NativePlayers {
                     if *stop.borrow() != SessionAction::Play || !identity.admits(generation) {
                         return;
                     }
+                    playback.start_at = Some(start_at);
                     let companion = match Companion::start(
                         &path,
                         url.as_str(),
@@ -1135,7 +1143,8 @@ impl NativePlayers {
                         companion.run(
                             &mut recovery,
                             playback,
-                            EpisodeNavigation::new(episodes, origin, current_file),
+                            EpisodeNavigation::new(episodes, origin, current_file)
+                                .with_window(window),
                             SessionControl {
                                 action: stop,
                                 focus: focus_requests,
@@ -1523,7 +1532,9 @@ pub(crate) async fn player_choice(
                 reservation,
                 start_at,
             } => {
-                state.launch_reserved(reservation, start_at).await?;
+                state
+                    .launch_reserved(reservation, start_at, Some(window.clone()))
+                    .await?;
                 None
             }
             Choice::JoinLaunch { reservation } => {
@@ -1749,7 +1760,12 @@ mod tests {
             ReserveOutcome::Busy
         ));
         players.stop(SessionAction::Cancel).await?;
-        assert!(players.launch_reserved(leader.id, None).await.is_err());
+        assert!(
+            players
+                .launch_reserved(leader.id, None, None)
+                .await
+                .is_err()
+        );
         assert!(players.join_launch(follower.id).await.is_err());
         assert!(!reserve(&players, installed_request(1))?.joined);
         Ok(())
@@ -1842,7 +1858,7 @@ mod tests {
 
         players.stop(SessionAction::Cancel).await?;
         assert!(!players.options(&preferences).external);
-        assert!(players.launch_reserved(first, None).await.is_err());
+        assert!(players.launch_reserved(first, None, None).await.is_err());
         assert!(reserve(&players, launch_request(0)).is_err());
 
         let next = reserve(&players, launch_request(1))?.id;
@@ -1876,7 +1892,7 @@ mod tests {
         });
 
         let first = reserve(&players, launch_request(0))?.id;
-        let (started, next) = tokio::join!(players.launch_reserved(first, None), async {
+        let (started, next) = tokio::join!(players.launch_reserved(first, None, None), async {
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(2), focus_requests.recv()).await?,
                 Some(())
@@ -1890,7 +1906,7 @@ mod tests {
         });
         started?;
         let session = players.session.lock().await;
-        let (repeated, ()) = tokio::join!(players.launch_reserved(next?.id, None), async {
+        let (repeated, ()) = tokio::join!(players.launch_reserved(next?.id, None, None), async {
             tokio::task::yield_now().await;
             drop(session);
         });

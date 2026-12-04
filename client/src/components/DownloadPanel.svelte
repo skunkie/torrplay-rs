@@ -15,6 +15,7 @@ SPDX-License-Identifier: MIT
 
   interface Props {
     torrent: Torrent;
+    desiredPaused?: boolean | undefined;
     /** Its measurements, or `undefined` until they are read. */
     statistics: TorrentStatistics | undefined;
     /** Whether a change is being made. */
@@ -34,6 +35,7 @@ SPDX-License-Identifier: MIT
 
   let {
     torrent,
+    desiredPaused,
     statistics,
     busy,
     expanded,
@@ -63,6 +65,7 @@ SPDX-License-Identifier: MIT
   });
   const speedLabel = $derived.by(() => {
     if (state === "paused") return t().download.paused;
+    if (state === "in_grace") return t().states.in_grace;
     if (state === "failed") return "—";
     return t().common.rate(formatBytes(rate));
   });
@@ -72,7 +75,11 @@ SPDX-License-Identifier: MIT
     retry: { label: t().common.retry, run: onretry },
   });
   const action = $derived(
-    state === "failed" ? actions.retry : state === "paused" ? actions.resume : actions.pause,
+    state === "failed"
+      ? actions.retry
+      : (desiredPaused ?? state === "paused")
+        ? actions.resume
+        : actions.pause,
   );
   const failure = $derived(torrent.failure?.detail ?? torrent.storage_failure?.detail);
 </script>

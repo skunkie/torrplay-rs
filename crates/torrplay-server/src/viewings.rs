@@ -64,15 +64,20 @@ pub(crate) async fn create<E: Engine>(
     Path((id, file_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
+    let _gate = app.lifecycle()?;
     negotiate(&headers, JSON)?;
     app.require_engine()?;
     let key = resolve(&app, &id, &file_id).await?;
+    let _torrent = app.torrent_lane(&key.0).await?;
+    if app.registry()?.get(key.0.as_str()).is_none() {
+        return Err(crate::torrents::not_found());
+    }
     let viewing = ViewingId::from_random_bytes(random_torrent_id_bytes().map_err(|error| {
         tracing::error!(%error, "no random bytes for a viewing ID");
         Problem::internal()
     })?);
     let torrent = key.0.clone();
-    let status = app.inference().create(viewing.clone(), key, app.now());
+    let status = app.inference().create(viewing.clone(), key, app.now())?;
     let body = representation(&torrent, &file_id, viewing.as_str(), &status);
     let location =
         HeaderValue::try_from(body.links.self_field.clone()).map_err(|_| Problem::internal())?;
@@ -86,11 +91,12 @@ pub(crate) async fn get<E: Engine>(
     Path((id, file_id, viewing_id)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
+    let mutation = app.lifecycle();
     negotiate(&headers, JSON)?;
     let key = resolve(&app, &id, &file_id).await?;
     let status = app
         .inference()
-        .read(&viewing_id, &key, app.now())
+        .read(&viewing_id, &key, app.now(), mutation.is_ok())?
         .ok_or_else(unknown_viewing)?;
     let body = representation(&key.0, &file_id, &viewing_id, &status);
     let mut response = json(StatusCode::OK, &body)?;
@@ -104,7 +110,9 @@ pub(crate) async fn delete<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path((id, file_id, viewing_id)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
+    let _gate = app.lifecycle()?;
     let key = resolve(&app, &id, &file_id).await?;
+    let _torrent = app.torrent_lane(&key.0).await?;
     if app.inference().remove(&viewing_id, &key) {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {

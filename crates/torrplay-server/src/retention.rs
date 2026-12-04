@@ -11,18 +11,55 @@
 //! last preload's creation, or from its own creation.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
 use axum::body::{Body, Bytes, HttpBody};
 use http_body::{Frame, SizeHint};
-use torrplay_core::engine::Source;
+use torrplay_core::engine::{Source, TorrentStatistics};
 use torrplay_core::id::TorrentId;
 use torrplay_core::image::ImageInfo;
 
 use crate::app::Clock;
+
+/// Lock table for lifecycle operations. Weak entries never keep a lock alive.
+pub(crate) struct Lanes<K>(Mutex<HashMap<K, Weak<AsyncMutex<()>>>>);
+
+impl<K> Default for Lanes<K> {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+impl<K: Clone + Eq + Hash> Lanes<K> {
+    pub(crate) fn lane(&self, key: &K) -> Arc<AsyncMutex<()>> {
+        let mut lanes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = lanes.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if lanes.len() >= 128 {
+            lanes.retain(|_, lane| lane.strong_count() != 0);
+        }
+        let lane = Arc::new(AsyncMutex::new(()));
+        lanes.insert(key.clone(), Arc::downgrade(&lane));
+        lane
+    }
+
+    pub(crate) fn try_claim(&self, key: &K) -> Option<OwnedMutexGuard<()>> {
+        self.lane(key).try_lock_owned().ok()
+    }
+}
+
+pub(crate) struct Grace {
+    pub(crate) started: SystemTime,
+    pub(crate) deadline: SystemTime,
+    pub(crate) statistics: TorrentStatistics,
+}
 
 /// The temporary torrents and what each is doing.
 #[derive(Clone, Default)]
@@ -36,6 +73,7 @@ struct Temporary {
     active: usize,
     /// When it last stopped being active, or was created.
     idle_since: SystemTime,
+    grace: Option<Grace>,
 }
 
 impl Temporaries {
@@ -52,6 +90,7 @@ impl Temporaries {
                 poster: None,
                 active: 0,
                 idle_since: now,
+                grace: None,
             },
         );
     }
@@ -126,32 +165,83 @@ impl Temporaries {
         })
     }
 
-    /// The temporary torrents idle for at least `limit` at `now`.
-    pub(crate) fn expired(&self, now: SystemTime, limit: Duration) -> Vec<TorrentId> {
+    pub(crate) fn in_grace(&self, id: &TorrentId) -> bool {
+        self.lock()
+            .get(id)
+            .is_some_and(|entry| entry.grace.is_some())
+    }
+
+    pub(crate) fn grace_statistics(&self, id: &TorrentId) -> Option<TorrentStatistics> {
+        Some(self.lock().get(id)?.grace.as_ref()?.statistics.clone())
+    }
+
+    pub(crate) fn grace_records(&self) -> Vec<TorrentId> {
         self.lock()
             .iter()
-            .filter(|(_, temporary)| {
-                temporary.active == 0
-                    && now
-                        .duration_since(temporary.idle_since)
-                        .is_ok_and(|idle| idle >= limit)
-            })
+            .filter(|(_, entry)| entry.grace.is_some())
             .map(|(id, _)| id.clone())
             .collect()
     }
 
-    /// The idle temporary torrent idle longest, which makes room for a new
-    /// one; ties go to the smaller ID, so the choice is deterministic.
-    pub(crate) fn longest_idle(&self) -> Option<TorrentId> {
+    pub(crate) fn set_grace(&self, id: &TorrentId, grace: Option<Grace>) {
+        if let Some(temporary) = self.lock().get_mut(id) {
+            temporary.grace = grace;
+        }
+    }
+
+    pub(crate) fn is_expired(&self, id: &TorrentId, now: SystemTime, limit: Duration) -> bool {
+        self.lock()
+            .get(id)
+            .is_some_and(|entry| entry.is_expired(now, limit))
+    }
+
+    /// Idle transitions and grace expirations due at this sweep.
+    pub(crate) fn expired(&self, now: SystemTime, limit: Duration) -> Vec<TorrentId> {
         self.lock()
             .iter()
-            .filter(|(_, temporary)| temporary.active == 0)
-            .min_by(|(a_id, a), (b_id, b)| {
-                a.idle_since
-                    .cmp(&b.idle_since)
-                    .then_with(|| a_id.as_str().cmp(b_id.as_str()))
-            })
+            .filter(|(_, temporary)| temporary.is_expired(now, limit))
             .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Idle victims, oldest grace record first, then longest idle.
+    pub(crate) fn eviction_order(&self) -> Vec<TorrentId> {
+        let mut candidates: Vec<_> = self
+            .lock()
+            .iter()
+            .filter(|(_, entry)| entry.active == 0)
+            .map(|(id, entry)| {
+                let order = (
+                    entry.grace.is_none(),
+                    entry
+                        .grace
+                        .as_ref()
+                        .map_or(entry.idle_since, |grace| grace.started),
+                );
+                (order, id.clone())
+            })
+            .collect();
+        candidates.sort_unstable_by(|(a, a_id), (b, b_id)| {
+            a.cmp(b).then_with(|| a_id.as_str().cmp(b_id.as_str()))
+        });
+        candidates.into_iter().map(|(_, id)| id).collect()
+    }
+
+    pub(crate) fn is_idle(&self, id: &TorrentId) -> bool {
+        self.lock().get(id).is_some_and(|entry| entry.active == 0)
+    }
+}
+
+impl Temporary {
+    fn is_expired(&self, now: SystemTime, limit: Duration) -> bool {
+        self.active == 0
+            && self.grace.as_ref().map_or_else(
+                || {
+                    now.duration_since(self.idle_since)
+                        .is_ok_and(|idle| idle >= limit)
+                },
+                |grace| now >= grace.deadline,
+            )
     }
 }
 
@@ -238,7 +328,7 @@ mod tests {
             temporaries.expired(at(10_000), limit).is_empty(),
             "an active torrent never expires"
         );
-        assert_eq!(temporaries.longest_idle(), None);
+        assert_eq!(temporaries.eviction_order().into_iter().next(), None);
         now.store(500, std::sync::atomic::Ordering::SeqCst);
         drop(activity);
         assert!(temporaries.expired(at(559), limit).is_empty());
@@ -254,9 +344,9 @@ mod tests {
         for (n, since) in [(1, 30), (2, 10), (3, 20)] {
             temporaries.insert(id(n), Source::MagnetUri("magnet:".into()), at(since));
         }
-        assert_eq!(temporaries.longest_idle(), Some(id(2)));
+        assert_eq!(temporaries.eviction_order().into_iter().next(), Some(id(2)));
         let _streaming = temporaries.activity(&id(2), &clock);
-        assert_eq!(temporaries.longest_idle(), Some(id(3)));
+        assert_eq!(temporaries.eviction_order().into_iter().next(), Some(id(3)));
         assert!(
             temporaries.activity(&id(9), &clock).is_none(),
             "not temporary"
@@ -265,7 +355,7 @@ mod tests {
             temporaries.remove(&id(3)),
             Some(Source::MagnetUri("magnet:".into()))
         );
-        assert_eq!(temporaries.longest_idle(), Some(id(1)));
+        assert_eq!(temporaries.eviction_order().into_iter().next(), Some(id(1)));
         assert_eq!(temporaries.len(), 2);
     }
 }

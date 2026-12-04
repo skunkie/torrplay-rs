@@ -78,12 +78,20 @@ pub const CACHE_CAPACITY_BYTES: Bounds = Bounds {
     default: 256 << 20,
 };
 
-/// How long a temporary torrent may go without a reader, in seconds.
+/// How long a temporary torrent may go without a content stream before
+/// grace or removal, in seconds.
 pub const TEMPORARY_IDLE_SECONDS: Bounds = Bounds {
     name: "temporary_idle_seconds",
     minimum: 60,
     maximum: 86_400,
     default: 600,
+};
+/// How long an idle temporary torrent stays available for playback.
+pub const TEMPORARY_GRACE_SECONDS: Bounds = Bounds {
+    name: "temporary_grace_seconds",
+    minimum: 0,
+    maximum: 86_400,
+    default: 1_800,
 };
 /// The most temporary torrents the application holds.
 pub const TEMPORARY_TORRENT_LIMIT: Bounds = Bounds {
@@ -172,7 +180,7 @@ impl LogLevel {
 
 /// Every numeric setting, in the order representations list them; the
 /// other settings follow them.
-pub const ALL: [Bounds; 10] = [
+pub const ALL: [Bounds; 11] = [
     PIECE_WAIT_SECONDS,
     IDLE_READER_TIMEOUT_SECONDS,
     IDLE_READER_LIMIT_PER_TORRENT,
@@ -181,6 +189,7 @@ pub const ALL: [Bounds; 10] = [
     PEER_LIMIT,
     CACHE_CAPACITY_BYTES,
     TEMPORARY_IDLE_SECONDS,
+    TEMPORARY_GRACE_SECONDS,
     TEMPORARY_TORRENT_LIMIT,
     TEMPORARY_PROGRESS_SECONDS,
 ];
@@ -203,8 +212,11 @@ pub struct Settings {
     pub peer_limit: usize,
     /// The global piece cache's capacity.
     pub cache_capacity_bytes: u64,
-    /// How long a temporary torrent may go without a reader.
+    /// How long a temporary torrent may go without a content stream before
+    /// grace or removal.
     pub temporary_idle: Duration,
+    /// How long a temporary torrent stays in grace.
+    pub temporary_grace: Duration,
     /// The most temporary torrents the application holds.
     pub temporary_torrent_limit: usize,
     /// How long a temporary torrent's file keeps its progress after it was
@@ -233,6 +245,7 @@ impl Settings {
         peer_limit: PEER_LIMIT.default as usize,
         cache_capacity_bytes: CACHE_CAPACITY_BYTES.default,
         temporary_idle: Duration::from_secs(TEMPORARY_IDLE_SECONDS.default),
+        temporary_grace: Duration::from_secs(TEMPORARY_GRACE_SECONDS.default),
         temporary_torrent_limit: TEMPORARY_TORRENT_LIMIT.default as usize,
         temporary_progress: Duration::from_secs(TEMPORARY_PROGRESS_SECONDS.default),
         background_downloads_enabled: BACKGROUND_DOWNLOADS_ENABLED_DEFAULT,
@@ -292,6 +305,8 @@ pub struct Explicit {
     pub cache_capacity_bytes: Option<u64>,
     /// [`TEMPORARY_IDLE_SECONDS`].
     pub temporary_idle_seconds: Option<u64>,
+    /// [`TEMPORARY_GRACE_SECONDS`].
+    pub temporary_grace_seconds: Option<u64>,
     /// [`TEMPORARY_TORRENT_LIMIT`].
     pub temporary_torrent_limit: Option<u64>,
     /// [`TEMPORARY_PROGRESS_SECONDS`].
@@ -329,6 +344,7 @@ impl Explicit {
             "peer_limit" => &mut self.peer_limit,
             "cache_capacity_bytes" => &mut self.cache_capacity_bytes,
             "temporary_idle_seconds" => &mut self.temporary_idle_seconds,
+            "temporary_grace_seconds" => &mut self.temporary_grace_seconds,
             "temporary_torrent_limit" => &mut self.temporary_torrent_limit,
             "temporary_progress_seconds" => &mut self.temporary_progress_seconds,
             _ => return None,
@@ -337,7 +353,7 @@ impl Explicit {
 
     /// Each numeric setting's value, explicit or default, in [`ALL`]'s
     /// order.
-    pub fn values(&self) -> [u64; 10] {
+    pub fn values(&self) -> [u64; 11] {
         let value = |explicit: Option<u64>, bounds: Bounds| explicit.unwrap_or(bounds.default);
         [
             value(self.piece_wait_seconds, PIECE_WAIT_SECONDS),
@@ -354,6 +370,7 @@ impl Explicit {
             value(self.peer_limit, PEER_LIMIT),
             value(self.cache_capacity_bytes, CACHE_CAPACITY_BYTES),
             value(self.temporary_idle_seconds, TEMPORARY_IDLE_SECONDS),
+            value(self.temporary_grace_seconds, TEMPORARY_GRACE_SECONDS),
             value(self.temporary_torrent_limit, TEMPORARY_TORRENT_LIMIT),
             value(self.temporary_progress_seconds, TEMPORARY_PROGRESS_SECONDS),
         ]
@@ -375,7 +392,7 @@ impl Explicit {
                 ),
             })
             .collect();
-        let [_, _, per_torrent, total, _, _, _, _, _, _] = values;
+        let [_, _, per_torrent, total, ..] = values;
         if let Some(name) = &self.dlna_name
             && let Err(detail) = check_dlna_name(name)
         {
@@ -408,6 +425,7 @@ impl Explicit {
             peers,
             capacity,
             temporary_idle,
+            temporary_grace,
             temporary_limit,
             temporary_progress,
         ] = self.values();
@@ -421,6 +439,7 @@ impl Explicit {
             peer_limit: peers as usize,
             cache_capacity_bytes: capacity,
             temporary_idle: Duration::from_secs(temporary_idle),
+            temporary_grace: Duration::from_secs(temporary_grace),
             temporary_torrent_limit: temporary_limit as usize,
             temporary_progress: Duration::from_secs(temporary_progress),
             background_downloads_enabled: self
@@ -657,7 +676,7 @@ mod tests {
         }
         assert_eq!(
             explicit.values(),
-            [100, 101, 102, 103, 104, 105, 106, 107, 108, 109]
+            [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110]
         );
         assert!(explicit.slot("readahead_bytes").is_none());
     }

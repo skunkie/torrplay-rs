@@ -79,6 +79,7 @@ fn representation(stored: &Stored, overrides: &Overrides) -> api::Settings {
         peers,
         capacity,
         temporary_idle,
+        temporary_grace,
         temporary_limit,
         temporary_progress,
     ] = stored.explicit.values();
@@ -94,6 +95,7 @@ fn representation(stored: &Stored, overrides: &Overrides) -> api::Settings {
         peer_limit: int(peers),
         cache_capacity_bytes: i64::try_from(capacity).unwrap_or(i64::MAX),
         temporary_idle_seconds: int(temporary_idle),
+        temporary_grace_seconds: int(temporary_grace),
         temporary_torrent_limit: int(temporary_limit),
         temporary_progress_seconds: int(temporary_progress),
         background_downloads_enabled: stored.explicit.effective().background_downloads_enabled,
@@ -136,6 +138,7 @@ pub(crate) async fn update<E: Engine>(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
     if MediaType::of_request(&headers).is_none_or(|media| media.essence != MERGE_PATCH) {
         return Err(Problem::new(
@@ -162,6 +165,7 @@ pub(crate) async fn update<E: Engine>(
     )
     .await?;
     let patch = parse_patch(parse_json(&bytes)?)?;
+    let _gate = app.mutation(generation)?;
     app.require_engine()?;
 
     let _lane = app.write_lane().await;

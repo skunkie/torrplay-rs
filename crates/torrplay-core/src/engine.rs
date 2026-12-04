@@ -57,6 +57,8 @@ pub struct Inspection {
     pub info_hash: InfoHashV1,
     /// The metadata of a torrent file; `None` for a magnet URI.
     pub metadata: Option<Arc<ReportedMetadata>>,
+    /// The nominal piece length of an uploaded torrent file, in bytes.
+    pub piece_length: Option<u32>,
     /// The trackers' announce URLs, in the source's order and without
     /// duplicates. They may carry a private tracker's passkey.
     pub trackers: Vec<String>,
@@ -410,6 +412,10 @@ pub trait Engine: Send + Sync + 'static {
         self.add_in(id, source, desired_state, StorageMode::Memory)
     }
 
+    /// Checks that the cache can hold a piece of this size and prevents it
+    /// from shrinking below that size until the returned guard is dropped.
+    fn reserve_memory(&self, piece_length: u32) -> Result<impl Send, EngineError>;
+
     /// Adds a torrent as [`add`](Self::add) does, in `storage_mode`. A
     /// torrent file in disk storage whose files the download directory
     /// cannot hold is [`SourceRejection::Unsupported`], and one with too
@@ -472,6 +478,19 @@ pub trait Engine: Send + Sync + 'static {
         &self,
         id: &TorrentId,
         desired_state: DesiredState,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Pauses a metadata-ready memory torrent, removes its preloads, evicts
+    /// its pieces, and confirms that it can be resumed with an empty cache.
+    fn pause_for_grace(
+        &self,
+        id: &TorrentId,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Resumes the same verified registration without retrying a failed one.
+    fn resume_from_grace(
+        &self,
+        id: &TorrentId,
     ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
     /// Removes a torrent, cancels its readers, stops metadata retrieval,

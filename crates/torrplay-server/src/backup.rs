@@ -527,6 +527,7 @@ fn settings(explicit: &Explicit) -> api::BackupSettings {
         peer_limit: small(explicit.peer_limit),
         cache_capacity_bytes: number(explicit.cache_capacity_bytes),
         temporary_idle_seconds: small(explicit.temporary_idle_seconds),
+        temporary_grace_seconds: small(explicit.temporary_grace_seconds),
         temporary_torrent_limit: small(explicit.temporary_torrent_limit),
         temporary_progress_seconds: small(explicit.temporary_progress_seconds),
         background_downloads_enabled: explicit.background_downloads_enabled,
@@ -983,6 +984,10 @@ impl Checker<'_> {
             temporary_idle_seconds: unsigned(
                 "temporary_idle_seconds",
                 given.temporary_idle_seconds.map(i64::from),
+            ),
+            temporary_grace_seconds: unsigned(
+                "temporary_grace_seconds",
+                given.temporary_grace_seconds.map(i64::from),
             ),
             temporary_torrent_limit: unsigned(
                 "temporary_torrent_limit",

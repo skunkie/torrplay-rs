@@ -153,6 +153,24 @@ it("says the title is gone when it goes while its page is open", async () => {
   await waitFor(() => expect(document.title).toBe(`${en.title.notFound} — TorrPlay`));
 });
 
+it("shows a grace torrent as gone when it expires before its configuration is read", async () => {
+  const shown = torrent(6, { retention: "temporary", observed_state: "in_grace" });
+  const fake = backend(() => shown, [file(shown, "a.mkv")]);
+  fake.getConfiguration = vi.fn(async () => {
+    throw new ApiError(404, {
+      type: "tag:skunkie.github.io,2026:torrplay/problems/not-found",
+      title: "Not found",
+      status: 404,
+    });
+  });
+  navigate(titlePath(shown.id));
+  render(App, { backend: fake });
+
+  expect(await screen.findByRole("heading", { name: en.title.notFound })).toBeInTheDocument();
+  expect(fake.getConfiguration).toHaveBeenCalledWith(shown.id);
+  expect(fake.listProfiles).toHaveBeenCalledOnce();
+});
+
 it("chooses a profile again when the one watching is gone, and keeps the title", async () => {
   const shown = torrent(7);
   const fake = backend(() => shown, [file(shown, "a.mkv")]);
@@ -556,7 +574,7 @@ describe("deleting", () => {
 
     await fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("TorrPlay is starting or stopping");
+    expect(await screen.findByRole("alert")).toHaveTextContent(en.problems["engine-unavailable"]);
     expect(location.path).toBe(titlePath(shown.id));
   });
 

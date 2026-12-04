@@ -61,12 +61,14 @@ struct State {
     dht_enabled: bool,
     /// The piece length a smaller cache capacity is refused below.
     longest_piece_bytes: u64,
+    memory_admissions: HashMap<u32, usize>,
     /// The free space a torrent in disk storage may use.
     disk_free_bytes: u64,
     /// The detail storage mode transitions fail with, while one is set.
     transition_failure: Option<String>,
     /// Holds transitions until notified, while set.
     transition_gate: Option<Arc<tokio::sync::Notify>>,
+    transition_entered: Arc<tokio::sync::Notify>,
     cache_statistics: CacheStatistics,
     engine_statistics: EngineStatistics,
     /// The torrents whose disk data the last removal of every torrent kept.
@@ -79,6 +81,7 @@ struct Fixture {
     /// announces to.
     announcing: Vec<(Vec<u8>, Vec<String>)>,
     metadata: Arc<ReportedMetadata>,
+    piece_length: u32,
     /// The content of each file in the metadata's list.
     contents: Vec<Content>,
 }
@@ -121,9 +124,11 @@ impl FakeEngine {
                 settings: Settings::DEFAULT,
                 dht_enabled: true,
                 longest_piece_bytes: 0,
+                memory_admissions: HashMap::new(),
                 disk_free_bytes: u64::MAX,
                 transition_failure: None,
                 transition_gate: None,
+                transition_entered: Arc::default(),
                 cache_statistics: CacheStatistics::default(),
                 engine_statistics: EngineStatistics::default(),
                 kept_disk_data: None,
@@ -184,7 +189,7 @@ impl FakeEngine {
                 })
                 .unzip(),
         };
-        self.insert_fixture(metainfo.info_hash, metainfo.bytes, name, files, contents)
+        self.insert_fixture(metainfo.info_hash, metainfo.bytes, spec, files, contents)
     }
 
     /// Adds a fixture whose torrent file is
@@ -221,14 +226,14 @@ impl FakeEngine {
                 contents.push(Content::Zeros);
             }
         }
-        self.insert_fixture(metainfo.info_hash, metainfo.bytes, name, files, contents)
+        self.insert_fixture(metainfo.info_hash, metainfo.bytes, spec, files, contents)
     }
 
     fn insert_fixture(
         &self,
         info_hash: [u8; 20],
         metainfo: Vec<u8>,
-        name: Vec<u8>,
+        spec: &FixtureSpec,
         files: Vec<ReportedFile>,
         contents: Vec<Content>,
     ) -> InfoHashV1 {
@@ -236,7 +241,11 @@ impl FakeEngine {
         let fixture = Fixture {
             metainfo,
             announcing: Vec::new(),
-            metadata: Arc::new(ReportedMetadata { name, files }),
+            metadata: Arc::new(ReportedMetadata {
+                name: spec.torrent_name.as_bytes().to_vec(),
+                files,
+            }),
+            piece_length: spec.piece_length,
             contents,
         };
         self.lock().fixtures.insert(info_hash, fixture);
@@ -316,6 +325,12 @@ impl FakeEngine {
         let gate = Arc::new(tokio::sync::Notify::new());
         self.lock().transition_gate = Some(gate.clone());
         gate
+    }
+
+    /// Waits until a held storage transition reaches the engine.
+    pub async fn wait_for_transition(&self) {
+        let entered = self.lock().transition_entered.clone();
+        entered.notified().await;
     }
 
     /// Moves a preload to `state`, as the engine would as it downloads,
@@ -446,6 +461,7 @@ impl State {
                     Ok(Inspection {
                         info_hash: *info_hash,
                         metadata: Some(Arc::clone(&fixture.metadata)),
+                        piece_length: Some(fixture.piece_length),
                         trackers,
                     })
                 } else if self.unsupported.contains(bytes) {
@@ -461,6 +477,7 @@ impl State {
             Source::MagnetUri(uri) => Ok(Inspection {
                 info_hash: parse_magnet_uri(uri)?,
                 metadata: None,
+                piece_length: None,
                 trackers: Vec::new(),
             }),
         }
@@ -488,6 +505,25 @@ impl State {
     }
 }
 
+struct MemoryAdmission<'a> {
+    engine: &'a FakeEngine,
+    piece_length: u32,
+}
+
+impl Drop for MemoryAdmission<'_> {
+    fn drop(&mut self) {
+        let mut state = self.engine.lock();
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            state.memory_admissions.entry(self.piece_length)
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
 impl Engine for FakeEngine {
     type Reader = FakeReader;
 
@@ -497,12 +533,17 @@ impl Engine for FakeEngine {
 
     fn apply_settings(&self, settings: &Settings) -> Result<(), EngineError> {
         let mut state = self.lock();
+        let piece_length_bytes = state
+            .memory_admissions
+            .keys()
+            .map(|&length| u64::from(length))
+            .chain([state.longest_piece_bytes])
+            .max()
+            .unwrap_or_default();
         if settings.cache_capacity_bytes < state.settings.cache_capacity_bytes
-            && settings.cache_capacity_bytes < state.longest_piece_bytes
+            && settings.cache_capacity_bytes < piece_length_bytes
         {
-            return Err(EngineError::CapacityBelowPieceLength {
-                piece_length_bytes: state.longest_piece_bytes,
-            });
+            return Err(EngineError::CapacityBelowPieceLength { piece_length_bytes });
         }
         state.settings = *settings;
         Ok(())
@@ -515,6 +556,24 @@ impl Engine for FakeEngine {
 
     async fn inspect(&self, source: &Source) -> Result<Inspection, EngineError> {
         Ok(self.ready()?.inspect(source)?)
+    }
+
+    fn reserve_memory(&self, piece_length: u32) -> Result<impl Send, EngineError> {
+        let mut state = self.ready()?;
+        let capacity = state.settings.cache_capacity_bytes;
+        if u64::from(piece_length) > capacity {
+            return Err(SourceRejection::Unsupported {
+                detail: format!(
+                    "The torrent's {piece_length}-byte pieces exceed the {capacity}-byte cache capacity."
+                ),
+            }
+            .into());
+        }
+        *state.memory_admissions.entry(piece_length).or_default() += 1;
+        Ok(MemoryAdmission {
+            engine: self,
+            piece_length,
+        })
     }
 
     async fn add_in(
@@ -585,6 +644,9 @@ impl Engine for FakeEngine {
         let gate = {
             let mut state = self.ready()?;
             state.torrent(id)?;
+            if state.transition_gate.is_some() {
+                state.transition_entered.notify_one();
+            }
             state.transition_gate.clone()
         };
         if let Some(gate) = gate {
@@ -625,6 +687,38 @@ impl Engine for FakeEngine {
         if desired_state == DesiredState::Paused {
             fail_preloads(torrent, "The torrent was paused.");
         }
+        Ok(())
+    }
+
+    async fn pause_for_grace(&self, id: &TorrentId) -> Result<(), EngineError> {
+        let mut state = self.ready()?;
+        let torrent = state.torrent(id)?;
+        if torrent.failure.is_some() || torrent.metadata.is_none() {
+            return Err(EngineError::NotStarted);
+        }
+        torrent.desired_state = DesiredState::Paused;
+        torrent.preloads.clear();
+        let statistics = &mut torrent.statistics;
+        *statistics = TorrentStatistics {
+            downloaded_bytes: statistics.downloaded_bytes,
+            completion_ratio: crate::engine::Ratio::new(0.0),
+            pieces: statistics.pieces.take().map(|mut pieces| {
+                pieces.verified.fill(0);
+                pieces.partial.fill(0);
+                pieces
+            }),
+            ..TorrentStatistics::default()
+        };
+        Ok(())
+    }
+
+    async fn resume_from_grace(&self, id: &TorrentId) -> Result<(), EngineError> {
+        let mut state = self.ready()?;
+        let torrent = state.torrent(id)?;
+        if torrent.failure.is_some() || torrent.desired_state != DesiredState::Paused {
+            return Err(EngineError::NotStarted);
+        }
+        torrent.desired_state = DesiredState::Started;
         Ok(())
     }
 

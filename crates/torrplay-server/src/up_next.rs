@@ -186,8 +186,9 @@ pub(crate) async fn delete<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path((profile, entry)): Path<(String, String)>,
 ) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
     let profile = profile_routes::find(&app, &profile)?;
-    app.require_running()?;
+    let _mutation = app.mutation(generation)?;
     let _lane = app.write_lane().await;
     let viewing = app.viewing()?;
     // The listed entry with the ID, found as listing finds it.

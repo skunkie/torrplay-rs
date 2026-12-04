@@ -19,9 +19,10 @@ server, the [web client](docs/adr/0011-web-client.md), and its standalone demo.
   piece cache whose capacity bounds memory, or from disk storage that keeps
   the downloads.
 - Keeps a library of persisted torrents with titles, kinds, categories,
-  genres, and posters, searchable with typo tolerance, and plays temporary
-  torrents it forgets once they go unwatched. The web client shows temporary
-  torrents on Home and saved torrents in the Library.
+  genres, and posters, searchable with typo tolerance. Temporary torrents
+  can resume from the same URL during a configurable grace period after
+  they go idle. The web client shows temporary torrents on Home and saved
+  torrents in the Library.
 - Tracks profiles' playback progress, title progress for external catalogs,
   and up next, and estimates progress for players that report none.
 - Serves the library to televisions as a DLNA media server, to Stremio as an

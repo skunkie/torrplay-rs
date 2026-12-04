@@ -53,6 +53,14 @@ export const SETTING_SECTIONS = {
         scale: 60,
         unit: "minutes",
       },
+      {
+        key: "temporary_grace_seconds",
+        kind: "number",
+        min: 0,
+        max: 1440,
+        scale: 60,
+        unit: "minutes",
+      },
       { key: "temporary_torrent_limit", kind: "number", min: 1, max: 64 },
       {
         key: "temporary_progress_seconds",

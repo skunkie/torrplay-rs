@@ -13,7 +13,13 @@ SPDX-License-Identifier: MIT
   import { fileName, torrentTitle } from "../lib/describe";
   import { episodeNeighbors, playables } from "../lib/episodes";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
-  import { goBack, location, navigate, returnTo } from "../lib/navigation.svelte";
+  import {
+    goBack,
+    hasPlaybackIntent,
+    location,
+    navigatePlayback,
+    returnTo,
+  } from "../lib/navigation.svelte";
   import { namePage } from "../lib/page-title.svelte";
   import { playbackGrants, posterUrl, withGrant } from "../lib/playback";
   import { trackLabel } from "../lib/player/audio";
@@ -81,6 +87,9 @@ SPDX-License-Identifier: MIT
           (playerChoice.pending || playerChoice.options.external))),
   );
   let held = $state(false);
+  let playbackRequested = $state(hasPlaybackIntent(watchVisit));
+  const waitingForPlay = $derived(torrent?.retention === "temporary" && !playbackRequested);
+  const waiting = $derived(held || waitingForPlay);
   const choiceKey = $derived(`watch:${watchPath(torrentId, fileId)}`);
   const selected = $derived(selectedPlaybackPlayer(choiceKey));
 
@@ -95,6 +104,11 @@ SPDX-License-Identifier: MIT
   });
 
   async function playBuiltIn() {
+    if (!playerChoice.supported || (!held && !blocked)) {
+      await load();
+      if (!error) playbackRequested = true;
+      return;
+    }
     if (launchPending() || playerChoice.changingIdentity) return;
     const installed = playerChoice.options?.installed_active === true;
     if (installed && !confirm(t().playerChoice.stopInstalled)) return;
@@ -106,6 +120,7 @@ SPDX-License-Identifier: MIT
       playerChoice.holdAfterFailure = false;
       await load();
       held = false;
+      if (!error) playbackRequested = true;
     } catch {
       playerChoice.failed = true;
     } finally {
@@ -161,6 +176,17 @@ SPDX-License-Identifier: MIT
       }
     } catch (failure) {
       error = failureMessage(failure);
+    }
+  }
+
+  async function confirmRemoval(): Promise<void> {
+    try {
+      await backend.getTorrent(torrentId);
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 404) {
+        missingTorrent = true;
+        error = t().title.notFound;
+      }
     }
   }
 
@@ -221,7 +247,7 @@ SPDX-License-Identifier: MIT
   });
 
   $effect(() => {
-    if (!file || progress === null || blocked || held) return;
+    if (!file || progress === null || blocked || waiting || error) return;
     const offset = startOffset;
     // Reading its progress must not start another one.
     const started = untrack(() => new PlaybackPreload(backend, torrentId, fileId, offset));
@@ -230,7 +256,7 @@ SPDX-License-Identifier: MIT
   });
 
   const url = $derived(
-    !blocked && !held && file && grant !== null && preload?.settled
+    !blocked && !waiting && !error && file && grant !== null && preload?.settled
       ? withGrant(file.links.content, grant)
       : undefined,
   );
@@ -262,6 +288,7 @@ SPDX-License-Identifier: MIT
           },
         };
       } catch (failure) {
+        if (failure instanceof ApiError && failure.status === 404) void confirmRemoval();
         error =
           failure instanceof ApiError && failure.type === "not-found"
             ? t().title.notFound
@@ -344,14 +371,14 @@ SPDX-License-Identifier: MIT
     <div class="flex min-w-0 flex-wrap items-center gap-2">
       <PlayerChooser
         appearance="player"
-        allowSingleOption={held}
-        excludeBuiltIn={!held && (!selected || selected === "built_in")}
-        current={held ? (playerChoice.options?.torrplay_active ? "torrplay" : null) : "built_in"}
+        allowSingleOption={waiting}
+        excludeBuiltIn={!waiting && (!selected || selected === "built_in")}
+        current={waiting ? (playerChoice.options?.torrplay_active ? "torrplay" : null) : "built_in"}
         {selected}
         onselect={(player) =>
-          selectPlaybackPlayer(choiceKey, !held && player === "built_in" ? undefined : player)}
+          selectPlaybackPlayer(choiceKey, !waiting && player === "built_in" ? undefined : player)}
       />
-      {#if selected && (selected !== "built_in" || held || blocked)}
+      {#if selected && (selected !== "built_in" || waiting || blocked)}
         <button
           type="button"
           class="btn btn-glass"
@@ -359,6 +386,10 @@ SPDX-License-Identifier: MIT
           onclick={selected === "built_in" ? playBuiltIn : playSelectedPlayer}
         >
           {selected !== "installed" && (media || startAt) ? t().progress.resume : t().common.play}
+        </button>
+      {:else if waitingForPlay && !blocked}
+        <button type="button" class="btn btn-glass" onclick={playBuiltIn}>
+          {startAt ? t().progress.resume : t().common.play}
         </button>
       {/if}
       {#if launchPending()}
@@ -371,6 +402,10 @@ SPDX-License-Identifier: MIT
         <p role="status" class="alert text-text-muted">{t().playerChoice.progressUnconfirmed}</p>
       {/if}
     </div>
+  {:else if waitingForPlay && file && !error}
+    <button type="button" class="btn btn-glass" onclick={playBuiltIn}>
+      {startAt ? t().progress.resume : t().common.play}
+    </button>
   {/if}
 {/snippet}
 
@@ -380,12 +415,12 @@ SPDX-License-Identifier: MIT
   {subtitle}
   {startAt}
   backHref={titlePath(torrentId)}
-  addHref={playerChoice.supported && missingTorrent ? addPath : undefined}
+  addHref={missingTorrent ? addPath : undefined}
   {episodeNavigation}
   {playerControls}
-  waitingForPlayer={held}
+  waitingForPlayer={waiting}
   poster={torrent && posterUrl(torrent, grant)}
-  preloading={!held && !blocked && preload && !preload.settled
+  preloading={!waiting && !blocked && preload && !preload.settled
     ? {
         completedBytes: preload.current?.completed_bytes ?? 0,
         targetBytes: preload.current?.target_bytes ?? 0,
@@ -417,7 +452,11 @@ SPDX-License-Identifier: MIT
   subtitlesFailed={subtitles?.failed ?? false}
   onsubtitles={(index) => subtitles?.select(subtitles.tracks[index]?.id ?? null)}
   onmedia={(element) => (media = element)}
-  onwatchepisode={navigate}
-  onplaynext={(href) => explicitPlayback(href, undefined, () => handoff(false))}
+  onwatchepisode={navigatePlayback}
+  onplaynext={(href) => {
+    if (!explicitPlayback(href, undefined, () => handoff(false))) navigatePlayback(href);
+    return true;
+  }}
+  onmediaerror={() => void confirmRemoval()}
   onback={goBack}
 />

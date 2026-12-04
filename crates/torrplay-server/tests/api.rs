@@ -487,7 +487,7 @@ mod scenario {
 
     pub use super::backup::{
         backups_hold_the_records, backups_restore_elsewhere, invalid_backups_change_nothing,
-        restore_bounds, restored_settings_apply_at_once,
+        restore_bounds, restore_preparation_gates_writes, restored_settings_apply_at_once,
         restores_keep_credentials_and_change_etags, restores_need_the_engine_and_a_write,
         restores_replace_what_the_backup_lacks,
     };
@@ -2189,6 +2189,7 @@ mod scenario {
             json!({
                 "retrieving_metadata": 0,
                 "downloading": 1,
+                "in_grace": 0,
                 "paused": 1,
                 "failed": 0,
             })
@@ -3206,6 +3207,307 @@ mod scenario {
         server.stop().await;
     }
 
+    /// TMP-05: grace records make room before older idle torrents.
+    pub async fn capacity_prefers_grace_over_an_older_idle_torrent() {
+        let server = TestServer::start().await;
+        let settings = server.get("/api/v1/settings").await;
+        let limited = server
+            .send(merge_patch(
+                "/api/v1/settings",
+                settings.header(header::ETAG).unwrap(),
+                &json!({ "temporary_torrent_limit": 2 }),
+            ))
+            .await;
+        assert_eq!(limited.status, StatusCode::OK);
+
+        let upload = |spec: FixtureSpec| {
+            form(&[
+                (
+                    "metainfo",
+                    Some("application/x-bittorrent"),
+                    spec.metainfo().bytes,
+                ),
+                ("retention", None, b"temporary".to_vec()),
+            ])
+        };
+        let spec = film();
+        server.engine.add_fixture(&spec);
+        let older = server.send(upload(spec)).await;
+        assert_eq!(older.status, StatusCode::CREATED);
+        let older_path = older.header(header::LOCATION).unwrap();
+        let (film, _) = film_files(&server, older_path).await;
+        let viewing = server
+            .send(empty(
+                Method::POST,
+                film["links"]["viewings"].as_str().unwrap(),
+            ))
+            .await;
+        assert_eq!(viewing.status, StatusCode::CREATED);
+        let reading = server
+            .send(with_header(
+                Method::GET,
+                viewing.json()["links"]["content"].as_str().unwrap(),
+                header::RANGE,
+                "bytes=0-31",
+            ))
+            .await;
+        assert_eq!(reading.status, StatusCode::PARTIAL_CONTENT);
+
+        // The server drops the finished body just after the client sees it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // An unread viewing keeps the older torrent out of grace during
+        // the sweep. Capacity eviction still sees it as idle.
+        server.advance_clock(Duration::from_secs(2));
+        let candidate = server.send(upload(catalog::multi_boundary())).await;
+        assert_eq!(candidate.status, StatusCode::CREATED);
+        let grace_path = candidate.header(header::LOCATION).unwrap();
+        server.advance_clock(Duration::from_secs(601));
+        server.app.expire_temporaries().await;
+        assert_eq!(
+            server.get(older_path).await.json()["observed_state"],
+            "downloading"
+        );
+        assert_eq!(
+            server.get(grace_path).await.json()["observed_state"],
+            "in_grace"
+        );
+
+        let added = server.send(upload(catalog::single_small())).await;
+        assert_eq!(added.status, StatusCode::CREATED);
+        assert_problem(
+            &server.get(grace_path).await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
+        assert_eq!(server.get(older_path).await.status, StatusCode::OK);
+        server.stop().await;
+    }
+
+    pub async fn rejected_temporary_upload_keeps_the_grace_torrent() {
+        let server = TestServer::start().await;
+        let settings = server.get("/api/v1/settings").await;
+        let limited = server
+            .send(merge_patch(
+                "/api/v1/settings",
+                settings.header(header::ETAG).unwrap(),
+                &json!({ "temporary_torrent_limit": 1, "cache_capacity_bytes": 16 << 20 }),
+            ))
+            .await;
+        assert_eq!(limited.status, StatusCode::OK);
+        let spec = catalog::single_small();
+        let created = create_temporary(&server, &spec).await;
+        let path = created.header(header::LOCATION).unwrap();
+        server.engine.set_metadata_retrievable(
+            torrplay_core::id::InfoHashV1::from_bytes(spec.metainfo().info_hash),
+            true,
+        );
+        assert_eq!(server.get(path).await.status, StatusCode::OK);
+        server.advance_clock(Duration::from_secs(601));
+        server.app.expire_temporaries().await;
+        assert_eq!(server.get(path).await.json()["observed_state"], "in_grace");
+
+        let oversized = FixtureSpec {
+            piece_length: 32 << 20,
+            ..catalog::multi_boundary()
+        };
+        server.engine.add_fixture(&oversized);
+        let refused = server
+            .send(form(&[
+                (
+                    "metainfo",
+                    Some("application/x-bittorrent"),
+                    oversized.metainfo().bytes,
+                ),
+                ("retention", None, b"temporary".to_vec()),
+            ]))
+            .await;
+        assert_problem(
+            &refused,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported-torrent",
+        );
+        assert_eq!(server.get(path).await.json()["observed_state"], "in_grace");
+        server.stop().await;
+    }
+
+    pub async fn failed_grace_promotion_blocks_disk_until_restart() {
+        let server = TestServer::start().await;
+        let spec = catalog::single_small();
+        let created = create_temporary(&server, &spec).await;
+        let path = created.header(header::LOCATION).unwrap();
+        server.engine.set_metadata_retrievable(
+            torrplay_core::id::InfoHashV1::from_bytes(spec.metainfo().info_hash),
+            true,
+        );
+        assert_eq!(server.get(path).await.status, StatusCode::OK);
+        server.advance_clock(Duration::from_secs(601));
+        server.app.expire_temporaries().await;
+        assert_eq!(server.get(path).await.json()["observed_state"], "in_grace");
+
+        let id =
+            torrplay_core::id::TorrentId::from_stored(path.rsplit('/').next().unwrap()).unwrap();
+        server
+            .engine
+            .inject_failure(&id, "the paused registration failed")
+            .unwrap();
+        let configuration = format!("{path}/configuration");
+        let patch = |value| merge_patch(&configuration, "*", &value);
+        let promoted = server
+            .send(patch(
+                json!({"retention":"persisted","storage_mode":"disk"}),
+            ))
+            .await;
+        assert_eq!(promoted.status, StatusCode::OK);
+        let failed = server.get(path).await.json();
+        assert_eq!(failed["retention"], "persisted");
+        assert_eq!(failed["observed_state"], "failed");
+        assert_eq!(failed["storage_mode"], "memory");
+        assert_problem(
+            &server.send(patch(json!({"storage_mode":"disk"}))).await,
+            StatusCode::CONFLICT,
+            "lifecycle-conflict",
+        );
+
+        for desired in ["paused", "started"] {
+            assert_eq!(
+                server
+                    .send(patch(json!({"desired_state":desired})))
+                    .await
+                    .status,
+                StatusCode::OK,
+            );
+        }
+        assert_ne!(server.get(path).await.json()["observed_state"], "failed");
+        assert_eq!(
+            server
+                .send(patch(json!({"storage_mode":"disk"})))
+                .await
+                .status,
+            StatusCode::OK
+        );
+        server.stop().await;
+    }
+
+    /// TMP-14 through TMP-16: admission resumes the same URL, and the
+    /// retention sweep keeps the deadline captured when grace started.
+    pub async fn temporary_grace() {
+        let server = TestServer::start().await;
+        let spec = catalog::single_small();
+        server.engine.add_fixture(&spec);
+        let created = create_temporary(&server, &spec).await;
+        let path = created.json()["links"]["self"].as_str().unwrap().to_owned();
+        server.engine.set_metadata_retrievable(
+            torrplay_core::id::InfoHashV1::from_bytes(spec.metainfo().info_hash),
+            true,
+        );
+        let files = files_of(&server, &path).await;
+        let content = files[0]["links"]["content"].as_str().unwrap();
+        let configuration = format!("{path}/configuration");
+        let config = server.get(&configuration).await;
+        let read = || with_header(Method::GET, content, header::RANGE, "bytes=0-31");
+        let played = server.send(read()).await;
+        assert_eq!(played.status, StatusCode::PARTIAL_CONTENT);
+        let tag = played.header(header::ETAG).unwrap().to_owned();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        server.advance_clock(Duration::from_secs(601));
+        server.app.expire_temporaries().await;
+        assert_eq!(server.get(&path).await.json()["observed_state"], "in_grace");
+        assert_eq!(
+            server.get(&configuration).await.header(header::ETAG),
+            config.header(header::ETAG),
+        );
+        assert_eq!(
+            server.send(empty(Method::HEAD, content)).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            server
+                .send(with_header(
+                    Method::GET,
+                    content,
+                    header::IF_NONE_MATCH,
+                    &tag
+                ))
+                .await
+                .status,
+            StatusCode::NOT_MODIFIED,
+        );
+        assert_eq!(
+            server
+                .send(with_header(
+                    Method::GET,
+                    content,
+                    header::RANGE,
+                    "bytes=9999999999-"
+                ))
+                .await
+                .status,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+        );
+        let paused = server
+            .send(merge_patch(
+                &configuration,
+                config.header(header::ETAG).unwrap(),
+                &json!({"desired_state":"paused"}),
+            ))
+            .await;
+        assert_eq!(paused.status, StatusCode::OK);
+        assert_eq!(
+            server.send(empty(Method::HEAD, content)).await.status,
+            StatusCode::OK,
+            "HEAD uses retained metadata even when GET is paused",
+        );
+        assert_problem(
+            &server.send(read()).await,
+            StatusCode::CONFLICT,
+            "lifecycle-conflict",
+        );
+        let started = server
+            .send(merge_patch(
+                &configuration,
+                paused.header(header::ETAG).unwrap(),
+                &json!({"desired_state":"started"}),
+            ))
+            .await;
+        assert_eq!(started.status, StatusCode::OK);
+        assert_eq!(server.get(&path).await.json()["observed_state"], "in_grace");
+        let reopened = server.send(read()).await;
+        assert_eq!(reopened.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(reopened.body, played.body);
+        assert_eq!(
+            server.get(&path).await.json()["observed_state"],
+            "downloading"
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        server.advance_clock(Duration::from_secs(601));
+        server.app.expire_temporaries().await;
+        assert_eq!(server.get(&path).await.json()["observed_state"], "in_grace");
+        let settings = "/api/v1/settings";
+        let original = server.get(settings).await;
+        let updated = server
+            .send(merge_patch(
+                settings,
+                original.header(header::ETAG).unwrap(),
+                &json!({"temporary_grace_seconds":0}),
+            ))
+            .await;
+        assert_eq!(updated.json()["temporary_grace_seconds"], 0);
+        server.advance_clock(Duration::from_secs(1799));
+        server.app.expire_temporaries().await;
+        assert_eq!(server.get(&path).await.json()["observed_state"], "in_grace");
+        server.advance_clock(Duration::from_secs(1));
+        server.app.expire_temporaries().await;
+        assert_problem(&server.get(&path).await, StatusCode::NOT_FOUND, "not-found");
+
+        let created = create_temporary(&server, &spec).await;
+        let path = created.json()["links"]["self"].as_str().unwrap().to_owned();
+        server.advance_clock(Duration::from_secs(601));
+        server.app.expire_temporaries().await;
+        assert_problem(&server.get(&path).await, StatusCode::NOT_FOUND, "not-found");
+        server.stop().await;
+    }
+
     /// TMP-01 to TMP-07: a temporary torrent plays, stays out of the
     /// listing, refuses what only persisted torrents keep, expires once
     /// unwatched, makes room for another, and becomes persisted.
@@ -3310,6 +3612,9 @@ mod scenario {
         assert_eq!(server.get(&path).await.status, StatusCode::OK);
         server.advance_clock(Duration::from_secs(450));
         server.app.expire_temporaries().await;
+        assert_eq!(server.get(&path).await.json()["observed_state"], "in_grace");
+        server.advance_clock(Duration::from_secs(1800));
+        server.app.expire_temporaries().await;
         assert_problem(&server.get(&path).await, StatusCode::NOT_FOUND, "not-found");
         assert_eq!(server.get(&persisted_path).await.status, StatusCode::OK);
 
@@ -3330,8 +3635,8 @@ mod scenario {
         server.app.expire_temporaries().await;
         assert_eq!(server.get(&watched_path).await.status, StatusCode::OK);
 
-        // TMP-05: at the limit, the one idle longest makes room, unless all
-        // are watched.
+        // TMP-05: with no grace records, the one idle longest makes room,
+        // unless every torrent is streaming.
         let settings = server.get("/api/v1/settings").await;
         let limited = server
             .send(merge_patch(
@@ -3669,6 +3974,7 @@ mod scenario {
                 "peer_limit": 50,
                 "cache_capacity_bytes": 268_435_456,
                 "temporary_idle_seconds": 600,
+                "temporary_grace_seconds": 1800,
                 "temporary_torrent_limit": 16,
                 "temporary_progress_seconds": 2592000,
                 "background_downloads_enabled": true,
@@ -4553,11 +4859,12 @@ mod scenario {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         server.app.expire_temporaries().await;
-        assert_problem(
-            &server.get(&temporary).await,
-            StatusCode::NOT_FOUND,
-            "not-found",
+        assert_eq!(
+            server.get(&temporary).await.json()["observed_state"],
+            "in_grace"
         );
+        server.advance_clock(Duration::from_secs(1800));
+        server.app.expire_temporaries().await;
 
         // A read can release a temporary torrent, so shutdown refuses it.
         let readded = server.upload(&spec.metainfo().bytes, None).await.json();
@@ -8416,6 +8723,7 @@ scenarios!(
     service_endpoints,
     backups_hold_the_records,
     backups_restore_elsewhere,
+    restore_preparation_gates_writes,
     restores_replace_what_the_backup_lacks,
     restores_keep_credentials_and_change_etags,
     invalid_backups_change_nothing,
@@ -8423,6 +8731,10 @@ scenarios!(
     restores_need_the_engine_and_a_write,
     restored_settings_apply_at_once,
     temporary_torrents,
+    temporary_grace,
+    capacity_prefers_grace_over_an_older_idle_torrent,
+    rejected_temporary_upload_keeps_the_grace_torrent,
+    failed_grace_promotion_blocks_disk_until_restart,
     temporary_artwork,
     named_dht_and_log_settings,
     api_reference,

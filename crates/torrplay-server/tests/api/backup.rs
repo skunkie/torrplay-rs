@@ -365,6 +365,87 @@ pub async fn restores_replace_what_the_backup_lacks() {
     server.stop().await;
 }
 
+/// A restore waits for an accepted transition and blocks new writes while
+/// ordinary reads still use the records that preceded the backup commit.
+pub async fn restore_preparation_gates_writes() {
+    let server = Arc::new(TestServer::start().await);
+    let spec = catalog::single_small();
+    let created = server.upload(&spec.metainfo().bytes, None).await;
+    let torrent = created.header(header::LOCATION).unwrap();
+    let poster = format!("{torrent}/poster");
+    let configuration = format!("{torrent}/configuration");
+    let file = files_of(&server, torrent).await[0]["links"]["self"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let viewings = format!("{file}/viewings");
+    let created_viewing = server.send(empty(Method::POST, &viewings)).await;
+    let viewing = created_viewing.header(header::LOCATION).unwrap().to_owned();
+    let archive = archive_of(&download(&server).await, false);
+
+    let held = server.engine.hold_transitions();
+    let config = server.get(&configuration).await;
+    assert_eq!(
+        server
+            .send(merge_patch(
+                &configuration,
+                config.header(header::ETAG).unwrap(),
+                &json!({"storage_mode":"disk"}),
+            ))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    tokio::time::timeout(Duration::from_secs(2), server.engine.wait_for_transition())
+        .await
+        .unwrap();
+
+    let restoring = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move { server.send(put_backup(archive)).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let read = server.send(empty(Method::DELETE, &poster)).await;
+            if read.status == StatusCode::SERVICE_UNAVAILABLE {
+                assert_problem(&read, StatusCode::SERVICE_UNAVAILABLE, "engine-unavailable");
+                break;
+            }
+            assert_eq!(read.status, StatusCode::NOT_FOUND);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(server.get(torrent).await.status, StatusCode::OK);
+    assert_eq!(server.get(&viewing).await.status, StatusCode::OK);
+    for write in [
+        put_poster(&poster, "image/png", PNG),
+        empty(Method::DELETE, &viewing),
+        empty(Method::DELETE, torrent),
+    ] {
+        assert_problem(
+            &server.send(write).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine-unavailable",
+        );
+    }
+    assert!(
+        !restoring.is_finished(),
+        "the accepted transition has not settled"
+    );
+    held.notify_one();
+    assert_eq!(restoring.await.unwrap().status, StatusCode::NO_CONTENT);
+    restored(&server).await;
+    assert_eq!(server.get(&poster).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(server.get(torrent).await.json()["storage_mode"], "memory");
+    Arc::try_unwrap(server)
+        .unwrap_or_else(|_| panic!("the restore still owns the server"))
+        .stop()
+        .await;
+}
+
 /// BAK-04: a restore keeps the password and access tokens, and conditional
 /// requests from before it fail.
 pub async fn restores_keep_credentials_and_change_etags() {
@@ -696,6 +777,7 @@ pub async fn restored_settings_apply_at_once() {
             "dlna_enabled": true,
             "cache_capacity_bytes": 134_217_728,
             "log_level": "warn",
+            "temporary_grace_seconds": 0,
         });
     });
     let done = server.send(put_backup(archive_of(&changed, false))).await;
@@ -706,6 +788,18 @@ pub async fn restored_settings_apply_at_once() {
     let settings = server.get("/api/v1/settings").await.json();
     assert_eq!(settings["dlna_enabled"], true);
     assert_eq!(settings["log_level"], "warn");
+    assert_eq!(settings["temporary_grace_seconds"], 0);
+    let exported = download(&server).await;
+    let document: Value = serde_json::from_slice(&exported["backup.json"]).unwrap();
+    assert_eq!(document["settings"]["temporary_grace_seconds"], 0);
+
+    let reset = server.send(put_backup(archive_of(&backup, false))).await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+    restored(&server).await;
+    assert_eq!(
+        server.get("/api/v1/settings").await.json()["temporary_grace_seconds"],
+        1800
+    );
     assert_eq!(settings["overrides"]["log_level"], "debug");
     server.stop().await;
 }

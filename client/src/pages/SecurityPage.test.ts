@@ -8,6 +8,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { ApiError } from "../lib/api/http";
 import type { AccessToken, Backend, CreatedAccessToken, Password } from "../lib/backend";
 import { backendContext } from "../lib/context";
+import { en } from "../lib/i18n/en";
 import { loadProfiles, profiles, resetProfiles } from "../lib/profile.svelte";
 import { session, signIn, signOut } from "../lib/session.svelte";
 import { chooseOption, fakeBackend, profile } from "../testing";
@@ -390,7 +391,9 @@ it("says why a revocation failed", async () => {
   await fireEvent.click(await screen.findByRole("button", { name: "Revoke Grafana" }));
   await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke" }));
 
-  expect((await screen.findByRole("alert")).textContent).toContain("starting or stopping");
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    en.problems["engine-unavailable"],
+  );
 });
 
 it("offers trying again when the page cannot be read", async () => {

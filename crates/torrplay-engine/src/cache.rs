@@ -437,6 +437,7 @@ struct State {
     next_key: u64,
     clock: u64,
     torrents: HashMap<TorrentKey, TorrentEntry>,
+    pending_layouts: HashMap<TorrentKey, u64>,
     slots: HashMap<(TorrentKey, u32), Slot>,
     // Reservations that found no room.
     waiting: HashMap<(TorrentKey, u32), Waiting>,
@@ -649,6 +650,7 @@ impl PieceCache {
                 next_key: 0,
                 clock: 0,
                 torrents: HashMap::new(),
+                pending_layouts: HashMap::new(),
                 slots: HashMap::new(),
                 waiting: HashMap::new(),
                 retry: HashMap::new(),
@@ -897,6 +899,7 @@ impl PieceCache {
             .torrents
             .values()
             .map(|entry| entry.piece_length)
+            .chain(state.pending_layouts.values().copied())
             .max()
             .unwrap_or(0);
         if longest > capacity_bytes {
@@ -979,6 +982,28 @@ impl PieceCache {
             .slots
             .get(&(torrent, piece))
             .is_some_and(|slot| slot.bytes.is_some()))
+    }
+
+    /// Holds the minimum cache capacity needed by an admission in progress.
+    pub(crate) fn reserve_layout(
+        self: &Arc<Self>,
+        piece_length: u32,
+    ) -> Result<MemoryAdmission, CacheError> {
+        let mut state = self.lock()?;
+        let piece_length_bytes = u64::from(piece_length);
+        if piece_length_bytes > state.capacity_bytes {
+            return Err(CacheError::CapacityBelowPieceLength {
+                piece_length_bytes,
+                capacity_bytes: state.capacity_bytes,
+            });
+        }
+        state.next_key += 1;
+        let key = TorrentKey(state.next_key);
+        state.pending_layouts.insert(key, piece_length_bytes);
+        Ok(MemoryAdmission {
+            cache: Arc::clone(self),
+            key,
+        })
     }
 
     /// Registers a torrent of `piece_length`-byte pieces, which the
@@ -1602,6 +1627,45 @@ impl PieceCache {
         Ok(())
     }
 
+    /// Releases any remaining unverified slots after the engine has
+    /// quiesced writers. Verified slots must go through invalidation.
+    pub(crate) fn drain_paused(&self, torrent: TorrentKey) -> Result<bool, CacheError> {
+        let mut state = self.lock()?;
+        let entry = state
+            .torrents
+            .get(&torrent)
+            .ok_or(CacheError::UnknownTorrent(torrent))?;
+        if entry.started {
+            return Ok(false);
+        }
+        let mut empty = true;
+        let unverified: Vec<_> = state
+            .slots
+            .iter()
+            .filter_map(|(&key, slot)| {
+                if key.0 != torrent {
+                    return None;
+                }
+                if slot.verified {
+                    empty = false;
+                    return None;
+                }
+                Some(key)
+            })
+            .collect();
+        let mut scheduled = false;
+        for key in unverified {
+            scheduled |= state.defer_slot_release(key);
+        }
+        self.notify_seed_waiters(&state);
+        if scheduled {
+            self.schedule_teardown(state)?;
+        } else {
+            self.room_may_have_changed(&state);
+        }
+        Ok(empty)
+    }
+
     /// The verified pieces of a torrent that the cache holds.
     pub(crate) fn verified_pieces(&self, torrent: TorrentKey) -> Result<Vec<u32>, CacheError> {
         let state = self.lock()?;
@@ -1676,9 +1740,42 @@ impl PieceCache {
     }
 }
 
+pub(crate) struct MemoryAdmission {
+    cache: Arc<PieceCache>,
+    key: TorrentKey,
+}
+
+impl Drop for MemoryAdmission {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.cache.lock() {
+            state.pending_layouts.remove(&self.key);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_admission_protects_piece_length_until_released() {
+        let cache = PieceCache::new(64);
+        assert!(matches!(
+            cache.reserve_layout(65),
+            Err(CacheError::CapacityBelowPieceLength { .. })
+        ));
+        let admission = cache.reserve_layout(48).unwrap();
+        assert_eq!(cache.stats().unwrap().usage_bytes, 0);
+        assert!(matches!(
+            cache.set_capacity(47),
+            Err(CacheError::CapacityBelowPieceLength {
+                piece_length_bytes: 48,
+                ..
+            })
+        ));
+        drop(admission);
+        cache.set_capacity(47).unwrap();
+    }
 
     #[test]
     fn a_write_from_paused_storage_cannot_refill_or_overwrite_a_piece() {

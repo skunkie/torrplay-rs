@@ -302,6 +302,22 @@ enum OwnerCommand {
     Buttons(EpisodeButtons),
     Load(LoadEpisode),
     Rejected,
+    Recovery(RecoveryAction),
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryAction {
+    Retry,
+    Add,
+}
+
+impl RecoveryAction {
+    fn event(self) -> &'static str {
+        match self {
+            Self::Retry => "retry",
+            Self::Add => "add",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -327,6 +343,8 @@ impl PlaybackOwner {
                         continue;
                     }
                     b'r' => OwnerCommand::Rejected,
+                    b'y' => OwnerCommand::Recovery(RecoveryAction::Retry),
+                    b'a' => OwnerCommand::Recovery(RecoveryAction::Add),
                     b'b' | b'l' => {
                         message.clear();
                         if (&mut input)
@@ -681,6 +699,9 @@ struct Player {
     slider_bounds: [Rc<Cell<Bounds<Pixels>>>; 2],
     drag: Option<(Slider, f64)>,
     status: Option<&'static str>,
+    recovery_action: Option<RecoveryAction>,
+    recovery_requested: bool,
+    recovery_focus: FocusHandle,
     russian: bool,
     failed: Rc<Cell<bool>>,
     _poll: Task<()>,
@@ -787,6 +808,9 @@ impl Player {
             resume_after_rejection: false,
             episode_start: None,
             episode_error: false,
+            recovery_action: None,
+            recovery_requested: false,
+            recovery_focus: cx.focus_handle(),
             state: PlaybackState::default(),
             focus,
             control_buttons: std::array::from_fn(|_| cx.focus_handle()),
@@ -827,6 +851,15 @@ impl Player {
             match command {
                 OwnerCommand::Buttons(buttons) => self.episode_buttons = Some(buttons),
                 OwnerCommand::Load(episode) => self.load_episode(episode, window, cx),
+                OwnerCommand::Recovery(action) => {
+                    if matches!(action, RecoveryAction::Add) && self.status.is_none() {
+                        self.failed.set(true);
+                        self.stop_playback(false, cx);
+                    }
+                    self.recovery_action = Some(action);
+                    self.recovery_requested = false;
+                    self.recovery_focus.focus(window);
+                }
                 OwnerCommand::Rejected => {
                     self.switching_episode = false;
                     self.episode_error = true;
@@ -900,6 +933,8 @@ impl Player {
     }
 
     fn load_episode(&mut self, episode: LoadEpisode, window: &mut Window, cx: &mut Context<Self>) {
+        self.recovery_action = None;
+        self.failed.set(false);
         self.close_track_menu(window, cx);
         if let Some(frame) = self.frame.take() {
             let _ = window.drop_image(frame);
@@ -999,14 +1034,34 @@ impl Player {
         cx.notify();
     }
 
+    fn request_recovery(&mut self, action: RecoveryAction) {
+        if self.recovery_requested {
+            return;
+        }
+        self.recovery_requested = true;
+        if let Some(reporter) = self.reporter.borrow().as_ref() {
+            let _ = reporter.write(json!({
+                "event": action.event(),
+                "sequence": reporter.sequence
+            }));
+        }
+    }
+
     fn finish(&mut self, success: bool, cx: &mut Context<Self>) {
         if !success {
             self.failed.set(true);
+            if let Some(reporter) = self.reporter.borrow().as_ref() {
+                let _ = reporter.write(json!({"event": "failed", "sequence": reporter.sequence}));
+            }
         }
+        self.stop_playback(success, cx);
+    }
+
+    fn stop_playback(&mut self, success: bool, cx: &mut Context<Self>) {
         self.playback = None;
-        if self.episode_start.take().is_some() {
-            self.switching_episode = false;
-        }
+        self.episode_start = None;
+        self.switching_episode = false;
+        self.resume_after_rejection = false;
         self.drag = None;
         self.track_menu = None;
         self.status = Some(match (success, self.russian) {
@@ -1734,6 +1789,28 @@ impl Render for Player {
                                 .py_2()
                                 .child(status),
                         )
+                        .when_some(self.recovery_action, |row, action| {
+                            let label = match action {
+                                RecoveryAction::Retry => self.text("Retry", "Повторить"),
+                                RecoveryAction::Add => self.text("Add", "Добавить"),
+                            };
+                            row.child(
+                                div()
+                                    .id("playback-recovery")
+                                    .rounded(px(12.0))
+                                    .bg(rgb(ACCENT))
+                                    .text_color(rgb(ON_ACCENT))
+                                    .px_4()
+                                    .py_2()
+                                    .cursor_pointer()
+                                    .track_focus(&self.recovery_focus.clone().tab_stop(true))
+                                    .focus(|style| style.border_1().border_color(rgb(FOCUS)))
+                                    .on_click(cx.listener(move |player, _, _, _| {
+                                        player.request_recovery(action);
+                                    }))
+                                    .child(label),
+                            )
+                        })
                         .when(self.episode_error, |row| row.child(self.episode_alert())),
                 )
                 .when(self.episode_buttons.is_some(), |bar| {
@@ -1944,6 +2021,15 @@ impl Render for Player {
                         return;
                     }
                     if event.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    if matches!(key, "enter" | "space")
+                        && !event.is_held
+                        && player.recovery_focus.is_focused(window)
+                        && let Some(action) = player.recovery_action
+                    {
+                        player.request_recovery(action);
+                        cx.stop_propagation();
                         return;
                     }
                     if (!event.is_held || !matches!(key, "enter" | "space"))

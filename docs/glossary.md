@@ -92,8 +92,8 @@ of each.
   restarts. Only persisted torrents may use disk storage.
 
 **Temporary torrent**
-: A torrent kept in memory for playback and deleted once it goes unwatched
-  for a while or the application restarts. The Library and the DLNA media
+: A torrent kept in memory for playback. It can enter grace after going
+  idle and is discarded on restart. The Library and the DLNA media
   server leave it out. Home and the **Temporary torrents** page show it
   while it exists. Making it persisted keeps it.
 
@@ -278,7 +278,7 @@ of each.
   state.
 
 **Grace**
-: In the planned [temporary-torrent lifecycle](adr/0017-player-choice.md#temporary-torrent-grace),
+: In the [temporary-torrent lifecycle](adr/0017-player-choice.md#temporary-torrent-grace),
   a configurable period measured from the start of idle pause for a
   healthy, metadata-ready temporary torrent. It defaults to 30 minutes.
   Once the engine confirms pause and eviction, the server keeps the
