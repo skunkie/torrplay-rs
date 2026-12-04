@@ -268,13 +268,23 @@ of each.
   that it starts without rereading the data.
 
 **Desired state**
-: The client-writable target state of a torrent, such as started or paused,
-  part of its configuration resource.
+: The client's configured choice of `started` or `paused`, exposed as
+  `desired_state` in the torrent configuration. It governs whether
+  playback is allowed.
 
 **Observed state**
-: The read-only state the engine reports for a torrent, including metadata
+: The read-only state the server reports for a torrent, including metadata
   retrieval and download status. It may lag or differ from the desired
   state.
+
+**Grace**
+: In the planned [temporary-torrent lifecycle](adr/0017-player-choice.md#temporary-torrent-grace),
+  a configurable period measured from the start of idle pause for a
+  healthy, metadata-ready temporary torrent. It defaults to 30 minutes.
+  Once the engine confirms pause and eviction, the server keeps the
+  torrent registered so playback can resume it from the same URL. Its
+  observed state is `in_grace`. The retention sweep removes an eligible
+  record after its recorded deadline.
 
 **Setting**
 : A stored, writable value of `/api/v1/settings` that tunes the whole
