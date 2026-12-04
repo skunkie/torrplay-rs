@@ -37,7 +37,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
@@ -72,6 +73,9 @@ impl fmt::Display for TorrentKey {
 /// Failures of cache operations.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CacheError {
+    /// The engine transferred ownership of this storage while a write was in flight.
+    #[error("the storage was taken by a later state of the torrent")]
+    StorageTaken,
     /// Reserving a piece would exceed cache capacity.
     #[error(
         "reserving {needed_bytes} bytes would exceed the cache capacity of {capacity_bytes} bytes \
@@ -215,9 +219,13 @@ pub enum Reservation {
 /// own lock.
 pub(crate) trait EngineTorrent: Send + Sync {
     /// Performs completion invalidation for `pieces`, calling
-    /// [`PieceCache::evict`] for each piece before marking it missing, and
+    /// [`PieceCache::evict_if_writable`] for each piece before marking it missing, and
     /// returns how many were marked.
-    fn invalidate(&self, pieces: &[u32]) -> anyhow::Result<usize>;
+    fn invalidate(
+        &self,
+        pieces: &[u32],
+        writes_enabled: Option<&AtomicBool>,
+    ) -> anyhow::Result<usize>;
 
     /// Asks the torrent to select pieces to request again, because room was
     /// made for a reservation that waited.
@@ -238,8 +246,30 @@ type Buffer = Arc<PieceBuffer>;
 
 struct PieceBuffer {
     bytes: Mutex<PieceBytes>,
+    // Set with the bytes locked, so a verified buffer cannot be modified by
+    // a writer that already acquired it.
+    sealed: AtomicBool,
     // Field order frees the bytes before returning their charge.
     shutdown_charge: OnceLock<ShutdownCharge>,
+}
+
+impl PieceBuffer {
+    fn write(
+        &self,
+        offset: usize,
+        end: usize,
+        data: &[u8],
+        writes_enabled: Option<&AtomicBool>,
+    ) -> Result<(), CacheError> {
+        let mut bytes = self.bytes.lock().map_err(|_| CacheError::Poisoned)?;
+        if writes_enabled.is_some_and(|enabled| !enabled.load(Ordering::Acquire)) {
+            return Err(CacheError::StorageTaken);
+        }
+        if !self.sealed.load(Ordering::Relaxed) {
+            bytes[offset..end].copy_from_slice(data);
+        }
+        Ok(())
+    }
 }
 
 struct ShutdownCharge {
@@ -1233,8 +1263,12 @@ impl PieceCache {
     pub(crate) fn write_eviction_candidates(
         &self,
         needed_bytes: u64,
+        writes_enabled: &AtomicBool,
     ) -> Result<Vec<EvictionBatch>, CacheError> {
         let state = self.lock()?;
+        if !writes_enabled.load(Ordering::Relaxed) {
+            return Err(CacheError::StorageTaken);
+        }
         let shortfall = state.shortfall_after_teardown(needed_bytes);
         Ok(Self::select_eviction_candidates(&state, shortfall))
     }
@@ -1296,11 +1330,26 @@ impl PieceCache {
         batches.into_iter().map(|(_, batch)| batch).collect()
     }
 
-    /// Removes a verified piece during completion invalidation. Its buffer
-    /// stays charged until it is freed, or remains charged for reuse.
+    #[cfg(test)]
     pub(crate) fn evict(&self, torrent: TorrentKey, piece: u32) -> Result<(), CacheError> {
+        self.evict_if_writable(torrent, piece, None)
+    }
+
+    /// Removes a verified piece while the engine invalidates completion.
+    /// The buffer stays charged until it is freed or retained for reuse.
+    /// If eviction was initiated by a writer, its flag is checked under
+    /// the same cache lock that revokes writes and removes the piece.
+    pub(crate) fn evict_if_writable(
+        &self,
+        torrent: TorrentKey,
+        piece: u32,
+        writes_enabled: Option<&AtomicBool>,
+    ) -> Result<(), CacheError> {
         let freed = {
             let mut state = self.lock()?;
+            if writes_enabled.is_some_and(|enabled| !enabled.load(Ordering::Relaxed)) {
+                return Err(CacheError::StorageTaken);
+            }
             // A reader or preload may have pinned it since selection.
             if state.is_pinned(torrent, piece) {
                 return Err(CacheError::PiecePinned { torrent, piece });
@@ -1341,16 +1390,22 @@ impl PieceCache {
         piece: u32,
         piece_length: usize,
         provided: &mut Option<PieceBytes>,
+        writes_enabled: Option<&AtomicBool>,
     ) -> Result<Option<Buffer>, CacheError> {
+        let can_write = || writes_enabled.is_none_or(|enabled| enabled.load(Ordering::Relaxed));
         let mut state = self.lock_reclaiming_retained(
             |state| {
-                (state.shortfall(piece_length as u64) > 0
+                (can_write()
+                    && state.shortfall(piece_length as u64) > 0
                     && state.torrents.contains_key(&torrent)
                     && !state.slots.contains_key(&(torrent, piece)))
                 .then_some(piece_length as u64)
             },
             true,
         )?;
+        if !can_write() {
+            return Err(CacheError::StorageTaken);
+        }
         if !state.torrents.contains_key(&torrent) {
             return Err(CacheError::UnknownTorrent(torrent));
         }
@@ -1398,6 +1453,7 @@ impl PieceCache {
         {
             slot.bytes = Some(Arc::new(PieceBuffer {
                 bytes: Mutex::new(bytes),
+                sealed: AtomicBool::new(false),
                 shutdown_charge: OnceLock::new(),
             }));
         }
@@ -1417,6 +1473,50 @@ impl PieceCache {
         offset: usize,
         data: &[u8],
     ) -> Result<(), CacheError> {
+        self.write_piece(torrent, piece, piece_length, offset, data, None)
+    }
+
+    pub(crate) fn write_from_storage(
+        &self,
+        torrent: TorrentKey,
+        piece: u32,
+        piece_length: usize,
+        offset: usize,
+        data: &[u8],
+        writes_enabled: &AtomicBool,
+    ) -> Result<(), CacheError> {
+        self.write_piece(
+            torrent,
+            piece,
+            piece_length,
+            offset,
+            data,
+            Some(writes_enabled),
+        )
+    }
+
+    /// Revoke writes under the cache lock used for buffer acquisition and
+    /// eviction. A writer already past its final flag check may finish on
+    /// its acquired buffer. Pause cleanup or eviction detaches buffers as
+    /// needed, and they stay charged until outstanding copies release them.
+    pub(crate) fn revoke_storage_writes(
+        &self,
+        writes_enabled: &AtomicBool,
+    ) -> Result<(), CacheError> {
+        let _state = self.lock()?;
+        writes_enabled.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn write_piece(
+        &self,
+        torrent: TorrentKey,
+        piece: u32,
+        piece_length: usize,
+        offset: usize,
+        data: &[u8],
+        writes_enabled: Option<&AtomicBool>,
+    ) -> Result<(), CacheError> {
         let end = offset + data.len();
         if end > piece_length {
             return Err(CacheError::OutOfBounds {
@@ -1429,7 +1529,7 @@ impl PieceCache {
         let mut provided = None;
         let buffer = loop {
             if let Some(buffer) =
-                self.buffer_for_write(torrent, piece, piece_length, &mut provided)?
+                self.buffer_for_write(torrent, piece, piece_length, &mut provided, writes_enabled)?
             {
                 break buffer;
             }
@@ -1438,9 +1538,7 @@ impl PieceCache {
         // A buffer allocated for a slot that got one meanwhile is dropped
         // here, outside the cache lock.
         drop(provided);
-        let mut bytes = buffer.bytes.lock().map_err(|_| CacheError::Poisoned)?;
-        bytes[offset..end].copy_from_slice(data);
-        Ok(())
+        buffer.write(offset, end, data, writes_enabled)
     }
 
     /// Reads `buf.len()` bytes at `offset` within a resident piece.
@@ -1537,8 +1635,15 @@ impl PieceCache {
         let slot = state
             .slots
             .get_mut(&(torrent, piece))
-            .filter(|slot| slot.bytes.is_some())
             .ok_or(CacheError::PieceMissing { torrent, piece })?;
+        let buffer = slot
+            .bytes
+            .as_ref()
+            .ok_or(CacheError::PieceMissing { torrent, piece })?;
+        {
+            let _bytes = buffer.bytes.lock().map_err(|_| CacheError::Poisoned)?;
+            buffer.sealed.store(true, Ordering::Relaxed);
+        }
         slot.verified = true;
         slot.last_use = now;
         self.room_may_have_changed(&state);
@@ -1574,6 +1679,88 @@ impl PieceCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_from_paused_storage_cannot_refill_or_overwrite_a_piece() {
+        let cache = PieceCache::new(64);
+        let torrent = cache.register_torrent(16).unwrap();
+        let old_storage = AtomicBool::new(true);
+        let resumed_storage = AtomicBool::new(true);
+        cache
+            .write_from_storage(torrent, 0, 16, 0, &[1], &old_storage)
+            .unwrap();
+        cache.revoke_storage_writes(&old_storage).unwrap();
+        cache.release_unverified(torrent, 0).unwrap();
+
+        assert_eq!(
+            cache.write_from_storage(torrent, 0, 16, 0, &[2], &old_storage),
+            Err(CacheError::StorageTaken)
+        );
+        assert!(!cache.is_resident(torrent, 0).unwrap());
+
+        cache
+            .write_from_storage(torrent, 0, 16, 0, &[3], &resumed_storage)
+            .unwrap();
+        assert_eq!(
+            cache.write_from_storage(torrent, 0, 16, 0, &[4], &old_storage),
+            Err(CacheError::StorageTaken)
+        );
+        let mut bytes = [0];
+        cache.read(torrent, 0, 0, &mut bytes).unwrap();
+        assert_eq!(bytes, [3]);
+    }
+
+    #[test]
+    fn a_writer_that_already_took_a_buffer_cannot_change_it_after_verification() {
+        let cache = PieceCache::new(64);
+        let torrent = cache.register_torrent(16).unwrap();
+        let writes_enabled = AtomicBool::new(true);
+        cache
+            .write_from_storage(torrent, 0, 16, 0, &[1], &writes_enabled)
+            .unwrap();
+        let buffer = cache
+            .buffer_for_write(torrent, 0, 16, &mut None, Some(&writes_enabled))
+            .unwrap()
+            .unwrap();
+        cache.mark_verified(torrent, 0).unwrap();
+
+        // A duplicate still allowed to write cannot change verified bytes.
+        buffer.write(0, 1, &[2], Some(&writes_enabled)).unwrap();
+        cache.revoke_storage_writes(&writes_enabled).unwrap();
+        cache.release_unverified(torrent, 0).unwrap();
+        assert_eq!(
+            buffer.write(0, 1, &[3], Some(&writes_enabled)),
+            Err(CacheError::StorageTaken)
+        );
+        let mut bytes = [0];
+        cache.read_verified(torrent, 0, &mut bytes).unwrap();
+        assert_eq!(bytes, [1]);
+    }
+
+    #[test]
+    fn a_revoked_write_cannot_select_eviction_candidates() {
+        let cache = PieceCache::new(16);
+        let resident = evictable(&cache);
+        let writing = cache.register_torrent(16).unwrap();
+        let writes_enabled = AtomicBool::new(true);
+        cache.seed(resident, 0, &[1; 16]).unwrap();
+        assert!(matches!(
+            cache.write_from_storage(writing, 0, 16, 0, &[2], &writes_enabled),
+            Err(CacheError::CapacityExceeded { .. })
+        ));
+        assert!(
+            !cache
+                .write_eviction_candidates(16, &writes_enabled)
+                .unwrap()
+                .is_empty()
+        );
+        cache.revoke_storage_writes(&writes_enabled).unwrap();
+        assert!(matches!(
+            cache.write_eviction_candidates(16, &writes_enabled),
+            Err(CacheError::StorageTaken)
+        ));
+        assert_eq!(cache.verified_pieces(resident).unwrap(), [0]);
+    }
 
     #[test]
     fn verified_pins_require_both_a_published_pin_and_verified_data() {
@@ -1708,7 +1895,11 @@ mod tests {
     struct NoEngine;
 
     impl EngineTorrent for NoEngine {
-        fn invalidate(&self, _pieces: &[u32]) -> anyhow::Result<usize> {
+        fn invalidate(
+            &self,
+            _pieces: &[u32],
+            _writes_enabled: Option<&AtomicBool>,
+        ) -> anyhow::Result<usize> {
             Ok(0)
         }
 
@@ -1728,7 +1919,7 @@ mod tests {
 
     fn candidates(cache: &PieceCache, needed_bytes: u64) -> Vec<Vec<u32>> {
         cache
-            .write_eviction_candidates(needed_bytes)
+            .write_eviction_candidates(needed_bytes, &AtomicBool::new(true))
             .unwrap()
             .into_iter()
             .map(|batch| batch.pieces)
