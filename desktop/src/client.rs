@@ -319,6 +319,7 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     let app = app.plugin(tauri_plugin_shell::init());
     let app = app
+        .invoke_handler(tauri::generate_handler![opening::pick_torrent_file])
         .manage(Pages::default())
         .setup(move |app| {
             let handle = app.handle().clone();

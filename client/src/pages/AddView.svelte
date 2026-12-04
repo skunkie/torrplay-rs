@@ -32,7 +32,9 @@ SPDX-License-Identifier: MIT
     readError: string | undefined;
     /** Why the last action failed. */
     error: string | undefined;
+    pickNativeFile: (() => Promise<File | null>) | undefined;
     onfile: (file: File) => void;
+    onfileerror: () => void;
     /** Reads what was typed or pasted; `submitted` when it is meant as whole. */
     onmagnet: (text: string, submitted: boolean) => void;
     onstorage: (mode: StorageMode) => void;
@@ -52,7 +54,9 @@ SPDX-License-Identifier: MIT
     waiting,
     readError,
     error,
+    pickNativeFile,
     onfile,
+    onfileerror,
     onmagnet,
     onstorage,
     onplay,
@@ -61,6 +65,7 @@ SPDX-License-Identifier: MIT
   }: Props = $props();
 
   let picker = $state<HTMLInputElement>();
+  let choosingFile = $state(false);
   let heading = $state<HTMLElement>();
   let magnetText = $state("");
 
@@ -88,6 +93,23 @@ SPDX-License-Identifier: MIT
     if (source) heading?.focus();
   });
 
+  async function chooseFile(): Promise<void> {
+    if (choosingFile) return;
+    if (!pickNativeFile) {
+      picker?.click();
+      return;
+    }
+    choosingFile = true;
+    try {
+      const file = await pickNativeFile();
+      if (file && picker?.isConnected) onfile(file);
+    } catch {
+      if (picker?.isConnected) onfileerror();
+    } finally {
+      choosingFile = false;
+    }
+  }
+
   function episodeLabel(file: PreviewFile): string | undefined {
     return file.episode ? t().episodes.short(file.episode.season, file.episode.number) : undefined;
   }
@@ -112,7 +134,7 @@ SPDX-License-Identifier: MIT
     <input
       bind:this={picker}
       type="file"
-      accept=".torrent,application/x-bittorrent"
+      accept=".torrent"
       class="hidden"
       aria-label={t().add.chooseFile}
       onchange={(event) => {
@@ -124,7 +146,8 @@ SPDX-License-Identifier: MIT
     <button
       type="button"
       class="order-3 btn bg-tile font-semibold text-text md:order-0"
-      onclick={() => picker?.click()}
+      aria-disabled={choosingFile || undefined}
+      onclick={chooseFile}
     >
       {t().add.chooseFile}
     </button>

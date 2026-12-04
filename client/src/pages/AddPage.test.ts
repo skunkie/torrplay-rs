@@ -98,7 +98,29 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  delete window.__TORRPLAY_PICK_TORRENT__;
   vi.useRealTimers();
+});
+
+it("opens the native torrent-only chooser and previews the selected file", async () => {
+  const fake = backend();
+  const pick = vi.fn(async () => ({
+    kind: "file" as const,
+    name: torrentFile.name,
+    contents: btoa("d8:announcee"),
+  }));
+  window.__TORRPLAY_PICK_TORRENT__ = pick;
+  open(fake);
+
+  await fireEvent.click(await screen.findByRole("button", { name: "Choose a file" }));
+  expect(pick).toHaveBeenCalledExactlyOnceWith("Torrent files");
+  expect(await screen.findByRole("heading", { name: "Harbor.Lights.S01" })).toBeInTheDocument();
+  expect(fake.previewTorrent).toHaveBeenCalledWith(torrentFile);
+});
+
+it("keeps the browser picker restricted to the torrent extension", async () => {
+  open(backend());
+  expect(await screen.findByLabelText("Choose a file")).toHaveAttribute("accept", ".torrent");
 });
 
 it("lists a torrent file's contents and plays the first episode, temporarily", async () => {

@@ -32,7 +32,7 @@ until the first public release.
 | --- | --- |
 | Built-in player | Plays in TorrPlay with profile progress and next-episode handling. |
 | TorrPlayer | Plays in a separate window. Offer it when the desktop shell detects the companion executable and a supported display. |
-| Installed player | Opens the application the user selected with the system's application picker. Show its name in Settings and let the user change it there. |
+| Installed player | Opens the application the user selected with the system's application picker. Show its name in Settings and let the user change or clear the selection there. |
 
 Use **TorrPlayer** in the chooser and as the external window's
 title. In Settings, describe it with **Opens in a separate window**.
@@ -85,7 +85,9 @@ player choice and recovery control:
 In Settings, offer the application picker whenever the desktop supports
 picking and launching an app. Users can open it before selecting their
 first app or after the saved app becomes unavailable. Save the selected
-application identifier locally. The playback chooser offers the
+application identifier locally. **Remove from settings** clears that
+selection and switches the default to the built-in player if the
+installed player was the default. The playback chooser offers the
 **Installed player** choice under the saved application's name when the
 app can launch with a media URL. Launch that app explicitly so the choice
 works independently of the system's default handler for web links.

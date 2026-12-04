@@ -409,9 +409,6 @@ SPDX-License-Identifier: MIT
       {#if launchPending() && !playerChoice.preparing}
         <p role="status" class="text-meta text-hero-muted">{t().playerChoice.launching}</p>
       {/if}
-      {#if playerChoice.failed}
-        <p role="alert" class="alert text-arriving-text">{t().playerChoice.launchFailed}</p>
-      {/if}
       {#if playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
         <p role="status" class="alert text-text-muted">{t().playerChoice.progressUnconfirmed}</p>
       {/if}
@@ -433,6 +430,7 @@ SPDX-License-Identifier: MIT
   {episodeNavigation}
   {playerControls}
   waitingForPlayer={waiting}
+  launchFailed={playerChoice.supported && !!file && playerChoice.failed}
   poster={torrent && posterUrl(torrent, grant)}
   preloading={!waiting && !blocked && preload && !preload.settled ? preload : undefined}
   onskippreload={() => preload?.skip()}

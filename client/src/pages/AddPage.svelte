@@ -17,6 +17,7 @@ SPDX-License-Identifier: MIT
     type TorrentSource,
   } from "../lib/backend";
   import { useBackend } from "../lib/context";
+  import { fileOf } from "../lib/desktop-inbox";
   import { engine, pollFailure } from "../lib/engine.svelte";
   import { firstVideo } from "../lib/episodes";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
@@ -31,6 +32,13 @@ SPDX-License-Identifier: MIT
   const WAIT_MS = 2000;
 
   const backend = useBackend();
+  const pickTorrent = window.__TORRPLAY_PICK_TORRENT__;
+  const pickNativeFile =
+    pickTorrent &&
+    (async () => {
+      const selected = await pickTorrent(t().add.torrentFiles);
+      return selected ? fileOf(selected.name, selected.contents) : null;
+    });
 
   let preview = $state.raw<TorrentContents>();
   let existing = $state.raw<Torrent>();
@@ -310,7 +318,9 @@ SPDX-License-Identifier: MIT
   {waiting}
   {readError}
   error={error ?? waitError}
+  {pickNativeFile}
   onfile={(file) => add({ kind: "file", file })}
+  onfileerror={() => (readError = t().add.fileInvalid)}
   onmagnet={(text, submitted) => {
     const magnet = parseMagnet(text);
     if (magnet) add({ kind: "magnet", magnet });

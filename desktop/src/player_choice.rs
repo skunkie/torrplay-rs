@@ -47,6 +47,7 @@ pub(crate) struct Options {
     generation: u64,
     torrplay: bool,
     installed: Option<String>,
+    installed_configured: bool,
     external: bool,
     torrplay_active: bool,
     launch_pending: bool,
@@ -64,6 +65,7 @@ pub(crate) enum Choice {
         player: Player,
     },
     PickApplication,
+    ClearApplication,
     Launch {
         player: Player,
         generation: u64,
@@ -650,6 +652,7 @@ impl NativePlayers {
                     switch (action) {{
                         case 'options':
                         case 'pick_application':
+                        case 'clear_application':
                         case 'invalidate':
                             return {{ action }};
                         case 'set':
@@ -699,7 +702,7 @@ impl NativePlayers {
                 }};
                 const bridge = async (request, before) => {{
                     const choice = snapshot(request);
-                    if (['launch', 'pick_application'].includes(choice.action) &&
+                    if (['launch', 'pick_application', 'clear_application'].includes(choice.action) &&
                         !navigator.userActivation?.isActive) {{
                         throw new Error('Player choice requires user activation');
                     }}
@@ -780,6 +783,12 @@ impl NativePlayers {
                     next.player = player;
                 }
                 Choice::PickApplication if picked.is_some() => next.application_id = picked,
+                Choice::ClearApplication => {
+                    next.application_id = None;
+                    if matches!(next.player, Player::Installed) {
+                        next.player = Player::BuiltIn;
+                    }
+                }
                 _ => {
                     drop(preferences);
                     return Ok(self.options(&next));
@@ -841,6 +850,7 @@ impl NativePlayers {
             generation: self.launch_identity.generation(),
             torrplay,
             installed,
+            installed_configured: preferences.application_id.is_some(),
             installed_active,
             unconfirmed: self.unconfirmed.load(Ordering::Acquire),
             external,
@@ -1804,6 +1814,31 @@ mod tests {
             bundled_player(&directory.path().join("torrplay-desktop")),
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_the_installed_player_falls_back_only_when_it_was_the_default() -> Result<()> {
+        for (player, expected) in [
+            (Player::Installed, "built_in"),
+            (Player::Torrplay, "torrplay"),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let players = test_players(directory.path())?;
+            let mut preferences = players.preferences()?;
+            preferences.player = player;
+            preferences.application_id = Some("no-longer-installed.desktop".into());
+            assert!(players.options(&preferences).installed_configured);
+            drop(preferences);
+
+            let options = players.preference_options(Choice::ClearApplication, None)?;
+            assert!(!options.installed_configured);
+            assert!(options.installed.is_none());
+            assert_eq!(serde_json::to_value(options.player)?, expected);
+            let saved: serde_json::Value = serde_json::from_slice(&fs::read(&players.settings)?)?;
+            assert_eq!(saved["player"], expected);
+            assert!(saved["application_id"].is_null());
+        }
         Ok(())
     }
 

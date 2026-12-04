@@ -71,6 +71,44 @@ afterEach(() => {
   navigate(homePath);
 });
 
+it("can remove an unavailable installed player from playback settings", async () => {
+  let status: NonNullable<typeof playerChoice.options> = {
+    player: "installed",
+    torrplay: false,
+    installed: null,
+    installed_configured: true,
+    generation: 0,
+    installed_active: false,
+    launch_pending: false,
+    torrplay_starting: false,
+    installed_starting: false,
+    external: false,
+    unconfirmed: false,
+  };
+  const invoke = vi.fn(
+    async (request: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (request.action === "clear_application") {
+        status = { ...status, installed_configured: false, player: "built_in" };
+      }
+      return status;
+    },
+  );
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  navigate(settingsPath("playback"));
+  render(App, { backend: backend() });
+
+  const remove = await screen.findByRole("button", { name: "Remove from settings" });
+  remove.focus();
+  await fireEvent.click(remove);
+  expect(invoke).toHaveBeenCalledWith({ action: "clear_application" }, undefined);
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Remove from settings" })).not.toBeInTheDocument(),
+  );
+  expect((document.querySelector("#default-player") as HTMLSelectElement).value).toBe("built_in");
+  expect(screen.getByRole("button", { name: "Choose application" })).toHaveFocus();
+});
+
 it("skips recovery for a profile superseded during native invalidation", async () => {
   const [first, second, third] = [profile(1, "Ana"), profile(2, "Bo"), profile(3, "Cy")];
   const recovered: string[] = [];
@@ -82,6 +120,7 @@ it("skips recovery for a profile superseded during native invalidation", async (
     player: "built_in" as const,
     torrplay: true,
     installed: null,
+    installed_configured: false,
     generation: 0,
     installed_active: false,
     launch_pending: false,

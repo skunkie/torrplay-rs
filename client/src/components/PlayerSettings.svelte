@@ -4,6 +4,8 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
+  import { tick } from "svelte";
+
   import { t } from "../lib/i18n/index.svelte";
   import {
     availablePlayers,
@@ -15,6 +17,7 @@ SPDX-License-Identifier: MIT
 
   let busy = $state(false);
   let failed = $state(false);
+  let chooseApplication = $state<HTMLButtonElement>();
   const options = $derived(playerChoice.options);
   const players = $derived(availablePlayers());
 
@@ -27,6 +30,10 @@ SPDX-License-Identifier: MIT
       failed = true;
     } finally {
       busy = false;
+    }
+    if (choice.action === "clear_application" && !failed) {
+      await tick();
+      if (document.activeElement === document.body) chooseApplication?.focus();
     }
   }
 </script>
@@ -66,6 +73,7 @@ SPDX-License-Identifier: MIT
       <button
         type="button"
         class="btn btn-secondary"
+        bind:this={chooseApplication}
         disabled={busy}
         onclick={() => update({ action: "pick_application" })}
       >
@@ -73,6 +81,16 @@ SPDX-License-Identifier: MIT
       </button>
       {#if options.installed}
         <span class="min-w-0 text-meta wrap-break-word text-text-muted">{options.installed}</span>
+      {/if}
+      {#if options.installed_configured}
+        <button
+          type="button"
+          class="btn btn-secondary"
+          disabled={busy}
+          onclick={() => update({ action: "clear_application" })}
+        >
+          {t().playerChoice.removeApplication}
+        </button>
       {/if}
     </div>
     {#if failed}

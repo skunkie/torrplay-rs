@@ -7,9 +7,9 @@ import { untrack } from "svelte";
 import { add, onAddPage } from "./addition.svelte";
 import { parseMagnet } from "./magnet";
 
-/** Something the desktop application was asked to open: a dropped torrent file, or
- * one or a magnet URI it was launched with. The page has no way to read a path, so the
- * application reads the file and hands over its contents in Base64. */
+/** A file supplied through the native picker, a drop, or application launch, or a
+ * magnet URI supplied at launch. The desktop reads torrent files and hands their
+ * contents to the page in Base64. */
 type DesktopItem =
   | {
       kind: "file";
@@ -26,6 +26,9 @@ declare global {
     /** What the desktop application has handed over and the page has not opened, which
      * waits there until the page has loaded and is signed in. */
     torrplayInbox?: DesktopItem[];
+    __TORRPLAY_PICK_TORRENT__?: (
+      filterName: string,
+    ) => Promise<Extract<DesktopItem, { kind: "file" }> | null>;
   }
 }
 
@@ -35,7 +38,7 @@ const ARRIVED = "torrplay-inbox";
  * application's own drop handling leaves the page no drag events. */
 const DRAGGING = "torrplay-dragging";
 
-function fileOf(name: string, contents: string): File {
+export function fileOf(name: string, contents: string): File {
   const bytes = Uint8Array.from(atob(contents), (character) => character.charCodeAt(0));
   return new File([bytes], name, { type: "application/x-bittorrent" });
 }

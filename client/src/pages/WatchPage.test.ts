@@ -374,6 +374,25 @@ it("shows only preload status on Watch until the external player is opening", as
   }
 });
 
+it("shows a player launch failure below the Watch controls", async () => {
+  navigate(watchPath(show.id, e1.id));
+  playerChoice.supported = true;
+  playerChoice.failed = true;
+  playerChoice.holdAfterFailure = true;
+  try {
+    render(App, { backend: backend(show, [e1, e2]) });
+    const alert = await screen.findByText("The selected player could not start.");
+    const toolbar = screen.getByRole("link", { name: "Back" }).parentElement;
+    expect(alert).toHaveAttribute("role", "alert");
+    expect(toolbar).not.toContainElement(alert);
+    expect(toolbar?.nextElementSibling).toContainElement(alert);
+  } finally {
+    playerChoice.supported = false;
+    playerChoice.failed = false;
+    playerChoice.holdAfterFailure = false;
+  }
+});
+
 it("preloads where playback resumes", async () => {
   const fake = backend(show, [{ ...e1, size_bytes: 1000 }, e2], [progress(e1, 0.25)]);
   navigate(watchPath(show.id, e1.id));

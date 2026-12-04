@@ -196,8 +196,34 @@ fn handle_drag(app: &AppHandle, window: &WebviewWindow, drag: &DragDropEvent) {
     }
 }
 
+/// Exposes the file picker to the app's own top-level page.
+fn torrent_picker_script(own: &Url) -> String {
+    format!(
+        "if (window === window.top && location.origin === {}) {{
+            Object.defineProperty(window, '__TORRPLAY_PICK_TORRENT__', {{
+                value: (filterName) => {{
+                    if (!navigator.userActivation?.isActive) throw new Error('File picking requires user activation');
+                    return window.__TAURI_INTERNALS__.invoke('pick_torrent_file', {{ filterName }});
+                }}
+            }});
+        }}",
+        serde_json::json!(own.origin().ascii_serialization()),
+    )
+}
+
 /// Opens the window on `own`, the server's loopback page.
 pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
+    app.add_capability(
+        serde_json::json!({
+            "identifier": "desktop-torrent-picker",
+            "local": false,
+            "remote": { "urls": [format!("{}/*", own.origin().ascii_serialization())] },
+            "windows": [MAIN_WINDOW],
+            "permissions": ["allow-pick-torrent-file"]
+        })
+        .to_string()
+        .as_str(),
+    )?;
     let opener = app.clone();
     let saver = app.clone();
     #[cfg(windows)]
@@ -213,6 +239,7 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
     let navigation_origin = own.clone();
     let page_origin = own.origin();
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::External(initial))
+        .initialization_script(torrent_picker_script(&own))
         // The product's name, so the client's window is named TorrPlay Client and the
         // application's TorrPlay.
         .title(&app.package_info().name)
