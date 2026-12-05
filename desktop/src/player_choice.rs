@@ -1307,6 +1307,17 @@ impl NativePlayers {
                         return;
                     }
                     playback.start_at = Some(start_at);
+                    #[cfg(windows)]
+                    let _setup_lease = match std::env::current_exe()
+                        .and_then(|launcher| windows_player_lease(&path, &launcher))
+                    {
+                        Ok(lease) => lease,
+                        Err(error) => {
+                            tracing::warn!(%error, "could not lease the TorrPlayer executable");
+                            let _ = send.send(Some(false));
+                            return;
+                        }
+                    };
                     #[cfg(target_os = "linux")]
                     let dispatch_guard = identity.installed_dispatch.lock().await;
                     let companion = match Companion::start(
@@ -1547,6 +1558,27 @@ fn bundled_windows_player(launcher: &Path) -> Option<PathBuf> {
         && directory.join("torrplay-mpv-surface.exe").is_file()
         && directory.join("libmpv-2.dll").is_file())
     .then_some(player)
+}
+
+#[cfg(windows)]
+fn windows_player_lease(player: &Path, launcher: &Path) -> std::io::Result<fs::File> {
+    use std::io::ErrorKind::WouldBlock;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    // Setup creates the gate before probing the player files. Either it sees
+    // this lease or we see the gate and decline to launch.
+    if torrplay_help_install::updating(launcher)? {
+        return Err(WouldBlock.into());
+    }
+    const FILE_SHARE_READ: u32 = 1;
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(player)?;
+    if torrplay_help_install::updating(launcher)? {
+        return Err(WouldBlock.into());
+    }
+    Ok(lease)
 }
 
 #[cfg(windows)]

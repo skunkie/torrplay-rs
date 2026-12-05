@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
 import select
 import signal
@@ -120,6 +121,80 @@ def check_playback(executable, url):
             raise
 
 
+def check_windows_playback(executable, url):
+    renderer = "torrplay-mpv-surface.exe"
+
+    def renderer_running():
+        output = subprocess.check_output(
+            ["tasklist.exe", "/FI", f"IMAGENAME eq {renderer}", "/FO", "CSV", "/NH"],
+            timeout=5,
+        )
+        return f'"{renderer}"'.encode() in output.lower()
+
+    if renderer_running():
+        raise RuntimeError("Close any running TorrPlayer before running the playback smoke test")
+    with subprocess.Popen(
+        [executable, "--desktop-session", "0"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=os.environ | {"TORRPLAYER_DIAGNOSTICS": "1"},
+    ) as player:
+        lines = Queue()
+
+        def read_output():
+            for line in player.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        reader = Thread(target=read_output, daemon=True)
+        reader.start()
+        try:
+            player.stdin.write(f"{url}\n".encode())
+            player.stdin.flush()
+            frame = position = False
+            deadline = time.monotonic() + 30
+            while not (frame and position) and (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    line = lines.get(timeout=remaining)
+                except Empty:
+                    break
+                if line is None:
+                    raise RuntimeError("TorrPlayer exited before producing a frame and progress")
+                if line.startswith(b"{"):
+                    event = json.loads(line)
+                    if event["event"] == "position":
+                        position |= 0 < event["position"] <= event["duration"]
+                else:
+                    print(line.decode(errors="replace").rstrip())
+                    frame |= line.rstrip() == b"TorrPlayer received its first video frame"
+            if not (frame and position):
+                raise TimeoutError(f"TorrPlayer playback timed out (frame={frame}, position={position})")
+
+            player.stdin.close()
+            if player.wait(timeout=15):
+                raise RuntimeError(f"TorrPlayer exited with status {player.returncode}")
+            reader.join(timeout=5)
+            if reader.is_alive():
+                raise RuntimeError("TorrPlayer left its output open after exiting")
+            events = [json.loads(line) for line in iter(lines.get_nowait, None) if line.startswith(b"{")]
+            if sum(event["event"] == "closed" for event in events) != 1:
+                raise RuntimeError("TorrPlayer did not report exactly one clean close")
+            if renderer_running():
+                raise RuntimeError("TorrPlayer left a renderer process running")
+        finally:
+            if player.poll() is None:
+                try:
+                    subprocess.run(
+                        ["taskkill.exe", "/F", "/T", "/PID", str(player.pid)],
+                        timeout=5,
+                        check=False,
+                    )
+                finally:
+                    player.kill()
+            reader.join(timeout=5)
+
+
 def main():
     executable, fixture = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
     handler = fixture_handler(fixture.read_bytes())
@@ -127,7 +202,8 @@ def main():
         serving = Thread(target=server.serve_forever)
         serving.start()
         try:
-            check_playback(executable, f"http://127.0.0.1:{server.server_port}/fixture.webm")
+            check = check_windows_playback if sys.platform == "win32" else check_playback
+            check(executable, f"http://127.0.0.1:{server.server_port}/fixture.webm")
         finally:
             server.shutdown()
             serving.join()

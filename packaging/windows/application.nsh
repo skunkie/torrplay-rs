@@ -141,6 +141,53 @@ Var TorrPlayHelpGate
   Pop $0
 !macroend
 
+!macro TorrPlayProbePlayerFile name
+  ${If} $1 == 0
+  ${AndIf} ${FileExists} "$INSTDIR\TorrPlayer\${name}"
+    ; Request write and delete access before setup changes any installed files.
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\TorrPlayer\${name}", i 0x40010000, i 0, p 0, i 3, i 0x80, p 0) p .r2'
+    ${If} $2 P= -1
+      StrCpy $1 1
+    ${Else}
+      System::Call 'kernel32::CloseHandle(p r2)'
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro TorrPlayWaitForPlayer
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $0 0
+  ${Do}
+    StrCpy $1 0
+    !insertmacro TorrPlayProbePlayerFile "torrplayer.exe"
+    !insertmacro TorrPlayProbePlayerFile "torrplay-mpv-surface.exe"
+    !insertmacro TorrPlayProbePlayerFile "libmpv-2.dll"
+    !insertmacro TorrPlayProbePlayerFile "LICENSE.LGPL"
+    !insertmacro TorrPlayProbePlayerFile "NATIVE-NOTICES.txt"
+    ${If} $1 == 0
+      ${ExitDo}
+    ${EndIf}
+    ${If} $0 >= 25
+      !insertmacro TorrPlayReleaseHelpGate
+      DetailPrint "TorrPlayer files are in use."
+      ${If} $LANGUAGE == 1049
+        MessageBox MB_ICONSTOP|MB_OK "Закройте TorrPlayer и попробуйте ещё раз." /SD IDOK
+      ${Else}
+        MessageBox MB_ICONSTOP|MB_OK "Close TorrPlayer and try again." /SD IDOK
+      ${EndIf}
+      SetErrorLevel 1
+      Abort "TorrPlayer files are in use."
+    ${EndIf}
+    IntOp $0 $0 + 1
+    Sleep 200
+  ${Loop}
+  Pop $2
+  Pop $1
+  Pop $0
+!macroend
+
 !macro TorrPlayRunSettingsCheck arguments
   Delete "$PLUGINSDIR\torrplay-error.txt"
   ; Read errors separately so nsExec only has to pass ASCII status text.
@@ -340,6 +387,7 @@ FunctionEnd
   ${EndIf}
   !insertmacro TorrPlayBlockHelp
   !ifdef TORRPLAY_WITH_PLAYER
+    !insertmacro TorrPlayWaitForPlayer
     Call TorrPlayInitPlayerChoice
   !endif
 
@@ -574,11 +622,13 @@ FunctionEnd
   Delete "$INSTDIR\TorrPlayer\torrplay-mpv-surface.exe"
   Delete "$INSTDIR\TorrPlayer\libmpv-2.dll"
   Delete "$INSTDIR\TorrPlayer\LICENSE.LGPL"
+  Delete "$INSTDIR\TorrPlayer\NATIVE-NOTICES.txt"
   RMDir "$INSTDIR\TorrPlayer"
   ${If} ${FileExists} "$INSTDIR\TorrPlayer\torrplayer.exe"
   ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\torrplay-mpv-surface.exe"
   ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\libmpv-2.dll"
   ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\LICENSE.LGPL"
+  ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\NATIVE-NOTICES.txt"
     DetailPrint "Could not remove the TorrPlayer component."
     SetErrorLevel 1
   ${EndIf}
@@ -592,6 +642,7 @@ FunctionEnd
       File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%torrplay-mpv-surface.exe"
       File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%libmpv-2.dll"
       File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%LICENSE.LGPL"
+      File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%NATIVE-NOTICES.txt"
       SetOutPath "$INSTDIR"
     ${Else}
       !insertmacro TorrPlayRemovePlayer
@@ -644,6 +695,9 @@ FunctionEnd
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} ${FileExists} "$INSTDIR\."
     !insertmacro TorrPlayBlockHelp
+    ${If} $UpdateMode <> 1
+      !insertmacro TorrPlayWaitForPlayer
+    ${EndIf}
   ${EndIf}
 !macroend
 

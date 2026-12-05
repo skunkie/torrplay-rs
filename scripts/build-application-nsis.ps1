@@ -43,7 +43,7 @@ $playerPath = $null
 if ($TorrPlayer) {
     if ($target -ne 'x86_64-pc-windows-msvc') { throw 'TorrPlayer requires an x64 Windows installer.' }
     $playerPath = (Resolve-Path -LiteralPath $TorrPlayer).Path
-    foreach ($file in 'torrplayer.exe', 'torrplay-mpv-surface.exe', 'libmpv-2.dll', 'LICENSE.LGPL') {
+    foreach ($file in 'torrplayer.exe', 'torrplay-mpv-surface.exe', 'libmpv-2.dll', 'LICENSE.LGPL', 'NATIVE-NOTICES.txt') {
         if (-not (Test-Path -LiteralPath (Join-Path $playerPath $file) -PathType Leaf)) {
             throw "The TorrPlayer runtime is missing $file."
         }

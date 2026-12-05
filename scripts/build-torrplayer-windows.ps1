@@ -3,7 +3,10 @@
 
 $ErrorActionPreference = 'Stop'
 
-$asset = 'libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip'
+$version = 'v0.42.0'
+$sourceRevision = 'b0841e8c4d156b8403dc1876c4cbd9011eb583f3'
+$release = "https://github.com/mpv-player/mpv/releases/tag/$version"
+$asset = "libmpv-$version-x86_64-w64-mingw32-lgpl.zip"
 $checksum = '8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce'
 
 function Confirm-MpvArchive {
@@ -15,13 +18,28 @@ function Confirm-MpvArchive {
 
 function Save-MpvArchive {
     param([string] $Path)
-    Invoke-WebRequest -Uri "https://github.com/mpv-player/mpv/releases/download/v0.42.0/$asset" -OutFile $Path
+    Invoke-WebRequest -Uri "https://github.com/mpv-player/mpv/releases/download/$version/$asset" -OutFile $Path
     Confirm-MpvArchive $Path
 }
 
 function Copy-MpvRuntime {
     param([string] $Sdk, [string] $Destination)
     Copy-Item -LiteralPath (Join-Path $Sdk 'libmpv-2.dll'), (Join-Path $Sdk 'LICENSE.LGPL') -Destination $Destination
+    @"
+TorrPlayer for Windows x64 uses the upstream libmpv $version build under LGPLv3.
+See LICENSE.LGPL in this directory. libmpv is dynamically linked. Close
+TorrPlayer before replacing libmpv-2.dll with an ABI-compatible x64 build.
+
+Upstream release: $release
+Archive: $asset
+Archive SHA-256: $checksum
+mpv source: https://github.com/mpv-player/mpv/tree/$sourceRevision
+Upstream LGPL build job and recipe:
+https://github.com/mpv-player/mpv/blob/$sourceRevision/.github/workflows/build.yml
+https://github.com/mpv-player/mpv/blob/$sourceRevision/ci/build-mingw64-full.sh
+FFmpeg and other dependency sources are listed in the upstream build recipe
+and in its builder image recipes at https://github.com/BtbN/FFmpeg-Builds.
+"@ | Set-Content -LiteralPath (Join-Path $Destination 'NATIVE-NOTICES.txt') -Encoding utf8
 }
 
 if (-not $IsWindows) { throw 'Run this script with PowerShell 7 on Windows.' }

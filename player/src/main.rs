@@ -940,6 +940,13 @@ impl Player {
                 let state = playback.events.state;
                 let tracks = playback.events.tracks.clone();
                 if let Some(frame) = playback.frames.as_ref().and_then(SurfaceFrames::take) {
+                    #[cfg(windows)]
+                    if self.frame.is_none()
+                        && std::env::var_os("TORRPLAYER_DIAGNOSTICS").as_deref()
+                            == Some(std::ffi::OsStr::new("1"))
+                    {
+                        eprintln!("TorrPlayer received its first video frame");
+                    }
                     if let Some(previous) = self.frame.replace(frame) {
                         let _ = window.drop_image(previous);
                     }

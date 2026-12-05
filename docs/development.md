@@ -1400,6 +1400,9 @@ stopped.
 Pushes to `feat/windows-torrplayer` run one Windows x64 job. Rust-only
 player changes run a compile check. Changes to the renderer, desktop,
 or installer build and exercise the optional component on that runner.
+Installer runs upload `torrplayer-development-windows-x64` for manual testing.
+The regular Windows x64 installer also includes TorrPlayer as an unchecked
+option. The standard x64 packaging job runs the component tests before upload.
 Run the compile check locally in a Windows x64 developer shell:
 
 ```powershell
@@ -1420,8 +1423,10 @@ notices. When supplying prebuilt notices with `-Notices`, generate them
 with `--gpui-target x86_64-pc-windows-msvc`.
 The component test uses an English-language desktop to check clean
 installs with and without TorrPlayer, quiet updates in both states,
-interactive removal, and uninstall cleanup. It starts the installed
-renderer to check that it can load its app-local libmpv DLL.
+interactive removal, and uninstall cleanup. It verifies that a locked
+component leaves the application installed. It plays a local video through
+the installed companion and checks for a video frame, playback progress, and
+clean shutdown.
 
 ### Developing TorrPlayer on Apple Silicon
 
