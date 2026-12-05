@@ -63,13 +63,13 @@ jobs:
           git -C "$core" fetch --depth 1 https://github.com/Homebrew/homebrew-core.git "$HOMEBREW_CORE_REVISION"
           # Runner images may patch local recipes such as rustup.rb.
           git -C "$core" checkout --detach --force "$HOMEBREW_CORE_REVISION"
-          # Use the pinned recipes even if the runner preinstalled these tools.
+          # Use the pinned formulae even if the runner preinstalled these tools.
           for formula in mpv ffmpeg; do
-            if [[ -n "$(brew list --versions "$formula")" ]]; then
-              brew uninstall --force --ignore-dependencies "$formula"
+            if [[ -n "$(brew list --formula --versions "$formula")" ]]; then
+              brew uninstall --formula --force --ignore-dependencies "$formula"
             fi
           done
-          brew install "$BREW_BUILD_OPTION" mpv ffmpeg
+          brew install --formula "$BREW_BUILD_OPTION" homebrew/core/mpv homebrew/core/ffmpeg
           printf '%s/bin\n' "$(brew --prefix ffmpeg)" >> "$GITHUB_PATH"
       - name: Build and check the player
         shell: bash
