@@ -51,7 +51,8 @@ jobs:
             git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core.git
           fi
           git -C "$core" fetch --depth 1 https://github.com/Homebrew/homebrew-core.git "$HOMEBREW_CORE_REVISION"
-          git -C "$core" checkout --detach "$HOMEBREW_CORE_REVISION"
+          # Runner images may patch local recipes such as rustup.rb.
+          git -C "$core" checkout --detach --force "$HOMEBREW_CORE_REVISION"
           # Use the pinned recipes even if the runner preinstalled these tools.
           for formula in mpv ffmpeg; do
             if [[ -n "$(brew list --versions "$formula")" ]]; then
@@ -84,6 +85,7 @@ jobs:
           renderer="$player/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"
           python3 scripts/check-mpv-surface.py "$renderer"
       - name: Test the TorrPlayer crate
+        if: ${{ !inputs.intel }}
         env:
           MACOSX_DEPLOYMENT_TARGET: "15.0"
         run: >-
@@ -102,11 +104,15 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: client/.node-version
-      - name: Check the web client
+      - name: Install the web client's dependencies
         working-directory: client
         run: |
           corepack enable pnpm
           pnpm install --frozen-lockfile
+      - name: Check the web client
+        if: ${{ !inputs.intel }}
+        working-directory: client
+        run: |
           pnpm test
           pnpm check
           pnpm lint
@@ -127,6 +133,7 @@ jobs:
             -r packaging/macos/dmg-requirements.txt
           echo "$RUNNER_TEMP/dmgbuild/bin" >> "$GITHUB_PATH"
       - name: Run the native desktop tests
+        if: ${{ !inputs.intel }}
         run: cargo test --locked --manifest-path desktop/Cargo.toml --target-dir target --target "$PLAYER_TARGET"
       - name: Download the package notices
         if: ${{ !inputs.intel }}

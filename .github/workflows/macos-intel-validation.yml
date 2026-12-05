@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+# SPDX-License-Identifier: MIT
+
+name: Intel macOS DMG validation
+
+on:
+  push:
+    branches: [feat/intel-macos-torrplayer]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  inputs:
+    name: Build the web bundle and macOS Help
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+      PANDOC_VERSION: 3.12.1
+      PANDOC_SHA256: d0c90410e90204c9ca83b8539fac5c7aed01fd537207e4585849f8abc5df20b8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: client/.node-version
+      - name: Build the production web bundle
+        working-directory: client
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Render the macOS offline Help
+        run: |
+          pandoc_bin=$(scripts/install-pandoc.sh "$PANDOC_VERSION" "$PANDOC_SHA256" "$RUNNER_TEMP")
+          PATH="$pandoc_bin:$PATH" python3 scripts/build-reference.py html \
+            --platform macos --edition application target/reference/macos
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-reference
+          path: target/reference/macos
+          if-no-files-found: error
+          retention-days: 7
+
+  dmg:
+    name: Build and smoke-test the Intel DMG
+    needs: inputs
+    uses: ./.github/workflows/macos-torrplayer-package.yml
+    with:
+      intel: true

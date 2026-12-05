@@ -10,11 +10,6 @@ on:
       - main
   pull_request:
   workflow_dispatch:
-    inputs:
-      intel_macos_validation:
-        description: Build and smoke-test the Intel macOS DMG
-        type: boolean
-        default: false
   workflow_call:
 
 permissions:
@@ -620,14 +615,6 @@ jobs:
     name: Application package (macOS Apple Silicon with TorrPlayer)
     needs: [package-references, web-client-build, package-notices]
     uses: ./.github/workflows/macos-torrplayer-package.yml
-
-  macos-intel-validation:
-    name: Intel macOS DMG validation
-    if: github.event_name == 'workflow_dispatch' && inputs.intel_macos_validation
-    needs: [package-references, web-client-build]
-    uses: ./.github/workflows/macos-torrplayer-package.yml
-    with:
-      intel: true
 
   macos-package:
     name: Application package (macOS universal)

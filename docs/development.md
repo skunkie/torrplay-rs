@@ -1561,11 +1561,12 @@ The package with bundled TorrPlayer targets Apple Silicon on macOS 26 or later.
 
 ### Intel macOS package validation
 
-Run the **CI** workflow manually with `intel_macos_validation=true` for
-the branch under test. The `macos-26-intel` job checks the mounted DMG,
-starts the bundled desktop application, and plays a local fixture through
-TorrPlayer. On success it uploads `validation-macos-intel-dmg` and the
-matching runtime source archive as workflow artifacts.
+The **Intel macOS DMG validation** workflow runs on pushes to
+`feat/intel-macos-torrplayer`. One Linux job prepares the web bundle and
+macOS Help. The `macos-26-intel` job checks the mounted DMG, starts the
+bundled desktop application, and plays a local fixture through TorrPlayer.
+On success it uploads `validation-macos-intel-dmg` and the matching runtime
+source archive as workflow artifacts.
 
 Build an Intel test image on an Intel Mac running macOS 26 with Xcode 26.
 Prepare the web bundle, offline Help, and DMG tools as for the Apple
