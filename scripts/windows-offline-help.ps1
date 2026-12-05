@@ -68,10 +68,38 @@ namespace TorrPlaySmoke
         void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PropertyKey
+    {
+        public Guid Format;
+        public uint Id;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PropVariant
+    {
+        public ushort Type;
+        private ushort reserved1, reserved2, reserved3;
+        public IntPtr Value;
+        private IntPtr unionPadding;
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IPropertyStore
+    {
+        void GetCount(out uint count);
+        void GetAt(uint index, out PropertyKey key);
+        void GetValue(ref PropertyKey key, out PropVariant value);
+    }
+
     public static class ShellLink
     {
         [DllImport("kernel32.dll")]
         public static extern ushort GetUserDefaultUILanguage();
+
+        [DllImport("ole32.dll")]
+        private static extern int PropVariantClear(ref PropVariant value);
 
         private static object Create()
         {
@@ -79,7 +107,26 @@ namespace TorrPlaySmoke
                 new Guid("00021401-0000-0000-C000-000000000046")));
         }
 
-        public static string[] Read(string path)
+        private static string ReadAppUserModelId(object link)
+        {
+            var key = new PropertyKey { Format = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 };
+            ((IPropertyStore)link).GetValue(ref key, out var value);
+            try
+            {
+                return value.Type switch
+                {
+                    8 => Marshal.PtrToStringBSTR(value.Value), // VT_BSTR
+                    31 => Marshal.PtrToStringUni(value.Value), // VT_LPWSTR
+                    _ => ""
+                };
+            }
+            finally
+            {
+                PropVariantClear(ref value);
+            }
+        }
+
+        public static string[] Read(string path, bool readAppUserModelId)
         {
             const uint rawPath = 4;
             var link = Create();
@@ -94,7 +141,8 @@ namespace TorrPlaySmoke
                 Marshal.ThrowExceptionForHR(result);
                 shortcut.GetArguments(arguments, arguments.Capacity);
                 shortcut.GetIconLocation(icon, icon.Capacity, out int iconIndex);
-                return new[] { target.ToString(), arguments.ToString(), icon.ToString(), iconIndex.ToString() };
+                return new[] { target.ToString(), arguments.ToString(), icon.ToString(), iconIndex.ToString(),
+                    readAppUserModelId ? ReadAppUserModelId(link) : "" };
             }
             finally
             {
@@ -173,11 +221,15 @@ namespace TorrPlaySmoke
 }
 
 function Assert-ShortcutTarget([string] $Path, [string] $HelpFile, [string] $ExpectedArguments = '',
-    [string] $ExpectedIcon = '') {
+    [string] $ExpectedIcon = '', [string] $ExpectedAppUserModelId = '') {
     Initialize-OfflineHelpInterop
-    $target, $arguments, $icon, $index = [TorrPlaySmoke.ShellLink]::Read($Path)
+    $target, $arguments, $icon, $index, $appUserModelId = [TorrPlaySmoke.ShellLink]::Read(
+        $Path, ($ExpectedAppUserModelId -ne ''))
     if ($target -ne $HelpFile -or $arguments -ne $ExpectedArguments) {
         Fail "expected Help shortcut target '$HelpFile' with arguments '$ExpectedArguments', got '$target' with arguments '$arguments'"
+    }
+    if ($ExpectedAppUserModelId -and $appUserModelId -cne $ExpectedAppUserModelId) {
+        Fail "expected AppUserModelID '$ExpectedAppUserModelId' for '$Path', got '$appUserModelId'"
     }
     if ($ExpectedIcon -and ($index -ne '0' -or -not $icon -or
             -not (Test-Path -LiteralPath $icon -PathType Leaf) -or

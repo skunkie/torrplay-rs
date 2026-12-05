@@ -421,6 +421,11 @@ jobs:
         with:
           name: web-client-dist
           path: client/dist
+      - name: Test Help taskbar property cleanup
+        working-directory: desktop
+        run: >-
+          cargo test --locked --no-default-features --features client --bin torrplay-desktop
+          -- help_viewer::windows_taskbar::tests::taskbar_properties_are_cleared_on_window_close_and_explicit_exit --exact
       - name: Install the Tauri CLI
         run: python scripts/install-tauri-cli.py
       - name: Download the package notices

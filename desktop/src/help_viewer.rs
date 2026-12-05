@@ -371,7 +371,7 @@ fn open_window(
         .title(language.title())
         .inner_size(1050.0, 780.0)
         .min_inner_size(360.0, 400.0)
-        .visible(request.is_none())
+        .visible(request.is_none() && !cfg!(windows))
         .initialization_script(include_str!("help-viewer.js"))
         .on_navigation(|url| navigation_language(url).is_some())
         .on_new_window(|_, _| NewWindowResponse::Deny)
@@ -414,8 +414,13 @@ fn open_window(
         .build()?;
     #[cfg(windows)]
     {
-        set_taskbar_icon(&window)?;
+        set_windows_large_icon(&window)?;
+        if let Err(error) = windows_taskbar::set_identity(&window, language) {
+            eprintln!("TorrPlay Help: {error:#}");
+        }
         install_windows_find_shortcut(&window)?;
+        window.show()?;
+        let _ = window.set_focus();
     }
     drop(window);
     Ok(())
@@ -458,7 +463,7 @@ fn set_dock_icon() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn set_taskbar_icon(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+fn set_windows_large_icon(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         ICON_BIG, ICON_SMALL, SendMessageW, WM_GETICON, WM_SETICON,
     };
@@ -473,6 +478,266 @@ fn set_taskbar_icon(window: &tauri::WebviewWindow) -> tauri::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_taskbar {
+    use std::ffi::OsString;
+
+    use anyhow::Context;
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, PROPERTYKEY, WPARAM},
+            Storage::EnhancedStorage::{
+                PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
+                PKEY_AppUserModel_RelaunchDisplayNameResource,
+                PKEY_AppUserModel_RelaunchIconResource,
+            },
+            System::{Com::StructuredStorage::PROPVARIANT, Variant::VT_LPWSTR},
+            UI::{
+                Shell::{
+                    DefSubclassProc,
+                    PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+                    RemoveWindowSubclass, SHStrDupW, SetWindowSubclass,
+                },
+                WindowsAndMessaging::WM_DESTROY,
+            },
+        },
+        core::HSTRING,
+    };
+
+    use super::Language;
+
+    const PROPERTIES: [PROPERTYKEY; 4] = [
+        PKEY_AppUserModel_RelaunchIconResource,
+        PKEY_AppUserModel_RelaunchCommand,
+        PKEY_AppUserModel_RelaunchDisplayNameResource,
+        // Setting the ID tells the shell to refresh the window's metadata.
+        PKEY_AppUserModel_ID,
+    ];
+
+    pub(super) fn set_identity(
+        window: &tauri::WebviewWindow,
+        language: Language,
+    ) -> anyhow::Result<()> {
+        let executable = std::env::current_exe()?;
+        let icon_path = executable
+            .parent()
+            .context("finding the installed Help icon")?
+            .join("help")
+            .join("help.ico");
+        let mut icon = icon_path.into_os_string();
+        icon.push(",0");
+        let mut command = OsString::from("\"");
+        command.push(&executable);
+        command.push("\" --offline-help");
+        let id = if cfg!(feature = "client") {
+            "org.torrplay.client.help"
+        } else {
+            "org.torrplay.desktop.help"
+        };
+        let values = [
+            HSTRING::from(icon),
+            HSTRING::from(command),
+            HSTRING::from(language.title()),
+            HSTRING::from(id),
+        ];
+        // SAFETY: Tauri creates and configures this window on its UI thread.
+        unsafe { set_properties(window.hwnd()?, values) }
+    }
+
+    unsafe fn set_properties(
+        handle: HWND,
+        values: [HSTRING; PROPERTIES.len()],
+    ) -> anyhow::Result<()> {
+        // SAFETY: The caller owns the live window on this thread. SHStrDupW
+        // allocates each string for the PROPVARIANT, which frees it after
+        // SetValue copies it.
+        unsafe {
+            let store: IPropertyStore = SHGetPropertyStoreForWindow(handle)
+                .context("getting the Help window's taskbar properties")?;
+            // Install teardown before writing anything so partial writes are also
+            // cleared when the window closes.
+            anyhow::ensure!(
+                SetWindowSubclass(handle, Some(on_destroy), 0, 0).as_bool(),
+                "could not register Help taskbar property cleanup"
+            );
+            for (key, value) in PROPERTIES.into_iter().zip(values) {
+                let mut property = PROPVARIANT::default();
+                let string = SHStrDupW(&value)?;
+                let inner = &mut *property.Anonymous.Anonymous;
+                inner.vt = VT_LPWSTR;
+                inner.Anonymous.pwszVal = string;
+                store
+                    .SetValue(&key, &property)
+                    .context("setting the Help window's taskbar properties")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_identity(window: &tauri::WebviewWindow) {
+        if let Ok(handle) = window.hwnd() {
+            // SAFETY: The exit callback runs on the Help window's UI thread.
+            unsafe { clear_properties(handle) };
+        }
+    }
+
+    unsafe fn clear_properties(handle: HWND) {
+        // SAFETY: The caller runs on the live window's owning thread. Only
+        // clear properties once, through either destruction or app exit.
+        unsafe {
+            if !RemoveWindowSubclass(handle, Some(on_destroy), 0).as_bool() {
+                return;
+            }
+            if let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(handle) {
+                let empty = PROPVARIANT::default();
+                for key in PROPERTIES.iter().rev() {
+                    let _ = store.SetValue(key, &empty);
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn on_destroy(
+        handle: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        // SAFETY: Windows calls this on the owning thread before default
+        // message handling, while the HWND and its subclass chain are live.
+        unsafe {
+            if message == WM_DESTROY {
+                clear_properties(handle);
+            }
+            DefSubclassProc(handle, message, wparam, lparam)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::{
+            Win32::{
+                System::{
+                    Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+                    Variant::VT_EMPTY,
+                },
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPED,
+                },
+            },
+            core::{PCWSTR, w},
+        };
+
+        unsafe fn properties_are_empty(handle: HWND) -> bool {
+            // SAFETY: The test owns the live window on this thread.
+            unsafe {
+                SHGetPropertyStoreForWindow::<IPropertyStore>(handle).is_ok_and(|store| {
+                    PROPERTIES.iter().all(|key| {
+                        store
+                            .GetValue(key)
+                            .is_ok_and(|value| value.Anonymous.Anonymous.vt == VT_EMPTY)
+                    })
+                })
+            }
+        }
+
+        unsafe extern "system" fn observe_destruction(
+            handle: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            id: usize,
+            data: usize,
+        ) -> LRESULT {
+            // SAFETY: DestroyWindow runs synchronously on this test thread.
+            // The observer's data points to the test's live Boolean.
+            unsafe {
+                if message == WM_DESTROY {
+                    *(data as *mut bool) = properties_are_empty(handle);
+                    let _ = RemoveWindowSubclass(handle, Some(observe_destruction), id);
+                }
+                DefSubclassProc(handle, message, wparam, lparam)
+            }
+        }
+
+        #[test]
+        fn taskbar_properties_are_cleared_on_window_close_and_explicit_exit() -> anyhow::Result<()>
+        {
+            // SAFETY: Each hidden test window and its COM objects stay on this thread.
+            unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+                let result = (|| {
+                    for explicit_exit in [false, true] {
+                        let mut empty_at_destruction = false;
+                        let handle = CreateWindowExW(
+                            WINDOW_EX_STYLE::default(),
+                            w!("STATIC"),
+                            PCWSTR::null(),
+                            WS_OVERLAPPED,
+                            0,
+                            0,
+                            0,
+                            0,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )?;
+                        let result = (|| -> anyhow::Result<()> {
+                            anyhow::ensure!(
+                                SetWindowSubclass(
+                                    handle,
+                                    Some(observe_destruction),
+                                    0,
+                                    (&raw mut empty_at_destruction) as usize
+                                )
+                                .as_bool(),
+                                "could not observe Help window destruction"
+                            );
+                            set_properties(
+                                handle,
+                                ["test.ico,0", "test.exe", "Test Help", "TorrPlay.Test.Help"]
+                                    .map(HSTRING::from),
+                            )?;
+                            anyhow::ensure!(
+                                !properties_are_empty(handle),
+                                "test window has no taskbar properties"
+                            );
+                            if explicit_exit {
+                                // Exercise the helper used by the Help exit hook
+                                // directly on the live test window.
+                                clear_properties(handle);
+                                anyhow::ensure!(
+                                    properties_are_empty(handle),
+                                    "properties survived explicit exit cleanup"
+                                );
+                            }
+                            Ok(())
+                        })();
+                        let destroyed = DestroyWindow(handle);
+                        if destroyed.is_err() {
+                            let _ = RemoveWindowSubclass(handle, Some(observe_destruction), 0);
+                        }
+                        result?;
+                        destroyed?;
+                        anyhow::ensure!(
+                            empty_at_destruction,
+                            "properties survived window destruction"
+                        );
+                    }
+                    Ok(())
+                })();
+                CoUninitialize();
+                result
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -634,6 +899,12 @@ fn run(
         if matches!(event, tauri::RunEvent::Ready)
             && let Some((preference, request, readiness)) = launch.take()
         {
+            #[cfg(windows)]
+            if let Ok(mut application) = application.lock() {
+                // Queue installer shutdown on this event loop once it can
+                // create a window with shell properties.
+                *application = Some(handle.clone());
+            }
             #[cfg(target_os = "macos")]
             if let Err(reason) = set_dock_icon() {
                 eprintln!("{reason:#}");
@@ -654,12 +925,6 @@ fn run(
                 }
                 Ok(())
             });
-            #[cfg(windows)]
-            if start.is_ok()
-                && let Ok(mut application) = application.lock()
-            {
-                *application = Some(handle.clone());
-            }
             if let Err(reason) = start {
                 *error.borrow_mut() = Some(reason);
                 handle.exit(1);
@@ -670,10 +935,15 @@ fn run(
             instance.take();
         }
         #[cfg(windows)]
-        if matches!(event, tauri::RunEvent::Exit)
-            && let Ok(mut application) = application.lock()
-        {
-            *application = None;
+        if matches!(event, tauri::RunEvent::Exit) {
+            // AppHandle::exit can stop the event loop with the HWND still
+            // alive, including when setup asks Help to shut down.
+            if let Some(window) = handle.get_webview_window(WINDOW) {
+                windows_taskbar::clear_identity(&window);
+            }
+            if let Ok(mut application) = application.lock() {
+                *application = None;
+            }
         }
     });
     if let Some(error) = startup_error.take() {
@@ -705,14 +975,15 @@ fn run_with_setup_guard(
         threads.spawn(move || {
             while stop.recv_timeout(Duration::from_millis(100)) == Err(RecvTimeoutError::Timeout) {
                 if torrplay_help_install::updating(executable).unwrap_or(true) {
-                    if let Ok(application) = watcher.lock()
-                        && let Some(handle) = application.as_ref()
-                    {
+                    let application = watcher.lock().unwrap_or_else(|error| error.into_inner());
+                    if let Some(handle) = application.clone() {
+                        drop(application);
                         handle.exit(0);
                         break;
                     }
                     // Setup can also arrive before the event loop or during the
-                    // recovery dialog. Both own the same executable lease.
+                    // recovery dialog. Hold the lock until exit so window
+                    // creation cannot publish an app handle in the meantime.
                     std::process::exit(0);
                 }
             }

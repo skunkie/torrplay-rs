@@ -14,10 +14,12 @@
 !define TORRPLAY_SERVICE_UPGRADE_KEY "SOFTWARE\Classes\Installer\UpgradeCodes\429B3AFCDCF29C7448334311C00CF8B9"
 
 !include nsDialogs.nsh
+!include "Win\Propkey.nsh"
 !define TORRPLAY_SETTINGS_TIMEOUT 15000
 !define TORRPLAY_HELP_SHORTCUT_EN "TorrPlay Help"
 !define TORRPLAY_HELP_SHORTCUT_RU "Справка TorrPlay"
 !define TORRPLAY_HELP_ARGUMENT "--offline-help"
+!define TORRPLAY_HELP_APP_ID "${BUNDLEID}.help"
 !define TORRPLAY_HELP_SHORTCUT_KEY "Software\${BUNDLEID}\OfflineHelp"
 !define TORRPLAY_HELP_UNREADABLE "unreadable"
 
@@ -468,8 +470,62 @@ FunctionEnd
   Pop $0
 !macroend
 
+; Match the window's AppUserModelID so Start menu pins and the running Help
+; window group together on the taskbar. Return the HRESULT in $3.
+!macro TorrPlaySetHelpShortcutAppId link
+  Push $2
+  Push $4
+  Push $5
+  Push $6
+  ${IUnknown::QueryInterface} ${link} '("${IID_IPropertyStore}", .r2).r3'
+  ${If} $3 = 0
+    System::Call 'oleaut32::SysAllocString(w "${TORRPLAY_HELP_APP_ID}") p .r5'
+    ${If} $5 P<> 0
+      System::Call '*${SYSSTRUCT_PROPERTYKEY}(${PKEY_AppUserModel_ID}) p .r4'
+      ; PROPVARIANT has four WORDs followed by a two-pointer union.
+      ; Store the BSTR using the native pointer width.
+      System::Call '*(&i2 ${VT_BSTR}, &i2, &i2, &i2, p r5, p) p .r6'
+      ${IPropertyStore::SetValue} $2 '($4, $6).r3'
+      System::Free $6
+      System::Free $4
+      System::Call 'oleaut32::SysFreeString(p r5)'
+      ${If} $3 = 0
+        ${IPropertyStore::Commit} $2 '().r3'
+      ${EndIf}
+    ${Else}
+      StrCpy $3 -2147024882 ; E_OUTOFMEMORY
+    ${EndIf}
+    ${IUnknown::Release} $2 ""
+  ${EndIf}
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $2
+!macroend
+
 !macro TorrPlayMatchHelpShortcutTarget path target output
   !insertmacro TorrPlayInspectHelpShortcut "${path}" "${target}" "" ${output}
+!macroend
+
+; Inspect the loaded link without resolving or changing its target. Uses $2
+; and $3 as scratch registers.
+!macro TorrPlayMatchLoadedHelpShortcutTarget link target output
+  StrCpy ${output} "${TORRPLAY_HELP_UNREADABLE}"
+  ${IShellLink::GetPath} ${link} '(.r2, ${NSIS_MAX_STRLEN}, 0, ${SLGP_RAWPATH}).r3'
+  ${If} $3 >= 0
+    StrCpy ${output} 0
+    ${If} $3 = 0
+    ${AndIf} $2 == "${target}"
+      ; The regular TorrPlay shortcut points to the same executable.
+      ${IShellLink::GetArguments} ${link} '(.r2, ${NSIS_MAX_STRLEN}).r3'
+      ${If} $3 < 0
+        StrCpy ${output} "${TORRPLAY_HELP_UNREADABLE}"
+      ${ElseIf} $3 = 0
+      ${AndIf} $2 S== "${TORRPLAY_HELP_ARGUMENT}"
+        StrCpy ${output} 1
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 !macro TorrPlayInspectHelpShortcut path target icon output
@@ -485,31 +541,30 @@ FunctionEnd
       ; STGM_READ is zero. Allow other processes to keep the shortcut open.
       ${IPersistFile::Load} $1 '("${path}", ${STGM_SHARE_DENY_NONE}).r3'
       ${If} $3 = 0
-        ${IShellLink::GetPath} $0 '(.r2, ${NSIS_MAX_STRLEN}, 0, ${SLGP_RAWPATH}).r3'
-        ${If} $3 >= 0
-          StrCpy ${output} 0
-          ${If} $3 = 0
-          ${AndIf} $2 == "${target}"
-            ; The regular TorrPlay shortcut points to the same executable.
-            ${IShellLink::GetArguments} $0 '(.r2, ${NSIS_MAX_STRLEN}).r3'
-            ${If} $3 < 0
-              StrCpy ${output} "${TORRPLAY_HELP_UNREADABLE}"
-            ${ElseIf} $3 = 0
-            ${AndIf} $2 S== "${TORRPLAY_HELP_ARGUMENT}"
-              StrCpy ${output} 1
-              !if "${icon}" != ""
-                ; The shortcut still matches if the optional icon write fails.
+        !insertmacro TorrPlayMatchLoadedHelpShortcutTarget $0 "${target}" ${output}
+        !if "${icon}" != ""
+          ${If} ${output} = 1
+            ; Reload for the write only after verifying ownership read-only.
+            ${IPersistFile::Load} $1 '("${path}", ${STGM_READWRITE}).r3'
+            ${If} $3 = 0
+              ; Recheck in case the shortcut changed between the loads.
+              !insertmacro TorrPlayMatchLoadedHelpShortcutTarget $0 "${target}" ${output}
+              ${If} ${output} = 1
                 ${IShellLink::SetIconLocation} $0 '("${icon}", 0).r3'
+                ${If} $3 = 0
+                  !insertmacro TorrPlaySetHelpShortcutAppId $0
+                ${EndIf}
                 ${If} $3 = 0
                   ${IPersistFile::Save} $1 '("${path}", 1).r3'
                 ${EndIf}
-                ${If} $3 != 0
-                  DetailPrint "Could not update the Help shortcut icon at ${path} (HRESULT $3)."
-                ${EndIf}
-              !endif
+              ${EndIf}
+            ${EndIf}
+            ; A write failure does not change whether the shortcut matched.
+            ${If} $3 != 0
+              DetailPrint "Could not update the Help shortcut icon and AppUserModelID at ${path} (HRESULT $3)."
             ${EndIf}
           ${EndIf}
-        ${EndIf}
+        !endif
       ${EndIf}
       ${IUnknown::Release} $1 ""
     ${EndIf}
@@ -604,6 +659,7 @@ FunctionEnd
     ClearErrors
     CreateShortCut "$R0" "$INSTDIR\${MAINBINARYNAME}.exe" "${TORRPLAY_HELP_ARGUMENT}" "$INSTDIR\help\help.ico"
     ${IfNot} ${Errors}
+      !insertmacro TorrPlayInspectHelpShortcut "$R0" "$INSTDIR\${MAINBINARYNAME}.exe" "$INSTDIR\help\help.ico" $R1
       !insertmacro TorrPlayReadHelpShortcutId "$R0" $R1
       ${If} $R1 != ""
       ${AndIf} $R1 != "${TORRPLAY_HELP_UNREADABLE}"

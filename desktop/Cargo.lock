@@ -5918,6 +5918,7 @@ dependencies = [
  "tracing-subscriber",
  "webkit2gtk",
  "webview2-com",
+ "windows",
  "windows-core",
  "windows-service",
  "windows-sys 0.61.2",
