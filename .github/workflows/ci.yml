@@ -396,6 +396,7 @@ jobs:
           cache-workspaces: |
             .
             desktop
+            player -> ../target/gpui-player
       - name: Download the production web bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -415,11 +416,22 @@ jobs:
           path: target/reference/msi
       - name: Build the installer
         shell: pwsh
+        env:
+          RUNNER_IMAGE: ${{ matrix.os }}
         run: |
-          scripts/build-service-msi.ps1 target/msi/torrplay-service.msi -Notices target/package-notices/THIRD-PARTY-NOTICES.txt
+          if ($env:RUNNER_IMAGE -eq 'windows-11-arm') {
+            scripts/build-service-msi.ps1 target/msi/torrplay-service.msi -Notices target/package-notices/THIRD-PARTY-NOTICES.txt
+          } else {
+            scripts/build-torrplayer-windows.ps1
+            scripts/build-service-msi.ps1 target/msi/torrplay-service.msi `
+              -Notices target/package-notices/x86_64-pc-windows-msvc/THIRD-PARTY-NOTICES.txt `
+              -TorrPlayer target/torrplayer-windows
+          }
       # Change the notices in the test-only MSI so the upgrade verifies replacement.
       - name: Build a later installer to upgrade to
         shell: pwsh
+        env:
+          RUNNER_IMAGE: ${{ matrix.os }}
         run: |
           $next = (Get-Content -Raw target/reference/msi/upgrade/version.txt).Trim()
           $originalNotices = 'target/msi/torrplay-service.msi.notices.txt'
@@ -427,7 +439,8 @@ jobs:
           Copy-Item -LiteralPath $originalNotices -Destination $fixture
           Add-Content -LiteralPath $fixture -Value "MSI upgrade test fixture." -Encoding utf8NoBOM
           $upgrade = 'target/msi/torrplay-service-next.msi'
-          scripts/build-service-msi.ps1 $upgrade -Version $next -Notices $fixture -HelpFile target/reference/msi/upgrade/help/index.html
+          $player = if ($env:RUNNER_IMAGE -ne 'windows-11-arm') { @{ TorrPlayer = 'target/torrplayer-windows' } } else { @{} }
+          scripts/build-service-msi.ps1 $upgrade -Version $next -Notices $fixture -HelpFile target/reference/msi/upgrade/help/index.html @player
           if ((Get-FileHash "$upgrade.notices.txt").Hash -eq (Get-FileHash $originalNotices).Hash) {
             throw 'The upgrade test requires different notices in the two packages'
           }
@@ -435,7 +448,9 @@ jobs:
       # edition on it.
       - name: Install, upgrade, and remove the service edition
         shell: pwsh
-        run: scripts/test-windows-service.ps1 -Package target/msi/torrplay-service.msi -Upgrade target/msi/torrplay-service-next.msi -Wizard
+        env:
+          RUNNER_IMAGE: ${{ matrix.os }}
+        run: scripts/test-windows-service.ps1 -Package target/msi/torrplay-service.msi -Upgrade target/msi/torrplay-service-next.msi -Wizard -WithTorrPlayer:($env:RUNNER_IMAGE -ne 'windows-11-arm')
       - name: Upload the tested installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

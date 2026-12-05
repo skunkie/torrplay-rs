@@ -102,10 +102,11 @@ GPUI when the companion is available on X11 or XWayland. The standalone
 macOS application offers installed players in the universal macOS 15+
 package. The Apple Silicon package for macOS 26 or later also offers
 bundled TorrPlayer. The standalone Windows x64 application can offer
-TorrPlayer when its optional component is installed. The Windows ARM64
-application, service clients, and remote Tauri window use the built-in
-player. Headless server and service packages
-have no player dependency. Remote windows follow
+TorrPlayer when its optional component is installed. The Windows x64
+Service MSI offers the same optional companion for its client when connected
+to the verified local service over loopback. Windows ARM64, other service
+clients, and remote Tauri windows use the built-in player. Service-only
+installs have no player dependency. Remote windows follow
 [ADR 15](0015-remote-service-client.md#local-integration).
 
 Accept a native launch only for an explicit user playback action

@@ -275,9 +275,12 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
         });
     #[cfg(windows)]
     let builder = builder.initialization_script(help_script);
-    #[cfg(all(
-        any(target_os = "linux", target_os = "macos", windows),
-        feature = "engine"
+    #[cfg(any(
+        all(
+            feature = "engine",
+            any(target_os = "linux", target_os = "macos", windows)
+        ),
+        all(windows, feature = "windows-client-player")
     ))]
     let builder = match app.try_state::<crate::player_choice::NativePlayers>() {
         Some(players) => builder.initialization_script(players.initialization_script()),

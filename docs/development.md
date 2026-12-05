@@ -1403,6 +1403,13 @@ or installer build and exercise the optional component on that runner.
 Installer runs upload `torrplayer-development-windows-x64` for manual testing.
 The regular Windows x64 installer also includes TorrPlayer as an unchecked
 option. The standard x64 packaging job runs the component tests before upload.
+Changes to the Service MSI packaging run the x64 MSI flow in the same focused
+workflow and upload `torrplayer-development-service-windows-x64`. The x64
+Service MSI offers TorrPlayer under **TorrPlay Client** in Custom Setup with
+the feature off by default. For an unattended install use
+`ADDLOCAL=Service,Client,TorrPlayer`. Locally, pass
+`-TorrPlayer target/torrplayer-windows` to `scripts/build-service-msi.ps1`
+after building the companion and staging the Service Help.
 Run the compile check locally in a Windows x64 developer shell:
 
 ```powershell

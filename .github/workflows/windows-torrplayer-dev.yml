@@ -16,6 +16,7 @@ on:
       - client/e2e/fixtures/test-pattern.webm
       - desktop/**
       - packaging/windows/application.nsh
+      - packaging/windows/*.wxs
       - player/Cargo.lock
       - player/Cargo.toml
       - player/build.rs
@@ -25,9 +26,12 @@ on:
       - player/src/**
       - rust-toolchain.toml
       - scripts/build-application-nsis.ps1
+      - scripts/build-service-msi.ps1
       - scripts/build-torrplayer-windows.ps1
       - scripts/check-torrplayer-playback.py
       - scripts/test-application-nsis.ps1
+      - scripts/test-windows-service.ps1
+      - scripts/press-webview-f1.mjs
       - scripts/test-windows-installer-wizard.ps1
 
 permissions:
@@ -62,7 +66,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the comparison base.' }
           $paths = git diff --name-only FETCH_HEAD HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Could not read the changed files.' }
-          $installer = [bool]($paths -match '^(\.github/workflows/(ci|windows-torrplayer-dev)\.yml$|about\.toml$|client/e2e/fixtures/test-pattern\.webm$|desktop/|packaging/windows/application\.nsh$|player/(build\.rs|mpv-surface\.c|torrplayer-windows\.(manifest|rc))$|scripts/(build-application-nsis|build-torrplayer-windows|test-application-nsis|test-windows-installer-wizard)\.ps1$|scripts/check-torrplayer-playback\.py$)')
+          $msi = [bool]($paths -match '^(desktop/src/(client|owner)\.rs$|packaging/windows/[^/]+\.wxs$|scripts/(build-service-msi|test-windows-service)\.ps1$|scripts/press-webview-f1\.mjs$)')
+          $installer = $msi -or [bool]($paths -match '^(\.github/workflows/(ci|windows-torrplayer-dev)\.yml$|about\.toml$|client/e2e/fixtures/test-pattern\.webm$|desktop/|packaging/windows/application\.nsh$|player/(build\.rs|mpv-surface\.c|torrplayer-windows\.(manifest|rc))$|scripts/(build-application-nsis|build-torrplayer-windows|test-application-nsis|test-windows-installer-wizard)\.ps1$|scripts/check-torrplayer-playback\.py$)')
+          "msi=$($msi.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "installer=$($installer.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
@@ -92,6 +98,8 @@ jobs:
           pnpm build
       - name: Install the packaging tools and stage Help
         if: steps.changes.outputs.installer == 'true'
+        env:
+          BUILD_MSI: ${{ steps.changes.outputs.msi }}
         run: |
           $release = 'cargo-about-0.9.2-x86_64-pc-windows-msvc'
           $archive = Join-Path $env:RUNNER_TEMP "$release.tar.gz"
@@ -110,21 +118,50 @@ jobs:
           $env:PANDOC = Join-Path $env:RUNNER_TEMP 'pandoc-3.12.1/pandoc.exe'
           python scripts/install-tauri-cli.py
           if ($LASTEXITCODE -ne 0) { throw 'Could not install the Tauri CLI.' }
-          python scripts/build-reference.py html --platform windows --edition application target/reference/nsis
+          if ($env:BUILD_MSI -eq 'true') {
+            python scripts/build-reference.py html --platform windows --edition service target/reference/msi
+            if ($LASTEXITCODE -ne 0) { throw 'Could not build the Service MSI help.' }
+            $next = python -c 'import sys; sys.path.insert(0, "scripts"); from reference_versions import desktop_bundle_version, msi_product_version; a,b,c = msi_product_version(desktop_bundle_version(".")).split(".")[:3]; print(f"{a}.{b}.{int(c)+1}")'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not determine the MSI upgrade version.' }
+            python scripts/build-reference.py html --platform windows --edition service target/reference/msi/upgrade --version $next
+            if ($LASTEXITCODE -ne 0) { throw 'Could not build the upgraded Service MSI help.' }
+            $next | Set-Content target/reference/msi/upgrade/version.txt
+          } else {
+            python scripts/build-reference.py html --platform windows --edition application target/reference/nsis
+          }
       - name: Build and check the optional runtime
         if: steps.changes.outputs.installer == 'true'
         run: scripts/build-torrplayer-windows.ps1
       - name: Build the x64 installer
-        if: steps.changes.outputs.installer == 'true'
+        if: steps.changes.outputs.installer == 'true' && steps.changes.outputs.msi != 'true'
         run: scripts/build-application-nsis.ps1 target/nsis/torrplay-setup.exe -TorrPlayer target/torrplayer-windows
       - name: Test playback and the optional component lifecycle
-        if: steps.changes.outputs.installer == 'true'
+        if: steps.changes.outputs.installer == 'true' && steps.changes.outputs.msi != 'true'
         run: '& ./scripts/test-application-nsis.ps1 -Setup target/nsis/torrplay-setup.exe -TorrPlayerOnly:$true'
       - name: Upload the tested x64 installer
-        if: steps.changes.outputs.installer == 'true'
+        if: steps.changes.outputs.installer == 'true' && steps.changes.outputs.msi != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: torrplayer-development-windows-x64
           path: target/nsis/torrplay-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Build the x64 Service and upgrade MSIs
+        if: steps.changes.outputs.msi == 'true'
+        run: |
+          scripts/build-service-msi.ps1 target/msi/torrplay-service.msi -TorrPlayer target/torrplayer-windows
+          $next = (Get-Content -Raw target/reference/msi/upgrade/version.txt).Trim()
+          scripts/build-service-msi.ps1 target/msi/torrplay-service-next.msi -TorrPlayer target/torrplayer-windows `
+            -Version $next -Notices target/msi/torrplay-service.msi.notices.txt `
+            -HelpFile target/reference/msi/upgrade/help/index.html
+      - name: Test the Service MSI with TorrPlayer
+        if: steps.changes.outputs.msi == 'true'
+        run: scripts/test-windows-service.ps1 -Package target/msi/torrplay-service.msi -Upgrade target/msi/torrplay-service-next.msi -WithTorrPlayer
+      - name: Upload the tested x64 Service MSI
+        if: steps.changes.outputs.msi == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: torrplayer-development-service-windows-x64
+          path: target/msi/torrplay-service.msi
           if-no-files-found: error
           retention-days: 7

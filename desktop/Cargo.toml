@@ -34,6 +34,9 @@ engine = [
 # The client connects to the local service and uses the service manager to find it on
 # Windows. Build with `--no-default-features --features client`.
 client = ["dep:gtk", "dep:tauri-plugin-shell", "dep:webkit2gtk", "dep:windows-service"]
+windows-client-player = [
+    "client", "dep:getrandom", "dep:reqwest", "dep:serde", "dep:tokio", "dep:torrplay-api",
+]
 
 [build-dependencies]
 serde_json = "1"
@@ -51,7 +54,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync"], optional = true }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"], optional = true }
 torrplay = { path = "../crates/torrplay", optional = true }
 torrplay-engine = { path = "../crates/torrplay-engine", optional = true }
 torrplay-settings-file = { path = "../crates/torrplay-settings-file" }

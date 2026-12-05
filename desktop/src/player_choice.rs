@@ -1308,9 +1308,7 @@ impl NativePlayers {
                     }
                     playback.start_at = Some(start_at);
                     #[cfg(windows)]
-                    let _setup_lease = match std::env::current_exe()
-                        .and_then(|launcher| windows_player_lease(&path, &launcher))
-                    {
+                    let _setup_lease = match windows_player_lease(&path) {
                         Ok(lease) => lease,
                         Err(error) => {
                             tracing::warn!(%error, "could not lease the TorrPlayer executable");
@@ -1561,13 +1559,20 @@ fn bundled_windows_player(launcher: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn windows_player_lease(player: &Path, launcher: &Path) -> std::io::Result<fs::File> {
+fn windows_player_lease(player: &Path) -> std::io::Result<(fs::File, Option<fs::File>)> {
     use std::io::ErrorKind::WouldBlock;
     use std::os::windows::fs::OpenOptionsExt as _;
 
     // Setup creates the gate before probing the player files. Either it sees
     // this lease or we see the gate and decline to launch.
-    if torrplay_help_install::updating(launcher)? {
+    let launcher = std::env::current_exe()?;
+    // The Service MSI already gates and probes the client executable.
+    let client_lease = if cfg!(feature = "windows-client-player") {
+        Some(torrplay_help_install::viewer_lease(&launcher)?)
+    } else {
+        None
+    };
+    if torrplay_help_install::updating(&launcher)? {
         return Err(WouldBlock.into());
     }
     const FILE_SHARE_READ: u32 = 1;
@@ -1575,10 +1580,10 @@ fn windows_player_lease(player: &Path, launcher: &Path) -> std::io::Result<fs::F
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(player)?;
-    if torrplay_help_install::updating(launcher)? {
+    if torrplay_help_install::updating(&launcher)? {
         return Err(WouldBlock.into());
     }
-    Ok(lease)
+    Ok((lease, client_lease))
 }
 
 #[cfg(windows)]
@@ -1701,8 +1706,21 @@ pub(crate) async fn player_choice(
             window.label() == crate::window::MAIN_WINDOW
                 && state.capability_key == key
                 && window.url()?.origin() == state.origin.origin(),
-            "player choices require the standalone window"
+            "player choices require the trusted local window"
         );
+        #[cfg(all(windows, feature = "windows-client-player"))]
+        if matches!(&choice, Choice::ReserveLaunch { .. }) {
+            let address = state
+                .origin
+                .socket_addrs(|| None)?
+                .into_iter()
+                .next()
+                .context("the local service has no address")?;
+            ensure!(
+                tokio::task::spawn_blocking(move || crate::owner::trusted(address)).await??,
+                "the TorrPlay service no longer owns its listen address"
+            );
+        }
         let picked: Option<String> = match choice {
             #[cfg(windows)]
             Choice::PickApplication => {

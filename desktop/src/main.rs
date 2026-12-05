@@ -48,19 +48,28 @@ mod merge_patch;
 mod opening;
 #[cfg(feature = "client")]
 mod owner;
-#[cfg(all(
-    feature = "engine",
-    any(target_os = "linux", target_os = "macos", windows)
+#[cfg(any(
+    all(
+        feature = "engine",
+        any(target_os = "linux", target_os = "macos", windows)
+    ),
+    all(windows, feature = "windows-client-player")
 ))]
 mod player_choice;
-#[cfg(all(
-    feature = "engine",
-    any(target_os = "linux", target_os = "macos", windows)
+#[cfg(any(
+    all(
+        feature = "engine",
+        any(target_os = "linux", target_os = "macos", windows)
+    ),
+    all(windows, feature = "windows-client-player")
 ))]
 mod player_session;
-#[cfg(all(
-    feature = "engine",
-    any(target_os = "linux", target_os = "macos", windows)
+#[cfg(any(
+    all(
+        feature = "engine",
+        any(target_os = "linux", target_os = "macos", windows)
+    ),
+    all(windows, feature = "windows-client-player")
 ))]
 mod progress_recovery;
 mod window;

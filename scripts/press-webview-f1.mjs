@@ -5,7 +5,7 @@
 // Send a trusted F1 key event to the installed client's WebView2.
 import { setTimeout as delay } from "node:timers/promises";
 
-const [port, origin] = process.argv.slice(2);
+const [port, origin, mode] = process.argv.slice(2);
 const endpoint = new URL(`http://127.0.0.1:${port}/json/list`);
 let stage = "discovering the WebView debugger";
 const deadline = setTimeout(() => {
@@ -71,6 +71,19 @@ try {
     });
     if (result.value === true) break;
     await delay(250);
+  }
+  if (mode === "--expect-torrplayer") {
+    stage = "checking the installed TorrPlayer bridge";
+    const { result, exceptionDetails } = await call("Runtime.evaluate", {
+      expression: `window.__TORRPLAY_PLAYER_CHOICE__?.({action: "options"}).then(
+        options => options?.torrplay === true && options.installed_picker === false
+      )`,
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    if (exceptionDetails || result.value !== true) {
+      throw new Error("Installed TorrPlay Client did not offer TorrPlayer.");
+    }
   }
   stage = "sending the key event to the client WebView";
   const key = { key: "F1", code: "F1", windowsVirtualKeyCode: 112 };
