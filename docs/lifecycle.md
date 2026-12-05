@@ -1198,7 +1198,9 @@ log level. Overrides follow one rule:
   failure is an `internal-error` that leaves the settings as they were.
 - On macOS, if the DHT UDP socket returns `EADDRNOTAVAIL` while receiving,
   the DHT rebinds its socket on the same port with a capped retry delay.
-  Active torrents keep their DHT searches while the socket recovers.
+  Active torrents keep their DHT searches while the socket recovers. The
+  receive error is logged at debug level. Recovery warns once if the retry
+  delay reaches two seconds before a successful receive.
 - The log level applies at once to TorrPlay's own log messages; other
   components log only warnings and errors. While `--log-level` or
   `--log-filter` is given, the stored value changes but the option's level
