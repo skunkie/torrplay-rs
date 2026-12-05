@@ -2,20 +2,20 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Readers across torrents: the shared readahead budget, idle readers, and
+//! Readers across torrents: readahead budgets, idle readers, and
 //! the active playback signal.
 //!
-//! Every [`TorrentScheduler`] of an engine shares one [`Playback`]. A torrent's
-//! readahead budget is its readers' share of the global budget, so windows
-//! shrink as readers are added anywhere and grow back as they are released.
+//! Every [`TorrentScheduler`] of an engine shares one [`Playback`]. Memory
+//! readers share the available readahead budget across torrents. Each
+//! disk torrent divides its own budget among its readers.
 //!
 //! A reader whose stream ends cleanly, including when its client
-//! disconnects, becomes an idle reader: it keeps its position, pins, and
-//! piece priorities, and the next stream of the same file continues it. Idle
-//! readers are released after the idle timeout, when a torrent or the whole
-//! pool exceeds its idle reader limit (the oldest in that scope first), when
-//! the cache's bounded fallback needs their pins, and when their torrent
-//! stops.
+//! disconnects, becomes an idle reader. It keeps its position, any cache
+//! pins, and piece priorities. The next stream of the same file can
+//! continue it. Idle readers are released after the idle timeout, when a
+//! torrent or the whole pool exceeds its idle reader limit (oldest first
+//! in that scope), when the cache's bounded fallback needs their pins,
+//! and when their torrent stops.
 //!
 //! Active playback, the presence of any active or idle reader, is published
 //! through a [`watch`] channel as soon as reader counts change, so
@@ -51,7 +51,7 @@ pub const IDLE_READER_LIMIT_DEFAULT: usize = 16;
 /// How readers share readahead and how long idle readers stay.
 #[derive(Clone, Copy, Debug)]
 pub struct PlaybackConfig {
-    /// The readahead budget every reader of every torrent shares.
+    /// The readahead budget before subtracting memory preload pins.
     pub readahead_bytes: u64,
     /// The least a new reader, or one after a seek, reads ahead while its
     /// window ramps up to its share; zero gives every reader its share at
@@ -66,7 +66,7 @@ pub struct PlaybackConfig {
 }
 
 impl PlaybackConfig {
-    /// The lifecycle's idle reader defaults with `readahead_bytes` shared.
+    /// The lifecycle's idle reader defaults with the given readahead budget.
     pub fn new(readahead_bytes: u64) -> Self {
         Self {
             readahead_bytes,
@@ -142,21 +142,20 @@ impl Playback {
         })
     }
 
-    /// The readahead budget all readers share.
+    /// The configured readahead budget before subtracting memory preload pins.
     pub fn readahead_bytes(&self) -> u64 {
         self.readahead_bytes.load(Ordering::Acquire)
     }
 
-    /// Sets the readahead budget all readers share and rebalances every
-    /// torrent's readahead to it.
+    /// Sets the readahead budget and rebalances every torrent's windows.
     pub fn set_readahead_bytes(&self, readahead_bytes: u64) {
         self.readahead_bytes
             .store(readahead_bytes, Ordering::Release);
         self.replan_all();
     }
 
-    /// The readahead budget readers share: what preload pins leave of the
-    /// whole budget.
+    /// The budget left after memory preload pins. Memory readers share
+    /// this amount globally. Each disk torrent gets it as a separate budget.
     pub fn reader_budget(&self) -> u64 {
         self.readahead_bytes()
             .saturating_sub(self.preload_pinned.load(Ordering::Acquire))

@@ -144,8 +144,9 @@ capacity indefinitely. Other partial pieces of started torrents stay resident.
 
 ### Pinning
 
-Eviction skips pinned pieces. Every pinned range has an owner and is
-released when its owner is released, canceled, replaced, or expires:
+Eviction skips pinned pieces. Readers and preloads in memory storage
+pin cache pieces. A pin is released when its owner is released, canceled,
+replaced, or expires:
 
 - **Current pieces.** Each active or idle reader always pins the piece at
   its current position.
@@ -156,11 +157,11 @@ released when its owner is released, canceled, replaced, or expires:
   piece after its current one.
 - **Preload ranges.** From milestone 6, each active preload pins its range.
 
-The rest of a reader's readahead window has the reader's piece priority but
-no pin: its pieces stay resident through eviction order, since they were
-verified recently, rather than by a guarantee. Readahead windows are shared
-and rebalanced across concurrent readers, so their total stays within the
-readahead budget, a share of cache capacity.
+The rest of a reader's readahead window has the reader's piece priority.
+Eviction can remove those pieces. As memory readers come and go, the
+scheduler recalculates their shares of the readahead budget. A window
+covers at least the current and next pieces when both fit within the
+file, even if its share is smaller.
 
 A piece covered by several pinned ranges is pinned once. Because eviction
 works on whole pieces, `pinned_bytes` reports the full length of every
@@ -233,8 +234,8 @@ in which they started waiting.
 ### Capacity changes
 
 A change of cache capacity applies at once, to the piece cache and to the
-readahead budget, which stays half of the capacity, so every reader's
-readahead window and pins are rebalanced to the new budget.
+readahead budget, which stays half of the capacity. The scheduler
+rebalances all reader windows and the cache pins of memory readers.
 
 - **Growing** admits waiting pieces in the order the bounded fallback
   readmits them.
@@ -252,14 +253,12 @@ Usage above capacity after a shrink is bounded by the usage at the moment
 of the change. The cache checks each new charge against the capacity in
 effect.
 
-A capacity below the piece length of a torrent the engine holds is
-refused, so a shrink never leaves a torrent that cannot hold one of its
-pieces. The check and the change happen under the cache lock against the
-piece lengths the cache recorded when each torrent's storage was created. A
-torrent added concurrently is checked again against the capacity in effect
-once its storage exists, and refused or failed as [pieces longer than the
-cache](#pieces-longer-than-the-cache) describes, so neither order of the
-two leaves a torrent whose pieces exceed capacity.
+The engine refuses a capacity below the piece length of a memory torrent
+registered in the cache. The check and the change happen under the cache
+lock using the recorded piece lengths. A memory torrent added
+concurrently is checked again against the capacity in effect when its
+storage exists, as [pieces longer than the cache](#pieces-longer-than-the-cache)
+describes.
 
 The application stores a shrink only after the engine accepted it, and
 other changes before applying them, since only a shrink can be refused; a
@@ -275,15 +274,14 @@ still unavailable, the write is dropped and logged rather than failed.
 The piece then fails its hash check and is fetched again with a reservation. Patch
 P12 keeps the engine from requesting a piece while its hash is checked, the
 race that once left a peer writing to an unreserved piece and, with the cache
-full, stopped a stream. A torrent whose piece length exceeds cache capacity
-cannot stream any piece, so it is refused, as [pieces longer than the
+full, stopped a stream. A memory torrent whose piece length exceeds cache
+capacity cannot stream any piece, so it is refused, as [pieces longer than the
 cache](#pieces-longer-than-the-cache) describes.
 
 ### Pieces longer than the cache
 
-A piece is the unit of verification and eviction, so a torrent whose piece
-length exceeds cache capacity can never hold even one of its pieces. Such
-a torrent is not accepted to wait forever:
+A piece is the unit of verification and eviction. In memory storage, a
+torrent with pieces longer than the cache cannot hold even one piece:
 
 - **Uploaded torrent files** are rejected at creation as
   `unsupported-torrent`, whose detail names the piece length and the cache
@@ -296,8 +294,9 @@ a torrent is not accepted to wait forever:
 
 The check compares the piece length with cache capacity alone. A piece that
 fits the capacity but not the room left beside pinned pieces waits, as the
-bounded fallback describes. Shrinking cache capacity below a torrent's piece
-length is refused, as [capacity changes](#capacity-changes) describes.
+bounded fallback describes. The engine refuses to shrink cache capacity
+below a registered memory torrent's piece length, as [capacity changes](#capacity-changes)
+describes.
 
 ### Milestone 4 defaults
 
@@ -307,7 +306,7 @@ override the values described in the [lifecycle](../lifecycle.md#settings).
 | Parameter | Default | Notes |
 |---|---|---|
 | Cache capacity | 256 MiB | One global capacity for every torrent in memory storage |
-| Readahead budget | Half of cache capacity | Shared by every reader of every torrent; pins beyond each reader's current piece stay within it |
+| Readahead budget | Half of cache capacity | Memory readers share the available budget across torrents. Each disk torrent divides a separate budget of the same size among its readers. Memory readers' pins beyond their current pieces stay within the available budget |
 | Retained reusable buffers | At most 4 | Added to the pool only when no reservation waits. Counted in cache usage and released before eviction when more room is needed |
 | Piece wait bound | 60 seconds | A reader canceled after it; a peer that delivers none of its requested chunks for this long disconnected, which discards its partial pieces |
 | Idle timeout | 30 seconds | As the lifecycle defines |

@@ -4,13 +4,13 @@
 
 //! Readers and the pieces they need.
 //!
-//! A [`TorrentScheduler`] is a torrent's librqbit [`PieceSelector`]: the
-//! torrent requests only the pieces its readers need, most urgent first,
-//! and downloads nothing in the background. Each reader's readahead window
-//! starts at its current piece; windows share the [`Playback`]'s readahead
-//! budget across every torrent, so they shrink as readers are added anywhere
-//! and grow back as readers are released. A piece several windows cover
-//! takes its most urgent place.
+//! A [`TorrentScheduler`] is a torrent's librqbit [`PieceSelector`]. It
+//! prioritizes pieces needed by readers and preloads. Disk torrents can
+//! also download in the background when enabled and playback is idle.
+//! Each reader's readahead window starts at its current piece. Memory
+//! readers share the global [`Playback`] readahead budget, and each disk
+//! torrent divides a separate budget among its readers. A piece covered by
+//! several windows has the priority of its most urgent window.
 //!
 //! A new reader, and one after a seek, ramps its window up: it reads ahead
 //! at most twice what it has read since, and at least the playback's ramp
@@ -40,10 +40,10 @@
 //! once: their pins and priorities go even while a canceled stream's
 //! response is not being polled.
 //!
-//! Each reader pins its current piece. Within the readahead budget, readers
-//! also pin the first and last pieces of their files, which players read
-//! repeatedly for container headers and indexes, and then their next
-//! pieces. The rest of a window has priority but no pin: it stays resident
+//! Each memory reader pins its current piece. Within the readahead budget,
+//! memory readers also pin the first and last pieces of their files, which
+//! players read repeatedly for container headers and indexes, and then their
+//! next pieces. The rest of a window has priority but no pin: it stays resident
 //! through eviction order rather than a guarantee. This is ADR 5's bounded
 //! fallback taken ahead of time: every pinned piece beyond the budget is a
 //! reader's current piece, which that reader can read and leave, so pins
@@ -304,9 +304,8 @@ pub struct TorrentScheduler {
 }
 
 impl TorrentScheduler {
-    /// Creates a scheduler whose readers share `playback`'s readahead
-    /// budget with every other torrent's. Pass it as the torrent's
-    /// `piece_selector` when adding it.
+    /// Creates a scheduler registered with `playback`. Pass it as the
+    /// torrent's `piece_selector` when adding it.
     pub fn new(playback: &Arc<Playback>) -> Arc<Self> {
         let scheduler = Arc::new(Self {
             id: playback.next_scheduler_id(),
@@ -353,8 +352,8 @@ impl TorrentScheduler {
     }
 
     /// Connects the scheduler to its torrent in disk storage, laid out as
-    /// `layout`. Its readers pin nothing and take the whole readahead budget
-    /// rather than a share, since the cache never holds their pieces.
+    /// `layout`. Its readers divide a per-torrent readahead budget and
+    /// skip cache pinning.
     pub(crate) fn bind_disk(
         &self,
         layout: Layout,

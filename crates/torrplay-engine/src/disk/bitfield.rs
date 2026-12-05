@@ -2,19 +2,18 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! A disk torrent's resume bitfield: the record of its verified pieces,
-//! which lets it start without rereading its data, as ADR 9 decides.
+//! A disk torrent's resume bitfield records its verified pieces. The
+//! engine samples those pieces before using the bitfield to skip a full
+//! check at startup, as ADR 9 describes.
 //!
 //! The file sits beside the torrent's directory, named by the torrent ID
 //! with the extension `.have`, so no path from metadata can collide with
 //! it. It holds a magic number naming its format, then one bit per piece in
 //! the order of BEP 3's `bitfield` message. Setting a piece writes its byte
-//! in place, after the piece's data was written; neither is flushed, so a
-//! power loss can leave a bitfield newer than its data, which is why
-//! startup after an unclean shutdown ignores bitfields. [`flush`] makes
-//! both durable where a transition needs it.
-//!
-//! [`flush`]: ResumeBitfield::flush
+//! in place after the piece data is written. A power loss can leave the
+//! bitfield newer than the data, so startup after an unclean shutdown
+//! ignores it. [`ResumeBitfield::flush`] makes the bitfield durable. The
+//! caller flushes the piece data separately.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -135,7 +134,7 @@ impl ResumeBitfield {
         Ok(())
     }
 
-    /// Makes every recorded piece durable.
+    /// Makes the resume bitfield durable.
     pub fn flush(&self) -> io::Result<()> {
         self.file.sync_all()
     }

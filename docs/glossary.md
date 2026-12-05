@@ -155,13 +155,13 @@ of each.
   is not evidence of corruption and requires completion invalidation.
 
 **Pinning**
-: Exempting pieces from eviction while something depends on them. A
-  **pinned range** is a byte range whose pieces are pinned: the current
-  piece of each active and idle reader, file-boundary ranges that players
-  read for container headers and indexes, readers' next pieces, and active
-  preload ranges. Beyond current pieces, pins stay within a readahead budget;
-  the rest of a readahead window has priority without a pin. When pinned
-  ranges still exceed cache capacity, a bounded fallback applies.
+: Exempting cached pieces from eviction while something depends on them.
+  A **pinned range** is a byte range whose pieces are pinned. In memory
+  storage, these ranges cover the current pieces of active and idle readers,
+  file boundaries used for container headers and indexes, readers' next
+  pieces, and active preload ranges. Beyond current pieces, pins stay
+  within a readahead budget. The rest of a readahead window has priority
+  without a pin. When pins exceed cache capacity, a bounded fallback applies.
 
 **Piece completion**
 : The engine's record of which pieces it has downloaded and verified, which
@@ -178,8 +178,8 @@ of each.
 
 **Reader**
 : The engine-side cursor that serves one stream's byte range. A reader is active
-  while its stream is in progress. It owns a readahead window, pinned ranges,
-  and piece priorities.
+  while its stream is in progress. It owns a readahead window and piece
+  priorities. A memory reader also pins cache ranges.
 
 **Idle reader**
 : A reader kept for a bounded idle timeout after its stream ends, so the
@@ -264,8 +264,8 @@ of each.
   torrent ID.
 
 **Resume bitfield**
-: The record of a disk torrent's verified pieces, kept beside its data, so
-  that it starts without rereading the data.
+: The record of a disk torrent's verified pieces, kept beside its data.
+  An accepted resume bitfield lets the engine skip a full check at startup.
 
 **Desired state**
 : The client's configured choice of `started` or `paused`, exposed as

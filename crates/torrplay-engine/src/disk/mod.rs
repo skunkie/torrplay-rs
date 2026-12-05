@@ -6,15 +6,14 @@
 //! decides.
 //!
 //! Each disk torrent has a directory in the download directory, named by
-//! its torrent ID, which holds its files at the paths [`paths`] maps from
-//! its metadata; padding files have no file. Its [resume
-//! bitfield](bitfield) sits beside the directory and records each piece as
-//! it passes its hash check, so the torrent starts again without rereading
-//! its data.
+//! its torrent ID. The [`paths`] module maps files from metadata and skips
+//! padding files. The [resume bitfield](bitfield) sits beside the torrent's
+//! directory and records pieces after their data is written and verified.
+//! When TorrPlay supplies a resume bitfield at startup, librqbit hashes a
+//! sample of the recorded pieces. An accepted bitfield skips a full check.
 //!
-//! The storage never deletes anything: TorrPlay deletes a torrent's
-//! directory and bitfield itself, after closing the files, when the torrent
-//! is deleted or moves to memory storage.
+//! When the torrent is deleted or moves to memory storage, TorrPlay closes
+//! the files before attempting to delete the directory and bitfield.
 
 pub mod bitfield;
 mod io;
@@ -25,7 +24,7 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use anyhow::Context;
 use librqbit::storage::{BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage};
@@ -194,12 +193,14 @@ pub struct DiskFiles {
     // One per file in metadata order; `None` for a padding file.
     files: Vec<Option<File>>,
     bitfield: ResumeBitfield,
-    // Whether a read or write for librqbit failed, as when a file was
-    // deleted from outside or its filesystem filled up.
-    failed: std::sync::atomic::AtomicBool,
-    // Whether failures count: not during the torrent's first check, whose
-    // reads of data not downloaded yet fail by design.
-    armed: std::sync::atomic::AtomicBool,
+    // Records a runtime read, data write, or resume bitfield write failure.
+    failed: AtomicBool,
+    // Counting failures starts after the initial check, which can read
+    // missing data.
+    armed: AtomicBool,
+    report_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    fail_bitfield_writes: AtomicBool,
 }
 
 impl DiskFiles {
@@ -237,8 +238,11 @@ impl DiskFiles {
         Ok(Self {
             files,
             bitfield,
-            failed: std::sync::atomic::AtomicBool::new(false),
-            armed: std::sync::atomic::AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+            report_failure: Mutex::new(None),
+            #[cfg(test)]
+            fail_bitfield_writes: AtomicBool::new(false),
         })
     }
 
@@ -307,24 +311,62 @@ impl DiskFiles {
         Ok(())
     }
 
-    /// Whether a read or write for librqbit failed, which fails the
-    /// torrent.
+    /// Whether a runtime disk read or write failed.
     pub fn has_failed(&self) -> bool {
-        self.failed.load(std::sync::atomic::Ordering::Acquire)
+        self.failed.load(Ordering::Acquire)
     }
 
     /// Makes later failed reads and writes fail the torrent, once its first
     /// check has finished.
     pub fn arm_failures(&self) {
-        self.armed.store(true, std::sync::atomic::Ordering::Release);
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Reports the first runtime failure once the adapter has published the
+    /// torrent, including a failure that arrived while it was starting.
+    pub(crate) fn report_failure_with(&self, report: impl FnOnce() + Send + 'static) {
+        let mut registered = self
+            .report_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.has_failed() {
+            drop(registered);
+            report();
+        } else {
+            *registered = Some(Box::new(report));
+        }
     }
 
     fn record<T>(&self, result: anyhow::Result<T>) -> anyhow::Result<T> {
-        if result.is_err() && self.armed.load(std::sync::atomic::Ordering::Acquire) {
-            self.failed
-                .store(true, std::sync::atomic::Ordering::Release);
+        if result.is_err() && self.armed.load(Ordering::Acquire) {
+            let report = {
+                let mut registered = self
+                    .report_failure
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.failed.store(true, Ordering::Release);
+                registered.take()
+            };
+            if let Some(report) = report {
+                report();
+            }
         }
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_bitfield_writes(&self) {
+        self.fail_bitfield_writes.store(true, Ordering::Release);
+    }
+
+    fn record_completed_piece(&self, piece: ValidPieceIndex) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if self.fail_bitfield_writes.load(Ordering::Acquire) {
+            return self.record(Err(anyhow::anyhow!(
+                "an injected resume bitfield write failure"
+            )));
+        }
+        self.record(self.bitfield.set(piece.get()).map_err(Into::into))
     }
 
     /// The resume bitfield.
@@ -437,10 +479,7 @@ impl TorrentStorage for DiskStorage {
     }
 
     fn quiesce_writes(&self) {
-        let _guard = self
-            .files
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.files.write().unwrap_or_else(PoisonError::into_inner);
         self.writes_closed.store(true, Ordering::Relaxed);
     }
 
@@ -459,8 +498,7 @@ impl TorrentStorage for DiskStorage {
     }
 
     fn on_piece_completed(&self, piece: ValidPieceIndex) -> anyhow::Result<()> {
-        let files = self.files()?;
-        files.record(files.bitfield().set(piece.get()).map_err(Into::into))
+        self.files()?.record_completed_piece(piece)
     }
 }
 

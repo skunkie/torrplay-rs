@@ -670,9 +670,10 @@ paths:
         Removes a torrent, durably: it does not return after a restart. Its
         streams in progress are canceled individually, and its cached pieces
         are released in the background, which /api/v1/cache/statistics
-        reflects. A torrent in disk storage, or in a transition to or from it,
-        also loses its data: its directory in the download directory is
-        deleted, files included. Copy files out first to keep them.
+        reflects. For a torrent in disk storage or transitioning to or
+        from it, TorrPlay attempts to delete its disk directory and resume
+        bitfield after storing the deletion. The startup sweep attempts to
+        remove leftovers. Copy files out first to keep them.
       tags: [Torrents]
       responses:
         '204':
@@ -745,10 +746,13 @@ paths:
         and cancels its streams; pausing and then starting a failed torrent
         restarts it. The observed state follows once the engine applies the
         change. A change of storage_mode starts a storage mode transition,
-        which the torrent resource's storage_transition shows; streams
-        continue across it. A transition that fails returns storage_mode to
-        the storage mode in effect, with a new ETag, and the torrent
-        resource's storage_failure says why. Changing storage_mode during a
+        which the torrent resource's storage_transition shows. Streams
+        continue after a successful transition or rollback. If adding the
+        replacement fails and rollback also fails, the torrent fails and
+        its streams are canceled. For a reported transition failure,
+        the torrent resource's storage_failure gives the target and cause.
+        TorrPlay attempts to revert the configured storage_mode, with a
+        new ETag when that write succeeds. Changing storage_mode during a
         transition is lifecycle-conflict. The library members, title through
         genres, need no engine and change only the configuration and the
         torrent's representation; docs/lifecycle.md describes how they are
@@ -3332,19 +3336,19 @@ paths:
       description: >-
         Replaces the application's records with a backup's, as
         docs/lifecycle.md describes. The whole archive is checked before
-        anything changes, and the records are replaced in one write: torrents
-        the backup lacks are deleted with their data, and the backup's
-        torrents, profiles, and settings take the place of the current ones,
-        matched by ID, and the settings apply at once. The password, access
-        tokens, the key that signs playback tokens, and the DLNA device UUID
-        stay as they are, so a restore never takes another installation's
-        media server identity. The response follows the write; the
-        application then restores the
-        torrents as it does at startup, answering engine-unavailable for
-        torrents and profiles, and /readyz reports when it is done. A restore
-        blocks new conflicting work before the write. If old torrent
-        teardown cannot be confirmed after the write, /readyz stays
-        unavailable and reports that a restart is required.
+        anything changes. One write replaces the torrent, profile, and
+        settings records with the backup's records, matched by ID. The
+        password, access tokens, key that signs playback tokens, and DLNA
+        device UUID stay as they are, so a restore never takes another
+        installation's media server identity. The response follows the
+        write and publication of the restored settings. In the background,
+        the application restores torrents, applies engine and DHT settings,
+        and attempts to remove orphaned disk data outside the disk torrent
+        IDs in the backup. Torrent and profile requests receive
+        engine-unavailable during restore. /readyz reports when it is done.
+        A restore blocks new conflicting work before the write. If old
+        torrent teardown cannot be confirmed after the write, /readyz
+        stays unavailable and reports that a restart is required.
       tags: [Backup]
       requestBody:
         description: >-
@@ -5543,8 +5547,10 @@ components:
         the global piece cache, which evicts them, downloads the pieces its
         readers need, and never uploads, because evicted pieces cannot be
         served. In disk storage it keeps verified pieces in files below the
-        download directory and uploads them, and deleting the torrent deletes
-        the files. Clients must handle values added later.
+        download directory and uploads them. Deleting the torrent includes
+        an attempt to remove its directory and resume bitfield. The startup
+        sweep attempts to remove leftovers. Clients must handle values
+        added later.
       enum: [memory, disk]
       examples: [memory]
 
@@ -6038,7 +6044,8 @@ components:
           description: >-
             The capacity of the global piece cache that every torrent in
             memory storage mode shares. The readahead budget is half of it. It
-            must be at least the piece length of every torrent with metadata.
+            must be at least the piece length of every memory torrent
+            registered in the cache.
             Applies at once. Growing it admits the pieces waiting for room.
             Shrinking it evicts verified, unpinned pieces and releases idle
             readers when nothing else can be evicted. Cache usage can remain

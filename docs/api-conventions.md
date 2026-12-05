@@ -246,8 +246,8 @@ Errors use Problem Details with `application/problem+json`.
 - An uploaded file that is not valid torrent metainfo, or a magnet URI that
   cannot be parsed, is a `validation-failed` whose `pointer` names the field.
   `unsupported-torrent` is reserved for valid torrents the engine cannot
-  handle, such as v2-only torrents and torrents whose piece length exceeds
-  cache capacity.
+  handle, such as v2-only torrents and memory torrents whose piece length
+  exceeds cache capacity.
 - Every problem the application answers has a `request_id` member, the
   request's ID that the `X-Request-Id` header of every response gives, so a
   reported problem leads to its log records

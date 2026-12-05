@@ -174,7 +174,7 @@ export interface paths {
         post?: never;
         /**
          * Delete a torrent
-         * @description Removes a torrent, durably: it does not return after a restart. Its streams in progress are canceled individually, and its cached pieces are released in the background, which /api/v1/cache/statistics reflects. A torrent in disk storage, or in a transition to or from it, also loses its data: its directory in the download directory is deleted, files included. Copy files out first to keep them.
+         * @description Removes a torrent, durably: it does not return after a restart. Its streams in progress are canceled individually, and its cached pieces are released in the background, which /api/v1/cache/statistics reflects. For a torrent in disk storage or transitioning to or from it, TorrPlay attempts to delete its disk directory and resume bitfield after storing the deletion. The startup sweep attempts to remove leftovers. Copy files out first to keep them.
          */
         delete: operations["deleteTorrent"];
         options?: never;
@@ -207,7 +207,7 @@ export interface paths {
         head?: never;
         /**
          * Change a torrent's configuration
-         * @description Applies a JSON merge patch to the configuration. The request must carry If-Match with the configuration's current ETag. If the resulting torrent is persisted, the change is stored before this returns, and the configuration and its ETag survive restarts. A temporary torrent's configuration and ETag are kept in memory and discarded with the torrent. Once the server begins storing the change, it can finish even if the client disconnects. Pausing closes the torrent's peer connections and cancels its streams; pausing and then starting a failed torrent restarts it. The observed state follows once the engine applies the change. A change of storage_mode starts a storage mode transition, which the torrent resource's storage_transition shows; streams continue across it. A transition that fails returns storage_mode to the storage mode in effect, with a new ETag, and the torrent resource's storage_failure says why. Changing storage_mode during a transition is lifecycle-conflict. The library members, title through genres, need no engine and change only the configuration and the torrent's representation; docs/lifecycle.md describes how they are normalized.
+         * @description Applies a JSON merge patch to the configuration. The request must carry If-Match with the configuration's current ETag. If the resulting torrent is persisted, the change is stored before this returns, and the configuration and its ETag survive restarts. A temporary torrent's configuration and ETag are kept in memory and discarded with the torrent. Once the server begins storing the change, it can finish even if the client disconnects. Pausing closes the torrent's peer connections and cancels its streams; pausing and then starting a failed torrent restarts it. The observed state follows once the engine applies the change. A change of storage_mode starts a storage mode transition, which the torrent resource's storage_transition shows. Streams continue after a successful transition or rollback. If adding the replacement fails and rollback also fails, the torrent fails and its streams are canceled. For a reported transition failure, the torrent resource's storage_failure gives the target and cause. TorrPlay attempts to revert the configured storage_mode, with a new ETag when that write succeeds. Changing storage_mode during a transition is lifecycle-conflict. The library members, title through genres, need no engine and change only the configuration and the torrent's representation; docs/lifecycle.md describes how they are normalized.
          */
         patch: operations["updateTorrentConfiguration"];
         trace?: never;
@@ -995,7 +995,7 @@ export interface paths {
         get: operations["getBackup"];
         /**
          * Restore a backup
-         * @description Replaces the application's records with a backup's, as docs/lifecycle.md describes. The whole archive is checked before anything changes, and the records are replaced in one write: torrents the backup lacks are deleted with their data, and the backup's torrents, profiles, and settings take the place of the current ones, matched by ID, and the settings apply at once. The password, access tokens, the key that signs playback tokens, and the DLNA device UUID stay as they are, so a restore never takes another installation's media server identity. The response follows the write; the application then restores the torrents as it does at startup, answering engine-unavailable for torrents and profiles, and /readyz reports when it is done. A restore blocks new conflicting work before the write. If old torrent teardown cannot be confirmed after the write, /readyz stays unavailable and reports that a restart is required.
+         * @description Replaces the application's records with a backup's, as docs/lifecycle.md describes. The whole archive is checked before anything changes. One write replaces the torrent, profile, and settings records with the backup's records, matched by ID. The password, access tokens, key that signs playback tokens, and DLNA device UUID stay as they are, so a restore never takes another installation's media server identity. The response follows the write and publication of the restored settings. In the background, the application restores torrents, applies engine and DHT settings, and attempts to remove orphaned disk data outside the disk torrent IDs in the backup. Torrent and profile requests receive engine-unavailable during restore. /readyz reports when it is done. A restore blocks new conflicting work before the write. If old torrent teardown cannot be confirmed after the write, /readyz stays unavailable and reports that a restart is required.
          */
         put: operations["setBackup"];
         post?: never;
@@ -1631,7 +1631,7 @@ export interface components {
          */
         ImageMediaType: "image/avif" | "image/gif" | "image/jpeg" | "image/png" | "image/webp";
         /**
-         * @description Where a torrent keeps piece data. In memory storage it holds pieces in the global piece cache, which evicts them, downloads the pieces its readers need, and never uploads, because evicted pieces cannot be served. In disk storage it keeps verified pieces in files below the download directory and uploads them, and deleting the torrent deletes the files. Clients must handle values added later.
+         * @description Where a torrent keeps piece data. In memory storage it holds pieces in the global piece cache, which evicts them, downloads the pieces its readers need, and never uploads, because evicted pieces cannot be served. In disk storage it keeps verified pieces in files below the download directory and uploads them. Deleting the torrent includes an attempt to remove its directory and resume bitfield. The startup sweep attempts to remove leftovers. Clients must handle values added later.
          * @example memory
          * @enum {string}
          */
@@ -1978,7 +1978,7 @@ export interface components {
             peer_limit: number;
             /**
              * Format: int64
-             * @description The capacity of the global piece cache that every torrent in memory storage mode shares. The readahead budget is half of it. It must be at least the piece length of every torrent with metadata. Applies at once. Growing it admits the pieces waiting for room. Shrinking it evicts verified, unpinned pieces and releases idle readers when nothing else can be evicted. Cache usage can remain above the new capacity while buffers await teardown, partial pieces are in progress, or active readers pin their current pieces. No new piece is admitted while usage exceeds capacity.
+             * @description The capacity of the global piece cache that every torrent in memory storage mode shares. The readahead budget is half of it. It must be at least the piece length of every memory torrent registered in the cache. Applies at once. Growing it admits the pieces waiting for room. Shrinking it evicts verified, unpinned pieces and releases idle readers when nothing else can be evicted. Cache usage can remain above the new capacity while buffers await teardown, partial pieces are in progress, or active readers pin their current pieces. No new piece is admitted while usage exceeds capacity.
              * @default 268435456
              * @example 268435456
              */

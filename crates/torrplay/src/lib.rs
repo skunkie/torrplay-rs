@@ -877,10 +877,10 @@ pub async fn create_backup(
 }
 
 /// Restores the archive at `archive` to the stopped application whose
-/// database is in `data_dir`, as `PUT /api/v1/backup` does: the archive is
-/// checked whole before every record but the credentials is replaced. The
-/// next start adds the restored torrents and deletes the disk data of those
-/// no longer kept on disk. Fails if the application is running.
+/// database is in `data_dir`. The application checks the whole archive
+/// before replacing the records and keeps its existing credentials.
+/// On the next start it attempts to remove orphaned disk data and adds
+/// the restored torrents. Fails if the application is running.
 pub async fn restore_backup(data_dir: &Path, archive: &Path) -> anyhow::Result<BackupCounts> {
     anyhow::ensure!(archive.is_file(), "{} is not a file", archive.display());
     let (store, contents) = open_store(data_dir).await?;
@@ -1339,8 +1339,7 @@ pub async fn serve(
         );
         engine.distrust_resume_bitfields();
     }
-    // ADR 9: data a crash left in the download directory, of torrents that
-    // are gone or no longer on disk, goes before anything is added.
+    // Attempt orphan cleanup before adding any torrents, as ADR 9 describes.
     let keep: HashSet<TorrentId> = torrents
         .iter()
         .filter(|torrent| {
