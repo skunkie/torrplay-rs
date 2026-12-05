@@ -273,7 +273,7 @@ Return to a crates.io release once one contains these fixes.
 The patches live on the `torrplay/patches` branch of the
 [skunkie/rqbit](https://github.com/skunkie/rqbit) fork, cut from that
 revision with one commit per patch. TorrPlay pins
-`0b26fe18bd308a8070acb5adfec25d1ae9020ac6` from that branch.
+`eee77015046df5d7b4efbb4bc334343173b02e42` from that branch.
 `docs/development.md` describes how to update the pin.
 
 ## Upstream work after 9.0.1
@@ -628,7 +628,7 @@ outside the prototype's scope.
 
 ### Patch set
 
-The fork's `torrplay/patches` branch holds 33 commits on upstream
+The fork's `torrplay/patches` branch holds 34 commits on upstream
 `57e95d16`, each small enough to propose on its own:
 
 | Commit | Patch | Purpose |
@@ -657,6 +657,7 @@ The fork's `torrplay/patches` branch holds 33 commits on upstream
 | `a86834b7` | Fix | Preserve downloaded chunks while a piece is downloading or being verified during file reselection |
 | `96e3b432` | Fix | Serialize piece completion with pause so storage records completion before the engine publishes the piece |
 | `0b26fe18` | Fix | Reject a resume bitfield when a sampled piece has a hash mismatch or read error, and fall back to the full check |
+| `eee77015` | Fix | Rebind the DHT UDP socket after a macOS receive returns `EADDRNOTAVAIL`. A regression test verifies that an active peer search sends a fresh query and receives its reply after the rebind |
 
 Two more patches remain candidates. Setting `TCP_NODELAY` on peer sockets
 cut the time to first byte after a reconnect from about 43 ms to about

@@ -32,6 +32,8 @@ SPDX-License-Identifier: MIT
 - Keep asynchronous work nonblocking. Do not hold synchronous locks across `.await` or acquire parent locks while holding inner resource locks. Move blocking work to appropriate workers and keep I/O outside broad application locks.
 - Bound network waits, retries, queues, allocations, and idle readers. Make cancellation and shutdown release resources predictably. Retain task handles and surface worker failures.
 - Prefer existing dependencies and released upstream fixes. Isolate any required engine fork and document why it is needed. Update dependency versions and `Cargo.lock` intentionally, without unrelated upgrades.
+- When changing the librqbit revision, refresh and verify both `Cargo.lock` and `desktop/Cargo.lock` using the [development guide](docs/development.md#updating-the-librqbit-fork).
+- The `torrplay/patches` branch in `skunkie/rqbit` is a TorrPlay development branch governed by TorrPlay's development rules. Once TorrPlay's development is complete, submit the fork patches as pull requests to upstream `ikatson/rqbit`. Follow upstream's contribution rules for those submissions. As the pull requests merge, replace the corresponding fork patches with the upstream implementations.
 - When introducing Cargo, commit `Cargo.lock` and a root `rust-toolchain.toml` pinned to an exact released toolchain with rustfmt and Clippy. Follow Rust 2024 conventions and configure shared lint policy centrally when adding a workspace.
 - Keep credentials and private magnet tracker parameters out of logs, committed examples, and fixtures.
 
