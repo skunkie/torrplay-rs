@@ -1517,12 +1517,17 @@ scripts/build-application-macos.sh target/dmg/TorrPlay-arm64.dmg \
   target/torrplayer-macos/TorrPlayer.app
 ```
 
-Run the packaged application on an Apple Silicon Mac with authentication enabled and
-an actual torrent ready to play. Test the following.
+Run the packaged application on an Apple Silicon Mac with authentication
+enabled and a test torrent whose seeder you can pause and restart.
 
-1. On the title page, open the player dropdown and select **TorrPlayer**,
-   then press **Play** or **Resume**. Verify the video starts in TorrPlayer after
-   pressing the playback button and shows the expected title and controls.
+1. On the title page, select **TorrPlayer** and press **Play** or **Resume**
+   with the required pieces absent from cache and the seeder stopped.
+   Verify that preload progress appears and TorrPlayer stays closed.
+   Start the seeder and verify that TorrPlayer opens when the preload is
+   ready and shows the expected title and controls. Close TorrPlayer,
+   stop the seeder, and repeat with another file whose pieces are
+   uncached. Choose **Play now** and verify that TorrPlayer opens before
+   the preload is ready and starts playing once you start the seeder.
    Check that the Dock shows one TorrPlayer icon and that the grid and
    play mark appear in both light and dark styles on macOS 26. Double-click
    the video background to enter and exit fullscreen. Bring TorrPlay
@@ -1538,10 +1543,13 @@ an actual torrent ready to play. Test the following.
    incoming profile.
 4. In **Settings → Playback and cache**, choose VLC in the application
    picker. Open a title with saved progress, choose VLC in the player
-   dropdown, then press **Play**. Verify VLC receives the stream without
+   dropdown, then press **Play**. Repeat the readiness and **Play now**
+   checks from step 1 for VLC. Verify VLC receives the stream without
    advancing TorrPlay's saved position. Repeat with IINA and with each
-   app already running. Stop the installed player, select **Built-in
-   player** in the title dropdown, and press **Resume**. Verify that
+   app already open but idle. Before repeating, stop playback from the
+   previous handoff and confirm it has stopped if TorrPlay prompts.
+   Stop the installed player, select **Built-in player** in the title
+   dropdown, and press **Resume**. Verify that
    TorrPlay asks for stop confirmation and resumes at the saved position
    even if you leave the confirmation open for several seconds.
    Cancel the application picker, then try selecting an app without M3U

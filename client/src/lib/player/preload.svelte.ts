@@ -3,17 +3,25 @@
 // SPDX-License-Identifier: MIT
 
 import { ApiError } from "../api/http";
-import type { Backend, Preload } from "../backend";
+import { type Backend, type Preload, PRELOAD_SECONDS } from "../backend";
 import { poll } from "../poll";
 
 /** How often the player checks a preload that has yet to finish. */
 const POLL_MS = 500;
+const PRELOAD_CREATION_MS = 10_000;
 
 /** Where playback that resumes at `seconds` of `duration` seconds reads in a
  * file of `size` bytes, as nearly as its length tells, or `undefined` for
  * playback from the start. */
 export function resumeOffset(seconds: number, duration: number, size: number): number | undefined {
-  if (seconds <= 0 || duration <= 0) return undefined;
+  if (
+    !Number.isFinite(seconds) ||
+    !Number.isFinite(duration) ||
+    seconds <= 0 ||
+    duration <= 0 ||
+    size <= 0
+  )
+    return undefined;
   return Math.min(Math.floor((seconds / duration) * size), size - 1);
 }
 
@@ -33,11 +41,23 @@ export class PlaybackPreload {
   #closed = false;
   #starting: Promise<void>;
   #cancelled: Promise<void> | undefined;
+  #bounded: boolean;
+  #deadline: ReturnType<typeof setTimeout> | undefined;
+  #resolveWait!: () => void;
+  readonly waiting = new Promise<void>((resolve) => (this.#resolveWait = resolve));
 
-  constructor(backend: Backend, torrentId: string, fileId: string, offset: number | undefined) {
+  constructor(
+    backend: Backend,
+    torrentId: string,
+    fileId: string,
+    offset: number | Promise<number | undefined> | undefined,
+    bounded = false,
+  ) {
     this.#backend = backend;
     this.#torrentId = torrentId;
     this.#fileId = fileId;
+    this.#bounded = bounded;
+    if (bounded) this.#deadline = setTimeout(() => this.#settle(), PRELOAD_CREATION_MS);
     this.#starting = this.#start(offset);
   }
 
@@ -52,6 +72,13 @@ export class PlaybackPreload {
     this.#closed = true;
     this.#stopPolling?.();
     if (!this.settled) void this.#cancel().catch(() => {});
+  }
+
+  /** Cancels even after skipping or settling, including when creation replies late. */
+  abandon(): void {
+    this.#closed = true;
+    this.#settle();
+    void this.#starting.then(() => this.#cancel()).catch(() => {});
   }
 
   /** A handoff cancels even a settled preload and waits for the release. */
@@ -72,9 +99,11 @@ export class PlaybackPreload {
     return this.#cancelled;
   }
 
-  async #start(offset: number | undefined): Promise<void> {
+  async #start(offset: number | Promise<number | undefined> | undefined): Promise<void> {
     try {
-      const created = await this.#backend.createPreload(this.#torrentId, this.#fileId, offset);
+      const position = typeof offset === "object" ? await offset : offset;
+      if (this.#closed) return;
+      const created = await this.#backend.createPreload(this.#torrentId, this.#fileId, position);
       this.current = created;
       if (this.#closed) {
         this.destroy();
@@ -82,6 +111,18 @@ export class PlaybackPreload {
       }
       // Playing already, as Play now does: nothing waits for its progress.
       if (this.settled || this.#observe(created)) return;
+      if (this.#bounded) {
+        clearTimeout(this.#deadline);
+        const remaining = Date.parse(created.expires_at) - Date.now();
+        if (!(remaining > 0)) {
+          this.#settle();
+          return;
+        }
+        this.#deadline = setTimeout(
+          () => this.#settle(),
+          Math.min(remaining, PRELOAD_SECONDS * 1000),
+        );
+      }
       this.#stopPolling = poll(() => this.#read(created.id), POLL_MS);
     } catch {
       this.#settle();
@@ -91,7 +132,7 @@ export class PlaybackPreload {
   async #read(id: string): Promise<void> {
     try {
       const read = await this.#backend.getPreload(this.#torrentId, this.#fileId, id);
-      if (this.#closed) return;
+      if (this.#closed || this.settled) return;
       this.current = read;
       this.#observe(read);
     } catch {
@@ -107,7 +148,9 @@ export class PlaybackPreload {
   }
 
   #settle(): void {
+    clearTimeout(this.#deadline);
     this.settled = true;
+    this.#resolveWait();
     this.#stopPolling?.();
   }
 }

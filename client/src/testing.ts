@@ -48,6 +48,9 @@ export function fakeBackend(members: Partial<Backend> = {}): Backend {
     setPoster: vi.fn(async () => {}),
     deletePoster: vi.fn(async () => {}),
     previewTorrent: vi.fn(),
+    getFile: vi.fn(async () => {
+      throw new Error("The file is not in the fixture.");
+    }),
     listFiles: vi.fn(async () => []),
     listProgress: vi.fn(async () => []),
     setProgress: vi.fn(),

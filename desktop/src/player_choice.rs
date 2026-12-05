@@ -75,6 +75,12 @@ pub(crate) enum Choice {
         target: PlayTarget,
         stopped_installed: bool,
     },
+    BeginPreload {
+        reservation: u64,
+    },
+    FinishPreload {
+        reservation: u64,
+    },
     LaunchReserved {
         reservation: u64,
         start_at: Option<f64>,
@@ -101,6 +107,8 @@ pub(crate) enum Choice {
 }
 
 const RESERVATION_TTL: Duration = Duration::from_secs(20);
+// Allow the client's 10-second creation wait and 120-second preload lifetime.
+const PRELOAD_TTL: Duration = Duration::from_secs(130);
 const MAX_LAUNCH_FOLLOWERS: usize = 32;
 
 #[derive(Serialize)]
@@ -108,6 +116,10 @@ const MAX_LAUNCH_FOLLOWERS: usize = 32;
 pub(crate) enum ChoiceResponse {
     Options(Options),
     Reserved(Reservation),
+    LaunchFailed {
+        launch_error: String,
+        unconfirmed: bool,
+    },
     Acknowledged,
 }
 
@@ -122,6 +134,7 @@ struct LaunchRequest {
 pub(crate) struct Reservation {
     id: u64,
     joined: bool,
+    focus_only: bool,
 }
 
 enum ReserveOutcome {
@@ -137,6 +150,7 @@ enum InstalledLaunchStatus {
 }
 
 struct InstalledLaunch {
+    owner: u64,
     application_id: String,
     generation: u64,
     target: PlayTarget,
@@ -153,6 +167,7 @@ impl InstalledLaunch {
 }
 
 struct LaunchFollower {
+    owner: u64,
     _slot: OwnedSemaphorePermit,
     until: Instant,
     status: watch::Receiver<InstalledLaunchStatus>,
@@ -178,11 +193,19 @@ impl Default for LaunchReservations {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchPhase {
+    Handoff,
+    Preloading,
+    Dispatch,
+}
+
 enum PendingLaunch {
     Prepared {
         id: u64,
         until: Instant,
         request: LaunchRequest,
+        phase: LaunchPhase,
     },
     Dispatching(u64),
 }
@@ -220,18 +243,25 @@ impl LaunchReservations {
             .try_acquire_owned()
             .context("too many requests are awaiting the player launch")?;
         let status = installed.status.subscribe();
+        let owner = installed.owner;
+        let until = match *status.borrow() {
+            InstalledLaunchStatus::Prepared(until) => until,
+            _ => now + RESERVATION_TTL,
+        };
         let id = self.next_id()?;
         self.followers.insert(
             id,
             LaunchFollower {
                 _slot: slot,
-                until: now + RESERVATION_TTL,
+                owner,
+                until,
                 status,
             },
         );
         Ok(Some(ReserveOutcome::Reserved(Reservation {
             id,
             joined: true,
+            focus_only: false,
         })))
     }
 
@@ -246,30 +276,98 @@ impl LaunchReservations {
         let id = self.next_id()?;
         let until = now + RESERVATION_TTL;
         self.installed = application_id.map(|application_id| InstalledLaunch {
+            owner: id,
             application_id,
             generation: request.generation,
             target: request.target.clone(),
             status: watch::Sender::new(InstalledLaunchStatus::Prepared(until)),
         });
-        self.pending = Some(PendingLaunch::Prepared { id, until, request });
-        Ok(Reservation { id, joined: false })
+        self.pending = Some(PendingLaunch::Prepared {
+            id,
+            until,
+            request,
+            phase: LaunchPhase::Handoff,
+        });
+        Ok(Reservation {
+            id,
+            joined: false,
+            focus_only: false,
+        })
     }
 
-    fn take(&mut self, id: u64, now: Instant) -> Result<(LaunchRequest, Option<String>)> {
+    fn advance_preload(&mut self, id: u64, now: Instant, begin: bool) -> Result<()> {
+        self.expire(now);
+        let (from, to, ttl) = if begin {
+            (
+                LaunchPhase::Handoff,
+                LaunchPhase::Preloading,
+                PRELOAD_TTL + RESERVATION_TTL,
+            )
+        } else {
+            (
+                LaunchPhase::Preloading,
+                LaunchPhase::Dispatch,
+                RESERVATION_TTL,
+            )
+        };
+        let Some(PendingLaunch::Prepared {
+            id: owner,
+            phase,
+            until,
+            ..
+        }) = &mut self.pending
+        else {
+            anyhow::bail!("the player launch reservation is no longer available");
+        };
+        ensure!(
+            *owner == id && *phase == from,
+            "the player launch preparation changed"
+        );
+        *phase = to;
+        *until = if begin {
+            now + ttl
+        } else {
+            (*until).min(now + ttl)
+        };
+        if let Some(installed) = &self.installed {
+            installed
+                .status
+                .send_replace(InstalledLaunchStatus::Prepared(*until));
+        }
+        for follower in self
+            .followers
+            .values_mut()
+            .filter(|follower| follower.owner == id)
+        {
+            follower.until = *until;
+        }
+        Ok(())
+    }
+
+    fn take(
+        &mut self,
+        id: u64,
+        now: Instant,
+    ) -> Result<(LaunchRequest, Option<String>, Instant, LaunchPhase)> {
         self.expire(now);
         ensure!(
             matches!(&self.pending, Some(PendingLaunch::Prepared { id: current, .. }) if *current == id),
             "the player launch reservation is no longer available"
         );
         match self.pending.replace(PendingLaunch::Dispatching(id)) {
-            Some(PendingLaunch::Prepared { request, .. }) => {
+            Some(PendingLaunch::Prepared {
+                request,
+                until,
+                phase,
+                ..
+            }) => {
                 let application_id = self.installed.as_ref().map(|installed| {
                     installed
                         .status
                         .send_replace(InstalledLaunchStatus::Dispatching);
                     installed.application_id.clone()
                 });
-                Ok((request, application_id))
+                Ok((request, application_id, until, phase))
             }
             _ => anyhow::bail!("the player launch reservation is no longer available"),
         }
@@ -310,7 +408,7 @@ impl LaunchFollower {
                             result.context("the player launch reservation was canceled")?
                         }
                         Err(_) => ensure!(
-                            !matches!(*self.status.borrow(), InstalledLaunchStatus::Prepared(_)),
+                            !matches!(*self.status.borrow(), InstalledLaunchStatus::Prepared(current) if current <= until),
                             "the player launch reservation expired"
                         ),
                     }
@@ -331,6 +429,22 @@ impl LaunchFollower {
 struct LaunchDispatch<'a> {
     players: &'a NativePlayers,
     id: u64,
+}
+
+struct LaunchSubmission {
+    until: Instant,
+    unconfirmed: Arc<AtomicBool>,
+    prepared: bool,
+}
+
+impl LaunchSubmission {
+    fn check_deadline(&self) -> Result<()> {
+        ensure!(
+            Instant::now() < self.until,
+            "the player launch reservation expired"
+        );
+        Ok(())
+    }
 }
 
 impl LaunchDispatch<'_> {
@@ -563,11 +677,21 @@ impl NativePlayers {
                     }}
                     const reserved = await send({{ ...choice, action: 'reserve_launch' }});
                     if (!reserved) return null;
-                    const {{ id: reservation, joined }} = reserved;
+                    const {{ id: reservation, joined, focus_only }} = reserved;
                     try {{
-                        const start_at = before ? await before(joined) : undefined;
+                        const preparation = joined || focus_only ? undefined : {{
+                            begin: () => send({{ action: 'begin_preload', reservation }}),
+                            finish: () => send({{ action: 'finish_preload', reservation }}),
+                        }};
+                        const start_at = before ? await before(joined, preparation) : undefined;
                         if (joined) return await send({{ action: 'join_launch', reservation }});
-                        return await send({{ action: 'launch_reserved', reservation, start_at }});
+                        const result = await send({{ action: 'launch_reserved', reservation, start_at }});
+                        if (result?.launch_error) {{
+                            const error = new Error(result.launch_error);
+                            if (!result.unconfirmed) error.name = 'LaunchRejected';
+                            throw error;
+                        }}
+                        return result;
                     }} catch (error) {{
                         await send({{ action: 'cancel_launch', reservation }}).catch(() => {{}});
                         throw error;
@@ -772,9 +896,13 @@ impl NativePlayers {
             request.stopped_installed || !self.installed_active.load(Ordering::Acquire),
             "close the installed player before starting playback"
         );
-        reservations
-            .reserve(request, application_id, now)
-            .map(ReserveOutcome::Reserved)
+        let focus_only = matches!(request.player, Player::Torrplay)
+            && session.as_ref().is_some_and(|active| {
+                !active.task.is_finished() && active.matches(&request.target)
+            });
+        let mut reservation = reservations.reserve(request, application_id, now)?;
+        reservation.focus_only = focus_only;
+        Ok(ReserveOutcome::Reserved(reservation))
     }
 
     async fn join_launch(&self, id: u64) -> Result<()> {
@@ -789,8 +917,15 @@ impl NativePlayers {
         id: u64,
         start_at: Option<f64>,
         window: Option<WebviewWindow>,
+        unconfirmed: Arc<AtomicBool>,
     ) -> Result<()> {
-        let (mut request, application_id) = self.launch_reservations().take(id, Instant::now())?;
+        let (mut request, application_id, until, phase) =
+            self.launch_reservations().take(id, Instant::now())?;
+        let submission = LaunchSubmission {
+            until,
+            unconfirmed,
+            prepared: phase == LaunchPhase::Dispatch,
+        };
         request.target.start_at = start_at;
         let dispatch = LaunchDispatch { players: self, id };
         match request.player {
@@ -801,10 +936,15 @@ impl NativePlayers {
                     request.generation,
                     dispatch,
                     window,
+                    submission,
                 )
                 .await
             }
             Player::Installed => {
+                ensure!(
+                    submission.prepared,
+                    "the installed player launch was not prepared"
+                );
                 let result = self
                     .launch_installed(
                         application_id
@@ -812,6 +952,7 @@ impl NativePlayers {
                         request.target,
                         request.stopped_installed,
                         request.generation,
+                        submission,
                     )
                     .await;
                 dispatch.report_installed(&result);
@@ -878,6 +1019,7 @@ impl NativePlayers {
         target: PlayTarget,
         stopped_installed: bool,
         generation: u64,
+        submission: LaunchSubmission,
     ) -> Result<()> {
         let mut active = self.session.lock().await;
         ensure!(
@@ -898,7 +1040,7 @@ impl NativePlayers {
         {
             let identity = self.launch_identity.clone();
             tokio::task::spawn_blocking(move || {
-                launch_linux_application(&identity, generation, &id, &url)
+                launch_linux_application(&identity, generation, &id, &url, &submission)
             })
             .await??;
         }
@@ -920,12 +1062,17 @@ impl NativePlayers {
                 *slot = Some(playlist);
             }
             let outcome = macos_installed_player::launch(&id, &path, |submit| {
-                self.launch_identity.submit(generation, submit)
+                self.launch_identity.submit(generation, || {
+                    submission.check_deadline()?;
+                    submit();
+                    Ok(())
+                })?
             })
             .await;
             match outcome {
                 Ok(LaunchOutcome::Accepted) => {}
                 Ok(LaunchOutcome::Unconfirmed) => {
+                    submission.unconfirmed.store(true, Ordering::Release);
                     // Prevent a delayed open from reading the credential. If
                     // the player already read it, require stop confirmation.
                     self.installed_active.store(true, Ordering::Release);
@@ -1031,6 +1178,7 @@ impl NativePlayers {
         generation: u64,
         dispatch: LaunchDispatch<'_>,
         window: Option<WebviewWindow>,
+        submission: LaunchSubmission,
     ) -> Result<()> {
         let authority = self.progress_identity.authority();
         let mut ready = {
@@ -1051,9 +1199,14 @@ impl NativePlayers {
                 .filter(|session| !session.task.is_finished() && session.matches(&target))
             {
                 // Coalesce repeated requests while the player is busy.
+                submission.check_deadline()?;
                 let _ = session.focus.try_send(());
                 session.ready.clone()
             } else {
+                ensure!(
+                    submission.prepared,
+                    "the TorrPlayer launch was not prepared"
+                );
                 if let Some(previous) = active.take() {
                     previous.stop(SessionAction::Finish).await?;
                 }
@@ -1121,11 +1274,24 @@ impl NativePlayers {
                         return;
                     }
                     playback.start_at = Some(start_at);
+                    #[cfg(target_os = "linux")]
+                    let dispatch_guard = identity.installed_dispatch.lock().await;
                     let companion = match Companion::start(
                         &path,
                         url.as_str(),
                         start_at,
                         playback.title.as_deref(),
+                        |command| {
+                            #[cfg(target_os = "linux")]
+                            let _dispatch = dispatch_guard;
+                            #[cfg(target_os = "macos")]
+                            let _dispatch = identity.dispatch_lock();
+                            ensure!(identity.admits(generation), "playback identity changed");
+                            submission.check_deadline()?;
+                            let child = command.spawn().context("starting TorrPlayer")?;
+                            submission.unconfirmed.store(true, Ordering::Release);
+                            Ok(child)
+                        },
                     )
                     .await
                     {
@@ -1137,7 +1303,12 @@ impl NativePlayers {
                     };
                     let (report, receive) = oneshot::channel::<Result<()>>();
                     let events = async {
-                        let _ = send.send(Some(receive.await.is_ok_and(|result| result.is_ok())));
+                        let result = receive.await;
+                        if matches!(result, Ok(Err(_))) {
+                            // The companion reports an explicit startup failure only after reaping.
+                            submission.unconfirmed.store(false, Ordering::Release);
+                        }
+                        let _ = send.send(Some(result.is_ok_and(|result| result.is_ok())));
                     };
                     let (result, ()) = tokio::join!(
                         companion.run(
@@ -1343,6 +1514,7 @@ fn launch_linux_application(
     generation: u64,
     id: &str,
     url: &Url,
+    submission: &LaunchSubmission,
 ) -> Result<()> {
     identity.prepare_and_submit(
         generation,
@@ -1352,6 +1524,7 @@ fn launch_linux_application(
             Ok((application, linux_launch_context()?))
         },
         |(application, context)| {
+            submission.check_deadline()?;
             // The synchronous GIO call spawns the process or submits the D-Bus
             // request here. The async API would defer even submission.
             application
@@ -1528,13 +1701,33 @@ pub(crate) async fn player_choice(
                     ReserveOutcome::Busy => ChoiceResponse::Acknowledged,
                 });
             }
+            Choice::BeginPreload { reservation } | Choice::FinishPreload { reservation } => {
+                state.launch_reservations().advance_preload(
+                    reservation,
+                    Instant::now(),
+                    matches!(choice, Choice::BeginPreload { .. }),
+                )?;
+                return Ok(ChoiceResponse::Acknowledged);
+            }
             Choice::LaunchReserved {
                 reservation,
                 start_at,
             } => {
-                state
-                    .launch_reserved(reservation, start_at, Some(window.clone()))
-                    .await?;
+                let unconfirmed = Arc::new(AtomicBool::new(false));
+                if let Err(error) = state
+                    .launch_reserved(
+                        reservation,
+                        start_at,
+                        Some(window.clone()),
+                        unconfirmed.clone(),
+                    )
+                    .await
+                {
+                    return Ok(ChoiceResponse::LaunchFailed {
+                        launch_error: error.to_string(),
+                        unconfirmed: unconfirmed.load(Ordering::Acquire),
+                    });
+                }
                 None
             }
             Choice::JoinLaunch { reservation } => {
@@ -1676,7 +1869,7 @@ mod tests {
             assert!(!leader.joined);
             assert!(prepared.joined);
             assert_ne!(leader.id, prepared.id);
-            let (request, application) = players
+            let (request, application, ..) = players
                 .launch_reservations()
                 .take(leader.id, Instant::now())?;
             assert!(matches!(request.player, Player::Installed));
@@ -1762,7 +1955,7 @@ mod tests {
         players.stop(SessionAction::Cancel).await?;
         assert!(
             players
-                .launch_reserved(leader.id, None, None)
+                .launch_reserved(leader.id, None, None, Arc::default())
                 .await
                 .is_err()
         );
@@ -1818,6 +2011,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn installed_followers_share_preparation_and_the_dispatch_window_at_preload_expiry()
+    -> Result<()> {
+        let mut reservations = LaunchReservations::default();
+        let now = Instant::now();
+        let app = "invented.desktop";
+        let leader = reservations.reserve(installed_request(0), Some(app.into()), now)?;
+        let Some(ReserveOutcome::Reserved(early)) =
+            reservations.join_installed(Some(app), &installed_request(0), now)?
+        else {
+            anyhow::bail!("the matching request should join");
+        };
+        let waiting = reservations.take_follower(early.id, now)?;
+        let began = now + Duration::from_secs(1);
+        reservations.advance_preload(leader.id, began, true)?;
+        let near_expiry = began + PRELOAD_TTL;
+        assert!(
+            reservations
+                .advance_preload(leader.id, near_expiry, true)
+                .is_err()
+        );
+        let Some(ReserveOutcome::Reserved(late)) =
+            reservations.join_installed(Some(app), &installed_request(0), near_expiry)?
+        else {
+            anyhow::bail!("the matching request should join after the old deadline");
+        };
+        reservations.advance_preload(leader.id, near_expiry, false)?;
+        let submitting = near_expiry + RESERVATION_TTL - Duration::from_millis(1);
+        assert!(
+            reservations
+                .advance_preload(leader.id, submitting, false)
+                .is_err()
+        );
+        let (_, _, until, phase) = reservations.take(leader.id, submitting)?;
+        assert!(phase == LaunchPhase::Dispatch);
+        assert_eq!(until, near_expiry + RESERVATION_TTL);
+        let late = reservations.take_follower(late.id, submitting)?;
+        let installed = reservations.installed.context("the leader has followers")?;
+        installed
+            .status
+            .send_replace(InstalledLaunchStatus::Finished(Ok(())));
+        waiting.result().await?;
+        late.result().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_follower_stops_waiting_when_the_leader_never_dispatches() -> Result<()> {
         let mut reservations = LaunchReservations::default();
         let now = Instant::now()
@@ -1858,7 +2097,12 @@ mod tests {
 
         players.stop(SessionAction::Cancel).await?;
         assert!(!players.options(&preferences).external);
-        assert!(players.launch_reserved(first, None, None).await.is_err());
+        assert!(
+            players
+                .launch_reserved(first, None, None, Arc::default())
+                .await
+                .is_err()
+        );
         assert!(reserve(&players, launch_request(0)).is_err());
 
         let next = reserve(&players, launch_request(1))?.id;
@@ -1892,24 +2136,30 @@ mod tests {
         });
 
         let first = reserve(&players, launch_request(0))?.id;
-        let (started, next) = tokio::join!(players.launch_reserved(first, None, None), async {
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(2), focus_requests.recv()).await?,
-                Some(())
-            );
-            let mut different = launch_request(0);
-            different.target.file_id = "different".into();
-            assert!(reserve(&players, different).is_err());
-            let next = reserve(&players, launch_request(0));
-            report_ready.send(Some(true))?;
-            next
-        });
+        let (started, next) = tokio::join!(
+            players.launch_reserved(first, None, None, Arc::default()),
+            async {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), focus_requests.recv()).await?,
+                    Some(())
+                );
+                let mut different = launch_request(0);
+                different.target.file_id = "different".into();
+                assert!(reserve(&players, different).is_err());
+                let next = reserve(&players, launch_request(0));
+                report_ready.send(Some(true))?;
+                next
+            }
+        );
         started?;
         let session = players.session.lock().await;
-        let (repeated, ()) = tokio::join!(players.launch_reserved(next?.id, None, None), async {
-            tokio::task::yield_now().await;
-            drop(session);
-        });
+        let (repeated, ()) = tokio::join!(
+            players.launch_reserved(next?.id, None, None, Arc::default()),
+            async {
+                tokio::task::yield_now().await;
+                drop(session);
+            }
+        );
         repeated?;
         players.stop(SessionAction::Finish).await?;
         Ok(())
@@ -1927,7 +2177,7 @@ mod tests {
         let now = now + RESERVATION_TTL;
         let current = reservations.reserve(launch_request(0), None, now)?.id;
         assert_ne!(expired, current);
-        let (request, _) = reservations.take(current, now)?;
+        let (request, _, _, _) = reservations.take(current, now)?;
         assert_eq!(request.target.file_id, "file");
         reservations.cancel(Some(current));
         assert!(reservations.is_pending(now + RESERVATION_TTL));
@@ -1949,7 +2199,17 @@ mod tests {
             start_at: None,
         };
         let error = players
-            .launch_installed("invented.desktop".into(), target, false, outgoing)
+            .launch_installed(
+                "invented.desktop".into(),
+                target,
+                false,
+                outgoing,
+                LaunchSubmission {
+                    until: Instant::now() + RESERVATION_TTL,
+                    unconfirmed: Arc::default(),
+                    prepared: true,
+                },
+            )
             .await
             .expect_err("a queued launch should be rejected before looking up its target");
         assert_eq!(error.to_string(), "playback identity changed");

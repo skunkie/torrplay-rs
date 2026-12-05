@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT
   import { ApiError } from "../lib/api/http";
   import type { PlaybackGrant, Progress, Torrent, TorrentFile } from "../lib/backend";
   import { useBackend } from "../lib/context";
-  import { fileName, torrentTitle } from "../lib/describe";
+  import { playbackSubtitle, torrentTitle } from "../lib/describe";
   import { episodeNeighbors, playables } from "../lib/episodes";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
   import {
@@ -73,6 +73,7 @@ SPDX-License-Identifier: MIT
 
   let preload = $state<PlaybackPreload>();
   let media = $state<HTMLMediaElement>();
+  let playerControlsElement = $state<HTMLDivElement>();
   let audio = $state<AudioTracks>();
   let subtitles = $state<Subtitles>();
 
@@ -135,7 +136,24 @@ SPDX-License-Identifier: MIT
     const exit = exitPlaybackFullscreen(media);
     held = true;
     const release = Promise.all([exit, tick().then(() => outgoing?.release())]).then(() => {});
-    return resumeCurrentFile && sample ? { release, startAt: sample.position } : { release };
+    const onCancel = () => {
+      void tick().then(() => {
+        if (document.activeElement === document.body) {
+          playerControlsElement
+            ?.querySelector<HTMLButtonElement>("button[popovertarget]")
+            ?.focus({ preventScroll: true });
+        }
+      });
+    };
+    if (!resumeCurrentFile || !sample) return { release, onCancel };
+    return {
+      release,
+      onCancel,
+      startAt: sample.position,
+      offset: file?.size_bytes
+        ? resumeOffset(sample.position, sample.duration, file.size_bytes)
+        : undefined,
+    };
   }
 
   function playSelectedPlayer() {
@@ -359,16 +377,12 @@ SPDX-License-Identifier: MIT
     };
   });
 
-  const subtitle = $derived.by(() => {
-    if (!file) return undefined;
-    if (file.episode) return t().episodes.long(file.episode.season, file.episode.number);
-    return (torrent?.file_count ?? 0) > 1 ? fileName(file) : undefined;
-  });
+  const subtitle = $derived(playbackSubtitle(torrent, file));
 </script>
 
 {#snippet playerControls()}
   {#if playerChoice.supported && file}
-    <div class="flex min-w-0 flex-wrap items-center gap-2">
+    <div bind:this={playerControlsElement} class="flex min-w-0 flex-wrap items-center gap-2">
       <PlayerChooser
         appearance="player"
         allowSingleOption={waiting}
@@ -392,7 +406,7 @@ SPDX-License-Identifier: MIT
           {startAt ? t().progress.resume : t().common.play}
         </button>
       {/if}
-      {#if launchPending()}
+      {#if launchPending() && !playerChoice.preparing}
         <p role="status" class="text-meta text-hero-muted">{t().playerChoice.launching}</p>
       {/if}
       {#if playerChoice.failed}
@@ -420,13 +434,7 @@ SPDX-License-Identifier: MIT
   {playerControls}
   waitingForPlayer={waiting}
   poster={torrent && posterUrl(torrent, grant)}
-  preloading={!waiting && !blocked && preload && !preload.settled
-    ? {
-        completedBytes: preload.current?.completed_bytes ?? 0,
-        targetBytes: preload.current?.target_bytes ?? 0,
-        queued: preload.current?.state === "queued",
-      }
-    : undefined}
+  preloading={!waiting && !blocked && preload && !preload.settled ? preload : undefined}
   onskippreload={() => preload?.skip()}
   {error}
   library={error || torrent?.retention !== "temporary"

@@ -128,6 +128,8 @@ export interface Backend {
   deletePoster(torrentId: string): Promise<void>;
   /** What adding a torrent file would create, without adding it. */
   previewTorrent(file: File): Promise<TorrentPreview>;
+  /** One file of a torrent whose metadata is known. */
+  getFile(torrentId: string, fileId: string): Promise<TorrentFile>;
   /** Every file of a torrent whose metadata is known, in metadata order. */
   listFiles(torrentId: string): Promise<TorrentFile[]>;
   /** A profile's progress of a torrent's files, for files with progress. */
@@ -202,7 +204,7 @@ export interface Backend {
 }
 
 /** How long a preload the client asks for lasts. */
-const PRELOAD_SECONDS = 120;
+export const PRELOAD_SECONDS = 120;
 
 /** What a backup is called if the server gives it no name. */
 const BACKUP_NAME = "torrplay-backup.zip";
@@ -445,6 +447,14 @@ export function httpBackend(http: Http): Backend {
 
     async previewTorrent(file) {
       return unwrap(await http.POST("/api/v1/torrent-previews", rawBody(metainfoForm(file))));
+    },
+
+    async getFile(torrentId, fileId) {
+      return unwrap(
+        await http.GET("/api/v1/torrents/{torrent_id}/files/{file_id}", {
+          params: { path: { torrent_id: torrentId, file_id: fileId } },
+        }),
+      );
     },
 
     async listFiles(torrentId) {

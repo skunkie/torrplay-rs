@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import type { Schemas } from "./api/http";
-import type { Torrent, UpNextEntry } from "./backend";
+import type { Torrent, TorrentFile, UpNextEntry } from "./backend";
 import { t } from "./i18n/index.svelte";
 
 /** The name a torrent is shown under. */
@@ -56,6 +56,16 @@ export function stateLabel(torrent: Torrent): string | undefined {
 /** A file's name, the last component of its path. */
 export function fileName(file: Pick<Schemas["TorrentFile"], "path">): string {
   return file.path.at(-1) ?? "";
+}
+
+/** The episode or file shown beneath a title during playback. */
+export function playbackSubtitle(
+  torrent: Torrent | undefined,
+  file: TorrentFile | undefined,
+): string | undefined {
+  if (!file) return undefined;
+  if (file.episode) return t().episodes.long(file.episode.season, file.episode.number);
+  return (torrent?.file_count ?? 0) > 1 ? fileName(file) : undefined;
 }
 
 /** What an up next entry plays: the episode, or the file of a torrent

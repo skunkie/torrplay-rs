@@ -7,13 +7,11 @@ SPDX-License-Identifier: MIT
   import type { VideoPlayerElement } from "@videojs/html/video";
   import type { Snippet } from "svelte";
 
-  import Dotted from "../components/Dotted.svelte";
-  import Hero from "../components/Hero.svelte";
   import Icon from "../components/Icon.svelte";
+  import PreloadScreen from "../components/PreloadScreen.svelte";
   import TrackMenu from "../components/TrackMenu.svelte";
   import { isBackKey } from "../lib/arrows";
-  import { heroTitleClasses } from "../lib/describe";
-  import { formatBytes } from "../lib/format";
+  import type { Preload } from "../lib/backend";
   import { t } from "../lib/i18n/index.svelte";
   import { lastInputWasKey } from "../lib/navigation.svelte";
   import { isPaused, sampleOf, seekBy, seekWhenReady } from "../lib/player/media";
@@ -32,9 +30,8 @@ SPDX-License-Identifier: MIT
     addHref?: string | undefined;
     /** The title's poster, shown while a preload runs. */
     poster: string | undefined;
-    /** The preload playback waits for, if any, with `targetBytes` 0 until
-     * it is created. */
-    preloading: { completedBytes: number; targetBytes: number; queued: boolean } | undefined;
+    /** A pending preload, whose progress arrives after creation. */
+    preloading: { current: Preload | undefined } | undefined;
     onskippreload: () => void;
     /** Adjacent episodes, with both controls shown for a numbered episode. */
     episodeNavigation:
@@ -113,16 +110,6 @@ SPDX-License-Identifier: MIT
     onback,
   }: Props = $props();
 
-  /** How many tiles show a preload's progress. */
-  const PRELOAD_TILES = 24;
-
-  const preloadRatio = $derived(
-    preloading && preloading.targetBytes > 0
-      ? preloading.completedBytes / preloading.targetBytes
-      : 0,
-  );
-  const percent = $derived(Math.floor(preloadRatio * 100));
-
   /** How long the end of an episode waits before playing the next one. */
   const NEXT_SECONDS = 10;
   /** How far the seek buttons and arrow keys move. */
@@ -153,8 +140,9 @@ SPDX-License-Identifier: MIT
 
   function ownsKeys(event: KeyboardEvent): boolean {
     return (
-      (event.target as Element).closest(
-        `media-menu, media-error-dialog, ${chooserThatOwnsFocus}`,
+      event.target instanceof Element &&
+      event.target.closest(
+        `dialog[open], media-menu, media-error-dialog, ${chooserThatOwnsFocus}`,
       ) !== null
     );
   }
@@ -693,79 +681,14 @@ SPDX-License-Identifier: MIT
       </media-dialog-popup>
     </media-error-dialog>
   {:else if preloading}
-    <Hero
-      url={poster}
+    <PreloadScreen
+      {poster}
       {title}
-      labelledby="preloading"
-      class="size-full"
-      gutter="md:px-10 md:py-12 short:md:py-4"
-      posterEverywhere
-    >
-      {#snippet corner()}
-        <a
-          href={backHref}
-          data-returns
-          aria-label={t().common.back}
-          class="absolute top-4 left-4 z-10 btn size-11 btn-glass px-0 md:top-6 md:left-10"
-        >
-          <Icon name="back" />
-        </a>
-      {/snippet}
-      <p class="mono text-accent-text uppercase">
-        <Dotted parts={[t().player.preloading, subtitle]} />
-      </p>
-      <h1
-        id="preloading"
-        class="{heroTitleClasses(
-          title,
-        )} short:line-clamp-2 short:text-display-small/tight md:short:text-display-small/tight"
-      >
-        {title}
-      </h1>
-      <div
-        role="progressbar"
-        aria-label={t().player.preloading}
-        aria-valuemin="0"
-        aria-valuemax="100"
-        aria-valuenow={percent}
-        class="mt-1.5 grid max-w-xl grid-cols-24 gap-0.75"
-      >
-        {#each { length: PRELOAD_TILES }, tile (tile)}
-          {@const held = preloadRatio * PRELOAD_TILES}
-          <span
-            class="h-3 rounded-sm {tile < Math.floor(held)
-              ? 'bg-accent'
-              : tile === Math.floor(held)
-                ? 'bg-arriving'
-                : 'bg-hero-text/20'}"
-          ></span>
-        {/each}
-      </div>
-      <p role="status" class="font-mono text-meta font-medium text-hero-muted">
-        {#if preloading.queued}
-          {t().player.preloadQueued}
-        {:else if preloading.targetBytes > 0}
-          <Dotted
-            parts={[
-              t().common.percent(percent),
-              `${formatBytes(preloading.completedBytes)} / ${formatBytes(preloading.targetBytes)}`,
-            ]}
-          />
-        {:else}
-          {t().common.loading}
-        {/if}
-      </p>
-      <!-- Not `autofocus`, which gives way to the page's own focus on opening. -->
-      <button
-        type="button"
-        {@attach (button) => button.focus()}
-        class="mt-1 btn btn-hero self-start"
-        onclick={onskippreload}
-      >
-        <Icon name="play" class="size-4" />
-        {t().player.playNow}
-      </button>
-    </Hero>
+      {subtitle}
+      {backHref}
+      preload={preloading.current}
+      onskip={onskippreload}
+    />
   {:else}
     {@render topBar()}
     {#if !waitingForPlayer}

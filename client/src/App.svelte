@@ -10,6 +10,7 @@ SPDX-License-Identifier: MIT
   import BuildInfo from "./components/BuildInfo.svelte";
   import DemoIntro from "./components/DemoIntro.svelte";
   import EngineBanner from "./components/EngineBanner.svelte";
+  import ExternalPreloadScreen from "./components/ExternalPreloadScreen.svelte";
   import Icon from "./components/Icon.svelte";
   import Logo from "./components/Logo.svelte";
   import RetryAlert from "./components/RetryAlert.svelte";
@@ -28,6 +29,7 @@ SPDX-License-Identifier: MIT
   import { here, listPath, location, navigate, startNavigation } from "./lib/navigation.svelte";
   import { pageTitle } from "./lib/page-title.svelte";
   import {
+    checkLaunchPreparation,
     followPlaybackAction,
     launchPending,
     playerChoice,
@@ -63,6 +65,12 @@ SPDX-License-Identifier: MIT
     /** The backend the pages use; the API's by default. */
     backend?: Backend;
   }
+
+  $effect(() => {
+    // The pending preparation belongs to the original visit and identity.
+    void playerChoice.preparing;
+    checkLaunchPreparation();
+  });
 
   /** Signs out and asks for the password, coming back here after. */
   function unauthorized(): void {
@@ -494,7 +502,7 @@ SPDX-License-Identifier: MIT
 
 {#if page?.name !== "watch"}
   <EngineBanner />
-  {#if launchPending() || playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
+  {#if !playerChoice.preparing && (launchPending() || playerChoice.unconfirmed || playerChoice.options?.unconfirmed)}
     <p
       role="status"
       class="fixed right-4 bottom-24 z-20 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4"
@@ -502,6 +510,10 @@ SPDX-License-Identifier: MIT
       {launchPending() ? t().playerChoice.launching : t().playerChoice.progressUnconfirmed}
     </p>
   {/if}
+{/if}
+
+{#if playerChoice.preparing}
+  <ExternalPreloadScreen preparation={playerChoice.preparing} />
 {/if}
 
 {#if dropping}
