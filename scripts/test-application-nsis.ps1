@@ -23,7 +23,8 @@ English-language desktop.
 param(
     [Parameter(Mandatory)]
     [string] $Setup,
-    [switch] $Wizard
+    [switch] $Wizard,
+    [switch] $TorrPlayerOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -107,10 +108,11 @@ function Assert-DownloadDirectory([string] $Log, [string] $Directory) {
 }
 
 # Runs the installer silently and returns its exit code.
-function Invoke-Setup([string] $Directory = '', [switch] $NoShortcuts) {
+function Invoke-Setup([string] $Directory = '', [switch] $NoShortcuts, [switch] $Update) {
     # NSIS requires /D= last and takes the rest of the command line literally.
     $arguments = '/S'
     if ($NoShortcuts) { $arguments += ' /NS' }
+    if ($Update) { $arguments += ' /UPDATE' }
     if ($Directory) { $arguments += " /D=$Directory" }
     (Start-Process -FilePath $Setup -ArgumentList $arguments -Wait -PassThru).ExitCode
 }
@@ -301,6 +303,26 @@ function Remove-TestShortcuts {
     }
 }
 
+function Assert-TorrPlayer([bool] $Expected) {
+    $directory = Join-Path $installDirectory 'TorrPlayer'
+    if (-not $Expected) {
+        if (Test-Path -LiteralPath $directory) { Fail 'the omitted TorrPlayer component left files behind' }
+        return
+    }
+    foreach ($file in 'torrplayer.exe', 'torrplay-mpv-surface.exe', 'libmpv-2.dll', 'LICENSE.LGPL') {
+        if (-not (Test-Path -LiteralPath (Join-Path $directory $file) -PathType Leaf)) {
+            Fail "the TorrPlayer component is missing $file"
+        }
+    }
+    $process = Start-Process -FilePath (Join-Path $directory 'torrplayer.exe') `
+        -ArgumentList '--surface-version' -NoNewWindow -PassThru
+    if (-not $process.WaitForExit(15000)) {
+        $process.Kill($true)
+        Fail 'the installed TorrPlayer renderer check timed out'
+    }
+    if ($process.ExitCode -ne 0) { Fail 'the installed TorrPlayer could not load its private renderer' }
+}
+
 $previousDownloadDirectory = $env:TORRPLAY_DOWNLOAD_DIR
 try {
     $env:TORRPLAY_DOWNLOAD_DIR = $null
@@ -309,6 +331,42 @@ try {
     $savedInstallLocation = Get-SavedInstallLocation
     $restoreInstallLocation = $true
     Set-SavedInstallLocation $null
+
+    if ($TorrPlayerOnly) {
+        $testInstallDirectory = $installDirectory
+        $wizardScript = Join-Path $PSScriptRoot 'test-windows-installer-wizard.ps1'
+        $arguments = @{
+            Edition = 'Application'
+            Installer = $Setup
+            DownloadDirectory = $env:TEMP
+            AllowedHosts = 'example.invalid'
+            UseDefaults = $true
+        }
+        Write-Host '== fresh install and quiet update with TorrPlayer omitted'
+        & $wizardScript @arguments -TorrPlayerChoice Omit
+        Assert-TorrPlayer $false
+        if ((Invoke-Setup -Update) -ne 0) { Fail 'the quiet update without TorrPlayer failed' }
+        Assert-TorrPlayer $false
+        Uninstall-TestApplication $installDirectory
+
+        Write-Host '== fresh install and quiet update with TorrPlayer selected'
+        & $wizardScript @arguments -TorrPlayerChoice Add
+        Assert-TorrPlayer $true
+        if ((Invoke-Setup -Update) -ne 0) { Fail 'the quiet update with TorrPlayer failed' }
+        Assert-TorrPlayer $true
+        Write-Host '== remove TorrPlayer in the installer'
+        & $wizardScript @arguments -TorrPlayerChoice Remove
+        Assert-TorrPlayer $false
+        Uninstall-TestApplication $installDirectory
+
+        Write-Host '== uninstall the application with TorrPlayer selected'
+        & $wizardScript @arguments -TorrPlayerChoice Add
+        Assert-TorrPlayer $true
+        Uninstall-TestApplication $installDirectory
+        Assert-TorrPlayer $false
+        Write-Host 'Optional TorrPlayer component tests passed.'
+        return
+    }
 
     Write-Host '== refusal while the service edition is installed'
     # From the client's configuration, so the hook's packed copy of its upgrade

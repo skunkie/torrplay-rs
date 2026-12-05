@@ -65,10 +65,10 @@ png = "0.18"
 torrplay-help-install = { path = "../crates/torrplay-help-install" }
 webview2-com = "0.39"
 windows-core = "0.62"
-windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows-service = { version = "0.8", optional = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 getrandom = { version = "0.3", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }

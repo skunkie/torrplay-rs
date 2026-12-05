@@ -34,3 +34,10 @@ targets = [
 # Only what is built into the executables.
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
+
+# Windows named-pipe dependency and its documentation macro.
+[doctest-file]
+accepted = ["0BSD"]
+
+[recvmsg]
+accepted = ["0BSD"]

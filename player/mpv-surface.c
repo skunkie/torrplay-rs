@@ -5,13 +5,21 @@
 #include <math.h>
 #include <mpv/client.h>
 #include <mpv/render.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <malloc.h>
+#include <windows.h>
+#else
+#include <poll.h>
+#include <signal.h>
 #include <unistd.h>
+#endif
 
 enum { LONG_EDGE = 1280, SHORT_EDGE = 720, FRAME_BYTES = LONG_EDGE * SHORT_EDGE * 4 };
 enum { VIDEO_SIZE = 1, VIDEO_ROTATION, APPLY_ROTATION };
@@ -124,15 +132,93 @@ static void apply_rotation(mpv_handle *mpv, int rotation)
     check(mpv_command_async(mpv, APPLY_ROTATION, command));
 }
 
+#ifdef _WIN32
+static HANDLE connect_owner(const char *name, unsigned long parent_pid)
+{
+    HANDLE pipe = CreateNamedPipeA(
+        name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 8192, 8192, 0, NULL);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        return pipe;
+    }
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!event) {
+        CloseHandle(pipe);
+        return INVALID_HANDLE_VALUE;
+    }
+    ULONGLONG deadline = GetTickCount64() + 3000;
+    ULONGLONG now;
+    while ((now = GetTickCount64()) < deadline) {
+        if (!ResetEvent(event)) {
+            break;
+        }
+        OVERLAPPED connection = {.hEvent = event};
+        DWORD error = ConnectNamedPipe(pipe, &connection) ? ERROR_SUCCESS : GetLastError();
+        if (error == ERROR_IO_PENDING) {
+            DWORD bytes;
+            if (WaitForSingleObject(event, (DWORD)(deadline - now)) != WAIT_OBJECT_0) {
+                CancelIoEx(pipe, &connection);
+                GetOverlappedResult(pipe, &connection, &bytes, TRUE);
+                break;
+            }
+            error = GetOverlappedResult(pipe, &connection, &bytes, FALSE)
+                ? ERROR_SUCCESS : GetLastError();
+        }
+        if (error == ERROR_SUCCESS || error == ERROR_PIPE_CONNECTED) {
+            ULONG client_pid;
+            if (GetNamedPipeClientProcessId(pipe, &client_pid) && client_pid == parent_pid) {
+                CloseHandle(event);
+                return pipe;
+            }
+        } else if (error != ERROR_NO_DATA) {
+            break;
+        }
+        // Keep the listener available to the parent after an unexpected peer.
+        DisconnectNamedPipe(pipe);
+    }
+    CloseHandle(event);
+    CloseHandle(pipe);
+    return INVALID_HANDLE_VALUE;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--version")) {
         printf("libmpv client API %lu\n", mpv_client_api_version());
         return EXIT_SUCCESS;
     }
+#ifdef _WIN32
+    // The parent gives us an unpredictable pipe name over inherited stdin.
+    // The connected IPC handle is handed to mpv without opening a listener.
+    char nonce[34] = {0}, ipc_name[sizeof("\\\\.\\pipe\\torrplayer-") + 32];
+    if (argc != 5 || _setmode(_fileno(stdout), _O_BINARY) == -1 ||
+        !fgets(nonce, sizeof nonce, stdin) || nonce[32] != '\n' ||
+        strspn(nonce, "0123456789abcdef") != 32) {
+        return EXIT_FAILURE;
+    }
+    nonce[32] = 0;
+    snprintf(ipc_name, sizeof ipc_name, "\\\\.\\pipe\\torrplayer-%s", nonce);
+    char *pid_end;
+    unsigned long parent_pid = strtoul(argv[4], &pid_end, 10);
+    if (!parent_pid || *pid_end) {
+        return EXIT_FAILURE;
+    }
+    HANDLE ipc = connect_owner(ipc_name, parent_pid);
+    if (ipc == INVALID_HANDLE_VALUE) {
+        return EXIT_FAILURE;
+    }
+    char ipc_argument[32];
+    snprintf(ipc_argument, sizeof ipc_argument, "handle://%llu",
+             (unsigned long long)(uintptr_t)ipc);
+    // Keep stdin open to detect the parent disappearing.
+    HANDLE owner = (HANDLE)_get_osfhandle(_fileno(stdin));
+#else
     if (argc != 4 || signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
         return EXIT_FAILURE;
     }
+#endif
 
     mpv_handle *mpv = mpv_create();
     if (!mpv) {
@@ -142,7 +228,11 @@ int main(int argc, char **argv)
     check(mpv_set_option_string(mpv, "ytdl", "no"));
     check(mpv_set_option_string(mpv, "vo", "libmpv"));
     check(mpv_set_option_string(mpv, "vf", "format=rotate=0"));
+#ifdef _WIN32
+    check(mpv_set_option_string(mpv, "input-ipc-client", ipc_argument));
+#else
     check(mpv_set_option_string(mpv, "input-ipc-client", "fd://0"));
+#endif
     check(mpv_set_option_string(mpv, "idle", "yes"));
     check(mpv_set_option_string(mpv, "keep-open", "yes"));
     check(mpv_set_option_string(mpv, "volume-max", "100"));
@@ -159,7 +249,11 @@ int main(int argc, char **argv)
         {0, NULL},
     };
     check(mpv_render_context_create(&renderer, mpv, settings));
+#ifdef _WIN32
+    unsigned char *frame = _aligned_malloc(FRAME_BYTES, 64);
+#else
     unsigned char *frame = aligned_alloc(64, FRAME_BYTES);
+#endif
     if (!frame) {
         mpv_render_context_free(renderer);
         mpv_terminate_destroy(mpv);
@@ -181,8 +275,13 @@ int main(int argc, char **argv)
     // Load commands must wait for the render context. Otherwise mpv can try
     // to open its video output before libmpv has a render target.
     int failed = fputc('R', stdout) == EOF || fflush(stdout) == EOF;
+#ifdef _WIN32
+    while (!failed && PeekNamedPipe(owner, NULL, 0, NULL, NULL, NULL)) {
+        Sleep(5);
+#else
     struct pollfd output = {.fd = STDOUT_FILENO};
     while (!failed && poll(&output, 1, 5) <= 0) {
+#endif
         mpv_event *event;
         int geometry_changed = 0;
         while ((event = mpv_wait_event(mpv, 0))->event_id != MPV_EVENT_NONE) {
@@ -216,13 +315,13 @@ int main(int argc, char **argv)
                         int64_t width = integer_param(property, "dw");
                         int64_t height = integer_param(property, "dh");
                         if (angle && width > 0 && height > 0) {
-                            double radians = angle * (acos(-1.0) / 180.0);
+                            double radians = (double)angle * (acos(-1.0) / 180.0);
                             double c = fabs(cos(radians)), s = fabs(sin(radians));
-                            expected_aspect = (c * width + s * height) / (s * width + c * height);
+                            expected_aspect = (c * (double)width + s * (double)height) / (s * (double)width + c * (double)height);
                         }
                         if (angle != rotation) {
-                            apply_rotation(mpv, angle);
-                            rotation = angle;
+                            apply_rotation(mpv, (int)angle);
+                            rotation = (int)angle;
                             rotation_pending++;
                         }
                     }
@@ -247,7 +346,11 @@ int main(int argc, char **argv)
     }
 
 done:
+#ifdef _WIN32
+    _aligned_free(frame);
+#else
     free(frame);
+#endif
     mpv_render_context_free(renderer);
     mpv_terminate_destroy(mpv);
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;

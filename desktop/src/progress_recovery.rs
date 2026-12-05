@@ -100,6 +100,7 @@ impl Journal {
         serde_json::to_writer(file.as_file(), self)?;
         file.as_file().sync_all()?;
         file.persist(path)?;
+        #[cfg(unix)]
         File::open(directory)?.sync_all()?;
         Ok(())
     }
@@ -564,6 +565,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     async fn start_test_companion(
         player: &Path,
         origin: &Url,
@@ -596,32 +598,38 @@ mod tests {
         .await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_open_companion_retries_a_dropped_completion_without_more_samples() -> Result<()> {
         check_open_companion_retry(false).await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_companion_retries_an_outgoing_completion_after_switching_episodes() -> Result<()> {
         check_open_companion_retry(true).await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn companion_retries_with_a_fresh_grant_and_offers_add_after_removal() -> Result<()> {
         check_companion_grace_recovery(FailedDuring::Playback).await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn companion_recovers_before_its_first_playback_sample() -> Result<()> {
         check_companion_grace_recovery(FailedDuring::Launch).await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn companion_offers_add_if_the_torrent_is_removed_during_an_episode_switch() -> Result<()>
     {
         check_companion_grace_recovery(FailedDuring::EpisodeSwitch).await
     }
 
+    #[cfg(unix)]
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FailedDuring {
         Launch,
@@ -629,6 +637,7 @@ mod tests {
         EpisodeSwitch,
     }
 
+    #[cfg(unix)]
     async fn check_companion_grace_recovery(failure: FailedDuring) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         use tokio::sync::{mpsc, oneshot, watch};
@@ -756,6 +765,7 @@ printf '%s\n' '{"event":"add"}'
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn graceful_finish_saves_the_close_position_after_a_pending_save() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -880,6 +890,7 @@ printf '%s\n' '{"event":"add"}'
         Ok(())
     }
 
+    #[cfg(unix)]
     async fn check_open_companion_retry(switch_episodes: bool) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 

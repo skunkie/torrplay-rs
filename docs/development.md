@@ -1395,6 +1395,34 @@ stopped.
    Sign in as a standard user who did not run the installer and open
    **TorrPlay Service Help** from Start. Verify that the reference opens offline.
 
+### Developing TorrPlayer on Windows
+
+Pushes to `feat/windows-torrplayer` run one Windows x64 job. Rust-only
+player changes run a compile check. Changes to the renderer, desktop,
+or installer build and exercise the optional component on that runner.
+Run the compile check locally in a Windows x64 developer shell:
+
+```powershell
+cargo check --locked --all-targets --manifest-path player/Cargo.toml --target x86_64-pc-windows-msvc --target-dir target/gpui-player
+```
+
+After preparing the web bundle, Help, and package tools for NSIS, build
+and check the x64 installer from PowerShell on a disposable Windows VM:
+
+```powershell
+scripts/build-torrplayer-windows.ps1
+scripts/build-application-nsis.ps1 target/nsis/torrplay-setup.exe -TorrPlayer target/torrplayer-windows
+scripts/test-application-nsis.ps1 target/nsis/torrplay-setup.exe -TorrPlayerOnly
+```
+
+The installer build includes the Windows x64 player in its generated
+notices. When supplying prebuilt notices with `-Notices`, generate them
+with `--gpui-target x86_64-pc-windows-msvc`.
+The component test uses an English-language desktop to check clean
+installs with and without TorrPlayer, quiet updates in both states,
+interactive removal, and uninstall cleanup. It starts the installed
+renderer to check that it can load its app-local libmpv DLL.
+
 ### Developing TorrPlayer on Apple Silicon
 
 Build on an Apple Silicon Mac with Xcode 26 or later and its Metal

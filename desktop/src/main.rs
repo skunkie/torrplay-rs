@@ -48,11 +48,20 @@ mod merge_patch;
 mod opening;
 #[cfg(feature = "client")]
 mod owner;
-#[cfg(all(feature = "engine", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "engine",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 mod player_choice;
-#[cfg(all(feature = "engine", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "engine",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 mod player_session;
-#[cfg(all(feature = "engine", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "engine",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 mod progress_recovery;
 mod window;
 

@@ -20,6 +20,12 @@
 !define TORRPLAY_HELP_SHORTCUT_KEY "Software\${BUNDLEID}\OfflineHelp"
 !define TORRPLAY_HELP_UNREADABLE "unreadable"
 
+!if "$%TAURI_TORRPLAY_WITH_PLAYER%" == "1"
+  !define TORRPLAY_WITH_PLAYER
+  Var TorrPlayPlayerChoice
+  Var TorrPlayPlayerCheckbox
+!endif
+
 Var TorrPlayDownloadDirectory
 Var TorrPlayAllowedHosts
 Var TorrPlayDownloadEdit
@@ -165,13 +171,56 @@ Var TorrPlayHelpGate
   !define TORRPLAY_DESKTOP_SETTINGS "$APPDATA\${BUNDLEID}\torrplay.env"
   !insertmacro TorrPlaySettingsFunctions
   Page custom TorrPlaySettingsPage TorrPlaySettingsLeave
+  !ifdef TORRPLAY_WITH_PLAYER
+    Page custom TorrPlayPlayerPage TorrPlayPlayerLeave
+  !endif
 !macroend
 
 !macro TorrPlaySettingsFunctions
 Function TorrPlayDetectPreviousInstall
   ; The reinstall page can run the old uninstaller before we get here.
   ReadRegStr $TorrPlayExistingInstall SHCTX "${UNINSTKEY}" "UninstallString"
+  !ifdef TORRPLAY_WITH_PLAYER
+    Call TorrPlayInitPlayerChoice
+  !endif
 FunctionEnd
+
+!ifdef TORRPLAY_WITH_PLAYER
+Function TorrPlayInitPlayerChoice
+  ${If} $TorrPlayPlayerChoice == ""
+    StrCpy $TorrPlayPlayerChoice ${BST_UNCHECKED}
+    ${If} ${FileExists} "$INSTDIR\TorrPlayer\torrplayer.exe"
+      StrCpy $TorrPlayPlayerChoice ${BST_CHECKED}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function TorrPlayPlayerPage
+  ${If} $PassiveMode = 1
+  ${OrIf} $UpdateMode = 1
+    Abort
+  ${EndIf}
+  Call TorrPlayInitPlayerChoice
+  ${If} $LANGUAGE == 1049
+    !insertmacro MUI_HEADER_TEXT "TorrPlayer" "Дополнительный плеер"
+  ${Else}
+    !insertmacro MUI_HEADER_TEXT "TorrPlayer" "Optional player"
+  ${EndIf}
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateCheckbox} 0 12u 100% 12u "TorrPlayer"
+  Pop $TorrPlayPlayerCheckbox
+  ${NSD_SetState} $TorrPlayPlayerCheckbox $TorrPlayPlayerChoice
+  nsDialogs::Show
+FunctionEnd
+
+Function TorrPlayPlayerLeave
+  ${NSD_GetState} $TorrPlayPlayerCheckbox $TorrPlayPlayerChoice
+FunctionEnd
+!endif
 
 Function .onGUIEnd
   ${If} $TorrPlaySettingsCreated == "saved"
@@ -290,6 +339,9 @@ FunctionEnd
     Abort "TorrPlay Service is installed on this computer."
   ${EndIf}
   !insertmacro TorrPlayBlockHelp
+  !ifdef TORRPLAY_WITH_PLAYER
+    Call TorrPlayInitPlayerChoice
+  !endif
 
   ; Keep a failed write retryable as a fresh install. The helper leaves an
   ; existing settings file alone, including one created by another setup.
@@ -517,7 +569,35 @@ FunctionEnd
   Pop $R0
 !macroend
 
+!macro TorrPlayRemovePlayer
+  Delete "$INSTDIR\TorrPlayer\torrplayer.exe"
+  Delete "$INSTDIR\TorrPlayer\torrplay-mpv-surface.exe"
+  Delete "$INSTDIR\TorrPlayer\libmpv-2.dll"
+  Delete "$INSTDIR\TorrPlayer\LICENSE.LGPL"
+  RMDir "$INSTDIR\TorrPlayer"
+  ${If} ${FileExists} "$INSTDIR\TorrPlayer\torrplayer.exe"
+  ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\torrplay-mpv-surface.exe"
+  ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\libmpv-2.dll"
+  ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\LICENSE.LGPL"
+    DetailPrint "Could not remove the TorrPlayer component."
+    SetErrorLevel 1
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
+  !ifdef TORRPLAY_WITH_PLAYER
+    ${If} $TorrPlayPlayerChoice == ${BST_CHECKED}
+      SetOutPath "$INSTDIR\TorrPlayer"
+      File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%torrplayer.exe"
+      File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%torrplay-mpv-surface.exe"
+      File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%libmpv-2.dll"
+      File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%LICENSE.LGPL"
+      SetOutPath "$INSTDIR"
+    ${Else}
+      !insertmacro TorrPlayRemovePlayer
+    ${EndIf}
+  !endif
+
   ; Files and registration are in place, so retain the settings when setup closes.
   StrCpy $TorrPlaySettingsCreated ""
 
@@ -568,6 +648,9 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+    !insertmacro TorrPlayRemovePlayer
+  ${EndIf}
   ; Tauri's uninstall registration is shared by installs in different
   ; directories. Match the saved target to this uninstaller's directory.
   !insertmacro TorrPlayReadHelpShortcuts

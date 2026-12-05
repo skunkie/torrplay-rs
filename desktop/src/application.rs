@@ -46,16 +46,16 @@ fn serve(
         let torrplay::StopRequests { shutdown, hurry } = torrplay::termination_or(async {
             let _ = stop.await;
         });
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let (force, forced) = tokio::sync::watch::channel(false);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let mut force_player_wait = forced.clone();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let server_hurry = async move {
             let mut forced = forced;
             let _ = forced.wait_for(|forced| *forced).await;
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let server_hurry = hurry;
         let server = torrplay::run_server(
             config,
@@ -64,8 +64,9 @@ fn serve(
                 let shell = opener.state::<Shell>();
                 shell.advance(Stage::Running);
                 let opened = window::window_url(listening).and_then(|own| {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if (listening.ip().is_loopback() || listening.ip().is_unspecified())
+                        && crate::player_choice::NativePlayers::available()
                         && let Err(error) = config.data_dir().and_then(|data_dir| {
                             crate::player_choice::NativePlayers::attach(
                                 &opener,
@@ -102,7 +103,7 @@ fn serve(
                 shutdown: async {
                     shutdown.await;
                     stopping.state::<Shell>().advance(Stage::Stopping);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if let Some(players) =
                         stopping.try_state::<crate::player_choice::NativePlayers>()
                         && let Err(error) = players
@@ -117,7 +118,7 @@ fn serve(
                 hurry: server_hurry,
             },
         );
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             // A second signal can arrive while a native launch is still
             // holding up the first stop request, before server drain starts.
@@ -130,7 +131,7 @@ fn serve(
                 }
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         server.await
     });
     runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN);
@@ -491,12 +492,12 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
         .manage(Pages::default());
     #[cfg(target_os = "linux")]
     let app = app.plugin(tauri_plugin_shell::init());
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let app = app.invoke_handler(tauri::generate_handler![
         crate::player_choice::player_choice,
         opening::pick_torrent_file
     ]);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let app = app.invoke_handler(tauri::generate_handler![opening::pick_torrent_file]);
     #[cfg(target_os = "macos")]
     let app = app.menu(macos_menu).on_menu_event(|app, event| {

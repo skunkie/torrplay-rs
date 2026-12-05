@@ -20,6 +20,7 @@ interface Options {
   torrplay: boolean;
   installed: string | null;
   installed_configured: boolean;
+  installed_picker?: boolean;
   installed_active: boolean;
   external: boolean;
   torrplay_active?: boolean;

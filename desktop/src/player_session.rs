@@ -256,6 +256,8 @@ impl Companion {
             "TORRPLAY_TITLE_BAR_THEME",
             crate::linux_title_bar::player_title_bar_theme(),
         );
+        #[cfg(windows)]
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
