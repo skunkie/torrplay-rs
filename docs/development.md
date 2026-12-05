@@ -1572,8 +1572,10 @@ Build an Intel test image on an Intel Mac running macOS 26 with Xcode 26.
 Prepare the web bundle, offline Help, and DMG tools as for the Apple
 Silicon package. Use the Homebrew core revision pinned by the
 [macOS TorrPlayer workflow](../.github/workflows/macos-torrplayer-package.yml).
-That revision has no Intel Tahoe bottles for mpv or FFmpeg. Build them
-from source with that checkout active and Homebrew API installs disabled.
+Use Homebrew 7.0.19 or later so it can read that revision's bottle metadata.
+The pinned checkout has no Intel Tahoe bottles for mpv or FFmpeg. Build
+them from source with that checkout active and Homebrew API installs
+disabled.
 
 ```sh
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1

@@ -44,6 +44,16 @@ jobs:
           if ! xcrun --find metal || ! xcrun --find metallib; then
             xcodebuild -downloadComponent MetalToolchain
           fi
+          if [[ "$PLAYER_ARCH" == x86_64 ]]; then
+            # The Intel runner's Homebrew predates the pinned tap's bottle manifest DSL.
+            brew_repo=$(brew --repository)
+            brew_tag=refs/tags/7.0.19
+            brew_revision=b8443ca5951c6e793802490f83ebfab3c45aa338
+            git -C "$brew_repo" fetch --depth 1 https://github.com/Homebrew/brew.git "$brew_tag:$brew_tag"
+            test "$(git -C "$brew_repo" rev-parse "$brew_tag^{commit}")" = "$brew_revision"
+            git -C "$brew_repo" checkout --detach --force "$brew_revision"
+            brew --version
+          fi
           core=$(brew --repository homebrew/core)
           mkdir -p "$core"
           if [[ ! -d "$core/.git" ]]; then
