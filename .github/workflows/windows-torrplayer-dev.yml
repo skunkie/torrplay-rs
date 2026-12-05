@@ -76,7 +76,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the comparison base.' }
           $paths = git diff --name-only FETCH_HEAD HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Could not read the changed files.' }
-          $msi = [bool]($paths -match '^(client/e2e/fixtures/test-pattern\.webm$|crates/torrplay-(help-install|msi)/|desktop/(Cargo\.(toml|lock)$|src/(client|owner|main|player_choice|player_session|progress_recovery|window)\.rs$)|packaging/windows/[^/]+\.wxs$|player/(Cargo\.(toml|lock)$|build\.rs$|mpv-surface\.c$|torrplayer-windows\.(manifest|rc)$|src/(main|pending_writes|playback_state|surface_frames|windows_ipc)\.rs$)|scripts/(build-service-msi|build-torrplayer-windows|test-windows-service)\.ps1$|scripts/(check-torrplayer-playback\.py|press-webview-f1\.mjs)$)')
+          $msi = [bool]($paths -match '^(client/e2e/fixtures/test-pattern\.webm$|crates/torrplay-(help-install|msi)/|desktop/(Cargo\.(toml|lock)$|src/owner/|src/(client|owner|main|player_choice|player_session|progress_recovery|window)\.rs$)|packaging/windows/[^/]+\.wxs$|player/(Cargo\.(toml|lock)$|build\.rs$|mpv-surface\.c$|torrplayer-windows\.(manifest|rc)$|src/(main|pending_writes|playback_state|surface_frames|windows_ipc)\.rs$)|scripts/(build-service-msi|build-torrplayer-windows|test-windows-service)\.ps1$|scripts/(check-torrplayer-playback\.py|press-webview-f1\.mjs)$)')
           $installer = $msi -or [bool]($paths -match '^(\.github/workflows/(ci|windows-torrplayer-dev)\.yml$|about\.toml$|client/e2e/fixtures/test-pattern\.webm$|desktop/|packaging/windows/application\.nsh$|player/(build\.rs|mpv-surface\.c|torrplayer-windows\.(manifest|rc))$|scripts/(build-application-nsis|build-torrplayer-windows|test-application-nsis|test-windows-installer-wizard)\.ps1$|scripts/check-torrplayer-playback\.py$)')
           "msi=$($msi.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "installer=$($installer.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
@@ -93,6 +93,13 @@ jobs:
         run: >-
           cargo check --locked --all-targets --manifest-path player/Cargo.toml
           --target x86_64-pc-windows-msvc --target-dir target/gpui-player
+      - name: Check the listener probe deadline
+        if: steps.changes.outputs.msi == 'true'
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP 'listener-probe-test.exe'
+          rustc --edition 2024 --test desktop/src/owner/probe.rs -o $probe
+          if ($LASTEXITCODE -ne 0) { throw 'Could not compile the listener probe test.' }
+          & $probe
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: steps.changes.outputs.installer == 'true'
         with:

@@ -13,6 +13,9 @@ use std::net::SocketAddr;
 
 use anyhow::bail;
 
+#[cfg(all(windows, feature = "client"))]
+mod probe;
+
 /// The service's account on Linux, and its name with the Windows service manager. On
 /// Linux the check looks the account up in `/etc/passwd`, so the service runs as a
 /// `torrplay` account that `sysusers.d` creates, never as a systemd dynamic user, whose
@@ -157,42 +160,72 @@ mod linux {
 
 #[cfg(all(windows, feature = "client"))]
 mod windows {
+    use std::io::{Read, Seek, SeekFrom};
     use std::net::SocketAddr;
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+    use std::time::Duration;
 
     use anyhow::{Context, bail};
     use windows_service::service::ServiceAccess;
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
+    use super::probe::Probe;
     use super::tables::netstat_listeners;
 
     /// What keeps a console program started from a window from opening a console.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const NETSTAT_TIMEOUT: Duration = Duration::from_secs(2);
+    const OWNERSHIP_TIMEOUT: Duration = Duration::from_secs(4);
+    static OWNER_PROBE: OnceLock<std::io::Result<Probe<SocketAddr, anyhow::Result<bool>>>> =
+        OnceLock::new();
 
     /// Whether the processes that listen at `address` are the running service's. Unlike
     /// on Linux, a listener of this user's own is not trusted, since Windows names a
     /// listener's process rather than its user.
     pub fn trusted(address: SocketAddr) -> anyhow::Result<bool> {
+        OWNER_PROBE
+            .get_or_init(|| Probe::start(probe_owner))
+            .as_ref()
+            .context("starting the Windows listener ownership probe")?
+            .query(address, OWNERSHIP_TIMEOUT)
+            .context("waiting for the Windows listener ownership probe")?
+    }
+
+    fn probe_owner(address: SocketAddr) -> anyhow::Result<bool> {
         // From the system's own directory, so nothing earlier on the path stands in.
         let system = std::env::var_os("SystemRoot").context("no SystemRoot")?;
         let netstat = PathBuf::from(system).join("System32").join("netstat.exe");
-        let output = Command::new(netstat)
+        let mut output = tempfile::tempfile().context("opening the listener probe output")?;
+        // A file lets us wait without leaving a pipe reader blocked on stdout.
+        let mut child = Command::new(netstat)
             .arg("-ano")
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(output.try_clone()?)
+            .stderr(Stdio::null())
+            .spawn()
+            .context("starting the listener probe")?;
+        let status = super::probe::wait_for_probe(&mut child, NETSTAT_TIMEOUT)
             .context("listing the listening sockets")?;
-        if !output.status.success() {
-            bail!("netstat failed: {}", output.status);
+        if !status.success() {
+            bail!("netstat failed: {status}");
         }
-        let owners = netstat_listeners(&String::from_utf8_lossy(&output.stdout), address);
+        const MAX_TABLE_BYTES: u64 = 16 * 1024 * 1024;
+        output.seek(SeekFrom::Start(0))?;
+        let mut table = Vec::new();
+        output.take(MAX_TABLE_BYTES + 1).read_to_end(&mut table)?;
+        if table.len() as u64 > MAX_TABLE_BYTES {
+            bail!("netstat returned too many socket entries");
+        }
+        let owners = netstat_listeners(&String::from_utf8_lossy(&table), address);
         let service = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
             .and_then(|manager| manager.open_service(super::SERVICE, ServiceAccess::QUERY_STATUS))
             .and_then(|service| service.query_status())
             .context("asking the service manager for the TorrPlay service")?;
-        let trusted: Vec<u32> = service.process_id.into_iter().collect();
-        super::judge(&owners, &trusted)
+        super::judge(&owners, service.process_id.as_slice())
     }
 }
 

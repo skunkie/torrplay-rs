@@ -397,6 +397,14 @@ jobs:
             .
             desktop
             player -> ../target/gpui-player
+      - name: Check the listener probe deadline
+        if: matrix.os != 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP 'listener-probe-test.exe'
+          rustc --edition 2024 --test desktop/src/owner/probe.rs -o $probe
+          if ($LASTEXITCODE -ne 0) { throw 'Could not compile the listener probe test.' }
+          & $probe
       - name: Download the production web bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
