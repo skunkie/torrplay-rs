@@ -327,9 +327,9 @@ A later profile selection never retargets an existing session's saves.
 
 Direct desktop launches follow the server's standard temporary-torrent
 retention rules. An open player window or pending handoff gives no extra
-retention while no response is streaming. An unread
-[application viewing](../lifecycle.md#viewings) can hold a temporary
-torrent for up to an hour after its last stream ends.
+retention while no response is streaming. An
+[application viewing](../lifecycle.md#viewings) keeps its final estimate
+readable until its own expiry after torrent removal.
 
 The generic desktop installed player receives the file's content URL
 with the scoped playback token when required. On macOS the native picker
@@ -439,7 +439,7 @@ the server or available from the engine. This check does not start or
 wait for peer retrieval. Grace applies to a healthy registration with
 complete metainfo. Use ordinary idle removal for a torrent that has
 already failed or is still waiting for metadata. Keep the existing idle
-clock and the hold for a viewing that ended unread.
+clock regardless of whether a client has read its viewing.
 
 At idle timeout, pause the registered torrent, release its readers and
 preloads, and wait for old writes and piece-completion callbacks to
@@ -615,12 +615,11 @@ metainfo or engine observations while the gate is held. Before publishing
 a delayed observation in memory or in the store, recheck the restore
 gate and the identity of the record and engine registration that
 produced it. Discard the result if restore replaced either one, including
-when the restored record uses the same torrent ID. During preparation, a
-viewing read that would release an unread hold and a viewing deletion
-return `503 engine-unavailable`. The server owns preparation and the
-write through settlement, including if the requester disconnects. If
-preparation aborts or the write fails, release the gate and leave
-temporary records in place.
+when the restored record uses the same torrent ID. During preparation,
+deleting a viewing returns `503 engine-unavailable`. The server owns
+preparation and the write through settlement, including if the requester
+disconnects. If preparation aborts or the write fails, release the gate
+and leave temporary records in place.
 
 After a successful write, mark the server unready, invalidate old
 playback and callbacks, and remove temporary records, including grace
@@ -871,11 +870,12 @@ frame with and without preload, including the wait in the measurement.
   setting uses the default. Check oldest-first grace eviction, the
   shared limit, and cache-shrink rejection for both an eligible grace
   record and an in-flight memory attachment.
-- Keep an unread ended viewing through the idle timeout. Read it within
-  an hour of the stream ending and let the next eligible sweep move the
-  torrent into grace. Reopen through the same viewing and verify position
-  and duration still update. Deliver an old seek-index result after reopen
-  and verify it cannot overwrite the current result.
+- Leave an ended viewing unread through idle and grace expiry. Verify
+  the old viewing URL returns its final estimate until the viewing's own
+  expiry, and the content URL returns `404` after torrent removal.
+  Reopen another viewing during grace and verify its estimate still
+  updates. Deliver an old seek-index result after reopen and verify it
+  cannot overwrite the current result.
 - Race expiry with promotion before and after its write claim. Check
   same-ID promotion and disk preflight, and force a write failure to
   verify rollback to the original deadline. Stop the process after a

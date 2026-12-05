@@ -787,16 +787,16 @@ Viewings are kept in memory:
   creation replaces the oldest idle viewing that has no open stream or
   pending stream admission. If all slots are in use, creation returns
   `503 engine-unavailable`.
-- Deleting the viewing, deleting its torrent, or a restart removes it.
-  Streams of its content link that are open continue.
-- A viewing whose stream ended, and which nobody has read since, keeps its
-  temporary torrent from expiry for up to an hour after the stream ended,
-  so an application the system stopped while the player ran can still
-  read where it stopped. The first `GET` while no stream is open releases
-  it.
-- Creating a viewing needs the engine, since its content link streams.
-  Reading and deleting one are served while the engine is unavailable, but
-  not during shutdown, since a read can release a temporary torrent.
+- When its torrent is removed, a viewing that streamed keeps its final
+  estimate and original expiry. Its viewing URL still serves the estimate,
+  and the content URL stops serving media. If removal ends an active
+  viewing, the expiry counts from removal. A viewing that never streamed
+  is removed with its torrent. Restart, backup restore, or explicit
+  viewing deletion discards the viewing. Deleting a viewing leaves any
+  already-open content streams running.
+- Viewings do not delay temporary torrent idle transitions or expiry.
+  Creating a viewing needs the engine. Reading and deleting one work when
+  the engine is unavailable, except during shutdown.
 
 ## Authentication
 
@@ -1069,8 +1069,8 @@ peers can supply again.
   `backup.json`, has a `detail` alone.
 - After validation, the restore claims the admission gate and waits for
   conflicting work within a bound. Lookups use published metadata and
-  state while the gate is held. A viewing read that would release an
-  unread hold and a viewing deletion return `503 engine-unavailable`.
+  state while the gate is held. Deleting a viewing returns
+  `503 engine-unavailable` during preparation.
 - The records are then replaced in one write transaction, matching torrents
   by ID. The records of torrents the backup lacks are removed, even when
   the same info hash appears in the backup under another ID. The backup's

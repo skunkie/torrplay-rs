@@ -1728,10 +1728,13 @@ paths:
       operationId: getFileViewing
       summary: Read a viewing
       description: >-
-        Returns the viewing's estimated position and activity. Reading it
-        after its last stream ended releases the hold an unread viewing keeps
-        on a temporary torrent, so it is served while the engine is
-        unavailable but not during shutdown, as docs/lifecycle.md describes.
+        Returns the viewing's estimated position and activity. If its torrent
+        is removed after streaming, the same URL returns the final estimate
+        until the viewing expires, 24 hours after the last stream ended or
+        after removal if it ended an active viewing.
+        The viewing's content link stops working when the torrent is removed.
+        The estimate can be read while the engine is unavailable but not
+        during shutdown.
       tags: [Viewings]
       responses:
         '200':
@@ -1776,28 +1779,21 @@ paths:
                       content: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content?viewing_id=vwg_q62qwv4xfuperelxpq4qhvgmta
         '404':
           $ref: '#/components/responses/NotFound'
-        '409':
-          $ref: '#/components/responses/LifecycleConflict'
-        '500':
-          $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/EngineUnavailable'
     delete:
       operationId: deleteFileViewing
       summary: Remove a viewing
       description: >-
-        Removes the viewing. Streams of its content link that are open
-        continue, and later ones are not-found.
+        Removes the viewing, even if its torrent was already removed.
+        Streams of its content link that are open continue, and later ones
+        are not-found.
       tags: [Viewings]
       responses:
         '204':
           description: The viewing was removed.
         '404':
           $ref: '#/components/responses/NotFound'
-        '409':
-          $ref: '#/components/responses/LifecycleConflict'
-        '500':
-          $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/EngineUnavailable'
 
@@ -7020,8 +7016,9 @@ components:
         id:
           type: string
           description: >-
-            The viewing's ID, valid until it is removed or expires, its
-            torrent is deleted, or the application restarts.
+            The viewing's ID, valid until it is removed or expires, the
+            application restarts, or a backup is restored. Removing the
+            torrent also removes a viewing that never streamed.
           examples: [vwg_q62qwv4xfuperelxpq4qhvgmta]
         position_seconds:
           type: [number, 'null']
@@ -7064,7 +7061,8 @@ components:
           description: >-
             When the viewing expires, in UTC: 24 hours after its last
             activity, or after its creation before any; later while a stream
-            is open.
+            is open. If torrent removal ends an active viewing, the expiry
+            counts from removal.
           examples: ['2026-10-20T20:22:05Z']
         links:
           type: object

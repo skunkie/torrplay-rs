@@ -485,7 +485,7 @@ impl<E: Engine> App<E> {
             return Ok(());
         }
         if self.registry()?.get(torrent.as_str()).is_none() {
-            self.inference.forget_torrent(torrent);
+            self.inference.retire_torrent(torrent, self.now());
             return Ok(());
         }
         let viewing = self.viewing()?;
@@ -566,8 +566,8 @@ impl<E: Engine> App<E> {
         self.temporaries.len() + cleanup.values().filter(|entry| entry.temporary).count()
     }
 
-    /// Claims idle transitions and grace expirations. Active streams and an
-    /// unread application viewing keep an idle transition from starting.
+    /// Claims idle transitions and grace expirations. Active streams keep
+    /// an idle transition from starting.
     pub async fn expire_temporaries(self: &Arc<Self>) {
         let Ok(gate) = self.lifecycle() else {
             return;
@@ -595,7 +595,7 @@ impl<E: Engine> App<E> {
             let expired = self
                 .temporaries
                 .is_expired(&id, now, settings.temporary_idle);
-            if !self.temporaries.in_grace(&id) && (!expired || self.inference.holds(&id, now)) {
+            if !expired && !self.temporaries.in_grace(&id) {
                 continue;
             }
             let app = Arc::clone(self);
@@ -784,7 +784,7 @@ impl<E: Engine> App<E> {
                 self.temporaries.remove(id);
             }
             registry.remove(id.as_str());
-            self.inference.forget_torrent(id);
+            self.inference.retire_torrent(id, self.now());
             self.viewing()?.forget_torrent(id);
             self.forget(id);
             record
@@ -1138,9 +1138,9 @@ impl<E: Engine> App<E> {
             .map_err(store_failed)?;
         self.restoring.store(true, Ordering::SeqCst);
         self.restore_generation.fetch_add(1, Ordering::SeqCst);
+        self.inference.reset();
         for record in self.registry.list() {
             self.registry.remove(record.id.as_str());
-            self.inference.forget_torrent(&record.id);
             self.forget(&record.id);
         }
         self.temporaries.clear();

@@ -29,9 +29,9 @@ pub struct Viewing {
     ///The file's playback duration from its seek index, or null while position_seconds is.
     ///Constraint: exclusiveMinimum=0
     pub duration_seconds: Option<f64>,
-    ///When the viewing expires, in UTC: 24 hours after its last activity, or after its creation before any; later while a stream is open.
+    ///When the viewing expires, in UTC: 24 hours after its last activity, or after its creation before any; later while a stream is open. If torrent removal ends an active viewing, the expiry counts from removal.
     pub expires_at: chrono::DateTime<chrono::Utc>,
-    ///The viewing's ID, valid until it is removed or expires, its torrent is deleted, or the application restarts.
+    ///The viewing's ID, valid until it is removed or expires, the application restarts, or a backup is restored. Removing the torrent also removes a viewing that never streamed.
     pub id: String,
     ///When a stream of the content link was last open, in UTC, or null before the first.
     pub last_active_at: Option<chrono::DateTime<chrono::Utc>>,
