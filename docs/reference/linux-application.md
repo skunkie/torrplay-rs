@@ -14,6 +14,8 @@ action offers **Choose player**, you can pick a player for that video.
 TorrPlayer opens in its own window and uses the same audio and subtitle
 controls as the built-in player.
 
+<!-- include: torrplayer-buffer.md -->
+
 ## Startup settings {#startup-settings}
 
 The standalone application runs its server while the window is open.

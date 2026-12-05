@@ -75,6 +75,7 @@ it("can remove an unavailable installed player from playback settings", async ()
   let status: NonNullable<typeof playerChoice.options> = {
     player: "installed",
     torrplay: false,
+    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
     installed: null,
     installed_configured: true,
     generation: 0,
@@ -99,6 +100,7 @@ it("can remove an unavailable installed player from playback settings", async ()
   render(App, { backend: backend() });
 
   const remove = await screen.findByRole("button", { name: "Remove from settings" });
+  expect(screen.queryByText("Advanced")).not.toBeInTheDocument();
   remove.focus();
   await fireEvent.click(remove);
   expect(invoke).toHaveBeenCalledWith({ action: "clear_application" }, undefined);
@@ -107,6 +109,52 @@ it("can remove an unavailable installed player from playback settings", async ()
   );
   expect((document.querySelector("#default-player") as HTMLSelectElement).value).toBe("built_in");
   expect(screen.getByRole("button", { name: "Choose application" })).toHaveFocus();
+});
+
+it("keeps TorrPlayer buffer presets under a collapsed disclosure and saves a selection", async () => {
+  let status: NonNullable<typeof playerChoice.options> = {
+    player: "built_in",
+    torrplay: true,
+    torrplayer_buffer: { preset: "standard", revision: 0 },
+    installed: null,
+    installed_configured: false,
+    generation: 0,
+    installed_active: false,
+    launch_pending: false,
+    torrplay_starting: false,
+    installed_starting: false,
+    external: false,
+    unconfirmed: false,
+  };
+  const invoke = vi.fn(
+    async (request: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (request.action === "set_torrplayer_buffer") {
+        status = { ...status, torrplayer_buffer: { preset: request.preset, revision: 1 } };
+      }
+      return status;
+    },
+  );
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  navigate(settingsPath("playback"));
+  render(App, { backend: backend() });
+
+  const advanced = await screen.findByText("Advanced");
+  expect(advanced.parentElement).not.toHaveAttribute("open");
+  await fireEvent.click(advanced);
+  const buffer = screen.getByRole("combobox", { name: "TorrPlayer buffer" });
+  expect(buffer).toHaveTextContent("Standard (5 s / 64 MiB)");
+  await fireEvent.click(buffer);
+  expect(
+    screen.getByRole("option", { name: "Larger (10\u00A0s / 96\u00A0MiB)" }),
+  ).toBeInTheDocument();
+  await fireEvent.click(screen.getByRole("option", { name: "Largest (15\u00A0s / 128\u00A0MiB)" }));
+  expect(invoke).toHaveBeenCalledWith(
+    { action: "set_torrplayer_buffer", preset: "largest" },
+    undefined,
+  );
+  await waitFor(() => expect(buffer).toHaveTextContent("Largest (15 s / 128 MiB)"));
+  expect(buffer).toHaveFocus();
 });
 
 it("skips recovery for a profile superseded during native invalidation", async () => {
@@ -119,6 +167,7 @@ it("skips recovery for a profile superseded during native invalidation", async (
   const options = {
     player: "built_in" as const,
     torrplay: true,
+    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
     installed: null,
     installed_configured: false,
     generation: 0,

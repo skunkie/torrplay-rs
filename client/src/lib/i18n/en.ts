@@ -45,6 +45,11 @@ export const en = {
   },
   themes: { system: "System", light: "Light", dark: "Dark" },
   playerChoice: {
+    advanced: "Advanced",
+    buffer: "TorrPlayer buffer",
+    bufferHint: "Applies the next time TorrPlayer starts.",
+    bufferPresets: { standard: "Standard", larger: "Larger", largest: "Largest" },
+    bufferPreset: (name: string, time: string, size: string) => `${name} (${time} / ${size})`,
     defaultPlayer: "Default player",
     builtIn: "Built-in player",
     torrplay: "TorrPlayer",

@@ -35,10 +35,39 @@ pub(crate) enum Player {
     Installed,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TorrPlayerBuffer {
+    #[default]
+    Standard,
+    Larger,
+    Largest,
+}
+
+impl TorrPlayerBuffer {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Larger => "larger",
+            Self::Largest => "largest",
+        }
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Preferences {
     player: Player,
     application_id: Option<String>,
+    #[serde(default)]
+    torrplayer_buffer: TorrPlayerBuffer,
+    #[serde(skip)]
+    torrplayer_buffer_revision: u64,
+}
+
+#[derive(Serialize)]
+struct BufferOption {
+    preset: TorrPlayerBuffer,
+    revision: u64,
 }
 
 #[derive(Serialize)]
@@ -46,6 +75,7 @@ pub(crate) struct Options {
     player: Player,
     generation: u64,
     torrplay: bool,
+    torrplayer_buffer: BufferOption,
     installed: Option<String>,
     installed_configured: bool,
     external: bool,
@@ -63,6 +93,9 @@ pub(crate) enum Choice {
     Options,
     Set {
         player: Player,
+    },
+    SetTorrplayerBuffer {
+        preset: TorrPlayerBuffer,
     },
     PickApplication,
     ClearApplication,
@@ -581,6 +614,8 @@ pub(crate) struct NativePlayers {
     capability_key: String,
     settings: PathBuf,
     preferences: Mutex<Preferences>,
+    // Launches read the saved preset at dispatch without waiting on settings I/O.
+    torrplayer_buffer: watch::Sender<TorrPlayerBuffer>,
     recovery: Arc<AsyncMutex<ProgressRecovery>>,
     session: AsyncMutex<Option<LiveSession>>,
     reservations: Mutex<LaunchReservations>,
@@ -623,6 +658,7 @@ impl NativePlayers {
                 origin,
                 capability_key,
                 settings,
+                torrplayer_buffer: watch::Sender::new(preferences.torrplayer_buffer),
                 preferences: Mutex::new(preferences),
                 recovery,
                 session: AsyncMutex::new(None),
@@ -657,6 +693,8 @@ impl NativePlayers {
                             return {{ action }};
                         case 'set':
                             return {{ action, player: choice.player }};
+                        case 'set_torrplayer_buffer':
+                            return {{ action, preset: choice.preset }};
                         case 'stop':
                             return {{ action, stopped_installed: choice.stopped_installed }};
                         case 'recover':
@@ -726,14 +764,24 @@ impl NativePlayers {
         )
     }
 
-    fn change(&self, preferences: &Preferences) -> Result<()> {
+    fn change(
+        &self,
+        preferences: &Preferences,
+        sync_directory: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> Result<()> {
         let directory = self.settings.parent().context("locating player settings")?;
         fs::create_dir_all(directory)?;
+        let directory_handle =
+            File::open(directory).context("opening the player settings directory")?;
         let file = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer(file.as_file(), preferences)?;
         file.as_file().sync_all()?;
         file.persist(&self.settings)?;
-        File::open(directory)?.sync_all()?;
+        // The new file is already visible. Publish the same preferences in
+        // memory even if the rename cannot be confirmed durable.
+        if let Err(error) = sync_directory(&directory_handle) {
+            tracing::warn!(%error, "player settings were updated but their directory could not be synced");
+        }
         Ok(())
     }
 
@@ -782,6 +830,7 @@ impl NativePlayers {
                     }
                     next.player = player;
                 }
+                Choice::SetTorrplayerBuffer { preset } => next.torrplayer_buffer = preset,
                 Choice::PickApplication if picked.is_some() => next.application_id = picked,
                 Choice::ClearApplication => {
                     next.application_id = None;
@@ -794,7 +843,11 @@ impl NativePlayers {
                     return Ok(self.options(&next));
                 }
             }
-            self.change(&next)?;
+            self.change(&next, File::sync_all)?;
+            if preferences.torrplayer_buffer != next.torrplayer_buffer {
+                next.torrplayer_buffer_revision += 1;
+                self.torrplayer_buffer.send_replace(next.torrplayer_buffer);
+            }
             *preferences = next.clone();
             next
         };
@@ -849,6 +902,10 @@ impl NativePlayers {
             player: preferences.player,
             generation: self.launch_identity.generation(),
             torrplay,
+            torrplayer_buffer: BufferOption {
+                preset: preferences.torrplayer_buffer,
+                revision: preferences.torrplayer_buffer_revision,
+            },
             installed,
             installed_configured: preferences.application_id.is_some(),
             installed_active,
@@ -1233,6 +1290,7 @@ impl NativePlayers {
                 let identity = self.launch_identity.clone();
                 let unconfirmed = self.unconfirmed.clone();
                 let recovery = self.recovery.clone();
+                let torrplayer_buffer = self.torrplayer_buffer.subscribe();
                 let requested = target.clone();
                 let task = tokio::spawn(async move {
                     let mut recovery = tokio::select! {
@@ -1298,7 +1356,10 @@ impl NativePlayers {
                             let _dispatch = identity.dispatch_lock();
                             ensure!(identity.admits(generation), "playback identity changed");
                             submission.check_deadline()?;
+                            let buffer = torrplayer_buffer.borrow();
+                            command.env("TORRPLAY_BUFFER_PRESET", buffer.as_str());
                             let child = command.spawn().context("starting TorrPlayer")?;
+                            drop(buffer);
                             submission.unconfirmed.store(true, Ordering::Release);
                             Ok(child)
                         },
@@ -1842,12 +1903,102 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn defaults_the_buffer_for_existing_preferences_and_saves_the_selected_preset() -> Result<()> {
+        let old: Preferences =
+            serde_json::from_str(r#"{"player":"installed","application_id":"test.desktop"}"#)?;
+        assert_eq!(old.torrplayer_buffer, TorrPlayerBuffer::Standard);
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        *players.preferences()? = old;
+        let launch_buffer = players.torrplayer_buffer.subscribe();
+
+        for (preset, name, revision) in [
+            (TorrPlayerBuffer::Larger, "larger", 1),
+            (TorrPlayerBuffer::Largest, "largest", 2),
+            (TorrPlayerBuffer::Standard, "standard", 3),
+            (TorrPlayerBuffer::Standard, "standard", 3),
+        ] {
+            let options =
+                players.preference_options(Choice::SetTorrplayerBuffer { preset }, None)?;
+            assert_eq!(options.torrplayer_buffer.preset, preset);
+            assert_eq!(options.torrplayer_buffer.revision, revision);
+            assert_eq!(*launch_buffer.borrow(), preset);
+            let saved: Preferences = serde_json::from_slice(&fs::read(&players.settings)?)?;
+            assert_eq!(saved.torrplayer_buffer, preset);
+            assert_eq!(saved.torrplayer_buffer_revision, 0);
+            assert_eq!(saved.torrplayer_buffer.as_str(), name);
+            assert!(matches!(saved.player, Player::Installed));
+            assert_eq!(saved.application_id.as_deref(), Some("test.desktop"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_that_cannot_open_the_settings_directory_preserves_the_preset() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let save =
+            |preset| players.preference_options(Choice::SetTorrplayerBuffer { preset }, None);
+        save(TorrPlayerBuffer::Larger)?;
+
+        // Search and write permissions permit a rename, but a directory
+        // opened for syncing also needs read permission.
+        let original_permissions = fs::metadata(directory.path())?.permissions();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o300))?;
+        let result = if File::open(directory.path()).is_err() {
+            Some(save(TorrPlayerBuffer::Largest))
+        } else {
+            None
+        };
+        fs::set_permissions(directory.path(), original_permissions)?;
+        let Some(result) = result else {
+            // A privileged test process bypasses directory permissions.
+            return Ok(());
+        };
+
+        assert!(result.is_err());
+        assert_eq!(
+            *players.torrplayer_buffer.borrow(),
+            TorrPlayerBuffer::Larger
+        );
+        let saved: Preferences = serde_json::from_slice(&fs::read(&players.settings)?)?;
+        assert_eq!(saved.torrplayer_buffer, TorrPlayerBuffer::Larger);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_directory_sync_does_not_report_the_replaced_preferences_as_rejected() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let preferences = Preferences {
+            torrplayer_buffer: TorrPlayerBuffer::Largest,
+            ..Preferences::default()
+        };
+
+        let result = players.change(&preferences, |_| {
+            Err(std::io::Error::other("synthetic directory sync failure"))
+        });
+        let saved: Preferences = serde_json::from_slice(&fs::read(&players.settings)?)?;
+        assert_eq!(saved.torrplayer_buffer, TorrPlayerBuffer::Largest);
+        assert!(
+            result.is_ok(),
+            "the preset was already replaced: {result:?}"
+        );
+        Ok(())
+    }
+
     fn test_players(directory: &Path) -> Result<NativePlayers> {
         let origin = Url::parse("http://127.0.0.1:12345/")?;
         Ok(NativePlayers {
             capability_key: String::new(),
             settings: directory.join("player.json"),
             preferences: Mutex::new(Preferences::default()),
+            torrplayer_buffer: watch::Sender::new(TorrPlayerBuffer::Standard),
             recovery: Arc::new(AsyncMutex::new(ProgressRecovery::new(
                 origin.clone(),
                 directory,

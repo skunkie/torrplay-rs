@@ -38,6 +38,13 @@ Use **TorrPlayer** in the chooser and as the external window's
 title. In Settings, describe it with **Opens in a separate window**.
 Use GPUI and mpv as implementation names in technical documentation.
 
+For desktops that offer TorrPlayer, **Playback and cache** includes a
+collapsed **Advanced** disclosure below the player controls. The
+**TorrPlayer buffer** setting offers **Standard** (5 s / 64 MiB),
+**Larger** (10 s / 96 MiB), and **Largest** (15 s / 128 MiB).
+Standard is the default. Save the choice per device and apply it the
+next time TorrPlayer starts.
+
 Match the built-in player's experience in TorrPlayer as closely as
 the platform allows. Keep control icons, placement, overlay visibility,
 and playback interactions consistent so viewers can switch players

@@ -46,6 +46,11 @@ export const ru: Messages = {
   },
   themes: { system: "Как в системе", light: "Светлая", dark: "Тёмная" },
   playerChoice: {
+    advanced: "Дополнительно",
+    buffer: "Буфер TorrPlayer",
+    bufferHint: "Действует со следующего запуска TorrPlayer.",
+    bufferPresets: { standard: "Стандартный", larger: "Увеличенный", largest: "Максимальный" },
+    bufferPreset: (name: string, time: string, size: string) => `${name} (${time} / ${size})`,
     defaultPlayer: "Плеер по умолчанию",
     builtIn: "Встроенный плеер",
     torrplay: "TorrPlayer",

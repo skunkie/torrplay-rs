@@ -26,7 +26,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smol::{channel, future};
-use url::Url;
+use url::{Host, Url};
 
 #[cfg(target_os = "linux")]
 mod linux_video;
@@ -386,6 +386,53 @@ fn playback_url(input: &str) -> Result<Url> {
     Ok(url)
 }
 
+#[derive(Clone, Copy, Default)]
+enum BufferPreset {
+    #[default]
+    Standard,
+    Larger,
+    Largest,
+}
+
+impl BufferPreset {
+    fn from_name(name: Option<&str>) -> Self {
+        match name {
+            Some("standard") => Self::Standard,
+            Some("larger") => Self::Larger,
+            Some("largest") => Self::Largest,
+            _ => Self::default(),
+        }
+    }
+
+    fn limits(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Standard => ("5", "64MiB"),
+            Self::Larger => ("10", "96MiB"),
+            Self::Largest => ("15", "128MiB"),
+        }
+    }
+}
+
+fn load_command(url: &Url, buffer: BufferPreset) -> Value {
+    let loopback = match url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.to_canonical().is_loopback(),
+        Some(Host::Domain("localhost" | "localhost.")) => true,
+        _ => false,
+    };
+    if loopback {
+        // The local server already fetches torrent pieces ahead of mpv's reads.
+        // Named arguments work across mpv versions with different loadfile positions.
+        let (seconds, bytes) = buffer.limits();
+        return json!({
+            "name": "loadfile",
+            "url": url.as_str(),
+            "options": { "cache-secs": seconds, "demuxer-max-bytes": bytes },
+        });
+    }
+    json!(["loadfile", url.as_str()])
+}
+
 struct ProgressReporter {
     start: f64,
     sequence: u64,
@@ -516,6 +563,7 @@ struct Playback {
     events: PlaybackEvents,
     frames: Option<SurfaceFrames>,
     pending_load: Option<(Url, Instant)>,
+    buffer: BufferPreset,
     reporter: Option<Rc<ProgressReporter>>,
 }
 
@@ -526,6 +574,7 @@ impl Playback {
         reporter: Option<Rc<ProgressReporter>>,
         volume: f64,
         muted: bool,
+        buffer: BufferPreset,
         frame_ready: &channel::Sender<()>,
     ) -> Result<Self> {
         let (ipc, child_ipc) = UnixStream::pair()?;
@@ -578,6 +627,7 @@ impl Playback {
             events: PlaybackEvents::default(),
             frames: None,
             pending_load: None,
+            buffer,
             reporter,
         };
         if let Some(pipe) = playback.child.stdout.take() {
@@ -593,7 +643,7 @@ impl Playback {
         for (id, property) in PROPERTIES.into_iter().enumerate() {
             self.send(json!(["observe_property", id, property]))?;
         }
-        self.send(json!(["loadfile", url.as_str()]))
+        self.send(load_command(url, self.buffer))
     }
 
     fn send(&mut self, command: Value) -> io::Result<()> {
@@ -677,6 +727,7 @@ struct Player {
     playback: Option<Playback>,
     frame_ready: channel::Sender<()>,
     video_target: Option<VideoTarget>,
+    buffer: BufferPreset,
     frame: Option<Arc<RenderImage>>,
     title: Option<String>,
     #[cfg(target_os = "linux")]
@@ -719,6 +770,8 @@ impl Player {
         cx: &mut Context<Self>,
         failed: Rc<Cell<bool>>,
     ) -> Self {
+        let buffer =
+            BufferPreset::from_name(std::env::var("TORRPLAY_BUFFER_PRESET").ok().as_deref());
         let title = std::env::var("TORRPLAY_PLAYBACK_TITLE")
             .ok()
             .filter(|title| !title.is_empty());
@@ -749,6 +802,7 @@ impl Player {
                     reporter.borrow().clone(),
                     state.volume,
                     state.muted,
+                    buffer,
                     &frame_ready,
                 )
             })
@@ -796,6 +850,7 @@ impl Player {
             playback,
             frame_ready,
             video_target,
+            buffer,
             frame: None,
             title,
             #[cfg(target_os = "linux")]
@@ -969,6 +1024,7 @@ impl Player {
                 Some(reporter),
                 volume,
                 muted,
+                self.buffer,
                 &self.frame_ready,
             )
         });
@@ -2099,13 +2155,64 @@ impl Render for Player {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, Instant, OwnedFd, Playback, PlaybackEvents, Stdio, SurfaceFrames,
-        TransportSizing, UnixStream, Url, channel,
+        BufferPreset, Duration, Instant, OwnedFd, Playback, PlaybackEvents, Stdio, SurfaceFrames,
+        TransportSizing, UnixStream, Url, channel, load_command,
     };
+    use serde_json::json;
     #[cfg(target_os = "linux")]
     use std::path::Path;
     use std::process::Command;
     use std::thread;
+
+    #[test]
+    fn limits_mpv_readahead_for_loopback_streams() {
+        for host in [
+            "localhost",
+            "localhost.",
+            "127.0.0.2",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+        ] {
+            let url = Url::parse(&format!("http://{host}:8642/video.webm")).unwrap();
+            assert_eq!(
+                load_command(&url, BufferPreset::default()),
+                json!({
+                    "name": "loadfile",
+                    "url": url.as_str(),
+                    "options": { "cache-secs": "5", "demuxer-max-bytes": "64MiB" },
+                }),
+                "{host}"
+            );
+        }
+
+        for host in ["torrplay.example", "192.168.1.42", "[fd00::42]"] {
+            let url = Url::parse(&format!("http://{host}:8642/video.webm")).unwrap();
+            assert_eq!(
+                load_command(&url, BufferPreset::Largest),
+                json!(["loadfile", url.as_str()]),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn sends_each_buffer_preset_to_mpv() {
+        let url = Url::parse("http://127.0.0.1/video.webm").unwrap();
+        for (name, seconds, bytes) in [
+            (None, "5", "64MiB"),
+            (Some("standard"), "5", "64MiB"),
+            (Some("larger"), "10", "96MiB"),
+            (Some("largest"), "15", "128MiB"),
+            (Some("unknown"), "5", "64MiB"),
+        ] {
+            let command = load_command(&url, BufferPreset::from_name(name));
+            assert_eq!(
+                command["options"],
+                json!({ "cache-secs": seconds, "demuxer-max-bytes": bytes }),
+                "{name:?}"
+            );
+        }
+    }
 
     const LOAD_AND_SEND_FRAME: &str = r#"
         printf 'R'
@@ -2137,6 +2244,7 @@ mod tests {
                 Url::parse("http://127.0.0.1/video.webm").unwrap(),
                 Instant::now() + Duration::from_secs(5),
             )),
+            buffer: BufferPreset::default(),
             reporter: None,
         };
         playback.frames = Some(SurfaceFrames::start(stdout, wake).unwrap());

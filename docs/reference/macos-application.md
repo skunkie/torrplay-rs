@@ -17,6 +17,8 @@ The Apple Silicon package for macOS 26 or later includes TorrPlayer.
 Select **TorrPlayer** in either player picker to open it in a separate
 window with the same audio and subtitle controls as the built-in player.
 
+<!-- include: torrplayer-buffer.md -->
+
 ## Startup settings {#startup-settings}
 
 The application reads `torrplay.env` in

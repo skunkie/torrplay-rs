@@ -131,6 +131,9 @@ English message.
 | Default player | Плеер по умолчанию | Local playback preference |
 | Built-in player | Встроенный плеер | Playback in the TorrPlay window |
 | TorrPlayer | TorrPlayer | Branded name of the companion player. Keep the Latin spelling. |
+| Advanced | Дополнительно | Disclosure for optional player settings |
+| TorrPlayer buffer | Буфер TorrPlayer | Local setting for how much video TorrPlayer reads ahead |
+| Standard / Larger / Largest | Стандартный / Увеличенный / Максимальный | TorrPlayer buffer presets |
 | Installed player | Установленный плеер | An application chosen with the system picker |
 | Audio track | Звуковая дорожка | `Дорожка` alone once the context is clear; not `аудиотрек`. Menus label a track by its language from `Intl.DisplayNames`, capitalized at the start: `Английский (AC-3, 5.1)` |
 | Mono / Stereo / channels | Моно / Стерео / `6 каналов` | Surround layouts stay `5.1` and `7.1` |
