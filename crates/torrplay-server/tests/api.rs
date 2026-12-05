@@ -4610,7 +4610,11 @@ mod scenario {
     /// viewings, the estimate their content links' streams feed, reading,
     /// expiry, deletion, and estimate recovery after torrent removal.
     pub async fn viewings() {
-        let server = TestServer::start_with_seek_indexes(film_indexes()).await;
+        let server = TestServer::start_with_seek_indexes_at(
+            film_indexes(),
+            Some(std::time::SystemTime::now()),
+        )
+        .await;
         let spec = film();
         server.engine.add_fixture(&spec);
         let created = server.upload(&spec.metainfo().bytes, None).await;
@@ -4832,12 +4836,22 @@ mod scenario {
             .json();
         let held_path = held["links"]["self"].as_str().unwrap().to_owned();
         let held_content = held["links"]["content"].as_str().unwrap();
-        let stream = server.open_range(held_content, 0, 4 << 20).await;
+        let initial_bytes = 4 << 20;
+        let mut stream = server.open_range(held_content, 0, initial_bytes).await;
         server.advance_clock(Duration::from_secs(12));
         server.app.infer_progress().await;
-        drop(stream);
-        // Let the server observe the closed stream without reading the viewing.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Wait for the closing response before moving the clock or reading the viewing.
+        let remaining = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::copy(&mut stream, &mut tokio::io::sink()),
+        )
+        .await
+        .expect("the stream completed in time")
+        .expect("the stream ended cleanly");
+        assert_eq!(
+            remaining + initial_bytes as u64,
+            temporary_film["size_bytes"].as_u64().unwrap()
+        );
         server.advance_clock(Duration::from_secs(601));
         server.app.expire_temporaries().await;
         assert_eq!(
@@ -4854,7 +4868,7 @@ mod scenario {
         let retained = server.get(&held_path).await;
         assert_eq!(retained.status, StatusCode::OK);
         let retained = retained.json();
-        assert!((12.0..13.0).contains(&seconds(&retained)));
+        assert_eq!(seconds(&retained), 12.0, "{retained}");
         assert_eq!(retained["streaming"], false);
         assert_eq!(retained["duration_seconds"], 100.0);
         assert_problem(
