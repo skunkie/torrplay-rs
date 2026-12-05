@@ -400,7 +400,11 @@ impl ProgressRecovery {
             self.recover_while(key, torrent_id, credential, &may_submit)
                 .await
         };
-        if let Err(error) = self.verify_local_service().await {
+        let handoff = self.verify_local_service().await.and_then(|()| {
+            ensure!(may_submit(), "playback handoff was canceled");
+            Ok(())
+        });
+        if let Err(error) = handoff {
             self.confirmed = outgoing_revision;
             return Err(error);
         }
