@@ -493,8 +493,11 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
     let app = app.plugin(tauri_plugin_shell::init());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let app = app.invoke_handler(tauri::generate_handler![
-        crate::player_choice::player_choice
+        crate::player_choice::player_choice,
+        opening::pick_torrent_file
     ]);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let app = app.invoke_handler(tauri::generate_handler![opening::pick_torrent_file]);
     #[cfg(target_os = "macos")]
     let app = app.menu(macos_menu).on_menu_event(|app, event| {
         if event.id() == HELP_ITEM_ID {

@@ -103,6 +103,7 @@ class Windows:
         x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
         x11.XOpenDisplay.restype = ctypes.c_void_p
         x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
         x11.XDefaultRootWindow.restype = ctypes.c_ulong
         x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
         x11.XInternAtom.restype = ctypes.c_ulong
@@ -138,14 +139,18 @@ class Windows:
         # A window can go between listing it and asking about it, and Xlib's own
         # handler then ends the process; such a window is simply not listed.
         handler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-        x11.XSetErrorHandler.argtypes = [handler]
+        x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
         x11.XSetErrorHandler.restype = ctypes.c_void_p
         self._ignore_errors = handler(lambda _display, _event: 0)
-        x11.XSetErrorHandler(self._ignore_errors)
+        self._previous_error_handler = x11.XSetErrorHandler(self._ignore_errors)
         self.x11 = x11
         self.display = x11.XOpenDisplay(DISPLAY.encode())
         self.protocols = x11.XInternAtom(self.display, b"WM_PROTOCOLS", 0)
         self.delete = x11.XInternAtom(self.display, b"WM_DELETE_WINDOW", 0)
+
+    def close_display(self):
+        self.x11.XCloseDisplay(self.display)
+        self.x11.XSetErrorHandler(self._previous_error_handler)
 
     def _children(self, window):
         root = ctypes.c_ulong()
@@ -399,6 +404,28 @@ def drag(start, end):
     xdo_library.xdo_mouse_up(xdo, 0, 1)
 
 
+def press_native_key(window, key):
+    """Sends a key to a native window outside WebDriver's web view."""
+    library = ctypes.CDLL("libxdo.so.3")
+    library.xdo_new.argtypes = [ctypes.c_char_p]
+    library.xdo_new.restype = ctypes.c_void_p
+    library.xdo_focus_window.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    library.xdo_send_keysequence_window.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p, ctypes.c_int,
+    ]
+    library.xdo_free.argtypes = [ctypes.c_void_p]
+    xdo = library.xdo_new(DISPLAY.encode())
+    if not xdo:
+        raise AssertionError("could not open the virtual display for keyboard input")
+    try:
+        if library.xdo_focus_window(xdo, window) != 0:
+            raise AssertionError("could not focus the native dialog")
+        if library.xdo_send_keysequence_window(xdo, 0, key.encode(), 10000) != 0:
+            raise AssertionError(f"could not send {key} to the native dialog")
+    finally:
+        library.xdo_free(xdo)
+
+
 def wait_until(check, seconds, what):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -627,6 +654,18 @@ class Driver:
         )
         self._call("POST", f"{self.session}/element/{element}/click", {})
 
+    def press_key(self, key):
+        self._call("POST", f"{self.session}/actions", {
+            "actions": [{
+                "type": "key",
+                "id": "keyboard",
+                "actions": [
+                    {"type": "keyDown", "value": key},
+                    {"type": "keyUp", "value": key},
+                ],
+            }],
+        })
+
     def _find(self, xpath):
         found = self._call(
             "POST",
@@ -675,6 +714,50 @@ class WindowTests(unittest.TestCase):
         self.driver.go("/")
         self.assertEqual(self.driver.script("return location.origin"), ORIGIN)
         self.assertEqual(self.driver.script("return document.title"), "TorrPlay")
+
+    def test_enter_can_reopen_the_torrent_picker_after_escape(self):
+        driver = self.driver
+        driver.go("/add")
+        trigger = "//button[normalize-space()='Choose a file']"
+        wait_until(lambda: driver._find(trigger), 20, "the torrent picker button")
+        driver.script(
+            "document.evaluate(arguments[0], document, null, XPathResult.FIRST_ORDERED_NODE_TYPE)"
+            ".singleNodeValue.focus();",
+            trigger,
+        )
+        windows = Windows()
+        self.addCleanup(windows.close_display)
+        before = set(windows.closable())
+
+        def picker_windows():
+            return set(windows.closable()) - before
+
+        def open_picker():
+            driver.press_key("\ue007")  # Enter in the WebDriver key table.
+            opened = wait_until(picker_windows, 12, "the native torrent picker to open")
+            self.assertEqual(len(opened), 1)
+            return opened.pop()
+
+        def cancel_picker(window):
+            press_native_key(window, "Escape")
+            wait_until(lambda: not picker_windows(), 12, "the native torrent picker to close")
+            wait_until(
+                lambda: driver._find(trigger + "[not(@disabled) and not(@aria-disabled='true')]"),
+                12,
+                "the picker button to become available again",
+            )
+
+        try:
+            cancel_picker(open_picker())
+            self.assertTrue(driver.script(
+                "return document.activeElement === document.evaluate(arguments[0], document, null,"
+                " XPathResult.FIRST_ORDERED_NODE_TYPE).singleNodeValue;",
+                trigger,
+            ), "Escape should return focus to the torrent picker button")
+            cancel_picker(open_picker())
+        finally:
+            for window in picker_windows():
+                press_native_key(window, "Escape")
 
     def test_plays_a_video(self):
         self.driver.go(WATCH)
@@ -2064,6 +2147,7 @@ class LifecycleTests(unittest.TestCase):
     def setUp(self):
         self.environment = Environment()
         self.windows = Windows()
+        self.addCleanup(self.windows.close_display)
         self.running = []
         self.driver = None
 

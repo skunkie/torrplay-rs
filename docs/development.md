@@ -1554,6 +1554,9 @@ enabled and a test torrent whose seeder you can pause and restart.
    even if you leave the confirmation open for several seconds.
    Cancel the application picker, then try selecting an app without M3U
    support. Check that the previous player stays selected in both cases.
+   Set the installed player as the default, then choose **Remove from
+   settings**. Check that the application disappears from the playback
+   chooser and the default returns to **Built-in player**.
 5. Confirm that a browser session shows no native player chooser.
 
 The universal macOS package also offers the installed application picker.

@@ -19,6 +19,7 @@ interface Options {
   generation: number;
   torrplay: boolean;
   installed: string | null;
+  installed_configured: boolean;
   installed_active: boolean;
   external: boolean;
   torrplay_active?: boolean;
@@ -29,7 +30,7 @@ interface Options {
 }
 
 type Choice =
-  | { action: "options" | "pick_application" | "invalidate" }
+  | { action: "options" | "pick_application" | "clear_application" | "invalidate" }
   | { action: "set"; player: Player }
   | { action: "stop"; stopped_installed: boolean }
   | { action: "recover"; profile_id: string; credential: string | undefined }

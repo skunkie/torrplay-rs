@@ -39,6 +39,7 @@ SPDX-License-Identifier: MIT
       | undefined;
     playerControls?: Snippet;
     waitingForPlayer?: boolean;
+    launchFailed?: boolean;
     error: string | undefined;
     /** How far a temporary torrent got to joining the library; `undefined`
      * for one that was already there. */
@@ -89,6 +90,7 @@ SPDX-License-Identifier: MIT
     episodeNavigation,
     playerControls,
     waitingForPlayer = false,
+    launchFailed = false,
     error,
     library,
     libraryError,
@@ -286,6 +288,12 @@ SPDX-License-Identifier: MIT
   });
 </script>
 
+{#snippet launchError()}
+  <p role="alert" class="alert w-fit max-w-full bg-surface wrap-break-word text-arriving-text">
+    {t().playerChoice.launchFailed}
+  </p>
+{/snippet}
+
 {#snippet topBar()}
   <div class="flex items-center gap-4 player-gutter pt-4 md:pt-6 short:pt-2">
     <a href={backHref} data-returns aria-label={t().common.back} class="btn size-11 btn-glass px-0">
@@ -329,6 +337,11 @@ SPDX-License-Identifier: MIT
       </button>
     {/if}
   </div>
+  {#if launchFailed}
+    <div class="mt-3 player-gutter">
+      {@render launchError()}
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet seekIcon(forward: boolean)}
@@ -677,6 +690,9 @@ SPDX-License-Identifier: MIT
         <media-dialog-title class="text-lg font-bold"></media-dialog-title>
         <media-dialog-description class="text-text-muted"></media-dialog-description>
         {@render playerControls?.()}
+        {#if launchFailed}
+          {@render launchError()}
+        {/if}
         <media-dialog-close class="btn self-end btn-secondary"></media-dialog-close>
       </media-dialog-popup>
     </media-error-dialog>

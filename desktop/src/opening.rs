@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! What the application is asked to open: a torrent file or a magnet URI, from a drop,
-//! its command line, or the system. The page cannot read a path and has no native calls
-//! to make, so this reads the file and hands the page a script to run, which puts it in
-//! the inbox `client/src/lib/desktop-inbox.ts` reads.
+//! its command line, the system, or the native file picker. The page receives the
+//! selected file's contents through the picker or the desktop inbox, which
+//! `client/src/lib/desktop-inbox.ts` reads.
 
 #[cfg(feature = "engine")]
 use std::ffi::OsString;
@@ -20,6 +20,12 @@ use serde_json::{Value, json};
 
 /// The largest torrent file the API takes, and so the most worth reading.
 const TORRENT_FILE_MAX_BYTES: u64 = 34_603_008;
+
+// The Linux dialog passes extensions to GTK as case-sensitive globs.
+#[cfg(target_os = "linux")]
+const TORRENT_PICKER_EXTENSION: &str = "[tT][oO][rR][rR][eE][nN][tT]";
+#[cfg(not(target_os = "linux"))]
+const TORRENT_PICKER_EXTENSION: &str = "torrent";
 
 /// A thing to open.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +163,38 @@ fn item_of(request: &Request, limit: u64) -> anyhow::Result<Value> {
             "torrent": false,
         }),
     })
+}
+
+/// Opens a file dialog restricted to torrent files and returns the same item as the inbox.
+#[tauri::command]
+pub async fn pick_torrent_file(
+    window: tauri::WebviewWindow,
+    filter_name: String,
+) -> Result<Option<Value>, String> {
+    use tauri_plugin_dialog::DialogExt as _;
+
+    if window.label() != crate::window::MAIN_WINDOW {
+        return Err("the torrent picker requires the main window".to_owned());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(file) = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .add_filter(filter_name, &[TORRENT_PICKER_EXTENSION])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = file.into_path()?;
+        if !is_torrent_file(&path) {
+            bail!("the selected file is not a torrent file");
+        }
+        item_of(&Request::File(path), TORRENT_FILE_MAX_BYTES).map(Some)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 /// The script that hands `request` to the page. JSON is safe to run as a literal, so a
