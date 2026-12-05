@@ -198,6 +198,21 @@ class Windows:
             self.close(window)
         return len(windows)
 
+    def process_id(self, window):
+        library = ctypes.CDLL("libxdo.so.3")
+        library.xdo_new.argtypes = [ctypes.c_char_p]
+        library.xdo_new.restype = ctypes.c_void_p
+        library.xdo_get_pid_window.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        library.xdo_get_pid_window.restype = ctypes.c_int
+        library.xdo_free.argtypes = [ctypes.c_void_p]
+        xdo = library.xdo_new(DISPLAY.encode())
+        if not xdo:
+            raise AssertionError("could not open the virtual display to read the window PID")
+        try:
+            return library.xdo_get_pid_window(xdo, window)
+        finally:
+            library.xdo_free(xdo)
+
     def close(self, window):
         event = XEvent(
             type=self.CLIENT_MESSAGE,
@@ -2249,6 +2264,7 @@ class LifecycleTests(unittest.TestCase):
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -2258,6 +2274,12 @@ int main(int argc, char **argv) {{
         const char *scratch = getenv("TMPDIR");
         if (!log || !scratch || !getenv("APPIMAGE_EXTRACT_AND_RUN") ||
             fprintf(log, "%s\\n", scratch) < 0 || fclose(log)) return 1;
+        // Model a runtime that leaves an extracted tree behind after it exits.
+        char *leftover;
+        if (asprintf(&leftover, "%s/appimage_extracted", scratch) < 0) return 1;
+        int created = mkdir(leftover, 0700);
+        free(leftover);
+        if (created < 0) return 1;
     }}
     if (setenv("APPDIR", {json.dumps(str(appdir))}, 1) ||
         setenv("APPIMAGE", argv[0], 1)) return 1;
@@ -2272,7 +2294,7 @@ int main(int argc, char **argv) {{
 }}
 """
         subprocess.run(
-            ["cc", "-x", "c", "-", "-o", str(outer)],
+            ["cc", "-D_GNU_SOURCE", "-x", "c", "-", "-o", str(outer)],
             input=source,
             text=True,
             check=True,
@@ -2324,12 +2346,11 @@ int main(int argc, char **argv) {{
         finally:
             self.windows.close_all()
 
-    def exercise_mounted_appimage_help(self, after_main, after_help, capture_mount=None):
+    def exercise_mounted_appimage_help(self, capture_mount, after_main, after_help):
         process = self.start_and_open()
         [main_window] = self.windows.closable()
         try:
-            if capture_mount:
-                capture_mount(process)
+            mount = capture_mount(process)
             subprocess.run(
                 [sys.executable, "-c", NATIVE_BUTTON_ACTION, "TorrPlay", "Help", "Справка"],
                 env=self.environment.variables, check=True, timeout=20,
@@ -2339,6 +2360,15 @@ int main(int argc, char **argv) {{
             )
             [viewer] = windows
             self.assertEqual(self.environment.opened_links(), [])
+            viewer_pid = self.windows.process_id(viewer)
+            self.assertGreater(viewer_pid, 0, "the Help window should report its PID")
+            web_processes = wait_until(
+                lambda: self.webkit_web_processes(viewer_pid), 10, "the Help WebKit subprocess",
+            )
+            for executable in web_processes:
+                self.assertTrue(
+                    executable.is_relative_to(mount), f"Help ran WebKit outside the AppImage: {executable}",
+                )
             self.windows.close(main_window)
             self.assertEqual(process.wait(STOP_SECONDS), 0)
             self.assertIn(viewer, self.windows.closable())
@@ -2348,6 +2378,27 @@ int main(int argc, char **argv) {{
             self.assert_stopped_cleanly()
         finally:
             self.windows.close_all()
+
+    @staticmethod
+    def webkit_web_processes(viewer_pid):
+        processes = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True, timeout=5)
+        children = {}
+        for line in processes.splitlines():
+            pid, parent = map(int, line.split())
+            children.setdefault(parent, []).append(pid)
+
+        executables = []
+        pending = children.get(viewer_pid, [])
+        while pending:
+            pid = pending.pop()
+            pending.extend(children.get(pid, ()))
+            try:
+                executable = Path(f"/proc/{pid}/exe").readlink()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if executable.name == "WebKitWebProcess":
+                executables.append(executable)
+        return executables
 
     @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
     def test_appimage_help_inherits_the_mount_keepalive(self):
@@ -2393,6 +2444,7 @@ os.execv({self.environment.binary!r}, [{self.environment.binary!r}, *sys.argv[1:
             self.assertFalse(mount_closed.exists(), "Help should hold the runtime keepalive")
 
         self.exercise_mounted_appimage_help(
+            lambda _process: appdir,
             inspect_after_main,
             lambda: wait_until(mount_closed.exists, 15, "the runtime keepalive to close"),
         )
@@ -2412,14 +2464,15 @@ os.execv({self.environment.binary!r}, [{self.environment.binary!r}, *sys.argv[1:
         def capture_mount(process):
             nonlocal mount
             mount = Path(os.readlink(f"/proc/{process.pid}/exe")).parents[2]
+            return mount
 
         def inspect_after_main(_process):
             self.assertTrue((mount / "usr/share/doc/torrplay/help/index.html").is_file())
 
         self.exercise_mounted_appimage_help(
+            capture_mount,
             inspect_after_main,
             lambda: wait_until(lambda: not mount.exists(), 15, "the AppImage to unmount"),
-            capture_mount=capture_mount,
         )
 
     @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires the unpacked AppImage")

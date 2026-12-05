@@ -150,8 +150,9 @@ pub(crate) fn reenter(
     let mut command = match source {
         LaunchSource::Mounted(_) => {
             // AppRun leaves both its mount descriptor and the read end of the
-            // runtime's keepalive pipe open across exec. Inherit them and the
-            // AppRun environment so FUSE stays up until Help also exits.
+            // runtime's keepalive pipe open across exec. Inherit them so FUSE
+            // stays up until Help exits. Keep AppRun's working directory and
+            // environment so WebKit finds its bundled subprocesses.
             Command::new(MOUNT_EXECUTABLE)
         }
         LaunchSource::Extracted(image) => {
@@ -165,17 +166,20 @@ pub(crate) fn reenter(
             let executable = image.pinned_link(sibling.path())?;
             pinned_directory = Some(sibling);
             // Separate extraction roots prevent either runtime from removing
-            // the other process's libraries. The wrapper cleans up after exit.
+            // the other process's libraries. The wrapper removes this private
+            // tree even if the runtime leaves its extracted files behind.
             let root =
                 tempfile::tempdir().context("creating a private AppImage extraction root")?;
             let mut command = Command::new("/bin/sh");
             command
                 .args([
                     "-c",
-                    r#""$@"; status=$?; rmdir -- "$TMPDIR" 2>/dev/null; exit "$status""#,
+                    r#"root=$1; shift; "$@"; status=$?; rm -rf -- "$root"; exit "$status""#,
                     "torrplay-help",
                 ])
+                .arg(root.path())
                 .arg(executable)
+                .current_dir("/")
                 .env_clear()
                 .envs(host_environment)
                 .env_remove("NO_CLEANUP")
@@ -193,7 +197,6 @@ pub(crate) fn reenter(
         .arg(URL_SAFE_NO_PAD.encode(image.path.as_os_str().as_bytes()))
         .arg(checksum)
         .arg(URL_SAFE_NO_PAD.encode(ready.as_os_str().as_bytes()))
-        .current_dir("/")
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
