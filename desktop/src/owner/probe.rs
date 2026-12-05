@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::io;
-use std::process::{Child, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitSta
     }
 }
 
-pub(crate) fn wait_for_probe(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+fn wait_for_probe(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
     let result = wait_until(child, Instant::now() + timeout);
     if let Ok(Some(status)) = result {
         return Ok(status);
@@ -41,6 +41,36 @@ pub(crate) fn wait_for_probe(child: &mut Child, timeout: Duration) -> io::Result
         ));
     }
     result?.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the listener probe timed out"))
+}
+
+#[derive(Default)]
+pub(crate) struct ProbeProcess {
+    child: Option<Child>,
+}
+
+impl ProbeProcess {
+    pub(crate) fn run(
+        &mut self,
+        command: &mut Command,
+        timeout: Duration,
+    ) -> io::Result<ExitStatus> {
+        // A timeout can return while Windows is still terminating the child.
+        // Keep its handle until the OS confirms exit.
+        if let Some(child) = &mut self.child
+            && child.try_wait()?.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the previous listener probe is still running",
+            ));
+        }
+        let child = self.child.insert(command.spawn()?);
+        let result = wait_for_probe(child, timeout);
+        if child.try_wait().is_ok_and(|status| status.is_some()) {
+            self.child = None;
+        }
+        result
+    }
 }
 
 pub(crate) struct Probe<Request, Reply> {
@@ -98,24 +128,65 @@ mod tests {
         thread::sleep(Duration::from_secs(5));
     }
 
-    #[test]
-    fn stalled_probe_times_out_and_is_reaped() -> io::Result<()> {
+    fn start_stalled_probe() -> io::Result<Child> {
         let (_, test_module) = module_path!()
             .split_once("::")
             .unwrap_or(("", module_path!()));
         let fixture = format!("{test_module}::stalled_probe_fixture");
-        let mut child = Command::new(std::env::current_exe()?)
+        Command::new(std::env::current_exe()?)
             .args(["--ignored", "--exact", &fixture])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn()
+    }
 
+    #[test]
+    fn stalled_probe_times_out_and_is_reaped() -> io::Result<()> {
+        let mut child = start_stalled_probe()?;
+        let started = Instant::now();
         let result = wait_for_probe(&mut child, Duration::from_millis(100));
+        let elapsed = started.elapsed();
         assert!(
             child.try_wait()?.is_some(),
             "the probe child is still running"
         );
         assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::TimedOut));
+        assert!(elapsed < Duration::from_secs(3), "probe took {elapsed:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn live_probe_blocks_replacement_until_it_exits() -> io::Result<()> {
+        let child = start_stalled_probe()?;
+        let original_id = child.id();
+        let mut process = ProbeProcess { child: Some(child) };
+        let mut replacement = Command::new(std::env::current_exe()?);
+        replacement
+            .arg("--list")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let blocked = process.run(&mut replacement, Duration::from_secs(2));
+        let child = process
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("lost the probe handle"))?;
+        let id = child.id();
+        let _ = wait_for_probe(child, Duration::ZERO);
+        assert_eq!(id, original_id);
+        assert!(blocked.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock));
+        assert!(
+            child.try_wait()?.is_some(),
+            "the original probe is still running"
+        );
+        assert!(
+            process
+                .run(&mut replacement, Duration::from_secs(2))?
+                .success()
+        );
+        assert!(
+            process.child.is_none(),
+            "the replacement handle was not released"
+        );
         Ok(())
     }
 

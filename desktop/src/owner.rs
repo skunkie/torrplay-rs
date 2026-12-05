@@ -172,7 +172,7 @@ mod windows {
     use windows_service::service::ServiceAccess;
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-    use super::probe::Probe;
+    use super::probe::{Probe, ProbeProcess};
     use super::tables::netstat_listeners;
 
     /// What keeps a console program started from a window from opening a console.
@@ -187,28 +187,31 @@ mod windows {
     /// listener's process rather than its user.
     pub fn trusted(address: SocketAddr) -> anyhow::Result<bool> {
         OWNER_PROBE
-            .get_or_init(|| Probe::start(probe_owner))
+            .get_or_init(|| {
+                let mut process = ProbeProcess::default();
+                Probe::start(move |address| probe_owner(address, &mut process))
+            })
             .as_ref()
             .context("starting the Windows listener ownership probe")?
             .query(address, OWNERSHIP_TIMEOUT)
             .context("waiting for the Windows listener ownership probe")?
     }
 
-    fn probe_owner(address: SocketAddr) -> anyhow::Result<bool> {
+    fn probe_owner(address: SocketAddr, process: &mut ProbeProcess) -> anyhow::Result<bool> {
         // From the system's own directory, so nothing earlier on the path stands in.
         let system = std::env::var_os("SystemRoot").context("no SystemRoot")?;
         let netstat = PathBuf::from(system).join("System32").join("netstat.exe");
         let mut output = tempfile::tempfile().context("opening the listener probe output")?;
         // A file lets us wait without leaving a pipe reader blocked on stdout.
-        let mut child = Command::new(netstat)
+        let mut command = Command::new(netstat);
+        command
             .arg("-ano")
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
-            .stderr(Stdio::null())
-            .spawn()
-            .context("starting the listener probe")?;
-        let status = super::probe::wait_for_probe(&mut child, NETSTAT_TIMEOUT)
+            .stderr(Stdio::null());
+        let status = process
+            .run(&mut command, NETSTAT_TIMEOUT)
             .context("listing the listening sockets")?;
         if !status.success() {
             bail!("netstat failed: {status}");
