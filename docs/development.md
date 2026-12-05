@@ -1806,14 +1806,20 @@ The workspace has thirteen members:
 - `crates/torrplay-settings-file` reads the service edition's settings file,
   for the Windows service and the desktop client alike.
 
+### Updating the librqbit fork
+
 librqbit is a git dependency on a commit of the `torrplay/patches` branch of
 the [skunkie/rqbit](https://github.com/skunkie/rqbit) fork, which ADR 2
 describes. With `rust-tls` it builds aws-lc-sys, which needs CMake and a C
 compiler.
 
-To change a patch, work in a checkout of the fork on `torrplay/patches`.
-Keep one commit per patch so each can be proposed upstream on its own, and
-run librqbit's own checks there:
+Work on `torrplay/patches` in a checkout of the fork and follow TorrPlay's
+development rules there. Keep one commit per patch. Once TorrPlay's
+development is complete, submit the patches to upstream `ikatson/rqbit`
+under its contribution rules. As the pull requests merge, replace the fork
+patches with their upstream implementations.
+
+Run librqbit's own checks in the fork checkout:
 
 ```sh
 cargo fmt --all -- --check
@@ -1824,8 +1830,26 @@ cargo test -p librqbit --lib --no-default-features --features rust-tls
 While iterating, point this workspace at the checkout with a
 `[patch."https://github.com/skunkie/rqbit"]` section in `Cargo.toml` that
 lists `librqbit` and `librqbit-core` by path; never commit it. Push the
-branch, set `rev` in `Cargo.toml` to the new full commit hash, and run
-`cargo update -w` so that `Cargo.lock` changes only the librqbit sources.
+branch and set each librqbit `rev` in the root `Cargo.toml` to the new full
+commit hash, including the `bencode` alias. Refresh both lockfiles. The desktop
+application uses `torrplay-engine` as a path dependency and resolves the fork
+through its own workspace and lockfile.
+
+```sh
+cargo update --workspace
+cargo update --workspace --manifest-path desktop/Cargo.toml
+```
+
+Before committing, resolve both workspace graphs with `--locked` and inspect
+both lockfile diffs. For a pin-only update, the diffs should consist of
+librqbit source hashes.
+
+```sh
+cargo metadata --locked --format-version 1 > /dev/null
+cargo metadata --locked --format-version 1 --manifest-path desktop/Cargo.toml --all-features > /dev/null
+git diff -- Cargo.lock desktop/Cargo.lock
+```
+
 Rebasing onto a newer upstream revision rewrites the branch: keep each
 patch's `GIT_COMMITTER_DATE` equal to its `GIT_AUTHOR_DATE`, push the
 rebased branch under a new name rather than force-pushing, so pinned
