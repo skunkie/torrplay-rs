@@ -1,0 +1,6 @@
+// SPDX-FileCopyrightText: 2026 TorrPlay
+//
+// SPDX-License-Identifier: MIT
+
+// GPUI loads icon resource 1 for its window class.
+1 ICON "../desktop/icons/torrplayer.ico"

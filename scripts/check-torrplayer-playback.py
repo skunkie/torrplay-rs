@@ -122,6 +122,18 @@ def check_playback(executable, url):
 
 
 def check_windows_playback(executable, url):
+    import ctypes
+    from ctypes import wintypes
+
+    # Ask the Windows shell for the executable's embedded icon groups.
+    extract_icons = ctypes.WinDLL("shell32").ExtractIconExW
+    extract_icons.argtypes = (
+        wintypes.LPCWSTR, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
+    )
+    extract_icons.restype = wintypes.UINT
+    if extract_icons(str(executable), -1, None, None, 0) != 1:
+        raise RuntimeError("The installed TorrPlayer executable has no application icon")
+
     renderer = "torrplay-mpv-surface.exe"
 
     def renderer_running():

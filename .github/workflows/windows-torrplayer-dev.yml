@@ -21,6 +21,7 @@ on:
       - player/build.rs
       - player/mpv-surface.c
       - player/torrplayer-windows.manifest
+      - player/torrplayer-windows.rc
       - player/src/**
       - rust-toolchain.toml
       - scripts/build-application-nsis.ps1
@@ -61,7 +62,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the comparison base.' }
           $paths = git diff --name-only FETCH_HEAD HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Could not read the changed files.' }
-          $installer = [bool]($paths -match '^(\.github/workflows/(ci|windows-torrplayer-dev)\.yml$|about\.toml$|client/e2e/fixtures/test-pattern\.webm$|desktop/|packaging/windows/application\.nsh$|player/(mpv-surface\.c|torrplayer-windows\.manifest)$|scripts/(build-application-nsis|build-torrplayer-windows|test-application-nsis|test-windows-installer-wizard)\.ps1$|scripts/check-torrplayer-playback\.py$)')
+          $installer = [bool]($paths -match '^(\.github/workflows/(ci|windows-torrplayer-dev)\.yml$|about\.toml$|client/e2e/fixtures/test-pattern\.webm$|desktop/|packaging/windows/application\.nsh$|player/(build\.rs|mpv-surface\.c|torrplayer-windows\.(manifest|rc))$|scripts/(build-application-nsis|build-torrplayer-windows|test-application-nsis|test-windows-installer-wizard)\.ps1$|scripts/check-torrplayer-playback\.py$)')
           "installer=$($installer.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
