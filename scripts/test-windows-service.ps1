@@ -693,8 +693,13 @@ try {
             Assert-ClientF1Help $client -ExpectTorrPlayer
             $player = Join-Path $playerDirectory 'torrplayer.exe'
             $fixture = Join-Path $PSScriptRoot '../client/e2e/fixtures/test-pattern.webm'
-            & python (Join-Path $PSScriptRoot 'check-torrplayer-playback.py') $player $fixture
-            if ($LASTEXITCODE -ne 0) { Fail 'the MSI TorrPlayer did not play the local fixture' }
+            $serviceBeforeUpgrade = (Get-TorrPlay).ProcessId
+            & python (Join-Path $PSScriptRoot 'check-torrplayer-playback.py') $player $fixture --check-msi-upgrade $Upgrade
+            if ($LASTEXITCODE -ne 0) { Fail 'the installed TorrPlayer playback and busy upgrade check failed' }
+            if ((Get-TorrPlay).ProcessId -ne $serviceBeforeUpgrade) {
+                Fail 'the refused upgrade restarted the service'
+            }
+            Assert-InstalledHelp $packageVersion
         }
         if ((Get-TorrPlay).PathName -ne "`"$executable`" service") {
             Fail "the service runs $((Get-TorrPlay).PathName)"

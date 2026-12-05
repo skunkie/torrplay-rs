@@ -35,6 +35,7 @@ x11rb = "0.13"
 [target.'cfg(target_os = "windows")'.dependencies]
 getrandom = "0.4"
 interprocess = "2.4"
+torrplay-help-install = { path = "../crates/torrplay-help-install" }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading",
 ] }

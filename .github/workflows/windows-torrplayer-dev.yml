@@ -6,6 +6,12 @@ name: Windows TorrPlayer development
 
 on:
   workflow_dispatch:
+    inputs:
+      installer:
+        description: Installer to build and test
+        type: choice
+        options: [application, service]
+        default: application
   push:
     branches:
       - feat/windows-torrplayer
@@ -14,6 +20,8 @@ on:
       - .github/workflows/ci.yml
       - about.toml
       - client/e2e/fixtures/test-pattern.webm
+      - crates/torrplay-help-install/**
+      - crates/torrplay-msi/**
       - desktop/**
       - packaging/windows/application.nsh
       - packaging/windows/*.wxs
@@ -55,8 +63,10 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
           EVENT_NAME: ${{ github.event_name }}
+          INSTALLER_INPUT: ${{ inputs.installer }}
         run: |
           if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            "msi=$(([bool]($env:INSTALLER_INPUT -eq 'service')).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
             'installer=true' >> $env:GITHUB_OUTPUT
             exit 0
           }
@@ -66,7 +76,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the comparison base.' }
           $paths = git diff --name-only FETCH_HEAD HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Could not read the changed files.' }
-          $msi = [bool]($paths -match '^(desktop/src/(client|owner)\.rs$|packaging/windows/[^/]+\.wxs$|scripts/(build-service-msi|test-windows-service)\.ps1$|scripts/press-webview-f1\.mjs$)')
+          $msi = [bool]($paths -match '^(client/e2e/fixtures/test-pattern\.webm$|crates/torrplay-(help-install|msi)/|desktop/(Cargo\.(toml|lock)$|src/(client|owner|main|player_choice|player_session|progress_recovery|window)\.rs$)|packaging/windows/[^/]+\.wxs$|player/(Cargo\.(toml|lock)$|build\.rs$|mpv-surface\.c$|torrplayer-windows\.(manifest|rc)$|src/(main|pending_writes|playback_state|surface_frames|windows_ipc)\.rs$)|scripts/(build-service-msi|build-torrplayer-windows|test-windows-service)\.ps1$|scripts/(check-torrplayer-playback\.py|press-webview-f1\.mjs)$)')
           $installer = $msi -or [bool]($paths -match '^(\.github/workflows/(ci|windows-torrplayer-dev)\.yml$|about\.toml$|client/e2e/fixtures/test-pattern\.webm$|desktop/|packaging/windows/application\.nsh$|player/(build\.rs|mpv-surface\.c|torrplayer-windows\.(manifest|rc))$|scripts/(build-application-nsis|build-torrplayer-windows|test-application-nsis|test-windows-installer-wizard)\.ps1$|scripts/check-torrplayer-playback\.py$)')
           "msi=$($msi.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "installer=$($installer.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT

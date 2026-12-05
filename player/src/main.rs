@@ -143,6 +143,30 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    #[cfg(windows)]
+    let _setup_lease = {
+        let executable = std::env::current_exe().context("locate TorrPlayer")?;
+        let client = executable
+            .parent()
+            .filter(|directory| {
+                directory
+                    .file_name()
+                    .is_some_and(|name| name == "TorrPlayer")
+            })
+            .and_then(|directory| directory.parent())
+            .map(|directory| directory.join("torrplay-client.exe"))
+            .filter(|client| client.is_file());
+        client
+            .map(|client| {
+                let lease = torrplay_help_install::viewer_lease(&executable)?;
+                if torrplay_help_install::updating(&client)? {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Ok::<_, io::Error>(lease)
+            })
+            .transpose()
+            .context("lease TorrPlayer while it is open")?
+    };
     let managed = mode.as_deref() == Some(std::ffi::OsStr::new("--desktop-session"));
     let reporter = match mode.as_deref().and_then(|argument| argument.to_str()) {
         None if mode.is_none() => None,

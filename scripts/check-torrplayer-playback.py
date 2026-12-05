@@ -4,6 +4,7 @@
 
 """Verify that a packaged TorrPlayer plays a local fixture and shuts down."""
 
+import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -14,6 +15,7 @@ import select
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Thread
 import time
 
@@ -121,7 +123,26 @@ def check_playback(executable, url):
             raise
 
 
-def check_windows_playback(executable, url):
+def assert_msi_upgrade_waits_for_player(upgrade):
+    with TemporaryDirectory(prefix="torrplay-busy-upgrade-") as directory:
+        log = Path(directory) / "setup.log"
+        setup = subprocess.run(
+            ["msiexec.exe", "/i", upgrade, "/qn", "/norestart", "/l*v", log],
+            timeout=60,
+        )
+        output = log.read_bytes()
+        message = "Close TorrPlayer and try again."
+        if setup.returncode != 1603 or not any(
+            message.encode(encoding) in output for encoding in ("ascii", "utf-16-le")
+        ):
+            raise RuntimeError(
+                f"MSI upgrade should refuse during playback and identify TorrPlayer, "
+                f"got status {setup.returncode}"
+            )
+    print("The MSI refused the upgrade while TorrPlayer was playing and named the blocker.")
+
+
+def check_windows_playback(executable, url, upgrade=None):
     import ctypes
     from ctypes import wintypes
 
@@ -183,6 +204,11 @@ def check_windows_playback(executable, url):
             if not (frame and position):
                 raise TimeoutError(f"TorrPlayer playback timed out (frame={frame}, position={position})")
 
+            if upgrade is not None:
+                assert_msi_upgrade_waits_for_player(upgrade)
+                if player.poll() is not None or not renderer_running():
+                    raise RuntimeError("MSI setup stopped active playback")
+
             player.stdin.close()
             if player.wait(timeout=15):
                 raise RuntimeError(f"TorrPlayer exited with status {player.returncode}")
@@ -208,14 +234,28 @@ def check_windows_playback(executable, url):
 
 
 def main():
-    executable, fixture = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("--check-msi-upgrade", type=Path)
+    arguments = parser.parse_args()
+    executable = arguments.executable.resolve(strict=True)
+    fixture = arguments.fixture.resolve(strict=True)
+    upgrade = arguments.check_msi_upgrade
+    if upgrade is not None:
+        if sys.platform != "win32":
+            parser.error("--check-msi-upgrade requires Windows")
+        upgrade = upgrade.resolve(strict=True)
     handler = fixture_handler(fixture.read_bytes())
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         serving = Thread(target=server.serve_forever)
         serving.start()
         try:
-            check = check_windows_playback if sys.platform == "win32" else check_playback
-            check(executable, f"http://127.0.0.1:{server.server_port}/fixture.webm")
+            url = f"http://127.0.0.1:{server.server_port}/fixture.webm"
+            if sys.platform == "win32":
+                check_windows_playback(executable, url, upgrade)
+            else:
+                check_playback(executable, url)
         finally:
             server.shutdown()
             serving.join()

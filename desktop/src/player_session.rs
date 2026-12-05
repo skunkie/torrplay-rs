@@ -99,7 +99,8 @@ impl EpisodeOrder {
             let mut numbered = Vec::new();
             while let Some(link) = next {
                 let page: TorrentFilePage = recovery
-                    .server_request(Method::GET, &link, playback.credential.as_deref())?
+                    .server_request(Method::GET, &link, playback.credential.as_deref())
+                    .await?
                     .send()
                     .await?
                     .error_for_status()?
@@ -212,6 +213,7 @@ async fn recovery_action(
     let path = format!("/api/v1/torrents/{}", playback.torrent_id);
     let request = recovery
         .server_request(Method::GET, &path, playback.credential.as_deref())
+        .await
         .ok()?;
     let response = timeout(Duration::from_secs(5), request.send())
         .await
@@ -456,7 +458,12 @@ impl Companion {
                         if !playing() {
                             break;
                         }
-                        if let Ok(Ok(url)) = url {
+                        if let Ok(Ok(url)) = url
+                            && recovery.verify_local_service().await.is_ok()
+                        {
+                            if !playing() {
+                                break;
+                            }
                             let load = LoadEpisode {
                                 url: url.as_str(),
                                 start_at: if completed {
@@ -591,14 +598,19 @@ impl Companion {
                     let pending_completion = outgoing_unconfirmed
                         .iter()
                         .any(|(key, terminal)| *terminal && key == &incoming.key);
-                    let recovered = if pending_completion {
-                        recovery
-                            .recover_completion(&incoming.key, &incoming.torrent_id, credential, playing)
-                            .await
-                    } else {
-                        recovery
-                            .recover_while(&incoming.key, &incoming.torrent_id, credential, playing)
-                            .await
+                    let recovered = match recovery
+                        .recover_for_handoff(&incoming.key, &incoming.torrent_id, credential, pending_completion, playing)
+                        .await
+                    {
+                        Ok(recovered) => recovered,
+                        Err(error) => {
+                            tracing::warn!(%error, "could not verify the local service for the next file");
+                            if !playing() {
+                                break;
+                            }
+                            self.send(b"r").await?;
+                            continue;
+                        }
                     };
                     suspended = recovered.is_err();
                     if !suspended || !pending_completion {

@@ -117,6 +117,8 @@ pub(crate) struct ProgressRecovery {
     client: Client,
     path: PathBuf,
     confirmed: Option<(ProgressKey, String)>,
+    #[cfg(all(windows, feature = "windows-client-player"))]
+    service_address: Option<std::net::SocketAddr>,
 }
 
 impl ProgressRecovery {
@@ -141,10 +143,24 @@ impl ProgressRecovery {
             client,
             path: data_dir.join("player-progress.json"),
             confirmed: None,
+            #[cfg(all(windows, feature = "windows-client-player"))]
+            service_address: None,
         })
     }
 
-    pub fn server_request(
+    #[cfg(all(windows, feature = "windows-client-player"))]
+    pub fn require_local_service(&mut self) -> Result<()> {
+        self.service_address = Some(
+            self.origin
+                .socket_addrs(|| None)?
+                .into_iter()
+                .next()
+                .context("the local service has no address")?,
+        );
+        Ok(())
+    }
+
+    pub async fn server_request(
         &self,
         method: Method,
         path: &str,
@@ -155,11 +171,7 @@ impl ProgressRecovery {
             url.origin() == self.origin.origin(),
             "invalid local server request"
         );
-        let request = self.client.request(method, url);
-        Ok(match credential {
-            Some(token) => request.bearer_auth(token),
-            None => request,
-        })
+        self.authorized_request(method, url, credential).await
     }
 
     async fn read(&self) -> Result<Journal> {
@@ -173,7 +185,7 @@ impl ProgressRecovery {
         tokio::task::spawn_blocking(move || journal.write(&path)).await?
     }
 
-    fn request(
+    async fn request(
         &self,
         method: Method,
         key: &ProgressKey,
@@ -182,23 +194,45 @@ impl ProgressRecovery {
         credential: Option<&str>,
     ) -> Result<RequestBuilder> {
         let mut url = self.origin.clone();
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("invalid progress origin"))?;
-        segments.clear().extend([
-            "api",
-            "v1",
-            "profiles",
-            &key.profile_id,
-            "torrents",
-            torrent_id,
-            "progress",
-            &key.file_id,
-        ]);
-        if issue {
-            segments.push("write-permit");
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|()| anyhow::anyhow!("invalid progress origin"))?;
+            segments.clear().extend([
+                "api",
+                "v1",
+                "profiles",
+                &key.profile_id,
+                "torrents",
+                torrent_id,
+                "progress",
+                &key.file_id,
+            ]);
+            if issue {
+                segments.push("write-permit");
+            }
         }
-        drop(segments);
+        self.authorized_request(method, url, credential).await
+    }
+
+    pub async fn verify_local_service(&self) -> Result<()> {
+        #[cfg(all(windows, feature = "windows-client-player"))]
+        if let Some(address) = self.service_address {
+            ensure!(
+                tokio::task::spawn_blocking(move || crate::owner::trusted(address)).await??,
+                "the TorrPlay service no longer owns its listen address"
+            );
+        }
+        Ok(())
+    }
+
+    async fn authorized_request(
+        &self,
+        method: Method,
+        url: Url,
+        credential: Option<&str>,
+    ) -> Result<RequestBuilder> {
+        self.verify_local_service().await?;
         let request = self.client.request(method, url);
         Ok(match credential {
             Some(token) => request.bearer_auth(token),
@@ -211,25 +245,34 @@ impl ProgressRecovery {
         key: &ProgressKey,
         torrent_id: &str,
         credential: Option<&str>,
+        admit: &impl Fn() -> Result<()>,
     ) -> Result<ProgressWritePermit> {
-        Ok(self
-            .request(Method::POST, key, torrent_id, true, credential)?
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        let request = self
+            .request(Method::POST, key, torrent_id, true, credential)
+            .await?;
+        admit()?;
+        Ok(request.send().await?.error_for_status()?.json().await?)
     }
 
-    async fn submit(&self, pending: &PendingSave, credential: Option<&str>) -> Result<Progress> {
-        Ok(self
+    async fn submit(
+        &self,
+        pending: &PendingSave,
+        credential: Option<&str>,
+        admit: &impl Fn() -> Result<()>,
+    ) -> Result<Progress> {
+        let request = self
             .request(
                 Method::PUT,
                 &pending.key,
                 &pending.torrent_id,
                 false,
                 credential,
-            )?
+            )
+            .await?;
+        // The ownership probe can finish after playback was canceled. Leave
+        // the journal recoverable and check admission immediately before PUT.
+        admit()?;
+        Ok(request
             .header("Progress-Write-Permit", &pending.permit)
             .json(&pending.sample)
             .send()
@@ -248,9 +291,13 @@ impl ProgressRecovery {
         credential: Option<&str>,
         may_submit: impl Fn() -> bool,
     ) -> Result<Option<Progress>> {
+        let admit = || {
+            ensure!(may_submit(), "progress recovery was canceled");
+            Ok(())
+        };
         let mut journal = self.read().await?;
-        ensure!(may_submit(), "progress recovery was canceled");
-        let current = self.issue(key, torrent_id, credential).await?;
+        admit()?;
+        let current = self.issue(key, torrent_id, credential, &admit).await?;
         let mut revision = current.revision.clone();
         let Some(entry) = journal.pending.iter_mut().find(|entry| entry.key == *key) else {
             self.confirmed = Some((key.clone(), revision));
@@ -270,11 +317,8 @@ impl ProgressRecovery {
             entry.sample.viewed = current.progress.is_some_and(|saved| saved.viewed);
             let entry = entry.clone();
             self.persist(&journal).await?;
-            // Cancellation can arrive while the permit request or journal
-            // write is in flight. Leave the entry recoverable, without a PUT.
-            ensure!(may_submit(), "progress recovery was canceled");
             revision.clone_from(&entry.permit);
-            Some(self.submit(&entry, credential).await?)
+            Some(self.submit(&entry, credential, &admit).await?)
         } else {
             current.progress
         };
@@ -337,6 +381,32 @@ impl ProgressRecovery {
         result
     }
 
+    /// Keep the outgoing file's revision if the service can no longer receive
+    /// the incoming file's playback request. A recovery failure alone still
+    /// permits playback with an unconfirmed progress save.
+    pub async fn recover_for_handoff(
+        &mut self,
+        key: &ProgressKey,
+        torrent_id: &str,
+        credential: Option<&str>,
+        completed: bool,
+        may_submit: impl Fn() -> bool,
+    ) -> Result<Result<Option<Progress>>> {
+        let outgoing_revision = self.confirmed.clone();
+        let result = if completed {
+            self.recover_completion(key, torrent_id, credential, &may_submit)
+                .await
+        } else {
+            self.recover_while(key, torrent_id, credential, &may_submit)
+                .await
+        };
+        if let Err(error) = self.verify_local_service().await {
+            self.confirmed = outgoing_revision;
+            return Err(error);
+        }
+        Ok(result)
+    }
+
     /// An empty journal cannot confirm a completion that failed before its
     /// sample was recorded. Keep reporting an unconfirmed save in that case.
     pub async fn recover_completion(
@@ -389,8 +459,12 @@ impl ProgressRecovery {
         terminal: bool,
         may_submit: impl Fn() -> bool,
     ) -> Result<Progress> {
+        let admit = || {
+            ensure!(may_submit(), "progress save was canceled");
+            Ok(())
+        };
         let mut journal = self.read().await?;
-        ensure!(may_submit(), "progress save was canceled");
+        admit()?;
         if let Some(previous) = journal.pending.iter_mut().find(|entry| entry.key == *key) {
             if terminal && !previous.terminal {
                 previous.following_completion = Some(sample);
@@ -398,13 +472,14 @@ impl ProgressRecovery {
             }
             anyhow::bail!("a previous progress save needs recovery");
         }
-        let current = self.issue(key, torrent_id, credential).await;
+        let current = self.issue(key, torrent_id, credential, &admit).await;
         let (permit, base_revision) = match current {
             Ok(current) => {
                 sample.viewed = current.progress.is_some_and(|saved| saved.viewed);
                 (current.permit, current.revision)
             }
             Err(error) => {
+                admit()?;
                 // A completion may arrive while the local server is restarting.
                 // Its last observed revision lets recovery decide if it is still current.
                 if terminal
@@ -436,8 +511,7 @@ impl ProgressRecovery {
         };
         journal.pending.push(pending.clone());
         self.persist(&journal).await?;
-        ensure!(may_submit(), "progress save was canceled");
-        let progress = self.submit(&pending, credential).await?;
+        let progress = self.submit(&pending, credential, &admit).await?;
         self.confirmed = Some((key.clone(), pending.permit));
         journal.remove(key);
         self.persist(&journal).await?;

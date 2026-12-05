@@ -1397,19 +1397,23 @@ stopped.
 
 ### Developing TorrPlayer on Windows
 
-Pushes to `feat/windows-torrplayer` run one Windows x64 job. Rust-only
-player changes run a compile check. Changes to the renderer, desktop,
-or installer build and exercise the optional component on that runner.
+Pushes to `feat/windows-torrplayer` run one Windows x64 job. Changes limited
+to Rust modules outside the shared playback path run a compile check.
+Installer and shared playback changes build and exercise the component.
 Installer runs upload `torrplayer-development-windows-x64` for manual testing.
 The regular Windows x64 installer also includes TorrPlayer as an unchecked
 option. The standard x64 packaging job runs the component tests before upload.
-Changes to the Service MSI packaging run the x64 MSI flow in the same focused
-workflow and upload `torrplayer-development-service-windows-x64`. The x64
-Service MSI offers TorrPlayer under **TorrPlay Client** in Custom Setup with
+Changes to the Service MSI or shared playback code run the x64 MSI flow in the
+same focused workflow and upload `torrplayer-development-service-windows-x64`.
+When the workflow is on the default branch, manual runs can select the
+application installer or the Service MSI.
+The x64 Service MSI offers TorrPlayer under **TorrPlay Client** in Custom Setup with
 the feature off by default. For an unattended install use
 `ADDLOCAL=Service,Client,TorrPlayer`. Locally, pass
 `-TorrPlayer target/torrplayer-windows` to `scripts/build-service-msi.ps1`
 after building the companion and staging the Service Help.
+The MSI smoke test attempts an upgrade during playback and checks that setup
+asks the user to close TorrPlayer. It retries the upgrade after playback closes.
 Run the compile check locally in a Windows x64 developer shell:
 
 ```powershell

@@ -5560,6 +5560,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
+name = "torrplay-help-install"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "torrplayer"
 version = "0.1.0"
 dependencies = [
@@ -5574,6 +5581,7 @@ dependencies = [
  "serde_json",
  "smol",
  "sys-locale",
+ "torrplay-help-install",
  "url",
  "windows-sys 0.61.2",
  "x11rb",

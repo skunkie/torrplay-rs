@@ -622,10 +622,14 @@ impl NativePlayers {
             .to_string()
             .as_str(),
         )?;
-        let recovery = Arc::new(AsyncMutex::new(ProgressRecovery::new(
-            origin.clone(),
-            data_dir,
-        )?));
+        let recovery = ProgressRecovery::new(origin.clone(), data_dir)?;
+        #[cfg(all(windows, feature = "windows-client-player"))]
+        let recovery = {
+            let mut recovery = recovery;
+            recovery.require_local_service()?;
+            recovery
+        };
+        let recovery = Arc::new(AsyncMutex::new(recovery));
         ensure!(
             app.manage(Self {
                 origin,
@@ -1318,6 +1322,11 @@ impl NativePlayers {
                     };
                     #[cfg(target_os = "linux")]
                     let dispatch_guard = identity.installed_dispatch.lock().await;
+                    if let Err(error) = recovery.verify_local_service().await {
+                        tracing::warn!(%error, "could not verify the local service for TorrPlayer");
+                        let _ = send.send(Some(false));
+                        return;
+                    }
                     let companion = match Companion::start(
                         &path,
                         url.as_str(),
@@ -1431,7 +1440,8 @@ pub(crate) async fn playback_url(
         playback.torrent_id, playback.key.file_id,
     ))?;
     let response = recovery
-        .server_request(Method::POST, "/api/v1/playback-tokens", credential)?
+        .server_request(Method::POST, "/api/v1/playback-tokens", credential)
+        .await?
         .json(&PlaybackTokenCreation {
             torrent_id: Some(Some(playback.torrent_id.clone())),
             expires_in_seconds: Some(86_400),
@@ -1462,7 +1472,8 @@ async fn file_playback(recovery: &ProgressRecovery, target: PlayTarget) -> Resul
     let credential = target.credential.as_deref();
     let path = format!("/api/v1/torrents/{}", target.torrent_id);
     let torrent: Torrent = recovery
-        .server_request(Method::GET, &path, credential)?
+        .server_request(Method::GET, &path, credential)
+        .await?
         .send()
         .await?
         .error_for_status()?
@@ -1566,9 +1577,9 @@ fn windows_player_lease(player: &Path) -> std::io::Result<(fs::File, Option<fs::
     // Setup creates the gate before probing the player files. Either it sees
     // this lease or we see the gate and decline to launch.
     let launcher = std::env::current_exe()?;
-    // The Service MSI already gates and probes the client executable.
+    // Hold the MSI playback lease through the handoff and managed session.
     let client_lease = if cfg!(feature = "windows-client-player") {
-        Some(torrplay_help_install::viewer_lease(&launcher)?)
+        Some(torrplay_help_install::viewer_lease(player)?)
     } else {
         None
     };
