@@ -4,10 +4,16 @@
 
 set -euo pipefail
 
-if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
-    echo "Build TorrPlayer on an Apple Silicon Mac." >&2
+if [[ "$(uname -s)" != Darwin ]]; then
+    echo "Build TorrPlayer on a Mac." >&2
     exit 1
 fi
+arch=$(uname -m)
+case "$arch" in
+    arm64) target=aarch64-apple-darwin ;;
+    x86_64) target=x86_64-apple-darwin ;;
+    *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
+esac
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo"
@@ -27,7 +33,7 @@ out="$repo/target/torrplayer-macos"
 export MACOSX_DEPLOYMENT_TARGET=15.0
 
 cargo build --locked --release --manifest-path player/Cargo.toml \
-    --target aarch64-apple-darwin --target-dir "$target_dir"
+    --target "$target" --target-dir "$target_dir"
 
 mkdir -p "$out"
 staging=$(mktemp -d "$out/.bundle.XXXXXX")
@@ -41,11 +47,11 @@ mkdir -p "$executables" "$renderer_app/Contents/MacOS" "$contents/Resources"
 cp player/macos-renderer.plist "$renderer_app/Contents/Info.plist"
 cp desktop/icons/torrplayer.icns "$contents/Resources/TorrPlayer.icns"
 
-xcrun clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror \
+xcrun clang -arch "$arch" -std=c11 -O2 -Wall -Wextra -Werror \
     -I "$mpv_includedir" player/mpv-surface.c -L "$mpv_libdir" -lmpv \
     -Wl,-headerpad_max_install_names "-Wl,-rpath,$mpv_libdir" \
     -o "$renderer"
-install -m 755 "$target_dir/aarch64-apple-darwin/release/torrplayer" \
+install -m 755 "$target_dir/$target/release/torrplayer" \
     "$executables/torrplayer"
 
 cat > "$contents/Info.plist" <<'EOF'
@@ -93,7 +99,8 @@ plutil -insert CFBundleIconName -string "$icon_name" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist" "$renderer_app/Contents/Info.plist"
 bash scripts/check-macos-icon.sh "$app" desktop/icons/torrplayer.icns
 cellar=$(brew --cellar)
-python3 scripts/bundle-macos-player-libraries.py "$contents" "$cellar" "$staging/homebrew-kegs.txt"
+python3 scripts/bundle-macos-player-libraries.py "$arch" "$contents" "$cellar" \
+    "$staging/homebrew-kegs.txt"
 runtime_notices="$contents/Resources/runtime-notices"
 mkdir -p "$runtime_notices"
 {

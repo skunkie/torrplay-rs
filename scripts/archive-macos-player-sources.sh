@@ -11,6 +11,11 @@ if [[ "$mode" != archive && "$mode" != --list-source-builds ]]; then
     echo "usage: $0 OUTPUT [--list-source-builds]" >&2
     exit 2
 fi
+arch=$(lipo -archs "$out/TorrPlayer.app/Contents/MacOS/torrplayer")
+case "$arch" in
+    arm64|x86_64) archive="torrplayer-macos-$arch-runtime-source.tar.gz" ;;
+    *) echo "Expected a single macOS architecture in TorrPlayer, found: $arch" >&2; exit 1 ;;
+esac
 
 core=$(brew --repository homebrew/core)
 revision=$(git -C "$core" rev-parse HEAD)
@@ -117,6 +122,5 @@ while IFS= read -r keg; do
     printf '%s\n' "${keg%/*}" >> "$runtime/formula-names.txt"
 done < "$out/homebrew-kegs.txt"
 
-archive=torrplayer-macos-arm64-runtime-source.tar.gz
 tar -czf "$staging/$archive" -C "$staging" runtime
 mv -f -- "$staging/$archive" "$out/$archive"

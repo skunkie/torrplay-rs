@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Relocate the Apple Silicon player's linked libraries into its app bundle."""
+"""Relocate the macOS player's linked libraries into its app bundle."""
 
 from os.path import relpath
 from pathlib import Path
@@ -23,10 +23,10 @@ def xcrun(*args):
     return subprocess.check_output(["xcrun", *args], text=True)
 
 
-def mach_o(path):
-    output = xcrun("otool", "-arch", "arm64", "-l", path)
+def mach_o(path, arch):
+    output = xcrun("otool", "-arch", arch, "-l", path)
     if "Load command 0" not in output:
-        raise ValueError(f"Cannot read arm64 load commands in {path}")
+        raise ValueError(f"Cannot read {arch} load commands in {path}")
     commands = []
     for block in re.split(r"^Load command \d+\s*$", output, flags=re.MULTILINE):
         command = re.search(r"^\s*cmd (\w+)$", block, re.MULTILINE)
@@ -65,7 +65,7 @@ def resolve(name, loader, executable, search):
     raise ValueError(f"Cannot resolve {name!r} in {loader}")
 
 
-def bundle(contents):
+def bundle(contents, arch):
     executables = contents / "MacOS"
     frameworks = contents / "Frameworks"
     frameworks.mkdir()
@@ -77,7 +77,8 @@ def bundle(contents):
         if destination in visited:
             return
         visited.add(destination)
-        commands = mach_o(source)
+        xcrun("lipo", source, "-verify_arch", arch)
+        commands = mach_o(source, arch)
         rpaths = [value for command, value in commands if command == "LC_RPATH"]
         search = [expand(path, source, executable) for path in rpaths] + list(inherited)
         changes = []
@@ -111,7 +112,7 @@ def bundle(contents):
     if not any(library.name.startswith("libmpv.") for library in copies):
         raise ValueError("The bundle does not contain libmpv")
     for image in [*binaries, *copies]:
-        for command, name in mach_o(image):
+        for command, name in mach_o(image, arch):
             if command == "LC_RPATH":
                 raise ValueError(f"Unexpected run path {name!r} in {image}")
             if command in DYLIB_COMMANDS and not system_library(name):
@@ -123,10 +124,12 @@ def bundle(contents):
 
 if __name__ == "__main__":
     try:
-        libraries = bundle(Path(sys.argv[1]).resolve(strict=True))
-        if len(sys.argv) == 4:
-            cellar = Path(sys.argv[2]).resolve(strict=True)
-            kegs = {"/".join(library.relative_to(cellar).parts[:2]) for library in libraries}
-            Path(sys.argv[3]).write_text("".join(f"{keg}\n" for keg in sorted(kegs)))
+        arch, contents, cellar, kegs_path = sys.argv[1:]
+        if arch not in {"arm64", "x86_64"}:
+            raise ValueError(f"Unsupported macOS architecture: {arch}")
+        libraries = bundle(Path(contents).resolve(strict=True), arch)
+        cellar = Path(cellar).resolve(strict=True)
+        kegs = {"/".join(library.relative_to(cellar).parts[:2]) for library in libraries}
+        Path(kegs_path).write_text("".join(f"{keg}\n" for keg in sorted(kegs)))
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

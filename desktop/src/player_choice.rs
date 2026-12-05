@@ -1473,10 +1473,7 @@ fn configured_player() -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn configured_player() -> Option<PathBuf> {
-    if cfg!(target_arch = "aarch64") {
-        return bundled_player(&std::env::current_exe().ok()?);
-    }
-    None
+    bundled_player(&std::env::current_exe().ok()?)
 }
 
 #[cfg(any(test, target_os = "macos"))]

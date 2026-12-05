@@ -991,6 +991,8 @@ Homebrew. Test a DMG containing the ad hoc-signed app under
 [ADR 13's signing policy](0013-packaging.md#signing). TorrPlayer on Intel
 and on macOS versions before 26 still needs validation before it can
 be included in the [universal package](0013-packaging.md#platforms).
+Use the [Intel macOS test image](../development.md#intel-macos-package-validation)
+to validate the Intel player and private runtime on macOS 26.
 
 On Windows, run a native build and verify video presentation, mpv IPC,
 and shutdown with the packaged runtime. Test fresh installs with and

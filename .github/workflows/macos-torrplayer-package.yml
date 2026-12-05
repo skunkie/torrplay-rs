@@ -6,18 +6,25 @@ name: macOS package with TorrPlayer
 
 on:
   workflow_call:
+    inputs:
+      intel:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-26
-    timeout-minutes: 60
+    runs-on: ${{ inputs.intel && 'macos-26-intel' || 'macos-26' }}
+    timeout-minutes: ${{ inputs.intel && 180 || 60 }}
     env:
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_FROM_API: "1"
+      PLAYER_ARCH: ${{ inputs.intel && 'x86_64' || 'arm64' }}
+      PLAYER_TARGET: ${{ inputs.intel && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
+      BREW_BUILD_OPTION: ${{ inputs.intel && '--build-from-source' || '--force-bottle' }}
       # mpv 0.42.0_1 and FFmpeg 9.1, with Apple Silicon Tahoe bottle checksums.
       HOMEBREW_CORE_REVISION: 821148295aacd439daa4229e6facaefd137b2832
     steps:
@@ -32,7 +39,8 @@ jobs:
             player -> ../target/gpui-player
       - name: Prepare the native toolchain
         run: |
-          rustup target add aarch64-apple-darwin
+          test "$(uname -m)" = "$PLAYER_ARCH"
+          rustup target add "$PLAYER_TARGET"
           if ! xcrun --find metal || ! xcrun --find metallib; then
             xcodebuild -downloadComponent MetalToolchain
           fi
@@ -44,13 +52,13 @@ jobs:
           fi
           git -C "$core" fetch --depth 1 https://github.com/Homebrew/homebrew-core.git "$HOMEBREW_CORE_REVISION"
           git -C "$core" checkout --detach "$HOMEBREW_CORE_REVISION"
-          # Use the pinned bottles even if the runner preinstalled these tools.
+          # Use the pinned recipes even if the runner preinstalled these tools.
           for formula in mpv ffmpeg; do
             if [[ -n "$(brew list --versions "$formula")" ]]; then
               brew uninstall --force --ignore-dependencies "$formula"
             fi
           done
-          brew install --force-bottle mpv ffmpeg
+          brew install "$BREW_BUILD_OPTION" mpv ffmpeg
           printf '%s/bin\n' "$(brew --prefix ffmpeg)" >> "$GITHUB_PATH"
       - name: Build and check the player
         shell: bash
@@ -80,14 +88,14 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "15.0"
         run: >-
           cargo test --release --locked --manifest-path player/Cargo.toml
-          --target aarch64-apple-darwin --target-dir target/gpui-player
+          --target "$PLAYER_TARGET" --target-dir target/gpui-player
       - name: Archive the player and bundled runtime sources
         run: bash scripts/archive-macos-player-sources.sh target/torrplayer-macos
       - name: Upload sources and notices
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: torrplayer-macos-arm64-runtime-source
-          path: target/torrplayer-macos/torrplayer-macos-arm64-runtime-source.tar.gz
+          name: torrplayer-macos-${{ env.PLAYER_ARCH }}-runtime-source
+          path: target/torrplayer-macos/torrplayer-macos-${{ env.PLAYER_ARCH }}-runtime-source.tar.gz
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -119,23 +127,29 @@ jobs:
             -r packaging/macos/dmg-requirements.txt
           echo "$RUNNER_TEMP/dmgbuild/bin" >> "$GITHUB_PATH"
       - name: Run the native desktop tests
-        run: cargo test --locked --manifest-path desktop/Cargo.toml --target-dir target --target aarch64-apple-darwin
+        run: cargo test --locked --manifest-path desktop/Cargo.toml --target-dir target --target "$PLAYER_TARGET"
       - name: Download the package notices
+        if: ${{ !inputs.intel }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: package-notices
           path: target/package-notices
-      - name: Build the Apple Silicon disk image
-        env:
-          TORRPLAY_NOTICES_FILE: target/package-notices/aarch64-apple-darwin/THIRD-PARTY-NOTICES.txt
+      - name: Generate Intel package notices
+        if: inputs.intel
         run: |
-          bash scripts/build-application-macos.sh target/dmg/TorrPlay-arm64.dmg \
+          cargo install --locked --version 0.9.2 cargo-about
+          python3 scripts/build-notices.py target/package-notices/"$PLAYER_TARGET"/THIRD-PARTY-NOTICES.txt \
+            --gpui-target "$PLAYER_TARGET"
+      - name: Build the disk image
+        run: |
+          TORRPLAY_NOTICES_FILE="target/package-notices/$PLAYER_TARGET/THIRD-PARTY-NOTICES.txt" \
+            bash scripts/build-application-macos.sh "target/dmg/TorrPlay-$PLAYER_ARCH.dmg" \
             target/torrplayer-macos/TorrPlayer.app
       - name: Check the integrated disk image
         run: |
-          mount=$(mktemp -d "$RUNNER_TEMP/torrplay-arm64.XXXXXX")
+          mount=$(mktemp -d "$RUNNER_TEMP/torrplay.XXXXXX")
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" \
-            target/dmg/TorrPlay-arm64.dmg <<< Y
+            "target/dmg/TorrPlay-$PLAYER_ARCH.dmg" <<< Y
           notices_dir=$(mktemp -d "$RUNNER_TEMP/torrplayer-notices.XXXXXX")
           trap 'rm -rf -- "$notices_dir"; hdiutil detach "$mount"' EXIT
           python3 tests/check_macos_dmg_layout.py "$mount"
@@ -146,12 +160,12 @@ jobs:
           cmp target/reference/macos/help/index.html "$app/Contents/Resources/help/index.html"
           cmp target/reference/macos/help/ru/index.html "$app/Contents/Resources/help/ru/index.html"
           scripts/check-macos-icon.sh "$app"
-          lipo "$app/Contents/MacOS/torrplay-desktop" -verify_arch arm64
-          lipo "$app/Contents/MacOS/torrplay" -verify_arch arm64
+          lipo "$app/Contents/MacOS/torrplay-desktop" -verify_arch "$PLAYER_ARCH"
+          lipo "$app/Contents/MacOS/torrplay" -verify_arch "$PLAYER_ARCH"
           "$app/Contents/MacOS/torrplay" --version
           companion="$app/Contents/Helpers/TorrPlayer.app"
           player="$companion/Contents"
-          tar -xzf target/torrplayer-macos/torrplayer-macos-arm64-runtime-source.tar.gz \
+          tar -xzf "target/torrplayer-macos/torrplayer-macos-$PLAYER_ARCH-runtime-source.tar.gz" \
             -C "$notices_dir" runtime/NATIVE-NOTICES.txt runtime/notices
           cmp "$notices_dir/runtime/NATIVE-NOTICES.txt" "$player/Resources/NATIVE-NOTICES.txt"
           diff -r "$notices_dir/runtime/notices" "$player/Resources/runtime-notices"
@@ -162,11 +176,11 @@ jobs:
           bash scripts/check-macos-application-startup.sh "$app"
           python3 scripts/check-torrplayer-playback.py "$player/MacOS/torrplayer" \
             client/e2e/fixtures/test-pattern.webm
-      - name: Upload the tested Apple Silicon disk image
+      - name: Upload the tested disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: application-macos-arm64
-          path: target/dmg/TorrPlay-arm64.dmg
+          name: ${{ inputs.intel && 'validation-macos-intel-dmg' || 'application-macos-arm64' }}
+          path: target/dmg/TorrPlay-${{ env.PLAYER_ARCH }}.dmg
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

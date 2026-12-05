@@ -1559,6 +1559,40 @@ enabled and a test torrent whose seeder you can pause and restart.
 The universal macOS package also offers the installed application picker.
 The package with bundled TorrPlayer targets Apple Silicon on macOS 26 or later.
 
+### Intel macOS package validation
+
+Run the **CI** workflow manually with `intel_macos_validation=true` for
+the branch under test. The `macos-26-intel` job checks the mounted DMG,
+starts the bundled desktop application, and plays a local fixture through
+TorrPlayer. On success it uploads `validation-macos-intel-dmg` and the
+matching runtime source archive as workflow artifacts.
+
+Build an Intel test image on an Intel Mac running macOS 26 with Xcode 26.
+Prepare the web bundle, offline Help, and DMG tools as for the Apple
+Silicon package. Use the Homebrew core revision pinned by the
+[macOS TorrPlayer workflow](../.github/workflows/macos-torrplayer-package.yml).
+That revision has no Intel Tahoe bottles for mpv or FFmpeg. Build them
+from source with that checkout active and Homebrew API installs disabled.
+
+```sh
+export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1
+brew install --build-from-source mpv ffmpeg
+rustup target add x86_64-apple-darwin
+bash scripts/build-torrplayer-macos.sh
+bash scripts/build-application-macos.sh target/dmg/TorrPlay-x86_64.dmg \
+  target/torrplayer-macos/TorrPlayer.app
+```
+
+On a clean Intel Mac without Homebrew, verify the mounted image's code
+signature and run the
+[packaged playback checks](#apple-silicon-package-with-torrplayer).
+Check startup, authenticated preload and handoff, visible video and
+overlays, seeking, progress recovery, and shutdown. Before distributing
+the image, collect the matching Homebrew runtime sources and notices using
+`scripts/archive-macos-player-sources.sh` with `HOMEBREW_CORE_REVISION` set
+to the pinned checkout. The Intel archive is
+`torrplayer-macos-x86_64-runtime-source.tar.gz`.
+
 ### macOS unnotarized updates
 
 This test requires the built-in updater and two consecutive ad hoc signed,
