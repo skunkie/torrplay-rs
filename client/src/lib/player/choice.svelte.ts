@@ -14,10 +14,13 @@ import type { Sample } from "./progress";
 
 export type Player = "built_in" | "torrplay" | "installed";
 
+type TorrPlayerBuffer = "standard" | "larger" | "largest";
+
 interface Options {
   player: Player;
   generation: number;
   torrplay: boolean;
+  torrplayer_buffer: { preset: TorrPlayerBuffer; revision: number };
   installed: string | null;
   installed_configured: boolean;
   installed_active: boolean;
@@ -32,6 +35,7 @@ interface Options {
 type Choice =
   | { action: "options" | "pick_application" | "clear_application" | "invalidate" }
   | { action: "set"; player: Player }
+  | { action: "set_torrplayer_buffer"; preset: TorrPlayerBuffer }
   | { action: "stop"; stopped_installed: boolean }
   | { action: "recover"; profile_id: string; credential: string | undefined }
   | {
@@ -120,9 +124,18 @@ export async function updateChoice(
       current &&
       (next.generation < current.generation ||
         (next.generation === current.generation && request < appliedChoiceRequest))
-    )
+    ) {
+      // A later poll can read preferences before an earlier save commits.
+      // Order buffer snapshots by the native preference revision.
+      if (next.torrplayer_buffer.revision > current.torrplayer_buffer.revision) {
+        playerChoice.options = { ...current, torrplayer_buffer: next.torrplayer_buffer };
+      }
       return;
-    playerChoice.options = next;
+    }
+    playerChoice.options =
+      next && current && next.torrplayer_buffer.revision < current.torrplayer_buffer.revision
+        ? { ...next, torrplayer_buffer: current.torrplayer_buffer }
+        : next;
     appliedChoiceRequest = request;
   }
 }

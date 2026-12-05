@@ -957,7 +957,7 @@ class PlayerTests(unittest.TestCase):
             output.write(
                 "#!/bin/sh\n"
                 "IFS= read -r url\n"
-                f': > "{self.player_started}"\n'
+                f'printf "%s" "${{TORRPLAY_BUFFER_PRESET-}}" > "{self.player_started}"\n'
                 "printf '%s\\n' '{\"event\":\"position\",\"position\":1,\"duration\":100}'\n"
                 "printf '%s\\n' '{\"event\":\"completed\",\"position\":100,\"duration\":100}'\n"
                 f'if [ "$(head -c 1)" = f ]; then : > "{self.focus_requested}"; fi\n'
@@ -1621,6 +1621,16 @@ event('completed', 2, 100)
                 15,
                 "the saved player choice",
             )
+            driver.click("//summary[normalize-space()='Advanced']")
+            driver.click("//button[@id='torrplayer-buffer']")
+            driver.click("//*[@role='option' and starts-with(normalize-space(), 'Largest (')]")
+            wait_until(
+                lambda: driver.script(
+                    "return document.querySelector('#torrplayer-buffer')?.value === 'largest'"
+                ),
+                15,
+                "the saved buffer preset",
+            )
             driver.go("/demo/settings/playback")
             wait_until(
                 lambda: driver.script("return document.querySelector('#settings-form') !== null"),
@@ -1665,6 +1675,7 @@ event('completed', 2, 100)
             saved = wait_until(saved_progress, 20, "the companion's completion save")
             self.assertTrue(saved["viewed"])
             self.assertEqual(saved["position_seconds"], 0)
+            self.assertEqual(Path(self.player_started).read_text(encoding="utf-8"), "largest")
             wait_until(
                 lambda: driver.script("return !document.body.innerText.includes('Opening player…')"),
                 10,

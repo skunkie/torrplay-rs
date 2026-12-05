@@ -367,6 +367,14 @@ cargo test --locked --no-default-features --features client
 dbus-run-session -- python3 tests/client_smoke.py ../target/debug/torrplay-desktop
 ```
 
+On Linux and macOS, TorrPlayer defaults to a five-second forward cache
+target with a 64 MiB byte limit for loopback stream URLs. The desktop
+application stores the preset alongside the default player in the app's
+local `player.json`. TorrPlayer reads the preset when it starts and uses
+it for subsequent episodes in the same window. TorrPlay's torrent readahead
+follows the player's HTTP reader. For other stream URLs, TorrPlayer uses
+mpv's cache defaults.
+
 ### Linux application packages
 
 The application's Linux packages, the `.deb` `torrplay` and an AppImage, come

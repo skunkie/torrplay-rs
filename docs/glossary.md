@@ -202,6 +202,11 @@ of each.
   window** is that range; its size is shared and rebalanced across
   concurrent readers and adjusted after seeks.
 
+**TorrPlayer buffer**
+: The companion player's forward demuxer cache for loopback streams. Its
+  preset sets a time target and a byte limit. TorrPlay manages its torrent
+  piece cache and readahead separately.
+
 **Preload**
 : A client-requested operation, exposed as a resource, that fetches part of
   a file, typically its head and tail, before playback starts. A preload

@@ -6,6 +6,7 @@ SPDX-License-Identifier: MIT
 <script lang="ts">
   import { tick } from "svelte";
 
+  import { formatBytes, formatDuration } from "../lib/format";
   import { t } from "../lib/i18n/index.svelte";
   import {
     availablePlayers,
@@ -20,8 +21,18 @@ SPDX-License-Identifier: MIT
   let chooseApplication = $state<HTMLButtonElement>();
   const options = $derived(playerChoice.options);
   const players = $derived(availablePlayers());
+  const bufferPresets = [
+    { value: "standard", seconds: 5, mebibytes: 64 },
+    { value: "larger", seconds: 10, mebibytes: 96 },
+    { value: "largest", seconds: 15, mebibytes: 128 },
+  ] as const;
 
   async function update(choice: Parameters<typeof updateChoice>[0]) {
+    const bufferTrigger =
+      choice.action === "set_torrplayer_buffer" &&
+      document.activeElement instanceof HTMLButtonElement
+        ? document.activeElement
+        : undefined;
     busy = true;
     failed = false;
     try {
@@ -31,9 +42,11 @@ SPDX-License-Identifier: MIT
     } finally {
       busy = false;
     }
-    if (choice.action === "clear_application" && !failed) {
+    const focusTarget =
+      choice.action === "clear_application" && !failed ? chooseApplication : bufferTrigger;
+    if (focusTarget) {
       await tick();
-      if (document.activeElement === document.body) chooseApplication?.focus();
+      if (document.activeElement === document.body) focusTarget.focus({ preventScroll: true });
     }
   }
 </script>
@@ -93,6 +106,38 @@ SPDX-License-Identifier: MIT
         </button>
       {/if}
     </div>
+    {#if options.torrplay}
+      <details>
+        <summary class="w-fit cursor-pointer py-2 text-sm font-semibold">
+          {t().playerChoice.advanced}
+        </summary>
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
+          <div class="flex min-w-0 flex-col gap-1">
+            <label for="torrplayer-buffer" class="font-semibold">{t().playerChoice.buffer}</label>
+            <p id="torrplayer-buffer-hint" class="text-meta text-text-muted">
+              {t().playerChoice.bufferHint}
+            </p>
+          </div>
+          <SelectField
+            id="torrplayer-buffer"
+            label={t().playerChoice.buffer}
+            describedBy="torrplayer-buffer-hint"
+            class="field max-w-full self-start"
+            value={options.torrplayer_buffer.preset}
+            options={bufferPresets.map(({ value, seconds, mebibytes }) => ({
+              value,
+              label: t().playerChoice.bufferPreset(
+                t().playerChoice.bufferPresets[value],
+                formatDuration(seconds),
+                formatBytes(mebibytes * 1024 ** 2),
+              ),
+            }))}
+            disabled={busy}
+            onchange={(preset) => update({ action: "set_torrplayer_buffer", preset })}
+          />
+        </div>
+      </details>
+    {/if}
     {#if failed}
       <p role="alert" class="alert text-arriving-text">{t().playerChoice.settingsFailed}</p>
     {/if}
