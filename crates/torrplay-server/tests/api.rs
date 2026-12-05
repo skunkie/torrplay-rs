@@ -4667,8 +4667,11 @@ mod scenario {
             assert_problem(&exchange, StatusCode::NOT_FOUND, "not-found");
         }
 
+        // The seek index maps 8 MiB to 20 seconds. Read enough bytes for
+        // the estimates even if the OS buffers nothing beyond the read.
+        let playback_bytes = 8 << 20;
         // VWG-02: the stream's estimate, which saves nothing.
-        let stream = server.open_range(&content, 0, 4 << 20).await;
+        let stream = server.open_range(&content, 0, playback_bytes).await;
         server.advance_clock(Duration::from_secs(10));
         server.app.infer_progress().await;
         let playing = server.get(&path).await;
@@ -4676,12 +4679,12 @@ mod scenario {
         let playing = playing.json();
         assert_eq!(playing["streaming"], true);
         let seconds = |viewing: &Value| viewing["position_seconds"].as_f64().unwrap();
-        assert!((10.0..11.0).contains(&seconds(&playing)), "{playing}");
+        assert_eq!(seconds(&playing), 10.0, "{playing}");
         assert_eq!(playing["duration_seconds"], 100.0);
         assert!(playing["last_active_at"].is_string());
         drop(stream);
         let ended = ended_viewing(&server, &path).await;
-        assert!((10.0..11.0).contains(&seconds(&ended)), "{ended}");
+        assert_eq!(seconds(&ended), 10.0, "{ended}");
         let film_id = film["id"].as_str().unwrap();
         assert_eq!(device_progress(&server, &torrent, film_id).await, None);
 
@@ -4787,12 +4790,12 @@ mod scenario {
         let kept = server.send(empty(Method::POST, &viewings)).await.json();
         let kept_path = kept["links"]["self"].as_str().unwrap();
         let kept_content = kept["links"]["content"].as_str().unwrap();
-        let stream = server.open_range(kept_content, 0, 4 << 20).await;
+        let stream = server.open_range(kept_content, 0, playback_bytes).await;
         server.advance_clock(Duration::from_secs(12));
         server.app.infer_progress().await;
         drop(stream);
         let final_position = ended_viewing(&server, kept_path).await;
-        assert!((12.0..13.0).contains(&seconds(&final_position)));
+        assert_eq!(seconds(&final_position), 12.0, "{final_position}");
         assert_eq!(
             server.send(empty(Method::DELETE, &torrent)).await.status,
             StatusCode::NO_CONTENT
