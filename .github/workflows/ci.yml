@@ -505,9 +505,19 @@ jobs:
         run: dbus-run-session -- python3 tests/client_smoke.py target/release/torrplay-desktop
 
   macos-torrplayer-package:
-    name: Application package (macOS Apple Silicon with TorrPlayer)
+    name: Application package (macOS ${{ matrix.platform }} with TorrPlayer)
     needs: [package-references, web-client-build, package-notices]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Apple Silicon
+            intel: false
+          - platform: Intel
+            intel: true
     uses: ./.github/workflows/macos-torrplayer-package.yml
+    with:
+      intel: ${{ matrix.intel }}
 
   macos-package:
     name: Application package (macOS universal)

@@ -107,11 +107,11 @@ The web version uses only the built-in player. It shows neither the
 The first desktop rollout is the standalone Linux application. It offers
 GPUI when the companion is available on X11 or XWayland. The standalone
 macOS application offers installed players in the universal macOS 15+
-package. The Apple Silicon package for macOS 26 or later also offers
-bundled TorrPlayer. The Windows x64 and ARM64 standalone installers offer
-TorrPlayer as an optional component. The corresponding Windows Service MSIs
-offer the same companion for their clients when connected to the local
-service over loopback. Both editions can also launch a user-selected
+package. The separate Apple Silicon and Intel packages for macOS 26 or
+later also offer bundled TorrPlayer. The Windows x64 and ARM64 standalone
+installers offer TorrPlayer as an optional component. The Windows Service
+MSIs offer the same companion to clients connected to the local service
+over loopback. Both editions can also launch a user-selected
 Windows executable that opens M3U playlists, regardless of whether the
 TorrPlayer component is installed. The shell opens a temporary playlist
 with the selected executable. The Service Client's native playback uses a
@@ -997,24 +997,24 @@ arrow keys still repeat for seeking and volume.
 
 ### macOS and Windows verification
 
-Test the standalone Apple Silicon build with a local synthetic stream
-to verify visible video and overlays, renderer readiness and mpv
+Test the standalone Apple Silicon and Intel builds with a local synthetic
+stream to verify visible video and overlays, renderer readiness and mpv
 IPC, seeking, playback from a supplied start position, and cleanup after
 close or startup failure. This check can run separately from Linux hardware
 acceptance and desktop integration.
-The Apple Silicon macOS package includes TorrPlayer with its light and
-dark Dock icon variants and background-only libmpv renderer.
+Both macOS 26 packages include TorrPlayer with its light and dark Dock
+icon variants and background-only libmpv renderer.
 
 Verify the chooser handoff, authentication, progress recovery, and
 shutdown in the integrated macOS build. Repeat installed-player playback
 with VLC and IINA when each app is closed and already running.
 Verify the companion and its bundled runtime on a clean Mac without
 Homebrew. Test a DMG containing the ad hoc-signed app under
-[ADR 13's signing policy](0013-packaging.md#signing). TorrPlayer on Intel
-and on macOS versions before 26 still needs validation before it can
-be included in the [universal package](0013-packaging.md#platforms).
-Use the [Intel macOS test image](../development.md#intel-macos-package-validation)
+[ADR 13's signing policy](0013-packaging.md#signing).
+Use the [regular Intel disk image](../development.md#downloading-ci-packages)
 to validate the Intel player and private runtime on macOS 26.
+TorrPlayer on macOS 15–25 requires separate validation before inclusion
+in the [universal package](0013-packaging.md#platforms).
 
 On Windows, run a native build and verify video presentation, mpv IPC,
 and shutdown with the packaged runtime. Test fresh installs with and
