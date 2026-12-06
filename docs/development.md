@@ -1322,7 +1322,9 @@ keeps these artifacts for seven days:
 | `service-windows-x64`, `service-windows-arm64` | Service MSI |
 | `application-macos-universal` | `TorrPlay.dmg` for Intel and Apple Silicon on macOS 15+ |
 | `application-macos-arm64` | `TorrPlay-arm64.dmg` with TorrPlayer for Apple Silicon on macOS 26+ |
+| `application-macos-x86_64` | `TorrPlay-x86_64.dmg` with TorrPlayer for Intel on macOS 26+ |
 | `torrplayer-macos-arm64-runtime-source` | Sources and notices for the runtime in `TorrPlay-arm64.dmg` |
+| `torrplayer-macos-x86_64-runtime-source` | Sources and notices for the runtime in `TorrPlay-x86_64.dmg` |
 
 Download an artifact from the run's page or use the run ID from `gh run list`:
 
@@ -1680,7 +1682,8 @@ enabled and a test torrent whose seeder you can pause and restart.
 5. Confirm that a browser session shows no native player chooser.
 
 The universal macOS package also offers the installed application picker.
-The package with bundled TorrPlayer targets Apple Silicon on macOS 26 or later.
+The Apple Silicon and Intel packages with bundled TorrPlayer require macOS
+26 or later.
 
 ### Intel macOS package validation
 
@@ -1692,9 +1695,10 @@ application, and play a local fixture through TorrPlayer.
 Both select and launch TorrPlayer through the same desktop chooser test
 using Xcode UI automation. On success they upload
 `validation-macos-arm64-dmg` or `validation-macos-x86_64-dmg` with its
-matching runtime source archive. Release CI runs its standard package checks.
+matching runtime source archive. Regular CI runs the standard package
+checks and uploads both architecture-specific images and source archives.
 
-Build an Intel test image on an Intel Mac running macOS 26 with Xcode 26.
+Build the Intel image on an Intel Mac running macOS 26 with Xcode 26.
 Prepare the web bundle, offline Help, and DMG tools as for the Apple
 Silicon package. Use the Homebrew core revision pinned by the
 [macOS TorrPlayer workflow](../.github/workflows/macos-torrplayer-package.yml).
