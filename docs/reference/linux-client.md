@@ -10,8 +10,11 @@ SPDX-License-Identifier: MIT
 
 ## Open Help offline {#offline-guide}
 
-Choose **TorrPlay Client Help** from the applications menu to open the
-English guide. Select **Русский** at the top of the page to switch to Russian.
+Choose **TorrPlay Client Help** from the applications menu or click
+**Help** in the client title bar. The applications menu opens the
+viewer while the service is stopped. If the viewer cannot start, choose
+**Open in browser** when offered. You can also open
+`/usr/share/doc/torrplay-client/help/index.html` manually in a browser.
 
 ## Troubleshoot a local connection {#troubleshooting}
 

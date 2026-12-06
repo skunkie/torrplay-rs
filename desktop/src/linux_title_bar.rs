@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "engine")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(any(feature = "engine", test))]
 use anyhow::Context;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-use tauri_plugin_shell::ShellExt;
+
+use crate::help_viewer::{Language, preferred_language};
 
 #[cfg(feature = "client")]
 const CLIENT_HELP_PATH: &str = "/usr/share/doc/torrplay-client/help/index.html";
@@ -53,12 +55,7 @@ pub(crate) fn packaged_help_candidate() -> Option<PathBuf> {
 }
 
 pub(crate) fn packaged_help() -> Option<PathBuf> {
-    packaged_help_candidate().filter(|path| {
-        path.is_file()
-            || (crate::help_viewer::preview_launchers()
-                && std::env::var_os("APPDIR").is_none()
-                && crate::help_viewer::preferred_guide_path(path).is_some())
-    })
+    packaged_help_candidate().filter(|path| path.parent().is_some_and(Path::is_dir))
 }
 
 fn help_labels(locale: Option<&str>) -> (&'static str, &'static str) {
@@ -73,9 +70,9 @@ fn help_labels(locale: Option<&str>) -> (&'static str, &'static str) {
     }
 }
 
-fn help_error_message(path: &Path, locale: Option<&str>) -> String {
-    let russian = locale.is_some_and(|locale| locale.starts_with("ru"));
-    let (_, title) = help_labels(locale);
+fn help_error_message(path: &Path, language: Language) -> String {
+    let russian = language == Language::Russian;
+    let title = language.title();
     if !path.is_file() {
         return if russian {
             format!("{title} недоступна.")
@@ -187,44 +184,84 @@ fn follow_title_bar_theme(webview: &webkit2gtk::WebView, header: &gtk::HeaderBar
     );
 }
 
-async fn launch_help<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    opener: &Path,
-    path: &Path,
-) -> anyhow::Result<()> {
-    // The shell plugin pipes standard streams. Disconnect the command and its
-    // browser from those pipes so termination does not depend on browser I/O.
-    let command = app
-        .shell()
-        .command("/bin/sh")
-        .args(["-c", "exec \"$1\" \"$2\" </dev/null >/dev/null 2>&1", "sh"])
-        .arg(opener)
-        .arg(path);
-    // xdg-open launches a host browser, which needs the host's libraries,
-    // modules, and desktop files.
-    #[cfg(feature = "engine")]
-    let command = if let Some(appdir) = std::env::var_os("APPDIR") {
-        command
-            .current_dir("/")
-            .env_clear()
-            .envs(host_help_environment(
-                Path::new(&appdir),
-                std::env::vars_os(),
-            )?)
-    } else {
-        command
-    };
-    let status = command.status().await.context("launching xdg-open")?;
-    anyhow::ensure!(
-        status.success(),
-        "xdg-open failed with exit code {:?}",
-        status.code()
-    );
-    Ok(())
+#[cfg(any(feature = "engine", test))]
+fn launch_help(mut command: std::process::Command) -> anyhow::Result<()> {
+    use std::process::Stdio;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    command
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("help-browser-launcher".into())
+        .spawn(move || {
+            let _ = sender.send(command.status());
+        })?;
+    // Some xdg-open handlers stay in the foreground until the browser exits.
+    // Look for a launch failure without keeping Help open for that lifetime.
+    match receiver.recv_timeout(Duration::from_secs(2)) {
+        Ok(result) => {
+            let status = result.context("launching xdg-open")?;
+            anyhow::ensure!(status.success(), "xdg-open failed with {status}");
+            Ok(())
+        }
+        Err(RecvTimeoutError::Timeout) => Ok(()),
+        Err(error) => Err(error).context("waiting for xdg-open"),
+    }
 }
 
 #[cfg(feature = "engine")]
-fn stage_appimage_help(source: &Path, home: &Path) -> anyhow::Result<PathBuf> {
+#[allow(unsafe_code)]
+pub(crate) fn open_staged_help(appdir: &Path, path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    // Use the host's libraries, modules, and desktop files for xdg-open.
+    let mut command = std::process::Command::new("xdg-open");
+    command
+        .arg(path)
+        .env_clear()
+        .envs(host_help_environment(appdir, std::env::vars_os())?);
+
+    // AppImage's inherited mount and keepalive descriptors must reach the
+    // viewer, but the host browser only needs the staged files. Snapshot the
+    // open descriptors before forking so the child needn't allocate or use
+    // the filesystem to find them.
+    let mut descriptors = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd").context("listing inherited descriptors")? {
+        if let Some(fd) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+            && fd > libc::STDERR_FILENO
+        {
+            descriptors.push(fd);
+        }
+    }
+    // SAFETY: The callback uses only async-signal-safe fcntl and reads errno.
+    // CLOEXEC preserves Rust's exec-error reporting pipe until exec succeeds.
+    unsafe {
+        command.pre_exec(move || {
+            for &fd in &descriptors {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                    let error = std::io::Error::last_os_error();
+                    // The directory iterator or another thread may have closed it.
+                    if error.raw_os_error() != Some(libc::EBADF) {
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    launch_help(command)
+}
+
+#[cfg(feature = "engine")]
+pub(crate) fn stage_appimage_help(source: &Path, home: &Path) -> anyhow::Result<PathBuf> {
     let english = std::fs::read(source)?;
     let russian = std::fs::read(source.with_file_name("ru").join("index.html"))?;
     let checksum = crate::help_viewer::guide_checksum(&english, &russian)?;
@@ -331,26 +368,16 @@ fn host_help_environment(
 }
 
 #[cfg(feature = "engine")]
-async fn offer_staged_help(
-    app: &AppHandle,
-    path: &Path,
-    language: crate::help_viewer::Language,
-) -> bool {
-    use crate::help_viewer::Language;
+async fn offer_staged_help(app: &AppHandle, path: &Path, language: Language) -> bool {
     use tauri_plugin_dialog::MessageDialogButtons;
 
-    let (message, open, cancel) = match language {
-        Language::English => (
-            "Could not open the Help viewer. You can open this file in your browser.",
-            "Open in browser",
-            "Cancel",
-        ),
-        Language::Russian => (
-            "Не удалось открыть окно справки. Этот файл можно открыть в браузере.",
-            "Открыть в браузере",
-            "Отмена",
-        ),
+    let message = match language {
+        Language::English => {
+            "Could not open the Help viewer. You can open this file in your browser."
+        }
+        Language::Russian => "Не удалось открыть окно справки. Этот файл можно открыть в браузере.",
     };
+    let (open, cancel) = language.recovery_buttons();
     let (decision, confirmed) = tokio::sync::oneshot::channel();
     app.dialog()
         .message(format!("{message}\n\n{}", path.display()))
@@ -368,10 +395,10 @@ async fn offer_staged_help(
 fn open_help(app: &AppHandle, path: PathBuf) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let language = preferred_language();
         #[cfg(feature = "engine")]
         let mut path = path;
-        let preview = crate::help_viewer::preview_launchers();
-        let result = async {
+        let result: anyhow::Result<()> = async {
             #[cfg(feature = "engine")]
             if let Some(appdir) = std::env::var_os("APPDIR") {
                 let source = path.clone();
@@ -380,47 +407,48 @@ fn open_help(app: &AppHandle, path: PathBuf) {
                     stage_appimage_help(&source, &home)
                 })
                 .await??;
-                if preview {
-                    let checksum = path
-                        .parent()
-                        .and_then(Path::file_name)
-                        .and_then(|name| name.to_str())
-                        .context("finding the staged Help checksum")?
-                        .to_owned();
-                    let environment =
-                        host_help_environment(Path::new(&appdir), std::env::vars_os())?;
-                    let retry = tauri::async_runtime::spawn_blocking(move || {
-                        crate::help_launch::reenter(&checksum, environment)
-                    })
-                    .await?;
-                    match retry {
-                        Ok(()) => return Ok(()),
-                        Err(error) => tracing::warn!(%error, "using the staged AppImage Help"),
-                    }
-                    let language = crate::help_viewer::preferred_language();
-                    if let Some(fallback) = crate::help_viewer::recovery_path(&path, language) {
-                        path = fallback;
-                    }
-                    if !offer_staged_help(&app, &path, language).await {
-                        return Ok(());
-                    }
+                let checksum = path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .context("finding the staged Help checksum")?
+                    .to_owned();
+                let environment = host_help_environment(Path::new(&appdir), std::env::vars_os())?;
+                let retry = tauri::async_runtime::spawn_blocking(move || {
+                    crate::help_launch::reenter(&checksum, environment)
+                })
+                .await?;
+                match retry {
+                    Ok(()) => return Ok(()),
+                    Err(error) => tracing::warn!(%error, "using the staged AppImage Help"),
                 }
-                return launch_help(&app, Path::new("xdg-open"), &path).await;
+                path = crate::help_viewer::recovery_path(&path, language)
+                    .context("finding a readable staged Help guide")?;
+                if !offer_staged_help(&app, &path, language).await {
+                    return Ok(());
+                }
+                let guide = path.clone();
+                return tauri::async_runtime::spawn_blocking(move || {
+                    open_staged_help(Path::new(&appdir), &guide)
+                })
+                .await?;
             }
-            if preview {
-                return crate::help_viewer::launch_preview();
+            if let Err(error) = crate::help_viewer::launch() {
+                let recovery = path.clone();
+                tracing::warn!(%error, "could not launch offline Help viewer");
+                tauri::async_runtime::spawn_blocking(move || {
+                    crate::help_viewer::show_recovery(Some(&recovery), language);
+                })
+                .await?;
             }
-            // The opener can stay running until the HTML handler exits.
-            launch_help(&app, Path::new("xdg-open"), &path).await
+            Ok(())
         }
         .await;
         if let Err(error) = result {
             tracing::warn!(%error, path = %path.display(), "could not open offline help");
-            let locale = sys_locale::get_locale();
-            let (_, label) = help_labels(locale.as_deref());
             app.dialog()
-                .message(help_error_message(&path, locale.as_deref()))
-                .title(label)
+                .message(help_error_message(&path, language))
+                .title(language.title())
                 .kind(MessageDialogKind::Error)
                 .show(|_| {});
         }
@@ -440,9 +468,6 @@ mod tests {
         let launcher = directory.path().join("test opener");
         std::fs::write(&launcher, "#!/bin/sh\ncat -- \"$1\" > \"$0.opened\"\n")?;
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))?;
-        let app = tauri::test::mock_builder()
-            .plugin(tauri_plugin_shell::init())
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))?;
         for layout in ["Debian root", "Mounted AppImage"] {
             let usr = directory.path().join(layout).join("usr");
             let executable = usr.join("bin/torrplay-desktop");
@@ -460,7 +485,9 @@ mod tests {
                     .as_ref(),
                 Some(&guide)
             );
-            tauri::async_runtime::block_on(launch_help(app.handle(), &launcher, &guide))?;
+            let mut command = std::process::Command::new(&launcher);
+            command.arg(&guide);
+            launch_help(command)?;
             assert_eq!(
                 std::fs::read_to_string(directory.path().join("test opener.opened"))?,
                 layout,
@@ -603,7 +630,7 @@ mod tests {
     #[test]
     fn the_help_button_and_applications_launcher_share_packaged_help() {
         let entry = include_str!("../../packaging/linux/org.torrplay.client.help.desktop");
-        let command = format!("Exec=xdg-open {CLIENT_HELP_PATH}");
+        let command = "Exec=torrplay-client --offline-help";
         assert!(entry.lines().any(|line| line == command));
         for (locale, field) in [("en-US", "Name"), ("ru-RU", "Name[ru]")] {
             let (_, label) = help_labels(Some(locale));
@@ -617,8 +644,8 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let help = directory.path().join("index.html");
         std::fs::write(&help, "offline help")?;
-        for locale in ["en-US", "ru-RU"] {
-            assert!(help_error_message(&help, Some(locale)).ends_with(&help.display().to_string()));
+        for language in [Language::English, Language::Russian] {
+            assert!(help_error_message(&help, language).ends_with(&help.display().to_string()));
         }
         std::fs::remove_file(&help)?;
         #[cfg(feature = "client")]
@@ -631,8 +658,8 @@ mod tests {
             "TorrPlay Help is unavailable.",
             "Справка TorrPlay недоступна.",
         );
-        assert_eq!(help_error_message(&help, Some("en-US")), english);
-        assert_eq!(help_error_message(&help, Some("ru-RU")), russian);
+        assert_eq!(help_error_message(&help, Language::English), english);
+        assert_eq!(help_error_message(&help, Language::Russian), russian);
         Ok(())
     }
 
@@ -649,11 +676,10 @@ mod tests {
             "#!/bin/sh\ntest -f \"$1\" || exit 8\nsleep 0.4\nexit 7\n",
         )?;
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))?;
-        let app = tauri::test::mock_builder()
-            .plugin(tauri_plugin_shell::init())
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))?;
-        let result = tauri::async_runtime::block_on(launch_help(app.handle(), &launcher, &help));
-        assert!(matches!(result, Err(error) if error.to_string().contains("Some(7)")));
+        let mut command = std::process::Command::new(&launcher);
+        command.arg(&help);
+        let result = launch_help(command);
+        assert!(matches!(result, Err(error) if error.to_string().ends_with("exit status: 7")));
         Ok(())
     }
 }

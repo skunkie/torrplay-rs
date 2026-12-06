@@ -26,7 +26,7 @@ unreachable or the Windows MSI was installed without its client.
 
 ## Accepted amendment: dedicated Help window
 
-The installed Help entry points hand the guide to the system's HTML handler.
+The original Help entry points handed the guide to the system's HTML handler.
 On Windows, the `.html` association can bring up the app chooser even when
 the user has a default browser for web links. A shared Help window gives the
 desktop packages a consistent way to open the guide and use TorrPlay's styles.
@@ -203,9 +203,13 @@ AppImage revisions, close their app and viewer processes, and verify
 both language files and both directions of the language link in each saved
 pair after the mounts close.
 
-The original decision below describes the current packages. Switch their
-primary Help entry points after the viewer passes the package verification
-above.
+The viewer is the primary entry point across desktop packages. On macOS
+and Linux, when the viewer cannot start and a readable guide is
+available, offer **Open in browser** and display the file path. On
+Windows, show the file path for manual recovery. Keep documented access
+to the bundled HTML for use when the app or viewer cannot start.
+
+The original decision below records the HTML-only design.
 
 ## Options
 

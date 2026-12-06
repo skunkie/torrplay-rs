@@ -9,3 +9,6 @@ SPDX-License-Identifier: MIT
 
 **-V**, **\--version**
 :   Prints the version and exits.
+
+**\--offline-help**
+:   Opens the offline Help viewer. Use this option by itself.

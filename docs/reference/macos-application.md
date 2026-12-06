@@ -30,9 +30,14 @@ absent.
 
 ## Open help when the app cannot start {#startup-recovery}
 
-In Finder, Control-click **TorrPlay.app** and choose **Show Package
-Contents**. Open `Contents/Resources/help/index.html`. This also works
-with the app on the mounted disk image.
+From Terminal, open just the Help viewer:
+
+    /Applications/TorrPlay.app/Contents/MacOS/torrplay-desktop --offline-help
+
+If the viewer cannot start, choose **Open in browser** when offered. To
+open the guide manually, Control-click **TorrPlay.app** in Finder and
+choose **Show Package Contents**. Open `Contents/Resources/help/index.html`.
+This also works with the app on the mounted disk image.
 
 ## CLI example {#example}
 

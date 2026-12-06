@@ -33,9 +33,10 @@ validate the directory it will use.
 
 ## Open Help offline {#offline-guide}
 
-The **TorrPlay Help** shortcut in Start opens the English guide. On a Russian
-desktop, the shortcut is labeled **Справка TorrPlay**. Select **Русский** at
-the top of the page to switch to Russian.
+Choose **TorrPlay Help** from Start or press **F1** in the application
+to open the viewer. On a Russian desktop, the shortcut is labeled
+**Справка TorrPlay**. If the viewer cannot start, open
+`help\index.html` from the installation folder in your browser.
 
 ## CLI example {#example}
 

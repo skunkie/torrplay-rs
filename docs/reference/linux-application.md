@@ -31,13 +31,14 @@ documented below before starting the application. For example, use
 
 ## Find this guide offline {#offline-guide}
 
-Click **Help** in the application title bar to open the guide in your
-browser. The Debian package installs the guide at
-`/usr/share/doc/torrplay/help/index.html`. When you click **Help** in
-the AppImage, TorrPlay saves a copy in `~/TorrPlay Help`. You can reopen
-that copy after closing TorrPlay.
+Click **Help** in the title bar to open the Help viewer. To open the
+viewer independently, run `./torrplay.AppImage --offline-help` or choose
+**TorrPlay Help** from the Debian applications menu.
 
-To read the AppImage guide before starting TorrPlay, extract the image:
+If the viewer cannot start, choose **Open in browser** when offered. To
+open the guide manually, use `/usr/share/doc/torrplay/help/index.html`
+on Debian. If the AppImage saved both languages, use the copy under
+`~/TorrPlay Help`. You can also extract the guide from the AppImage:
 
     ./torrplay.AppImage --appimage-extract
 

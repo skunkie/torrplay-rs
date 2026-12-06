@@ -186,7 +186,7 @@ function Assert-OfflineHelp([string] $Directory, [string] $Version, [string] $Wo
         if ($links.Count -ne 1) { Fail "expected one per-user Help shortcut, found $($links.Count)" }
         $expected = Get-PreferredHelpShortcut
         if ($links[0] -ne $expected) { Fail "expected the localized Help shortcut $expected, got $($links[0])" }
-        Assert-ShortcutTarget $links[0] $helpFile -ExpectedIcon (Join-Path $Directory 'help\help.ico')
+        Assert-ShortcutTarget $links[0] (Join-Path $Directory 'torrplay-desktop.exe') '--offline-help' -ExpectedIcon (Join-Path $Directory 'help\help.ico')
     }
 
     $output = Read-CliHelp (Join-Path $Directory 'torrplay.exe') $WorkingDirectory
@@ -678,7 +678,7 @@ try {
     $testInstallDirectory = $customDirectory
     $code = Invoke-Setup $customDirectory
     if ($code -ne 0) { Fail "the setup with an occupied shortcut name exited with $code" }
-    Assert-ShortcutTarget $alternateLink (Join-Path $customDirectory 'help\index.html')
+    Assert-ShortcutTarget $alternateLink (Join-Path $customDirectory 'torrplay-desktop.exe') '--offline-help'
     Uninstall-TestApplication $customDirectory -KeepHelpShortcuts
     if (Test-Path -LiteralPath $alternateLink) { Fail "uninstall left the owned shortcut $alternateLink" }
     if ((Get-FileHash -LiteralPath $preferredLink).Hash -ne $preferredHash) { Fail "setup or uninstall changed $preferredLink" }
@@ -713,11 +713,40 @@ try {
     $preferredHash = (Get-FileHash -LiteralPath $preferredLink).Hash
     $code = Invoke-Setup $customDirectory
     if ($code -ne 0) { Fail "the install with an existing shortcut exited with $code" }
-    Assert-ShortcutTarget $alternateLink (Join-Path $customDirectory 'help\index.html')
+    Assert-ShortcutTarget $alternateLink (Join-Path $customDirectory 'torrplay-desktop.exe') '--offline-help'
     Uninstall-TestApplication $customDirectory -KeepHelpShortcuts
     if (Test-Path -LiteralPath $alternateLink) { Fail "uninstall left the owned shortcut $alternateLink" }
     if ((Get-FileHash -LiteralPath $preferredLink).Hash -ne $preferredHash) { Fail "setup or uninstall changed $preferredLink" }
     Remove-Item -LiteralPath $preferredLink
+
+    foreach ($reinstall in $false, $true) {
+        Write-Host "== preserve a Help shortcut repurposed in place (reinstall first: $reinstall)"
+        $code = Invoke-Setup $customDirectory
+        if ($code -ne 0) { Fail "the install for the repurposed shortcut test exited with $code" }
+        $viewerExecutable = Join-Path $customDirectory 'torrplay-desktop.exe'
+        Assert-ShortcutTarget $preferredLink $viewerExecutable '--offline-help'
+        $regularLink = Join-Path $data 'regular-app.lnk'
+        [TorrPlaySmoke.ShellLink]::Write($regularLink, $viewerExecutable)
+        # Truncate in place so the registry's file identity still matches.
+        [IO.File]::WriteAllBytes($preferredLink, [IO.File]::ReadAllBytes($regularLink))
+        Assert-ShortcutTarget $preferredLink $viewerExecutable
+        $repurposedHash = (Get-FileHash -LiteralPath $preferredLink).Hash
+
+        if ($reinstall) {
+            $code = Invoke-Setup $customDirectory
+            if ($code -ne 0) { Fail "reinstall with the repurposed shortcut exited with $code" }
+            Assert-ShortcutTarget $alternateLink $viewerExecutable '--offline-help'
+            if ((Get-FileHash -LiteralPath $preferredLink).Hash -ne $repurposedHash) {
+                Fail 'reinstall changed the repurposed Help shortcut'
+            }
+        }
+        Uninstall-TestApplication $customDirectory -KeepHelpShortcuts
+        if (Test-Path -LiteralPath $alternateLink) { Fail "uninstall left the owned shortcut $alternateLink" }
+        if ((Get-FileHash -LiteralPath $preferredLink).Hash -ne $repurposedHash) {
+            Fail 'uninstall changed the repurposed Help shortcut'
+        }
+        Remove-Item -LiteralPath $preferredLink
+    }
 
     Write-Host '== offline help without shortcuts'
     $code = Invoke-Setup $customDirectory -NoShortcuts
@@ -753,7 +782,7 @@ try {
         $testInstallDirectory = $customDirectory
         $code = Invoke-Setup $customDirectory
         if ($code -ne 0) { Fail "the install while the shortcut was locked exited with $code" }
-        Assert-ShortcutTarget $alternateLink (Join-Path $customDirectory 'help\index.html')
+        Assert-ShortcutTarget $alternateLink (Join-Path $customDirectory 'torrplay-desktop.exe') '--offline-help'
     } finally {
         $lockedLink.Dispose()
     }

@@ -20,12 +20,9 @@ reference at target\reference\msi\help\index.html or pass its path as HelpFile.
 Version, when given, replaces the version the MSI carries, so a test can
 build a later package to upgrade to. Stage help with that same version.
 Notices, when given, supplies the notice file to bundle instead of
-generating it. The bundler downloads
-WiX itself and checks it against the hash it carries.
-PreviewHelpViewer includes the independent viewer in the required Service
-feature and targets it from the all-users shortcut for native testing.
-TorrPlayer supplies the staged native Windows companion for the optional client
-feature. Omit it for packages without that feature.
+generating it. The bundler downloads WiX and verifies the download against
+its pinned hash. TorrPlayer supplies the staged native Windows companion
+for the optional client feature. Omit it for packages without that feature.
 
   scripts\build-service-msi.ps1 target\msi\torrplay-service.msi
 #>
@@ -36,7 +33,6 @@ param(
     [string] $Version,
     [string] $Notices,
     [string] $HelpFile = 'target/reference/msi/help/index.html',
-    [switch] $PreviewHelpViewer,
     [string] $TorrPlayer
 )
 
@@ -69,7 +65,7 @@ $repository = (Get-Location).Path
 $variables = @('CARGO_TARGET_DIR', 'TAURI_TORRPLAY_SERVICE_EXE', 'TAURI_TORRPLAY_SETTINGS_TEMPLATE',
     'TAURI_TORRPLAY_SETTINGS_ACTION', 'TAURI_TORRPLAY_LICENSE', 'TAURI_TORRPLAY_LICENSE_RTF',
     'TAURI_TORRPLAY_NOTICES', 'TAURI_TORRPLAY_SERVICE_HELP', 'TAURI_TORRPLAY_SERVICE_HELP_RU',
-    'TAURI_TORRPLAY_HELP_ICON', 'TAURI_TORRPLAY_PREVIEW_HELP',
+    'TAURI_TORRPLAY_HELP_ICON',
     'TAURI_TORRPLAY_MSI_WITH_PLAYER', 'TAURI_TORRPLAY_MSI_PLAYER')
 $saved = @{}
 foreach ($variable in $variables) {
@@ -97,7 +93,6 @@ try {
     $env:TAURI_TORRPLAY_SERVICE_HELP = $helpPath
     $env:TAURI_TORRPLAY_SERVICE_HELP_RU = $russianHelpPath
     $env:TAURI_TORRPLAY_HELP_ICON = Join-Path $repository 'desktop/icons/help.ico'
-    $env:TAURI_TORRPLAY_PREVIEW_HELP = if ($PreviewHelpViewer) { '1' } else { '0' }
     $env:TAURI_TORRPLAY_MSI_WITH_PLAYER = if ($playerPath) { '1' } else { '0' }
     [Environment]::SetEnvironmentVariable('TAURI_TORRPLAY_MSI_PLAYER', $playerPath)
 

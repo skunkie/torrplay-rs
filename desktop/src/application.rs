@@ -185,7 +185,7 @@ const HELP_ITEM_ID: &str = "torrplay-offline-help";
 #[cfg(target_os = "macos")]
 fn macos_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::default(app)?;
-    if help::bundled_help().is_some()
+    if help::macos_help_candidate().is_some()
         && let Some(entry) = menu.get(HELP_SUBMENU_ID)
         && let Some(submenu) = entry.as_submenu()
     {
@@ -416,6 +416,8 @@ pub fn main() -> ExitCode {
                  application if there is one.\n"
             );
             print!("{}", torrplay::USAGE);
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            println!("\nDesktop option:\n{}", crate::help_viewer::USAGE_OPTION);
             return ExitCode::SUCCESS;
         }
         Ok(Command::Version) => {

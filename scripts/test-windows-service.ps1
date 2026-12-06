@@ -27,8 +27,7 @@ Add -Wizard to supply startup settings through MSI properties and verify that
 the wizard displays them, and to verify F1 in the installed client. This mode
 requires Node.js 24 and a logged-in English-language desktop with no retained
 service data.
-Add -PreviewHelpViewer when both MSI files were built with that option to
-verify the service-only viewer, Ctrl+F, and its all-users shortcut on a
+Add -TestHelpWindow to exercise the service-only viewer and Ctrl+F on a
 signed-in desktop.
 With -WithTorrPlayer, pass -PackageWithoutTorrPlayer to also test upgrading
 from an MSI built without the player feature.
@@ -49,7 +48,7 @@ param(
     [Parameter(ParameterSetName = 'Package')]
     [string] $PackageWithoutTorrPlayer,
     [Parameter(ParameterSetName = 'Package')]
-    [switch] $PreviewHelpViewer
+    [switch] $TestHelpWindow
 )
 
 $ErrorActionPreference = 'Stop'
@@ -113,12 +112,8 @@ function Assert-InstalledHelp([string] $Version) {
     if (Test-Path -LiteralPath $userHelpShortcut) { Fail "the MSI installed a per-user Help shortcut" }
     $viewer = Join-Path $programDirectory 'torrplay-help.exe'
     $icon = Join-Path $PSScriptRoot '../desktop/icons/help.ico'
-    if ($PreviewHelpViewer) {
-        if (-not (Test-Path -LiteralPath $viewer -PathType Leaf)) { Fail "the MSI did not install $viewer" }
-        Assert-ShortcutTarget $sharedHelpShortcut $viewer '--offline-help' -ExpectedIcon $icon
-    } else {
-        Assert-ShortcutTarget $sharedHelpShortcut $helpFile -ExpectedIcon $icon
-    }
+    if (-not (Test-Path -LiteralPath $viewer -PathType Leaf)) { Fail "the MSI did not install $viewer" }
+    Assert-ShortcutTarget $sharedHelpShortcut $viewer '--offline-help' -ExpectedIcon $icon
     if ("Offline help: $helpFile" -cnotin (Read-CliHelp $executable $env:SystemRoot)) {
         Fail "the installed CLI did not print the absolute reference path $helpFile"
     }
@@ -129,6 +124,13 @@ function Assert-NoInstalledHelp {
             (Join-Path $programDirectory 'help\ru\index.html'), (Join-Path $programDirectory 'torrplay-help.exe'))) {
         if (Test-Path -LiteralPath $path) { Fail "the service help still exists at $path" }
     }
+}
+
+function Get-ClientHelpProcess([Diagnostics.Process] $Client, [string] $ClientName) {
+    $filter = "ParentProcessId=$($Client.Id) AND Name='$ClientName'"
+    Get-CimInstance -ClassName Win32_Process -Filter $filter |
+        Where-Object { $_.CommandLine -match '(?:^|\s)"?--offline-help"?\s*$' } |
+        ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
 }
 
 function Assert-ClientF1Help([string] $Client, [string] $PlaybackFixture) {
@@ -166,9 +168,13 @@ function Assert-ClientF1Help([string] $Client, [string] $PlaybackFixture) {
             if ($PlaybackFixture) { $arguments += @('--expect-torrplayer', $PlaybackFixture, $process.Id) }
             & node (Join-Path $PSScriptRoot 'press-webview-f1.mjs') @arguments
             if ($LASTEXITCODE -ne 0 -or -not (Wait-Until {
-                (Test-Path -LiteralPath $log) -and
-                    (Select-String -LiteralPath $log -SimpleMatch -Pattern 'opened offline help' |
-                        Where-Object { $_.Line.Contains("path=$helpFile") })
+                $viewers = @(Get-ClientHelpProcess $process $clientName)
+                try {
+                    if ($viewers.Count -ne 1) { return $false }
+                    $null -ne (Get-ReadyHelpWindow $viewers[0])
+                } finally {
+                    foreach ($viewer in $viewers) { $viewer.Dispose() }
+                }
             } 15)) {
                 $process.Refresh()
                 $webviews = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='msedgewebview2.exe'")
@@ -177,13 +183,27 @@ function Assert-ClientF1Help([string] $Client, [string] $PlaybackFixture) {
                 if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 12 | Write-Host }
                 Fail "pressing F1 in the MSI client did not open $helpFile"
             }
-            Write-Host "Verified MSI client F1 opens $helpFile."
+            Write-Host "Verified MSI client F1 opens the loaded Help guide."
         } finally {
-            if (-not $process.HasExited) {
-                $process.Kill()
-                if (-not $process.WaitForExit(10000)) { Fail 'the MSI client did not exit after the F1 check' }
+            try {
+                foreach ($viewer in (Get-ClientHelpProcess $process $clientName)) {
+                    try {
+                        if (-not $viewer.HasExited -and
+                            (-not $viewer.CloseMainWindow() -or -not $viewer.WaitForExit(5000))) {
+                            if (-not $viewer.HasExited) { $viewer.Kill() }
+                            if (-not $viewer.WaitForExit(5000)) { Fail 'the Help viewer did not exit after the F1 check' }
+                        }
+                    } finally {
+                        $viewer.Dispose()
+                    }
+                }
+            } finally {
+                if (-not $process.HasExited) {
+                    $process.Kill()
+                    if (-not $process.WaitForExit(10000)) { Fail 'the MSI client did not exit after the F1 check' }
+                }
+                $process.Dispose()
             }
-            $process.Dispose()
         }
     } finally {
         $removePolicy = $false
@@ -212,8 +232,7 @@ function Assert-HelpReadableByStandardUser {
                 Add-LocalGroupMember -SID $users -Member $account
             }
             Initialize-OfflineHelpInterop
-            $files = @('help\index.html', 'help\ru\index.html')
-            if ($PreviewHelpViewer) { $files += 'torrplay-help.exe' }
+            $files = @('help\index.html', 'help\ru\index.html', 'torrplay-help.exe')
             foreach ($file in $files) {
                 [TorrPlaySmoke.StandardUserHelp]::CheckFiles($account.Name, $env:COMPUTERNAME, $password,
                     $account.SID.Value, $sharedHelpShortcut, (Join-Path $programDirectory $file))
@@ -355,21 +374,39 @@ function Invoke-Msi([string[]] $Arguments, [int] $Expected = 0, [string] $Expect
     $process.ExitCode
 }
 
-function Assert-HelpFindShortcut([Diagnostics.Process] $Viewer) {
+function Get-ReadyHelpWindow([Diagnostics.Process] $Viewer) {
+    $Viewer.Refresh()
+    if ($Viewer.HasExited) { return }
+    $handle = $Viewer.MainWindowHandle
+    if ($handle -eq [IntPtr]::Zero) { return }
+    $title = $Viewer.MainWindowTitle
+    if ($title -notin @('TorrPlay Service Help', 'Справка по службе TorrPlay')) { return }
+
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
-    $window = [System.Windows.Automation.AutomationElement]::FromHandle($Viewer.MainWindowHandle)
     $name = [System.Windows.Automation.AutomationElement]::NameProperty
-    $russian = $Viewer.MainWindowTitle -eq 'Справка по службе TorrPlay'
+    $russian = $title -eq 'Справка по службе TorrPlay'
     $languageLabel = if ($russian) { 'English' } else { 'Русский' }
     $searchLabel = if ($russian) { 'Найти в справке' } else { 'Find in Help' }
     $language = [System.Windows.Automation.PropertyCondition]::new($name, $languageLabel)
     $find = [System.Windows.Automation.PropertyCondition]::new($name, $searchLabel)
     $scope = [System.Windows.Automation.TreeScope]::Descendants
-    if (-not (Wait-Until { $null -ne $window.FindFirst($scope, $find) } 20)) {
-        Fail 'the Help search field was not available'
+    try {
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+        $link = $window.FindFirst($scope, $language)
+        if ($null -ne $link -and $null -ne $window.FindFirst($scope, $find)) {
+            return @{ Window = $window; LanguageLink = $link; FindCondition = $find }
+        }
+    } catch [System.Windows.Automation.ElementNotAvailableException] {
+        # The viewer may close before UI Automation reads its contents.
     }
-    $link = $window.FindFirst($scope, $language)
-    if ($null -eq $link) { Fail 'the Help language link was not available' }
+}
+
+function Assert-HelpFindShortcut([Diagnostics.Process] $Viewer) {
+    if (-not (Wait-Until { $null -ne (Get-ReadyHelpWindow $Viewer) } 20)) {
+        Fail 'the Help search field and language link were not available'
+    }
+    $help = Get-ReadyHelpWindow $Viewer
+    $link = $help.LanguageLink
     $link.SetFocus()
     if (-not (Wait-Until { $link.Current.HasKeyboardFocus } 5)) {
         Fail 'could not focus the language link before testing Ctrl+F'
@@ -380,7 +417,8 @@ function Assert-HelpFindShortcut([Diagnostics.Process] $Viewer) {
     } finally {
         [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($keyboard)
     }
-    if (-not (Wait-Until { $window.FindFirst($scope, $find).Current.HasKeyboardFocus } 5)) {
+    $scope = [System.Windows.Automation.TreeScope]::Descendants
+    if (-not (Wait-Until { $help.Window.FindFirst($scope, $help.FindCondition).Current.HasKeyboardFocus } 5)) {
         Fail 'Ctrl+F did not focus the TorrPlay Help search field'
     }
 }
@@ -645,7 +683,7 @@ try {
             Assert-Hostname 8642 'nas.home.arpa' '200'
             Assert-Hostname 8642 'other.example' '421'
         }
-        if ($PreviewHelpViewer) {
+        if ($TestHelpWindow) {
             $arguments = @('/i', "`"$Upgrade`"", "INSTALLDIR=`"$programDirectory`"")
             $viewerExecutable = Join-Path $programDirectory 'torrplay-help.exe'
             $lease = [IO.File]::Open($viewerExecutable, 'Open', 'ReadWrite', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
@@ -674,7 +712,7 @@ try {
         if ($Wizard -and (Get-FileHash -LiteralPath $settings).Hash -ne $wizardSettingsHash) {
             Fail 'the upgrade changed the wizard settings'
         }
-        if ($PreviewHelpViewer) {
+        if ($TestHelpWindow) {
             Invoke-MsiWithHelpOpen @('/x', "`"$Upgrade`"") -MissingEnglishGuide
         } else {
             $code = Invoke-Msi @('/x', "`"$Upgrade`"")

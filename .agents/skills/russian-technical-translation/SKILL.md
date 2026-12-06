@@ -120,7 +120,9 @@ English message.
 | Home | Главная | The page, in navigation |
 | Menu | Меню | The button holding profile, language, and sign-out |
 | Help | Справка | `Справка TorrPlay` for the macOS menu item and Windows application shortcut, `Справка по клиенту TorrPlay` for the Linux client launcher |
-| Open in browser / Cancel | Открыть в браузере / Отмена | Recovery dialog for the staged Help guide |
+| Open in browser / Cancel | Открыть в браузере / Отмена | Help recovery dialog when a readable guide is available |
+| WebView2 Runtime | Среда выполнения WebView2 | Windows component used by the Help viewer |
+| Evergreen Standalone Installer | Evergreen Standalone Installer | Keep Microsoft's download label in English. Describe it as «автономный установщик» when needed. |
 | Show Package Contents | Показать содержимое пакета | The Finder context menu item for opening the app bundle |
 | Episodes (button) | Серии | Opens a series' title page |
 | Details (button) | Подробнее | Opens the title page of anything else |

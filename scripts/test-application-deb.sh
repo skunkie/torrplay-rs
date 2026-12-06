@@ -43,7 +43,7 @@ echo "== the package"
   fail "the package must depend on mpv"
 [[ "$(field Depends)" == *libmpv2* ]] || fail "the package must depend on libmpv2"
 [[ "$(field Depends)" == *xdg-utils* ]] ||
-  fail "the package needs xdg-open from xdg-utils to open offline help"
+  fail "the package needs xdg-open from xdg-utils for browser recovery"
 if dpkg-deb --fsys-tarfile "$package" | tar -tf - | grep -E '(^|/)usr/bin/mpv$'; then
   fail "the package includes a copy of mpv"
 fi
