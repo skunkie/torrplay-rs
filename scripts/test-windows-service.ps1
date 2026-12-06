@@ -112,8 +112,14 @@ function Assert-InstalledHelp([string] $Version) {
     if (Test-Path -LiteralPath $userHelpShortcut) { Fail "the MSI installed a per-user Help shortcut" }
     $viewer = Join-Path $programDirectory 'torrplay-help.exe'
     $icon = Join-Path $PSScriptRoot '../desktop/icons/help.ico'
+    $installedIcon = Join-Path $programDirectory 'help\help.ico'
+    if (-not (Test-Path -LiteralPath $installedIcon -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $installedIcon).Hash -ne (Get-FileHash -LiteralPath $icon).Hash) {
+        Fail "the installed Help icon differs from $icon"
+    }
     if (-not (Test-Path -LiteralPath $viewer -PathType Leaf)) { Fail "the MSI did not install $viewer" }
-    Assert-ShortcutTarget $sharedHelpShortcut $viewer '--offline-help' -ExpectedIcon $icon
+    Assert-ShortcutTarget $sharedHelpShortcut $viewer '--offline-help' -ExpectedIcon $icon `
+        -ExpectedAppUserModelId 'org.torrplay.client.help'
     if ("Offline help: $helpFile" -cnotin (Read-CliHelp $executable $env:SystemRoot)) {
         Fail "the installed CLI did not print the absolute reference path $helpFile"
     }
@@ -121,7 +127,8 @@ function Assert-InstalledHelp([string] $Version) {
 
 function Assert-NoInstalledHelp {
     foreach ($path in @($sharedHelpShortcut, $userHelpShortcut, (Join-Path $programDirectory 'help\index.html'),
-            (Join-Path $programDirectory 'help\ru\index.html'), (Join-Path $programDirectory 'torrplay-help.exe'))) {
+            (Join-Path $programDirectory 'help\ru\index.html'), (Join-Path $programDirectory 'help\help.ico'),
+            (Join-Path $programDirectory 'torrplay-help.exe'))) {
         if (Test-Path -LiteralPath $path) { Fail "the service help still exists at $path" }
     }
 }

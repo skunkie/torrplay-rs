@@ -1033,6 +1033,28 @@ The smoke test omits the optional Client feature and checks that
 refuses to proceed when a viewer cannot close, and that an upgrade closes
 a responsive viewer without requiring a restart.
 
+Open Help from the installed TorrPlay application or TorrPlay Client.
+Verify that the taskbar shows a separate Help button with the open-book
+icon. Pin that button, close Help, and verify that the pinned button
+reopens Help. Repeat with the **TorrPlay Service Help** shortcut in a
+service-only installation.
+
+Unpin the Help button and close Help. If Windows offers **Pin to taskbar**
+for the Start shortcut, pin **TorrPlay Help** on the NSIS installation or
+**TorrPlay Service Help** on the MSI installation while Help is closed.
+Launch Help from the pin and verify that its window groups under that button
+with the open-book icon. Check that no second Help button appears.
+
+The Windows CI regression test checks that Shell properties are cleared
+when a native test window is destroyed and when the cleanup helper is called
+directly before destruction. Check the installer's exit path on a signed-in
+desktop. For both NSIS and MSI, leave Help open with its taskbar button pinned,
+close the main app or client if it is open, and run the matching installer
+upgrade. Verify that setup closes the Help window, that its pinned button
+becomes inactive, and that setup finishes without requesting a restart.
+After the upgrade, click the pin and verify that the updated guide opens
+under the same taskbar button.
+
 Help uses the WebView2 runtime already available to the signed-in user,
 including when the TorrPlay service is stopped. If the viewer cannot
 start, open the installed HTML path shown in the recovery dialog.

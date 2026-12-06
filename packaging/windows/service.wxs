@@ -73,6 +73,10 @@ runs candle with the rest of its environment cleared.
                     <File Id="TorrPlayServiceHelpFile" Name="index.html" Source="$(env.TAURI_TORRPLAY_SERVICE_HELP)" KeyPath="yes" />
                     <RemoveFolder Id="RemoveTorrPlayServiceHelpDirectory" On="uninstall" />
                 </Component>
+                <Component Id="TorrPlayServiceHelpIcon" Guid="*" Win64="$(var.Win64)">
+                    <File Id="TorrPlayServiceHelpIconFile" Name="help.ico"
+                          Source="$(env.TAURI_TORRPLAY_HELP_ICON)" KeyPath="yes" />
+                </Component>
                 <Directory Id="TorrPlayServiceHelpDirectoryRu" Name="ru">
                     <Component Id="TorrPlayServiceHelpRu" Guid="*" Win64="$(var.Win64)">
                         <File Id="TorrPlayServiceHelpFileRu" Name="index.html"
