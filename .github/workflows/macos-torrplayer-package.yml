@@ -13,13 +13,16 @@ on:
       validation:
         type: boolean
         default: false
+      macos15:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ${{ inputs.intel && 'macos-26-intel' || 'macos-26' }}
+    runs-on: ${{ inputs.macos15 && (inputs.intel && 'macos-15-intel' || 'macos-15') || (inputs.intel && 'macos-26-intel' || 'macos-26') }}
     timeout-minutes: ${{ (inputs.intel || inputs.validation) && 90 || 60 }}
     env:
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
@@ -28,26 +31,40 @@ jobs:
       PLAYER_ARCH: ${{ inputs.intel && 'x86_64' || 'arm64' }}
       PLAYER_TARGET: ${{ inputs.intel && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
       VALIDATION: ${{ inputs.validation }}
-      # Intel uses the runner-era snapshot, which still has compatible x86_64 bottles.
+      TORRPLAY_MACOS_MINIMUM: ${{ inputs.macos15 && '15.0' || '26.0' }}
+      # Intel and macOS 15 need the snapshot with Sonoma bottles.
       # Apple Silicon uses mpv 0.42.0_1 and FFmpeg 9.1 from the Tahoe snapshot.
-      HOMEBREW_CORE_REVISION: ${{ inputs.intel && 'a18de1aa60a07cc0b90be90c00ffffa6a7a787bb' || '821148295aacd439daa4229e6facaefd137b2832' }}
+      HOMEBREW_CORE_REVISION: ${{ (inputs.intel || inputs.macos15) && 'a18de1aa60a07cc0b90be90c00ffffa6a7a787bb' || '821148295aacd439daa4229e6facaefd137b2832' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Select Xcode on macOS 15
+        if: inputs.macos15
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: |
+          test "$VALIDATION" = true
+          version=$(sw_vers -productVersion)
+          [[ "${version%%.*}" == 15 ]]
+          sw_vers
+          xcodebuild -version
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install --no-self-update
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           build-warnings: warn
-          # Regular CI owns the shared Apple Silicon cache. Intel validation
-          # still saves its architecture-specific cache.
-          cache-save-if: ${{ !inputs.validation || inputs.intel }}
+          # Cargo can reuse compiled dependencies across deployment targets.
+          cache-key: ${{ inputs.macos15 && 'macos-15' || '' }}
+          # Regular CI owns the shared macOS 26 Apple Silicon cache.
+          cache-save-if: ${{ !inputs.validation || inputs.intel || inputs.macos15 }}
           cache-workspaces: |
             . -> target
             player -> ../target/gpui-player
       - name: Prepare the native toolchain
         # Rust setup installs Bash before this step and can use the Homebrew API.
+        shell: bash
         env:
           HOMEBREW_NO_INSTALL_FROM_API: "1"
         run: |
@@ -75,13 +92,18 @@ jobs:
           git -C "$core" fetch --depth 1 https://github.com/Homebrew/homebrew-core.git "$HOMEBREW_CORE_REVISION"
           # Runner images may patch local recipes such as rustup.rb.
           git -C "$core" checkout --detach --force "$HOMEBREW_CORE_REVISION"
+          if [[ "$TORRPLAY_MACOS_MINIMUM" == 15.0 ]]; then
+            # Discard leftover untracked files from the runner's tap.
+            git -C "$core" clean -fd
+          fi
           # Use the pinned formulae even if the runner preinstalled these tools.
           for formula in mpv ffmpeg; do
             if [[ -n "$(brew list --formula --versions "$formula")" ]]; then
               brew uninstall --formula --force --ignore-dependencies "$formula"
             fi
           done
-          brew install --formula --force-bottle homebrew/core/mpv homebrew/core/ffmpeg
+          brew install --formula --force-bottle homebrew/core/mpv homebrew/core/ffmpeg 2>&1 |
+            bash scripts/format-macos-brew-diagnostics.sh
           printf '%s/bin\n' "$(brew --prefix ffmpeg)" >> "$GITHUB_PATH"
       - name: Build and check the player
         shell: bash
@@ -91,7 +113,8 @@ jobs:
           out=target/torrplayer-macos
           for attempt in 1 2 3; do
             bash scripts/build-torrplayer-macos.sh
-            required=$(bash scripts/archive-macos-player-sources.sh "$out" --list-source-builds)
+            required=$(bash scripts/archive-macos-player-sources.sh "$out" --list-source-builds \
+              2> >(bash scripts/format-macos-brew-diagnostics.sh >&2))
             [[ -n "$required" ]] || break
             if [[ "$attempt" == 3 ]]; then
               echo "::error::Bundled libraries still lack a pinned source build: $required"
@@ -101,9 +124,8 @@ jobs:
             while IFS= read -r formula; do
               formulae+=("$formula")
             done <<< "$required"
-            # Keep the expected advisory in the log without a warning annotation.
             brew reinstall --no-ask --build-from-source "${formulae[@]}" 2>&1 |
-              sed 's/^::warning::building from source is not supported!$/Homebrew advisory: building from source is not supported!/'
+              bash scripts/format-macos-brew-diagnostics.sh
           done
           player="$out/TorrPlayer.app/Contents"
           renderer="$player/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"
@@ -111,14 +133,16 @@ jobs:
       - name: Test the TorrPlayer crate
         if: ${{ !inputs.validation }}
         env:
-          MACOSX_DEPLOYMENT_TARGET: "26.0"
+          MACOSX_DEPLOYMENT_TARGET: ${{ env.TORRPLAY_MACOS_MINIMUM }}
         run: >-
           cargo test --release --locked --manifest-path player/Cargo.toml
           --target "$PLAYER_TARGET" --target-dir target/gpui-player
       - name: Archive the player and bundled runtime sources
         env:
           HOMEBREW_NO_INSTALL_FROM_API: "1"
-        run: bash scripts/archive-macos-player-sources.sh target/torrplayer-macos
+        run: |
+          bash scripts/archive-macos-player-sources.sh target/torrplayer-macos \
+            2> >(bash scripts/format-macos-brew-diagnostics.sh >&2)
       - name: Upload sources and notices
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -201,6 +225,7 @@ jobs:
           python3 tests/check_macos_dmg_layout.py "$mount"
           app="$mount/TorrPlay.app"
           codesign --verify --deep --strict "$app"
+          test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = "$TORRPLAY_MACOS_MINIMUM"
           cmp LICENSES/MIT.txt "$app/Contents/Resources/LICENSE.txt"
           cmp target/notices/THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
           cmp target/reference/macos/help/index.html "$app/Contents/Resources/help/index.html"
@@ -211,11 +236,18 @@ jobs:
           "$app/Contents/MacOS/torrplay" --version
           companion="$app/Contents/Helpers/TorrPlayer.app"
           player="$companion/Contents"
+          renderer="$player/Helpers/TorrPlayerRenderer.app/Contents"
+          test "$(plutil -extract LSMinimumSystemVersion raw "$player/Info.plist")" = "$TORRPLAY_MACOS_MINIMUM"
+          if [[ "$TORRPLAY_MACOS_MINIMUM" == 15.0 ]]; then
+            python3 scripts/check-macos-deployment-target.py "$TORRPLAY_MACOS_MINIMUM" \
+              "$app/Contents/MacOS/torrplay-desktop" "$app/Contents/MacOS/torrplay" \
+              "$player/MacOS/torrplayer" "$renderer/MacOS/torrplay-mpv-surface" \
+              "$player"/Frameworks/*.dylib
+          fi
           tar -xzf "target/torrplayer-macos/torrplayer-macos-$PLAYER_ARCH-runtime-source.tar.gz" \
             -C "$notices_dir" runtime/NATIVE-NOTICES.txt runtime/notices
           cmp "$notices_dir/runtime/NATIVE-NOTICES.txt" "$player/Resources/NATIVE-NOTICES.txt"
           diff -r "$notices_dir/runtime/notices" "$player/Resources/runtime-notices"
-          renderer="$player/Helpers/TorrPlayerRenderer.app/Contents"
           [[ $(/usr/libexec/PlistBuddy -c 'Print :LSBackgroundOnly' "$renderer/Info.plist") == true ]]
           bash scripts/check-macos-icon.sh "$companion" desktop/icons/torrplayer.icns
           env -i PATH=/usr/bin:/bin "$player/MacOS/torrplayer" --surface-version
@@ -230,6 +262,7 @@ jobs:
             TEST_RUNNER_TORRPLAY_SMOKE_APP="$installed" xcodebuild test \
               -project tests/macos-chooser/ChooserSmoke.xcodeproj -scheme ChooserSmoke \
               -destination "platform=macOS,arch=$PLAYER_ARCH" -parallel-testing-enabled NO \
+              MACOSX_DEPLOYMENT_TARGET="$TORRPLAY_MACOS_MINIMUM" \
               -derivedDataPath "$RUNNER_TEMP/chooser-smoke" || status=1
             python3 scripts/check-torrplayer-playback.py "$player/MacOS/torrplayer" \
               client/e2e/fixtures/test-pattern.webm || status=1
@@ -240,7 +273,7 @@ jobs:
       - name: Upload the tested disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ inputs.validation && format('validation-macos-{0}-dmg', env.PLAYER_ARCH) || format('application-macos-{0}', env.PLAYER_ARCH) }}
+          name: ${{ inputs.macos15 && format('validation-macos-15-{0}-dmg', env.PLAYER_ARCH) || (inputs.validation && format('validation-macos-{0}-dmg', env.PLAYER_ARCH) || format('application-macos-{0}', env.PLAYER_ARCH)) }}
           path: target/dmg/TorrPlay-${{ env.PLAYER_ARCH }}.dmg
           if-no-files-found: error
           overwrite: ${{ github.run_attempt > 1 }}

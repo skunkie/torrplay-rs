@@ -22,6 +22,8 @@ revision=$(git -C "$core" rev-parse HEAD)
 if [[ "$revision" != "$HOMEBREW_CORE_REVISION" ||
       -n "$(git -C "$core" status --porcelain)" ]]; then
     echo "::error::Expected a clean checkout of the pinned homebrew/core revision." >&2
+    printf 'Expected revision %s, found %s\n' "$HOMEBREW_CORE_REVISION" "$revision" >&2
+    git -C "$core" status --short >&2
     exit 1
 fi
 player="$out/TorrPlayer.app/Contents/Resources"

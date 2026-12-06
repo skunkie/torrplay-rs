@@ -39,6 +39,7 @@ python3 scripts/check-reference.py --macos-help target/reference/macos/help/inde
 export CARGO_TARGET_DIR="$PWD/target"
 macos_target=universal-apple-darwin
 macos_version=15.0
+icon_config=
 build_targets=(aarch64-apple-darwin x86_64-apple-darwin)
 if [[ -n "$companion" ]]; then
   [[ -d "$companion" ]] || {
@@ -55,7 +56,20 @@ if [[ -n "$companion" ]]; then
   lipo "$companion/Contents/MacOS/torrplayer" -verify_arch "$arch"
   lipo "$companion/Contents/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface" \
     -verify_arch "$arch"
-  macos_version=26.0
+  macos_version=${TORRPLAY_MACOS_MINIMUM:-26.0}
+  companion_version=$(plutil -extract LSMinimumSystemVersion raw "$companion/Contents/Info.plist") || {
+    echo "cannot read the TorrPlayer bundle's minimum macOS version" >&2
+    exit 1
+  }
+  if [[ "$companion_version" != "$macos_version" ]]; then
+    printf 'TorrPlayer declares macOS %s as its minimum. Rebuild it with TORRPLAY_MACOS_MINIMUM=%s.\n' \
+      "$companion_version" "$macos_version" >&2
+    exit 1
+  fi
+  if [[ "$macos_version" == 15.0 ]]; then
+    # The macOS 15 validation uses the bundle's fallback icon.
+    icon_config='"icon":["icons/icon.png","icons/icon.icns","icons/icon.ico"],'
+  fi
   build_targets=("$macos_target")
 fi
 export MACOSX_DEPLOYMENT_TARGET="$macos_version"
@@ -87,6 +101,7 @@ fi
   --config tauri.bundle.conf.json \
   --config tauri.notices.conf.json \
   --config "{\"bundle\":{
+    $icon_config
     \"resources\":{
       \"../target/reference/macos/help/index.html\":\"help/index.html\",
       \"../target/reference/macos/help/ru/index.html\":\"help/ru/index.html\"

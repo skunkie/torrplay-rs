@@ -17,12 +17,25 @@ on:
       - 'tests/check_macos_dmg_layout.py'
       - 'tests/macos-chooser/**'
   workflow_dispatch:
+    inputs:
+      macos15:
+        description: Validate on macOS 15 runners
+        type: boolean
+        default: false
+      arch:
+        description: Architectures to validate
+        type: choice
+        options:
+          - both
+          - arm64
+          - x86_64
+        default: both
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.macos15 && '15' || '26' }}-${{ inputs.arch || 'both' }}
   cancel-in-progress: true
 
 jobs:
@@ -71,8 +84,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [arm64, x86_64]
+        arch: ${{ fromJSON(inputs.arch == 'arm64' && '["arm64"]' || inputs.arch == 'x86_64' && '["x86_64"]' || '["arm64","x86_64"]') }}
     uses: ./.github/workflows/macos-torrplayer-package.yml
     with:
       intel: ${{ matrix.arch == 'x86_64' }}
       validation: true
+      macos15: ${{ inputs.macos15 == true }}
