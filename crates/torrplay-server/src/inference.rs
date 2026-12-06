@@ -71,10 +71,6 @@ pub(crate) const APP_VIEWING_EXPIRY: Duration = Duration::from_secs(24 * 3600);
 /// inactive longest.
 pub(crate) const APP_VIEWING_LIMIT: usize = 256;
 
-/// How long an unread application viewing keeps its temporary torrent after
-/// its last stream ended.
-pub(crate) const UNREAD_HOLD: Duration = Duration::from_secs(3600);
-
 /// A file of a torrent.
 pub(crate) type FileKey = (TorrentId, FileId);
 
@@ -106,8 +102,8 @@ struct AppViewing {
     created_at: SystemTime,
     /// When its last stream ended, or `None` before any did.
     last_ended: Option<SystemTime>,
-    /// Whether a stream ended since it was last read.
-    unread: bool,
+    /// The frozen estimate after the torrent was removed.
+    final_status: Option<AppStatus>,
     admissions: usize,
 }
 
@@ -140,7 +136,10 @@ impl AppViewing {
     }
 
     fn expires_at(&self, now: SystemTime) -> SystemTime {
-        self.last_active(now).unwrap_or(self.created_at) + APP_VIEWING_EXPIRY
+        self.final_status.as_ref().map_or_else(
+            || self.last_active(now).unwrap_or(self.created_at) + APP_VIEWING_EXPIRY,
+            |status| status.expires_at,
+        )
     }
 }
 
@@ -278,7 +277,7 @@ impl Inference {
                 let viewing = state
                     .apps
                     .get_mut(id)
-                    .filter(|viewing| viewing.file == key)?;
+                    .filter(|viewing| viewing.file == key && viewing.final_status.is_none())?;
                 &mut viewing.streams
             }
         };
@@ -338,7 +337,6 @@ impl Inference {
                     && end(&mut viewing.streams)
                 {
                     viewing.last_ended = Some(viewing.last_ended.map_or(now, |last| last.max(now)));
-                    viewing.unread = true;
                 }
             }
         }
@@ -369,7 +367,7 @@ impl Inference {
             streams: VecDeque::new(),
             created_at: now,
             last_ended: None,
-            unread: false,
+            final_status: None,
             admissions: 0,
         };
         let status = app_status(&viewing, None, now);
@@ -377,35 +375,22 @@ impl Inference {
         Ok(status)
     }
 
-    /// Reports the file's application viewing `id`, `None` unless it is one
-    /// of the file. Reading it when no stream is open marks it read.
-    pub(crate) fn read(
-        &self,
-        id: &str,
-        key: &FileKey,
-        now: SystemTime,
-        release_hold: bool,
-    ) -> Result<Option<AppStatus>, crate::problem::Problem> {
-        let mut guard = self.lock();
-        let state = &mut *guard;
-        let Some(viewing) = state
+    /// Reports the file's application viewing, including its final estimate
+    /// if the torrent has since been removed.
+    pub(crate) fn read(&self, id: &str, key: &FileKey, now: SystemTime) -> Option<AppStatus> {
+        let state = self.lock();
+        let viewing = state
             .apps
-            .get_mut(id)
-            .filter(|viewing| viewing.file == *key && viewing.expires_at(now) > now)
-        else {
-            return Ok(None);
-        };
-        if !viewing.streaming() && viewing.unread {
-            if !release_hold {
-                return Err(crate::app::lifecycle_busy());
-            }
-            viewing.unread = false;
+            .get(id)
+            .filter(|viewing| viewing.file == *key && viewing.expires_at(now) > now)?;
+        if let Some(status) = &viewing.final_status {
+            return Some(status.clone());
         }
         let index = match state.indexes.entries.get(key) {
             Some(IndexState::Ready(index)) => Some(index.as_ref()),
             _ => None,
         };
-        Ok(Some(app_status(viewing, index, now)))
+        Some(app_status(viewing, index, now))
     }
 
     /// The file's application viewing `id`, unless it expired.
@@ -418,7 +403,11 @@ impl Inference {
         self.lock()
             .apps
             .get_key_value(id)
-            .filter(|(_, viewing)| viewing.file == *key && viewing.expires_at(now) > now)
+            .filter(|(_, viewing)| {
+                viewing.file == *key
+                    && viewing.final_status.is_none()
+                    && viewing.expires_at(now) > now
+            })
             .map(|(id, _)| id.clone())
     }
 
@@ -431,10 +420,9 @@ impl Inference {
         now: SystemTime,
     ) -> Option<ViewingAdmission> {
         let mut state = self.lock();
-        let viewing = state
-            .apps
-            .get_mut(id)
-            .filter(|viewing| viewing.file == *key && viewing.expires_at(now) > now)?;
+        let viewing = state.apps.get_mut(id).filter(|viewing| {
+            viewing.file == *key && viewing.final_status.is_none() && viewing.expires_at(now) > now
+        })?;
         viewing.admissions += 1;
         Some(ViewingAdmission {
             inference: self.clone(),
@@ -444,32 +432,18 @@ impl Inference {
 
     /// Removes the file's application viewing `id`. Returns whether there
     /// was one.
-    pub(crate) fn remove(&self, id: &str, key: &FileKey) -> bool {
+    pub(crate) fn remove(&self, id: &str, key: &FileKey, now: SystemTime) -> bool {
         let mut state = self.lock();
         if state
             .apps
             .get(id)
-            .is_some_and(|viewing| viewing.file == *key)
+            .is_some_and(|viewing| viewing.file == *key && viewing.expires_at(now) > now)
         {
             state.apps.remove(id);
             true
         } else {
             false
         }
-    }
-
-    /// Whether an application viewing of the torrent ended unread within
-    /// [`UNREAD_HOLD`], which keeps a temporary torrent.
-    pub(crate) fn holds(&self, torrent: &TorrentId, now: SystemTime) -> bool {
-        self.lock().apps.values().any(|viewing| {
-            viewing.file.0 == *torrent
-                && viewing.unread
-                && !viewing.streaming()
-                && viewing.last_ended.is_some_and(|ended| {
-                    now.duration_since(ended)
-                        .is_ok_and(|since| since < UNREAD_HOLD)
-                })
-        })
     }
 
     /// Ends a viewing without saving, as clearing its progress does.
@@ -500,13 +474,43 @@ impl Inference {
         }
     }
 
-    /// Ends a deleted torrent's viewings, its applications' too, and forgets
-    /// its indexes.
-    pub(crate) fn forget_torrent(&self, torrent: &TorrentId) {
+    /// Releases the torrent's inference state, keeping only final estimates
+    /// for application viewings that streamed and have time left.
+    pub(crate) fn retire_torrent(&self, torrent: &TorrentId, now: SystemTime) {
         let mut state = self.lock();
-        state.viewings.retain(|(id, _), _| id != torrent);
-        state.apps.retain(|_, viewing| viewing.file.0 != *torrent);
-        state.indexes.forget_torrent(torrent);
+        let State {
+            viewings,
+            apps,
+            indexes,
+            ..
+        } = &mut *state;
+        viewings.retain(|(id, _), _| id != torrent);
+        apps.retain(|_, viewing| {
+            if viewing.file.0 != *torrent || viewing.final_status.is_some() {
+                return true;
+            }
+            if viewing.streams.is_empty() || viewing.expires_at(now) <= now {
+                return false;
+            }
+            let index = match indexes.entries.get(&viewing.file) {
+                Some(IndexState::Ready(index)) => Some(index.as_ref()),
+                _ => None,
+            };
+            let mut status = app_status(viewing, index, now);
+            status.streaming = false;
+            viewing.final_status = Some(status);
+            viewing.streams = VecDeque::new();
+            true
+        });
+        indexes.forget_torrent(torrent);
+    }
+
+    /// Restore replaces the catalog and invalidates its in-memory viewings.
+    pub(crate) fn reset(&self) {
+        let mut state = self.lock();
+        state.viewings.clear();
+        state.apps.clear();
+        state.indexes = Indexes::default();
     }
 
     /// Marks a viewing finished once its save marked the file viewed.
@@ -940,8 +944,7 @@ mod tests {
         assert!(harness.positions().is_empty(), "nothing is saved");
         let read = harness
             .inference
-            .read(id.as_str(), &key(), harness.now(), true)
-            .unwrap()
+            .read(id.as_str(), &key(), harness.now())
             .unwrap();
         assert_eq!(
             read.position,
@@ -953,8 +956,7 @@ mod tests {
         harness.advance(600);
         let ended = harness
             .inference
-            .read(id.as_str(), &key(), harness.now(), true)
-            .unwrap()
+            .read(id.as_str(), &key(), harness.now())
             .unwrap();
         assert_eq!(
             ended.position,
@@ -986,54 +988,57 @@ mod tests {
         assert!(
             harness
                 .inference
-                .read(id.as_str(), &other, harness.now(), true)
-                .unwrap()
+                .read(id.as_str(), &other, harness.now())
                 .is_none()
         );
-        assert!(!harness.inference.remove(id.as_str(), &other));
-        assert!(harness.inference.remove(id.as_str(), &key()));
+        assert!(!harness.inference.remove(id.as_str(), &other, harness.now()));
+        assert!(harness.inference.remove(id.as_str(), &key(), harness.now()));
         assert!(
             harness
                 .inference
-                .read(id.as_str(), &key(), harness.now(), true)
-                .unwrap()
+                .read(id.as_str(), &key(), harness.now())
                 .is_none()
         );
     }
 
     #[test]
-    fn an_unread_ended_viewing_holds_its_torrent_until_read_or_an_hour() {
+    fn a_removed_torrent_leaves_its_final_estimate_until_the_original_expiry() {
         let harness = Harness::new();
         let id = viewing(1);
         harness
             .inference
             .create(id.clone(), key(), harness.now())
             .unwrap();
-        assert!(
-            !harness.inference.holds(&key().0, harness.now()),
-            "never streamed"
-        );
         let stream = harness.app_stream(&id, key(), 1000).unwrap();
-        assert!(
-            !harness.inference.holds(&key().0, harness.now()),
-            "a stream is a reader of its own"
-        );
+        deliver(&stream, 30_000_000);
+        harness.advance(20);
         drop(stream);
-        assert!(harness.inference.holds(&key().0, harness.now()));
-        harness
-            .inference
-            .read(id.as_str(), &key(), harness.now(), true)
-            .unwrap();
-        assert!(!harness.inference.holds(&key().0, harness.now()), "read");
 
-        drop(harness.app_stream(&id, key(), 1000));
-        harness.advance(UNREAD_HOLD.as_secs() - 1);
-        assert!(harness.inference.holds(&key().0, harness.now()));
-        harness.advance(1);
-        assert!(
-            !harness.inference.holds(&key().0, harness.now()),
-            "an hour passed"
+        let ended = harness
+            .inference
+            .read(id.as_str(), &key(), harness.now())
+            .unwrap();
+        assert_eq!(
+            ended.position,
+            Some((Duration::from_secs(20), Duration::from_secs(100)))
         );
+        harness.advance(600);
+        harness.inference.retire_torrent(&key().0, harness.now());
+        assert_eq!(
+            harness.inference.read(id.as_str(), &key(), harness.now()),
+            Some(ended)
+        );
+        assert!(harness.app_stream(&id, key(), 1000).is_none());
+
+        harness.advance(APP_VIEWING_EXPIRY.as_secs() - 600);
+        assert!(
+            harness
+                .inference
+                .read(id.as_str(), &key(), harness.now())
+                .is_none()
+        );
+        harness.inference.due(harness.now());
+        assert!(harness.inference.lock().apps.is_empty());
     }
 
     #[test]
@@ -1061,8 +1066,7 @@ mod tests {
         drop(admission);
         let status = harness
             .inference
-            .read(id.as_str(), &key(), harness.now(), true)
-            .unwrap()
+            .read(id.as_str(), &key(), harness.now())
             .unwrap();
         assert!(status.streaming);
         drop(stream);
@@ -1151,7 +1155,7 @@ mod tests {
             .inference
             .create(first.clone(), key(), harness.now())
             .unwrap();
-        harness.inference.forget_torrent(&key().0);
+        harness.inference.retire_torrent(&key().0, harness.now());
         assert!(
             !harness
                 .inference
@@ -1324,19 +1328,17 @@ mod tests {
             .create(id.clone(), key(), harness.now())
             .unwrap();
         let old = harness.app_stream(&id, key(), 1).unwrap();
-        harness.inference.forget_torrent(&key().0);
+        harness.inference.reset();
         harness
             .inference
             .create(id.clone(), key(), harness.now())
             .unwrap();
         drop(old);
 
-        assert!(!harness.inference.holds(&key().0, harness.now()));
         assert!(
             harness
                 .inference
-                .read(id.as_str(), &key(), harness.now(), false)
-                .unwrap()
+                .read(id.as_str(), &key(), harness.now())
                 .unwrap()
                 .last_active_at
                 .is_none()

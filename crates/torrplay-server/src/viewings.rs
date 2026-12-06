@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use torrplay_api as api;
 use torrplay_core::engine::Engine;
-use torrplay_core::id::{TorrentId, ViewingId, random_torrent_id_bytes};
+use torrplay_core::id::{FileId, TorrentId, ViewingId, random_torrent_id_bytes};
 
 use crate::app::App;
 use crate::files::{unknown_viewing, with_metadata};
@@ -23,16 +23,17 @@ use crate::problem::Problem;
 use crate::representation::{self, JSON, NO_CACHE, json};
 
 /// The torrent `id`'s file `file_id`, whose metadata must be available.
-/// Viewings are the application's own records, so only creating one, for
-/// streaming, needs the engine; reading one releases a temporary torrent,
-/// so reads and removals are changes that shutdown refuses.
 async fn resolve<E: Engine>(app: &App<E>, id: &str, file_id: &str) -> Result<FileKey, Problem> {
-    app.require_running()?;
     let (view, metadata) = with_metadata(app, id).await?;
     let (_, file) = metadata
         .file(file_id)
         .ok_or_else(|| Problem::not_found("The torrent has no file with this ID."))?;
     Ok((view.record.id.clone(), file.id().clone()))
+}
+
+/// Reads the URL's file key without requiring its torrent to still exist.
+fn viewing_key(id: &str, file: &str) -> Option<FileKey> {
+    Some((TorrentId::from_stored(id)?, FileId::from_stored(file)?))
 }
 
 fn representation(
@@ -91,12 +92,12 @@ pub(crate) async fn get<E: Engine>(
     Path((id, file_id, viewing_id)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    let mutation = app.lifecycle();
+    app.require_running()?;
     negotiate(&headers, JSON)?;
-    let key = resolve(&app, &id, &file_id).await?;
+    let key = viewing_key(&id, &file_id).ok_or_else(unknown_viewing)?;
     let status = app
         .inference()
-        .read(&viewing_id, &key, app.now(), mutation.is_ok())?
+        .read(&viewing_id, &key, app.now())
         .ok_or_else(unknown_viewing)?;
     let body = representation(&key.0, &file_id, &viewing_id, &status);
     let mut response = json(StatusCode::OK, &body)?;
@@ -111,9 +112,10 @@ pub(crate) async fn delete<E: Engine>(
     Path((id, file_id, viewing_id)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
     let _gate = app.lifecycle()?;
-    let key = resolve(&app, &id, &file_id).await?;
+    app.require_running()?;
+    let key = viewing_key(&id, &file_id).ok_or_else(unknown_viewing)?;
     let _torrent = app.torrent_lane(&key.0).await?;
-    if app.inference().remove(&viewing_id, &key) {
+    if app.inference().remove(&viewing_id, &key, app.now()) {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(unknown_viewing())

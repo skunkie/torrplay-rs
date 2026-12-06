@@ -33,6 +33,7 @@ use torrplay_store::{Store, StoredTorrent};
 struct Options {
     seek_indexes: Option<SeekIndexes>,
     client_files: Option<ClientFiles>,
+    fixed_clock: Option<SystemTime>,
 }
 
 pub struct TestServer {
@@ -152,6 +153,14 @@ impl TestServer {
 
     /// Starts a server that takes files' seek indexes from `indexes`.
     pub async fn start_with_seek_indexes(indexes: SeekIndexes) -> Self {
+        Self::start_with_seek_indexes_at(indexes, None).await
+    }
+
+    /// Starts with supplied seek indexes and a clock that advances only when the test moves it.
+    pub async fn start_with_seek_indexes_at(
+        indexes: SeekIndexes,
+        fixed_clock: Option<SystemTime>,
+    ) -> Self {
         Self::start_over(
             Arc::new(TempDir::new().expect("a data directory")),
             FakeEngine::with_catalog(),
@@ -161,6 +170,7 @@ impl TestServer {
             Overrides::default(),
             Options {
                 seek_indexes: Some(indexes),
+                fixed_clock,
                 ..Options::default()
             },
         )
@@ -309,8 +319,10 @@ impl TestServer {
             });
         let clock_offset = Arc::new(AtomicU64::new(0));
         let offset = Arc::clone(&clock_offset);
+        let fixed_clock = options.fixed_clock;
         app = app.with_clock(Arc::new(move || {
-            SystemTime::now() + Duration::from_secs(offset.load(Ordering::SeqCst))
+            fixed_clock.unwrap_or_else(SystemTime::now)
+                + Duration::from_secs(offset.load(Ordering::SeqCst))
         }));
         if let Some(timeout) = body_timeout {
             app = app.with_body_timeout(timeout);
@@ -423,7 +435,7 @@ impl TestServer {
     pub async fn open_range(&self, path: &str, from: u64, body_bytes: usize) -> TcpStream {
         let mut stream = TcpStream::connect(self.addr).await.expect("a connection");
         let head = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nRange: bytes={from}-\r\n\r\n",
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nRange: bytes={from}-\r\n\r\n",
             self.addr
         );
         stream
