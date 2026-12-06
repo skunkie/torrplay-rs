@@ -217,14 +217,13 @@ fn open(app: &AppHandle) {
     }
     #[cfg(all(windows, feature = "windows-client-player"))]
     if address.ip().is_loopback()
-        && crate::player_choice::NativePlayers::available()
         && let Err(error) = app
             .path()
             .app_local_data_dir()
             .map_err(Into::into)
             .and_then(|data| crate::player_choice::NativePlayers::attach(app, url.clone(), &data))
     {
-        tracing::warn!(%error, "could not enable TorrPlayer for the local service");
+        tracing::warn!(%error, "could not enable native player choices for the local service");
     }
     tracing::info!(%url, source, "opening the service's page");
     if let Err(error) = window::open_window(app, url) {

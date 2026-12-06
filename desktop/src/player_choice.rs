@@ -2,12 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Playback preferences and native application selection in the standalone application.
+//! Playback preferences and native application selection in desktop windows.
 
 use std::collections::HashMap;
 use std::fs;
 #[cfg(unix)]
 use std::fs::File;
+#[cfg(windows)]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -80,7 +82,6 @@ pub(crate) struct Options {
     torrplayer_buffer: BufferOption,
     installed: Option<String>,
     installed_configured: bool,
-    installed_picker: bool,
     external: bool,
     torrplay_active: bool,
     launch_pending: bool,
@@ -559,16 +560,16 @@ impl LiveSession {
 
 #[derive(Default)]
 struct LaunchIdentity {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     installed_dispatch: AsyncMutex<()>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     installed_dispatch: Mutex<()>,
     stopping: AtomicBool,
     generation: AtomicU64,
 }
 
 impl LaunchIdentity {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     fn dispatch_lock(&self) -> MutexGuard<'_, ()> {
         self.installed_dispatch
             .lock()
@@ -587,12 +588,10 @@ impl LaunchIdentity {
         !self.is_stopping() && self.generation() == generation
     }
 
-    #[cfg(unix)]
     fn submit<T>(&self, generation: u64, submit: impl FnOnce() -> T) -> Result<T> {
-        // Order the OS handoff against invalidation. Linux calls this on a
-        // blocking worker and the GIO call submits without waiting for the app
-        // to acknowledge the URI. macOS awaits its result outside the lock.
-        #[cfg(target_os = "linux")]
+        // Order OS submission against invalidation without holding the lock
+        // while waiting for the selected player to acknowledge the handoff.
+        #[cfg(any(target_os = "linux", windows))]
         let _dispatch = self.installed_dispatch.blocking_lock();
         #[cfg(target_os = "macos")]
         let _dispatch = self.dispatch_lock();
@@ -600,7 +599,7 @@ impl LaunchIdentity {
         Ok(submit())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn prepare_and_submit<T, R>(
         &self,
         generation: u64,
@@ -626,16 +625,14 @@ pub(crate) struct NativePlayers {
     installed_active: AtomicBool,
     #[cfg(target_os = "macos")]
     installed_playlist: Mutex<Option<tempfile::NamedTempFile>>,
+    #[cfg(windows)]
+    installed_playback: Mutex<Option<(tempfile::TempPath, NativeMediaUrl)>>,
     launch_identity: Arc<LaunchIdentity>,
     progress_identity: ProgressIdentity,
     unconfirmed: Arc<AtomicBool>,
 }
 
 impl NativePlayers {
-    pub fn available() -> bool {
-        !cfg!(windows) || configured_player().is_some()
-    }
-
     pub fn attach(app: &AppHandle, origin: Url, data_dir: &Path) -> Result<()> {
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -648,7 +645,7 @@ impl NativePlayers {
         };
         app.add_capability(
             serde_json::json!({
-                "identifier": "standalone-native-player",
+                "identifier": "local-native-player",
                 "local": false,
                 "remote": { "urls": [format!("{}/*", origin.origin().ascii_serialization())] },
                 "windows": [crate::window::MAIN_WINDOW],
@@ -678,11 +675,13 @@ impl NativePlayers {
                 installed_active: AtomicBool::new(false),
                 #[cfg(target_os = "macos")]
                 installed_playlist: Mutex::new(None),
+                #[cfg(windows)]
+                installed_playback: Mutex::new(None),
                 launch_identity: Arc::default(),
                 progress_identity: ProgressIdentity::default(),
                 unconfirmed: Arc::new(AtomicBool::new(false)),
             }),
-            "standalone player choices were already initialized",
+            "native player choices were already initialized",
         );
         Ok(())
     }
@@ -925,7 +924,6 @@ impl NativePlayers {
             },
             installed,
             installed_configured: preferences.application_id.is_some(),
-            installed_picker: !cfg!(windows),
             installed_active,
             unconfirmed: self.unconfirmed.load(Ordering::Acquire),
             external,
@@ -1061,6 +1059,8 @@ impl NativePlayers {
         if stopped {
             #[cfg(target_os = "macos")]
             self.remove_installed_playlist();
+            #[cfg(windows)]
+            self.withdraw_installed_playback();
             self.installed_active.store(false, Ordering::Release);
         }
         Ok(())
@@ -1099,18 +1099,15 @@ impl NativePlayers {
     }
 
     #[cfg(windows)]
-    async fn launch_installed(
-        &self,
-        _id: String,
-        _target: PlayTarget,
-        _stopped_installed: bool,
-        _generation: u64,
-        _submission: LaunchSubmission,
-    ) -> Result<()> {
-        anyhow::bail!("installed applications are unavailable on Windows")
+    fn withdraw_installed_playback(&self) {
+        let playback = self
+            .installed_playback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(playback);
     }
 
-    #[cfg(unix)]
     async fn launch_installed(
         &self,
         id: String,
@@ -1134,7 +1131,40 @@ impl NativePlayers {
         }
         let recovery = self.recovery.lock().await;
         let (_, url) = prepare(&recovery, &self.origin, target).await?;
+        #[cfg(windows)]
+        drop(recovery);
+        #[cfg(unix)]
         let url = url.into_url();
+        #[cfg(windows)]
+        {
+            let identity = self.launch_identity.clone();
+            let playback = tokio::task::spawn_blocking(move || {
+                identity.prepare_and_submit(
+                    generation,
+                    || {
+                        let executable = windows_player_executable(&id)
+                            .context("the installed player is unavailable")?;
+                        let playlist = windows_playlist(url.as_str())?;
+                        Ok((executable, playlist, url))
+                    },
+                    |(executable, playlist, url)| {
+                        submission.check_deadline()?;
+                        // The user's chosen executable gets one file argument.
+                        // Keep the playback token or relay URL out of its command line.
+                        std::process::Command::new(executable)
+                            .arg(&playlist)
+                            .spawn()
+                            .context("the installed player could not open the playlist")?;
+                        Ok::<_, anyhow::Error>((playlist, url))
+                    },
+                )?
+            })
+            .await??;
+            *self
+                .installed_playback
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(playback);
+        }
         #[cfg(target_os = "linux")]
         {
             let identity = self.launch_identity.clone();
@@ -1190,9 +1220,9 @@ impl NativePlayers {
 
     pub async fn stop(&self, action: SessionAction) -> Result<()> {
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let _dispatch = self.launch_identity.installed_dispatch.lock().await;
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(target_os = "macos")]
             let _dispatch = self.launch_identity.dispatch_lock();
             self.invalidate_pending_launches(|| {
                 if action == SessionAction::Cancel {
@@ -1201,6 +1231,10 @@ impl NativePlayers {
             });
         }
         let mut active = self.session.lock().await;
+        #[cfg(windows)]
+        if action == SessionAction::Cancel {
+            self.withdraw_installed_playback();
+        }
         if let Some(session) = active.take() {
             session.stop(action).await?;
         }
@@ -1210,18 +1244,18 @@ impl NativePlayers {
     pub async fn shutdown(&self, hurry: impl Future<Output = ()>) -> Result<()> {
         tokio::pin!(hurry);
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let dispatch = tokio::select! {
                 biased;
                 dispatch = self.launch_identity.installed_dispatch.lock() => Some(dispatch),
                 () = &mut hurry => None,
             };
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(target_os = "macos")]
             let _dispatch = self.launch_identity.dispatch_lock();
             self.invalidate_pending_launches(|| {
                 self.launch_identity.stopping.store(true, Ordering::Release)
             });
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             ensure!(
                 dispatch.is_some(),
                 "a pending player launch did not settle before forced shutdown"
@@ -1236,6 +1270,8 @@ impl NativePlayers {
         self.remove_installed_playlist();
         let mut active =
             active.context("a pending player launch did not settle before forced shutdown")?;
+        #[cfg(windows)]
+        self.withdraw_installed_playback();
         if let Some(session) = active.take() {
             session.stop(SessionAction::Finish).await?;
         }
@@ -1390,15 +1426,17 @@ impl NativePlayers {
                         let _ = send.send(Some(false));
                         return;
                     }
+                    #[cfg(windows)]
+                    let dispatch_guard = identity.installed_dispatch.lock().await;
                     let companion = match Companion::start(
                         &path,
                         url.as_str(),
                         start_at,
                         playback.title.as_deref(),
                         |command| {
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", windows))]
                             let _dispatch = dispatch_guard;
-                            #[cfg(any(target_os = "macos", windows))]
+                            #[cfg(target_os = "macos")]
                             let _dispatch = identity.dispatch_lock();
                             ensure!(identity.admits(generation), "playback identity changed");
                             submission.check_deadline()?;
@@ -1665,8 +1703,66 @@ fn windows_player_lease(player: &Path) -> std::io::Result<(fs::File, Option<fs::
 }
 
 #[cfg(windows)]
-fn installed_player_name(_id: &str) -> Option<String> {
-    None
+fn windows_player_executable(id: &str) -> Option<&Path> {
+    let path = Path::new(id);
+    (path.is_absolute()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && path.is_file())
+    .then_some(path)
+}
+
+#[cfg(windows)]
+fn installed_player_name(id: &str) -> Option<String> {
+    Some(
+        windows_player_executable(id)?
+            .file_stem()?
+            .to_str()?
+            .to_owned(),
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn windows_playlist(url: &str) -> Result<tempfile::TempPath> {
+    let mut playlist = tempfile::Builder::new()
+        .prefix("TorrPlay-")
+        .suffix(".m3u")
+        .tempfile()?;
+    writeln!(playlist, "#EXTM3U\n{url}")?;
+    playlist.flush()?;
+    // Some players share reads only. Close the writer before handing over
+    // the path and retain the path's cleanup ownership.
+    Ok(playlist.into_temp_path())
+}
+
+#[cfg(windows)]
+async fn pick_application(window: &WebviewWindow) -> Result<Option<String>> {
+    use tauri_plugin_dialog::DialogExt as _;
+
+    let window = window.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(file) = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .add_filter("*.exe", &["exe"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let id = file
+            .into_path()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("the application path is not valid Unicode"))?;
+        ensure!(
+            windows_player_executable(&id).is_some(),
+            "select a Windows player executable"
+        );
+        Ok(Some(id))
+    })
+    .await?
 }
 
 #[cfg(unix)]
@@ -1800,11 +1896,7 @@ pub(crate) async fn player_choice(
             );
         }
         let picked: Option<String> = match choice {
-            #[cfg(windows)]
-            Choice::PickApplication => {
-                anyhow::bail!("installed applications are unavailable on Windows")
-            }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Choice::PickApplication => pick_application(&window).await?,
             #[cfg(target_os = "macos")]
             Choice::PickApplication => {
@@ -2016,6 +2108,43 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_installed_player_accepts_only_an_existing_absolute_executable() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let player = temp.path().join("Media Player 雪.EXE");
+        let shortcut = player.with_extension("lnk");
+        let directory = temp.path().join("Directory.exe");
+        fs::write(&player, [])?;
+        fs::write(&shortcut, [])?;
+        fs::create_dir(&directory)?;
+
+        let name = |path: &Path| installed_player_name(path.to_str().unwrap_or_default());
+        assert_eq!(name(&player).as_deref(), Some("Media Player 雪"));
+        assert_eq!(name(&shortcut), None);
+        assert_eq!(name(&directory), None);
+        assert_eq!(name(Path::new("Media Player 雪.EXE")), None);
+        fs::remove_file(&player)?;
+        assert_eq!(name(&player), None);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_playlist_contains_the_media_url_and_is_removed_with_its_owner() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let url = Url::parse("http://127.0.0.1:8642/media?token=synthetic")?;
+        let recovery = ProgressRecovery::new(url.clone(), temp.path())?;
+        let media = recovery.native_media_url(url.clone())?;
+        let playlist = windows_playlist(media.as_str())?;
+        let path = playlist.to_path_buf();
+        assert_eq!(path.extension(), Some(std::ffi::OsStr::new("m3u")));
+        assert_eq!(fs::read_to_string(&path)?, format!("#EXTM3U\n{url}\n"));
+        drop(playlist);
+        assert!(!path.exists());
+        Ok(())
+    }
+
     #[test]
     fn clearing_the_installed_player_falls_back_only_when_it_was_the_default() -> Result<()> {
         for (player, expected) in [
@@ -2148,6 +2277,8 @@ mod tests {
             installed_active: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             installed_playlist: Mutex::new(None),
+            #[cfg(windows)]
+            installed_playback: Mutex::new(None),
             launch_identity: Arc::default(),
             progress_identity: ProgressIdentity::default(),
             unconfirmed: Arc::new(AtomicBool::new(false)),

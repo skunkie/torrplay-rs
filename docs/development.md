@@ -1451,6 +1451,14 @@ component leaves the application installed. It plays a local video through
 the installed companion and checks for a video frame, playback progress, and
 clean shutdown.
 
+To check the installed-player handoff, use a Windows player that opens M3U
+playlists. In both the standalone app and the local Service Client, open
+**Settings → Playback and cache → Choose application**, select the player's
+`.exe`, then start a local fixture from Watch. Verify playback, close the
+player, and switch back to the built-in player. Repeat with TorrPlayer
+omitted at setup. A Service Client window opened with `--server` uses the
+browser player controls.
+
 For the Service MSI, build the companion, prepare both Help versions, and set
 `$next` as described in [Running the service on Windows](#running-the-service-on-windows).
 Build both installers with the staged player and use distinct notices for the

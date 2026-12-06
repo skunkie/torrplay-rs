@@ -11,6 +11,11 @@ SPDX-License-Identifier: MIT
 Select **TorrPlayer** under **TorrPlay Client** in Custom
 Setup to use it with the service on this computer.
 
+In the client connected to the service on this computer, go to **Settings →
+Playback and cache** and select **Choose application**. Select the player's
+`.exe` file. The player must be able to open M3U playlists. You can then
+select it under **Default player**.
+
 <!-- include: torrplayer-buffer.md -->
 
 ## Service administration {#service-administration}
