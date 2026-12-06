@@ -16,21 +16,47 @@ to receive its file list from peers.
 
 To save a temporary torrent, open it from **Temporary torrents** on
 **Home**. In the torrent's **Download** panel, select **Add to library**.
-A temporary torrent can expire after it goes unwatched. Saved torrents
-appear in the **Library**.
+Saved torrents appear in the **Library**.
 
 ![Download panel with Add to library below the download status.](save.webp){#help-shot-save}
+
+### Temporary-torrent grace period {#temporary-torrent-grace}
+
+A temporary torrent with a file list and no errors goes **In grace** after
+10 minutes without playback by default. TorrPlay pauses the torrent and
+clears its cached pieces. The same playback link stays usable for up to
+another 30 minutes by default, and TorrPlay downloads pieces again as
+needed. If the torrent stays in grace until the period ends, TorrPlay
+removes it.
+
+If you paused the torrent yourself, select **Resume** in its **Download**
+panel before reopening the playback link.
+
+To change these times, open **Settings → Playback and cache → Torrents
+outside the library** and adjust **Time without playback** and **Grace
+period**. Set **Grace period** to zero to remove temporary torrents as
+soon as their idle time runs out.
 
 ## Playback {#playback}
 
 Use **Up next** on **Home** to resume a video or find the next episode.
-Switch profiles to keep playback positions separate.
+Switch profiles to keep playback positions separate. When the built-in
+player shows a countdown to the next episode, choose **Play now** to skip
+the countdown.
 
 In the built-in player, open **Audio** to choose another audio track or
 **Subtitles** to choose a subtitle track. Select **Off** to turn subtitles
 off. These controls appear when the video has tracks to choose from.
 
 ![Audio menu open above the player's Audio and Subtitles buttons.](audio.webp){#help-shot-audio}
+
+### Playback preloading {#playback-preloading}
+
+When you start or resume a video, **Preloading** shows the progress of
+downloading the pieces needed to start playback. If the preload is queued,
+you’ll see **Waiting for other preloads**. The player opens automatically
+when preloading finishes. Choose **Play now** to open the player without
+waiting for the preload. Playback may still buffer while it waits for data.
 
 ## Storage {#storage}
 
