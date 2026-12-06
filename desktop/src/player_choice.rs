@@ -1619,7 +1619,7 @@ fn bundled_player(launcher: &Path) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn configured_player() -> Option<PathBuf> {
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return None;
     }
     bundled_windows_player(&std::env::current_exe().ok()?)

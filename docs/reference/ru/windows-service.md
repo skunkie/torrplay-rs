@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 ## Как выбрать плеер {#player-choice}
 
-В Windows x64 выберите **TorrPlayer** в разделе **TorrPlay Client** на
+Выберите **TorrPlayer** в разделе **TorrPlay Client** на
 странице выбора компонентов. Плеер работает со службой на этом
 компьютере.
 

@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 ## Choose a player {#player-choice}
 
-On Windows x64, select **TorrPlayer** under **TorrPlay Client** in Custom
+Select **TorrPlayer** under **TorrPlay Client** in Custom
 Setup to use it with the service on this computer.
 
 <!-- include: torrplayer-buffer.md -->

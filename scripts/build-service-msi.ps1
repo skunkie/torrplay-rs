@@ -24,7 +24,7 @@ generating it. The bundler downloads
 WiX itself and checks it against the hash it carries.
 PreviewHelpViewer includes the independent viewer in the required Service
 feature and targets it from the all-users shortcut for native testing.
-TorrPlayer supplies the staged Windows x64 companion for the optional client
+TorrPlayer supplies the staged native Windows companion for the optional client
 feature. Omit it for packages without that feature.
 
   scripts\build-service-msi.ps1 target\msi\torrplay-service.msi
@@ -59,13 +59,8 @@ $russianHelpPath = Join-Path (Split-Path -Parent $helpPath) 'ru/index.html'
 $playerPath = $null
 if ($TorrPlayer) {
     $target = (rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
-    if ($target -ne 'x86_64-pc-windows-msvc') { throw 'TorrPlayer requires a Windows x64 service installer.' }
-    $playerPath = (Resolve-Path -LiteralPath $TorrPlayer).Path
-    foreach ($file in 'torrplayer.exe', 'torrplay-mpv-surface.exe', 'libmpv-2.dll', 'LICENSE.LGPL', 'NATIVE-NOTICES.txt') {
-        if (-not (Test-Path -LiteralPath (Join-Path $playerPath $file) -PathType Leaf)) {
-            throw "The TorrPlayer runtime is missing $file."
-        }
-    }
+    . (Join-Path $PSScriptRoot 'windows-torrplayer-runtime.ps1')
+    $playerPath = Resolve-TorrPlayerRuntime $TorrPlayer $target
 }
 
 $repository = (Get-Location).Path

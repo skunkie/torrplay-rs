@@ -1260,6 +1260,8 @@ scripts\test-windows-service.ps1 -Package target\msi\torrplay-service.msi -Upgra
 ```
 
 Omit `-Wizard` to use the silent smoke checks.
+To match CI's player checks, follow the
+[TorrPlayer build and smoke instructions](#developing-torrplayer-on-windows).
 
 Each wizard test opens the folder picker, configures extra allowed hostnames
 and a download directory with spaces and non-ASCII characters in its name,
@@ -1405,42 +1407,83 @@ stopped.
 
 ### Developing TorrPlayer on Windows
 
-The Windows x64 application installer includes TorrPlayer as an unchecked
-option. The standard x64 packaging job runs the component tests before upload.
-The x64 Service MSI offers TorrPlayer under **TorrPlay Client** in Custom Setup with
-the feature off by default. For an unattended install use
-`ADDLOCAL=Service,Client,TorrPlayer`. Locally, pass
-`-TorrPlayer target/torrplayer-windows` to `scripts/build-service-msi.ps1`
-after building the companion and staging the Service Help.
+The Windows x64 and ARM64 application installers offer TorrPlayer as an
+unchecked option. Each packaging job runs the component tests before upload.
+The Service MSI on both architectures offers TorrPlayer under **TorrPlay
+Client** in Custom Setup with the feature off by default. For an unattended
+install, use `ADDLOCAL=Service,Client,TorrPlayer`.
+
 The MSI smoke test opens a local torrent from Watch in the installed client,
 launches TorrPlayer, and verifies progress saved to the service. It also
 attempts a quiet upgrade during a separate playback check. It expects Windows
 Installer error 1603 and a message in the setup log asking the user to close
 TorrPlayer. It retries the upgrade after playback closes.
-Run the compile check locally in a Windows x64 developer shell:
+The test also verifies that an upgrade keeps the client installed with
+TorrPlayer omitted. On ARM64 it repeats that check with an earlier-version
+fixture built without the optional player feature.
+
+Use PowerShell 7 and a native MSVC Rust toolchain. Install the Windows SDK and
+the Visual Studio C++ build tools for the host architecture (x64 or ARM64).
+Run the compile check in a matching Visual Studio developer shell:
 
 ```powershell
-cargo check --locked --all-targets --manifest-path player/Cargo.toml --target x86_64-pc-windows-msvc --target-dir target/gpui-player
+$target = (rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
+cargo check --locked --all-targets --manifest-path player/Cargo.toml --target $target --target-dir target/gpui-player
 ```
 
 After preparing the web bundle, Help, and package tools for NSIS, build
-and check the x64 installer from PowerShell on a disposable Windows VM:
+and check the installer from PowerShell on a disposable Windows VM:
 
 ```powershell
 scripts/build-torrplayer-windows.ps1
 scripts/build-application-nsis.ps1 target/nsis/torrplay-setup.exe -TorrPlayer target/torrplayer-windows
+scripts/test-application-nsis.ps1 target/nsis/torrplay-setup.exe -Wizard -WithTorrPlayer
 scripts/test-application-nsis.ps1 target/nsis/torrplay-setup.exe -TorrPlayerOnly
 ```
 
-The installer build includes the Windows x64 player in its generated
-notices. When supplying prebuilt notices with `-Notices`, generate them
-with `--gpui-target x86_64-pc-windows-msvc`.
+The installer build includes the player in its generated notices. When
+supplying prebuilt notices with `-Notices`, pass the matching Rust target
+to `--gpui-target` in `scripts/build-notices.py`.
 The component test uses an English-language desktop to check clean
 installs with and without TorrPlayer, quiet updates in both states,
 interactive removal, and uninstall cleanup. It verifies that a locked
 component leaves the application installed. It plays a local video through
 the installed companion and checks for a video frame, playback progress, and
 clean shutdown.
+
+For the Service MSI, build the companion, prepare both Help versions, and set
+`$next` as described in [Running the service on Windows](#running-the-service-on-windows).
+Build both installers with the staged player and use distinct notices for the
+upgrade fixture.
+
+```powershell
+$package = 'target/msi/torrplay-service.msi'
+$upgrade = 'target/msi/torrplay-service-next.msi'
+$player = 'target/torrplayer-windows'
+scripts/build-service-msi.ps1 $package -TorrPlayer $player
+$notices = 'target/msi/upgrade-notice-fixture.txt'
+Copy-Item -LiteralPath "$package.notices.txt" -Destination $notices
+Add-Content -LiteralPath $notices -Value 'MSI upgrade test fixture.' -Encoding utf8NoBOM
+scripts/build-service-msi.ps1 $upgrade -Version $next -Notices $notices `
+  -HelpFile target/reference/msi/upgrade/help/index.html -TorrPlayer $player
+$testOptions = @{ Package = $package; Upgrade = $upgrade; Wizard = $true; WithTorrPlayer = $true }
+```
+
+On ARM64, also build a base-version fixture with the player feature absent and
+pass it to the same smoke test.
+
+```powershell
+$withoutPlayer = 'target/msi/torrplay-service-without-player.msi'
+scripts/build-service-msi.ps1 $withoutPlayer
+$testOptions.PackageWithoutTorrPlayer = $withoutPlayer
+```
+
+Run the smoke test from elevated PowerShell 7 on a clean VM with a signed-in
+English-language desktop.
+
+```powershell
+scripts/test-windows-service.ps1 @testOptions
+```
 
 ### Developing TorrPlayer on Apple Silicon
 

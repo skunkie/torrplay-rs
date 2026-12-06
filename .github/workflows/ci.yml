@@ -311,9 +311,13 @@ jobs:
       # Windows Server for x86_64, which has no hosted Windows 11 image, and
       # Windows 11 for arm64, as ADR 13 decides.
       matrix:
-        os:
-          - windows-latest
-          - windows-11-arm
+        include:
+          - os: windows-latest
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            arch: arm64
+            target: aarch64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -345,25 +349,18 @@ jobs:
       - name: Build the installer
         shell: pwsh
         env:
-          RUNNER_IMAGE: ${{ matrix.os }}
+          NOTICES: target/package-notices/${{ matrix.target }}/THIRD-PARTY-NOTICES.txt
         run: |
-          if ($env:RUNNER_IMAGE -eq 'windows-11-arm') {
-            scripts/build-application-nsis.ps1 target/nsis/torrplay-setup.exe -Notices target/package-notices/THIRD-PARTY-NOTICES.txt
-          } else {
-            scripts/build-torrplayer-windows.ps1
-            scripts/build-application-nsis.ps1 target/nsis/torrplay-setup.exe `
-              -Notices target/package-notices/x86_64-pc-windows-msvc/THIRD-PARTY-NOTICES.txt `
-              -TorrPlayer target/torrplayer-windows
-          }
+          scripts/build-torrplayer-windows.ps1
+          scripts/build-application-nsis.ps1 target/nsis/torrplay-setup.exe `
+            -Notices $env:NOTICES -TorrPlayer target/torrplayer-windows
       # The runner is disposable and elevated, so the test installs the
       # application on it.
       - name: Install, run, and uninstall the application
         id: nsis-smoke
         shell: pwsh
-        env:
-          RUNNER_IMAGE: ${{ matrix.os }}
         run: |
-          scripts/test-application-nsis.ps1 target/nsis/torrplay-setup.exe -Wizard -WithTorrPlayer:($env:RUNNER_IMAGE -ne 'windows-11-arm')
+          scripts/test-application-nsis.ps1 target/nsis/torrplay-setup.exe -Wizard -WithTorrPlayer
           'completed=true' >> $env:GITHUB_OUTPUT
       - name: Verify the installer smoke test reached the end
         shell: pwsh
@@ -372,13 +369,12 @@ jobs:
         run: |
           if ($env:SMOKE_COMPLETED -ne 'true') { throw 'The installer smoke test exited before completing.' }
       - name: Test the optional TorrPlayer component and playback
-        if: matrix.os != 'windows-11-arm'
         shell: pwsh
         run: '& ./scripts/test-application-nsis.ps1 -Setup target/nsis/torrplay-setup.exe -TorrPlayerOnly:$true'
       - name: Upload the tested installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: application-windows-${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}
+          name: application-windows-${{ matrix.arch }}
           path: target/nsis/torrplay-setup.exe
           if-no-files-found: error
           retention-days: 7
@@ -389,13 +385,19 @@ jobs:
     needs: [package-references, web-client-build, package-notices]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      PACKAGE_WITHOUT_PLAYER: ${{ matrix.arch == 'arm64' && 'target/msi/torrplay-service-without-player.msi' || '' }}
     strategy:
       fail-fast: false
       # As the application installer's.
       matrix:
-        os:
-          - windows-latest
-          - windows-11-arm
+        include:
+          - os: windows-latest
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            arch: arm64
+            target: aarch64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -408,7 +410,6 @@ jobs:
             desktop
             player -> ../target/gpui-player
       - name: Check the listener probe deadline
-        if: matrix.os != 'windows-11-arm'
         shell: pwsh
         run: |
           $probe = Join-Path $env:RUNNER_TEMP 'listener-probe-test.exe'
@@ -435,21 +436,18 @@ jobs:
       - name: Build the installer
         shell: pwsh
         env:
-          RUNNER_IMAGE: ${{ matrix.os }}
+          NOTICES: target/package-notices/${{ matrix.target }}/THIRD-PARTY-NOTICES.txt
         run: |
-          if ($env:RUNNER_IMAGE -eq 'windows-11-arm') {
-            scripts/build-service-msi.ps1 target/msi/torrplay-service.msi -Notices target/package-notices/THIRD-PARTY-NOTICES.txt
-          } else {
-            scripts/build-torrplayer-windows.ps1
-            scripts/build-service-msi.ps1 target/msi/torrplay-service.msi `
-              -Notices target/package-notices/x86_64-pc-windows-msvc/THIRD-PARTY-NOTICES.txt `
-              -TorrPlayer target/torrplayer-windows
-          }
+          scripts/build-torrplayer-windows.ps1
+          scripts/build-service-msi.ps1 target/msi/torrplay-service.msi `
+            -Notices $env:NOTICES -TorrPlayer target/torrplayer-windows
+      - name: Build an ARM64 installer without the TorrPlayer feature
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: scripts/build-service-msi.ps1 $env:PACKAGE_WITHOUT_PLAYER -Notices target/package-notices/THIRD-PARTY-NOTICES.txt
       # Change the notices in the test-only MSI so the upgrade verifies replacement.
       - name: Build a later installer to upgrade to
         shell: pwsh
-        env:
-          RUNNER_IMAGE: ${{ matrix.os }}
         run: |
           $next = (Get-Content -Raw target/reference/msi/upgrade/version.txt).Trim()
           $originalNotices = 'target/msi/torrplay-service.msi.notices.txt'
@@ -457,8 +455,8 @@ jobs:
           Copy-Item -LiteralPath $originalNotices -Destination $fixture
           Add-Content -LiteralPath $fixture -Value "MSI upgrade test fixture." -Encoding utf8NoBOM
           $upgrade = 'target/msi/torrplay-service-next.msi'
-          $player = if ($env:RUNNER_IMAGE -ne 'windows-11-arm') { @{ TorrPlayer = 'target/torrplayer-windows' } } else { @{} }
-          scripts/build-service-msi.ps1 $upgrade -Version $next -Notices $fixture -HelpFile target/reference/msi/upgrade/help/index.html @player
+          scripts/build-service-msi.ps1 $upgrade -Version $next -Notices $fixture `
+            -HelpFile target/reference/msi/upgrade/help/index.html -TorrPlayer target/torrplayer-windows
           if ((Get-FileHash "$upgrade.notices.txt").Hash -eq (Get-FileHash $originalNotices).Hash) {
             throw 'The upgrade test requires different notices in the two packages'
           }
@@ -466,13 +464,14 @@ jobs:
       # edition on it.
       - name: Install, upgrade, and remove the service edition
         shell: pwsh
-        env:
-          RUNNER_IMAGE: ${{ matrix.os }}
-        run: scripts/test-windows-service.ps1 -Package target/msi/torrplay-service.msi -Upgrade target/msi/torrplay-service-next.msi -Wizard -WithTorrPlayer:($env:RUNNER_IMAGE -ne 'windows-11-arm')
+        run: |
+          scripts/test-windows-service.ps1 -Package target/msi/torrplay-service.msi `
+            -Upgrade target/msi/torrplay-service-next.msi -Wizard -WithTorrPlayer `
+            -PackageWithoutTorrPlayer $env:PACKAGE_WITHOUT_PLAYER
       - name: Upload the tested installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: service-windows-${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}
+          name: service-windows-${{ matrix.arch }}
           path: target/msi/torrplay-service.msi
           if-no-files-found: error
           retention-days: 7

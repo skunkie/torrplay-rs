@@ -187,7 +187,7 @@ Silicon package.
     upgrade keeps that choice. Tauri's template has no features to choose
     from, so the MSI uses a copy of it, `packaging/windows/main.wxs`,
     adapted for the service edition;
-  - the x64 MSI offers TorrPlayer under **TorrPlay Client** in Custom
+  - the x64 and ARM64 MSIs offer TorrPlayer under **TorrPlay Client** in Custom
     Setup, off by default. A quiet install can select it with
     `ADDLOCAL=Service,Client,TorrPlayer`. Upgrades preserve the selection.
     The player runs in the signed-in user's client and connects to the

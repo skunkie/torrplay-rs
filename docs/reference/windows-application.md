@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 ## Choose a player {#player-choice}
 
-On Windows x64, select **TorrPlayer** during Setup to make it available
+Select **TorrPlayer** during Setup to make it available
 under **Default player** in **Settings → Playback and cache**.
 
 <!-- include: torrplayer-buffer.md -->
