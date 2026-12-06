@@ -253,7 +253,9 @@ the bundler's when the Tauri CLI is upgraded.
             <Component Id="TorrPlayServiceHelpShortcut" Guid="*" Win64="$(var.Win64)">
                 <Shortcut Id="TorrPlayServiceHelpLink" Name="TorrPlay Service Help"
                           Target="[#TorrPlayServiceHelpExecutable]" Arguments="--offline-help"
-                          WorkingDirectory="INSTALLDIR" Icon="TorrPlayHelp.ico" IconIndex="0" />
+                          WorkingDirectory="INSTALLDIR" Icon="TorrPlayHelp.ico" IconIndex="0">
+                    <ShortcutProperty Key="System.AppUserModel.ID" Value="org.torrplay.client.help" />
+                </Shortcut>
                 <RegistryValue Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}"
                                Name="Service Help Shortcut" Type="integer" Value="1" KeyPath="yes" />
             </Component>
@@ -282,6 +284,7 @@ the bundler's when the Tauri CLI is upgraded.
             <ComponentRef Id="RegistryEntries"/>
             <ComponentRef Id="CMP_UninstallShortcut" />
             <ComponentRef Id="TorrPlayServiceHelpShortcut" />
+            <ComponentRef Id="TorrPlayServiceHelpIcon" />
             <ComponentRef Id="TorrPlayServiceHelpViewer" />
             {{#each component_group_refs as |id| ~}}
             <ComponentGroupRef Id="{{ id }}"/>

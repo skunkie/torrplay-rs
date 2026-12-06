@@ -186,7 +186,8 @@ function Assert-OfflineHelp([string] $Directory, [string] $Version, [string] $Wo
         if ($links.Count -ne 1) { Fail "expected one per-user Help shortcut, found $($links.Count)" }
         $expected = Get-PreferredHelpShortcut
         if ($links[0] -ne $expected) { Fail "expected the localized Help shortcut $expected, got $($links[0])" }
-        Assert-ShortcutTarget $links[0] (Join-Path $Directory 'torrplay-desktop.exe') '--offline-help' -ExpectedIcon (Join-Path $Directory 'help\help.ico')
+        Assert-ShortcutTarget $links[0] (Join-Path $Directory 'torrplay-desktop.exe') '--offline-help' `
+            -ExpectedIcon (Join-Path $Directory 'help\help.ico') -ExpectedAppUserModelId 'org.torrplay.desktop.help'
     }
 
     $output = Read-CliHelp (Join-Path $Directory 'torrplay.exe') $WorkingDirectory
@@ -735,7 +736,8 @@ try {
         if ($reinstall) {
             $code = Invoke-Setup $customDirectory
             if ($code -ne 0) { Fail "reinstall with the repurposed shortcut exited with $code" }
-            Assert-ShortcutTarget $alternateLink $viewerExecutable '--offline-help'
+            Assert-ShortcutTarget $alternateLink $viewerExecutable '--offline-help' `
+                -ExpectedAppUserModelId 'org.torrplay.desktop.help'
             if ((Get-FileHash -LiteralPath $preferredLink).Hash -ne $repurposedHash) {
                 Fail 'reinstall changed the repurposed Help shortcut'
             }
