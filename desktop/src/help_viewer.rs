@@ -26,17 +26,15 @@ const HELP_ICON: &[u8] = include_bytes!("../icons/help.png");
 const ENGLISH_PATH: &str = "/index.html";
 const RUSSIAN_PATH: &str = "/ru/index.html";
 
+pub(crate) const USAGE_OPTION: &str =
+    "  --offline-help  Open the offline Help viewer. Use as the only argument.";
+
 #[cfg(target_os = "linux")]
 const LINUX_HELP_DESKTOP_ID: &str = if cfg!(feature = "client") {
     "org.torrplay.client.help"
 } else {
     "org.torrplay.desktop.help"
 };
-
-// ADR 14 keeps the existing entry points active until package verification.
-pub(crate) fn preview_launchers() -> bool {
-    std::env::var_os("TORRPLAY_PREVIEW_HELP").as_deref() == Some(std::ffi::OsStr::new("1"))
-}
 
 struct AppImageRequest {
     image: PathBuf,
@@ -91,7 +89,7 @@ fn acknowledge(path: &Path) -> std::io::Result<()> {
     std::fs::File::create_new(path).map(drop)
 }
 
-pub(crate) fn launch_preview() -> anyhow::Result<()> {
+pub(crate) fn launch() -> anyhow::Result<()> {
     use std::process::{Command, Stdio};
 
     let mut viewer = Command::new(std::env::current_exe()?)
@@ -111,12 +109,6 @@ fn language_preference() -> Option<PathBuf> {
     dirs::config_dir().map(|path| path.join("org.torrplay.help/language"))
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn preferred_guide_path(english: &Path) -> Option<PathBuf> {
-    recovery_path(english, preferred_language())
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn preferred_language() -> Language {
     Language::preferred(
         language_preference().as_deref(),
@@ -187,6 +179,14 @@ impl Language {
             (true, false, Self::Russian) => "Справка по клиенту TorrPlay",
             (false, _, Self::English) => "TorrPlay Help",
             (false, _, Self::Russian) => "Справка TorrPlay",
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn recovery_buttons(self) -> (&'static str, &'static str) {
+        match self {
+            Self::English => ("Open in browser", "Cancel"),
+            Self::Russian => ("Открыть в браузере", "Отмена"),
         }
     }
 
@@ -286,6 +286,64 @@ fn recovery_message(language: Language, path: Option<&Path>) -> String {
         (Language::English, None) => "Help is unavailable. Reinstall TorrPlay.".into(),
         (Language::Russian, None) => "Справка недоступна. Переустановите TorrPlay.".into(),
     }
+}
+
+pub(crate) fn show_recovery(english: Option<&Path>, language: Language) {
+    #[cfg(all(target_os = "linux", feature = "engine"))]
+    let staged = if let (Some(english), Some(_)) = (english, std::env::var_os("APPDIR")) {
+        match dirs::home_dir()
+            .context("finding the home directory for offline Help")
+            .and_then(|home| crate::linux_title_bar::stage_appimage_help(english, &home))
+        {
+            Ok(path) => Some(path),
+            Err(error) => {
+                eprintln!("TorrPlay Help: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "linux", feature = "engine"))]
+    let english = if std::env::var_os("APPDIR").is_some() {
+        staged.as_deref()
+    } else {
+        english
+    };
+
+    let path = english.and_then(|path| recovery_path(path, language));
+    let dialog = || {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(language.title())
+            .set_description(recovery_message(language, path.as_deref()))
+    };
+    #[cfg(not(windows))]
+    if let Some(path) = path.as_deref() {
+        let (open, cancel) = language.recovery_buttons();
+        let result = dialog()
+            .set_buttons(rfd::MessageButtons::OkCancelCustom(
+                open.into(),
+                cancel.into(),
+            ))
+            .show();
+        if result == rfd::MessageDialogResult::Custom(open.into()) {
+            #[cfg(all(target_os = "linux", feature = "engine"))]
+            let result = if let Some(appdir) = std::env::var_os("APPDIR") {
+                crate::linux_title_bar::open_staged_help(Path::new(&appdir), path)
+            } else {
+                tauri_plugin_opener::open_path(path, None::<&str>).map_err(Into::into)
+            };
+            #[cfg(not(all(target_os = "linux", feature = "engine")))]
+            let result = tauri_plugin_opener::open_path(path, None::<&str>);
+            if let Err(error) = result {
+                eprintln!("TorrPlay Help: {error:#}");
+                dialog().show();
+            }
+        }
+        return;
+    }
+    dialog().show();
 }
 
 fn navigation_language(url: &Url) -> Option<Language> {
@@ -711,14 +769,7 @@ pub(crate) fn main() -> ExitCode {
             Err(error) => {
                 eprintln!("TorrPlay Help: {error:#}");
                 if !managed {
-                    let path = english
-                        .as_deref()
-                        .and_then(|path| recovery_path(path, language));
-                    rfd::MessageDialog::new()
-                        .set_level(rfd::MessageLevel::Error)
-                        .set_title(language.title())
-                        .set_description(recovery_message(language, path.as_deref()))
-                        .show();
+                    show_recovery(english.as_deref(), language);
                 }
                 ExitCode::FAILURE
             }
@@ -761,6 +812,9 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let english = directory.path().join("index.html");
         assert_eq!(recovery_path(&english, Language::Russian), None);
+        std::fs::create_dir(&english)?;
+        assert_eq!(recovery_path(&english, Language::English), None);
+        std::fs::remove_dir(&english)?;
         std::fs::write(&english, "English")?;
         assert_eq!(
             recovery_path(&english, Language::Russian),

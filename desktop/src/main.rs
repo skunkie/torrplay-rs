@@ -92,9 +92,7 @@ fn main() -> ExitCode {
         return help_viewer::main();
     }
     #[cfg(all(target_os = "linux", feature = "engine"))]
-    if help_viewer::preview_launchers() {
-        help_launch::capture_appimage();
-    }
+    help_launch::capture_appimage();
     #[cfg(feature = "engine")]
     return application::main();
     #[cfg(all(feature = "client", not(feature = "engine")))]

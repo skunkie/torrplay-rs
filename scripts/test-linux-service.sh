@@ -170,8 +170,8 @@ install_client_package() {
   [[ "$(/usr/bin/torrplay-client --version)" == "torrplay-client $version" ]] ||
     fail "/usr/bin/torrplay-client is not this version's client"
   desktop-file-validate /usr/share/applications/org.torrplay.client.desktop "$client_help_launcher"
-  grep -Fxq "Exec=xdg-open $client_help" "$client_help_launcher" ||
-    fail "the help launcher does not open the installed reference"
+  grep -Fxq "Exec=torrplay-client --offline-help" "$client_help_launcher" ||
+    fail "the Help launcher does not start the installed viewer"
   if ! grep -Fxq 'Icon=org.torrplay.client.help' "$client_help_launcher" ||
     ! cmp -s "$scripts/../desktop/icons/help.png" "$client_help_icon"; then
     fail "the installed help launcher does not use the open-book icon"

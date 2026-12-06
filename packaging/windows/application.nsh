@@ -17,6 +17,7 @@
 !define TORRPLAY_SETTINGS_TIMEOUT 15000
 !define TORRPLAY_HELP_SHORTCUT_EN "TorrPlay Help"
 !define TORRPLAY_HELP_SHORTCUT_RU "Справка TorrPlay"
+!define TORRPLAY_HELP_ARGUMENT "--offline-help"
 !define TORRPLAY_HELP_SHORTCUT_KEY "Software\${BUNDLEID}\OfflineHelp"
 !define TORRPLAY_HELP_UNREADABLE "unreadable"
 
@@ -489,17 +490,24 @@ FunctionEnd
           StrCpy ${output} 0
           ${If} $3 = 0
           ${AndIf} $2 == "${target}"
-            StrCpy ${output} 1
-            !if "${icon}" != ""
-              ; The target still matches if the optional icon write fails.
-              ${IShellLink::SetIconLocation} $0 '("${icon}", 0).r3'
-              ${If} $3 = 0
-                ${IPersistFile::Save} $1 '("${path}", 1).r3'
-              ${EndIf}
-              ${If} $3 != 0
-                DetailPrint "Could not update the Help shortcut icon at ${path} (HRESULT $3)."
-              ${EndIf}
-            !endif
+            ; The regular TorrPlay shortcut points to the same executable.
+            ${IShellLink::GetArguments} $0 '(.r2, ${NSIS_MAX_STRLEN}).r3'
+            ${If} $3 < 0
+              StrCpy ${output} "${TORRPLAY_HELP_UNREADABLE}"
+            ${ElseIf} $3 = 0
+            ${AndIf} $2 S== "${TORRPLAY_HELP_ARGUMENT}"
+              StrCpy ${output} 1
+              !if "${icon}" != ""
+                ; The shortcut still matches if the optional icon write fails.
+                ${IShellLink::SetIconLocation} $0 '("${icon}", 0).r3'
+                ${If} $3 = 0
+                  ${IPersistFile::Save} $1 '("${path}", 1).r3'
+                ${EndIf}
+                ${If} $3 != 0
+                  DetailPrint "Could not update the Help shortcut icon at ${path} (HRESULT $3)."
+                ${EndIf}
+              !endif
+            ${EndIf}
           ${EndIf}
         ${EndIf}
       ${EndIf}
@@ -571,7 +579,7 @@ FunctionEnd
     ${If} $R1 != ""
     ${AndIf} $R1 == ${id}
     ${AndIf} ${target} != ""
-      ${If} ${target} == "$INSTDIR\help\index.html"
+      ${If} ${target} == "$INSTDIR\${MAINBINARYNAME}.exe"
         !insertmacro TorrPlayInspectHelpShortcut "$R0" "${target}" "$INSTDIR\help\help.ico" $R1
         ${If} $R1 == "1"
           StrCpy ${output} 1
@@ -594,14 +602,14 @@ FunctionEnd
   ${EndIf}
   ${If} $R3 = 1
     ClearErrors
-    CreateShortCut "$R0" "$INSTDIR\help\index.html" "" "$INSTDIR\help\help.ico"
+    CreateShortCut "$R0" "$INSTDIR\${MAINBINARYNAME}.exe" "${TORRPLAY_HELP_ARGUMENT}" "$INSTDIR\help\help.ico"
     ${IfNot} ${Errors}
       !insertmacro TorrPlayReadHelpShortcutId "$R0" $R1
       ${If} $R1 != ""
       ${AndIf} $R1 != "${TORRPLAY_HELP_UNREADABLE}"
         ClearErrors
         ; A pipe cannot occur in either the identity or a Windows file path.
-        WriteRegStr SHCTX "${TORRPLAY_HELP_SHORTCUT_KEY}" "${name}" "$R1|$INSTDIR\help\index.html|installed"
+        WriteRegStr SHCTX "${TORRPLAY_HELP_SHORTCUT_KEY}" "${name}" "$R1|$INSTDIR\${MAINBINARYNAME}.exe|installed"
         ${If} ${Errors}
           Delete "$R0"
         ${Else}
@@ -682,7 +690,7 @@ FunctionEnd
 !macroend
 
 !macro TorrPlayUninstallHelpShortcut name id target state
-  ${If} ${target} == "$INSTDIR\help\index.html"
+  ${If} ${target} == "$INSTDIR\${MAINBINARYNAME}.exe"
     !insertmacro TorrPlayDeleteHelpShortcut "${name}" ${id} ${target} 1
   ${ElseIf} ${state} == "retired"
   ${AndIfNot} ${FileExists} "${target}"

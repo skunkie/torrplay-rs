@@ -261,15 +261,15 @@ import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
-def find_button(node, depth):
+def find(node, predicate, depth):
     if node is None or not depth:
         return None
-    if node.get_role() == Atspi.Role.PUSH_BUTTON and node.get_name() in sys.argv[2:]:
-        return node.get_action_iface()
+    if predicate(node):
+        return node
     for index in range(node.get_child_count()):
-        action = find_button(node.get_child_at_index(index), depth - 1)
-        if action is not None:
-            return action
+        match = find(node.get_child_at_index(index), predicate, depth - 1)
+        if match is not None:
+            return match
     return None
 
 Atspi.init()
@@ -280,14 +280,18 @@ for _ in range(30):
         try:
             for child in range(app.get_child_count()):
                 window = app.get_child_at_index(child)
-                if not sys.argv[1] or window.get_name() == sys.argv[1]:
-                    action = find_button(window, 6)
-                    if action is not None and action.do_action(0):
+                if len(sys.argv) == 2:
+                    if find(window, lambda item: (item.get_name() or "").startswith(sys.argv[1]), 6):
+                        raise SystemExit(0)
+                elif not sys.argv[1] or window.get_name() == sys.argv[1]:
+                    button = find(window, lambda item: item.get_role() == Atspi.Role.PUSH_BUTTON
+                                  and item.get_name() in sys.argv[2:], 6)
+                    if button is not None and button.get_action_iface().do_action(0):
                         raise SystemExit(0)
         except GLib.Error:
             continue
     time.sleep(0.2)
-raise SystemExit("could not activate the requested native button")
+raise SystemExit("could not find the requested native dialog text or activate the button")
 """
 
 
@@ -932,6 +936,7 @@ class CommandLineTests(unittest.TestCase):
         shown = self.run_it("--help")
         self.assertEqual(shown.returncode, 0)
         self.assertTrue(shown.stdout.startswith("torrplay-desktop takes the options"))
+        self.assertRegex(shown.stdout, r"--offline-help[^\n]+Use as the only argument\.")
 
     def test_refuses_other_commands(self):
         self.assertEqual(self.run_it("password", "remove").returncode, 2)
@@ -2241,7 +2246,7 @@ class LifecycleTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
-    def test_help_with_a_missing_guide_shows_recovery_dialog(self):
+    def test_help_with_a_missing_guide_shows_manual_recovery_after_browser_failure(self):
         appdir = Path(os.environ["TORRPLAY_SMOKE_APPDIR"]).resolve()
         damaged = Path(self.environment.root) / "damaged"
         executable = damaged / "usr/bin/torrplay-desktop"
@@ -2250,16 +2255,44 @@ class LifecycleTests(unittest.TestCase):
         english.parent.mkdir(parents=True)
         shutil.copy2(appdir / "usr/bin/torrplay-desktop", executable)
         shutil.copy2(appdir / "usr/share/doc/torrplay/help/index.html", english)
+        attempted = Path(self.environment.root) / "help-attempted"
+        for opener in ("xdg-open", "gio", "gnome-open", "kde-open6", "kde-open5", "kde-open"):
+            stub = Path(self.environment.root) / "bin" / opener
+            stub.write_text(
+                '#!/bin/sh\nfor path; do :; done\nprintf "%s" "$path" > "$HELP_ATTEMPTED"\nexit 3\n',
+                encoding="utf-8",
+            )
+            stub.chmod(stat.S_IRWXU)
+        environment = {
+            **self.environment.variables,
+            "LD_LIBRARY_PATH": str(appdir / "usr/lib"),
+            "HELP_ATTEMPTED": str(attempted),
+            "GTK_MODULES": "atk-bridge",
+            "NO_AT_BRIDGE": "0",
+        }
         viewer = subprocess.Popen(
             [str(executable), "--offline-help"],
-            env={**self.environment.variables, "LD_LIBRARY_PATH": str(appdir / "usr/lib")},
+            env=environment,
         )
         self.running.append(viewer)
         try:
             [dialog] = wait_until(self.windows.closable, 15, "the Help recovery dialog")
             self.assertIsNone(viewer.poll())
             self.assertFalse(listening())
-            self.windows.close(dialog)
+            self.assertFalse(attempted.exists())
+            subprocess.run(
+                [sys.executable, "-c", NATIVE_BUTTON_ACTION, "", "Open in browser"],
+                env=self.environment.variables,
+                check=True,
+                timeout=20,
+            )
+            [manual] = wait_until(
+                lambda: [window for window in self.windows.closable() if window != dialog],
+                15,
+                "the manual Help recovery dialog",
+            )
+            self.assertEqual(attempted.read_text(encoding="utf-8"), str(english))
+            self.windows.close(manual)
             self.assertEqual(viewer.wait(STOP_SECONDS), 1)
         finally:
             self.windows.close_all()
@@ -2316,7 +2349,7 @@ int main(int argc, char **argv) {{
             runtime.write(b"AI\x02")
         self.environment.binary = str(outer)
         self.environment.variables.update(
-            TORRPLAY_PREVIEW_HELP="1", NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
+            NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
         )
         process = self.start_and_open()
         [main_window] = self.windows.closable()
@@ -2411,11 +2444,7 @@ int main(int argc, char **argv) {{
                 executables.append(executable)
         return executables
 
-    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
-    def test_appimage_help_inherits_the_mount_keepalive(self):
-        appdir = Path(os.environ["TORRPLAY_SMOKE_APPDIR"]).resolve()
-        outer = Path(self.environment.root) / "mounted.AppImage"
-        outer.write_bytes(b"\x7fELF\x02\x01\x01\0AI\x02")
+    def simulate_mounted_appimage(self, appdir, outer):
         mount_closed = outer.with_suffix(".unmounted")
         runtime = outer.with_suffix(".py")
         runtime.write_text(
@@ -2448,8 +2477,16 @@ os.execv({self.environment.binary!r}, [{self.environment.binary!r}, *sys.argv[1:
         runtime.chmod(stat.S_IRWXU)
         self.environment.binary = str(runtime)
         self.environment.variables.update(
-            TORRPLAY_PREVIEW_HELP="1", NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
+            NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
         )
+        return mount_closed
+
+    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
+    def test_appimage_help_inherits_the_mount_keepalive(self):
+        appdir = Path(os.environ["TORRPLAY_SMOKE_APPDIR"]).resolve()
+        outer = Path(self.environment.root) / "mounted.AppImage"
+        outer.write_bytes(b"\x7fELF\x02\x01\x01\0AI\x02")
+        mount_closed = self.simulate_mounted_appimage(appdir, outer)
 
         def inspect_after_main(_process):
             self.assertFalse(mount_closed.exists(), "Help should hold the runtime keepalive")
@@ -2467,7 +2504,7 @@ os.execv({self.environment.binary!r}, [{self.environment.binary!r}, *sys.argv[1:
     def test_fuse_appimage_help_keeps_its_mount_after_app_closes(self):
         self.environment.binary = str(Path(os.environ["TORRPLAY_SMOKE_APPIMAGE"]).resolve())
         self.environment.variables.update(
-            TORRPLAY_PREVIEW_HELP="1", NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
+            NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
         )
         self.environment.variables.pop("APPIMAGE_EXTRACT_AND_RUN", None)
         mount = None
@@ -2499,14 +2536,12 @@ os.execv({self.environment.binary!r}, [{self.environment.binary!r}, *sys.argv[1:
         executed = candidate.with_suffix(".executed")
         candidate.write_text(f'#!/bin/sh\ntouch "{executed}"\n', encoding="utf-8")
         candidate.chmod(stat.S_IRWXU)
-        self.environment.variables.update(
-            APPDIR=str(appdir), APPIMAGE=str(candidate), NO_AT_BRIDGE="0",
-            GTK_MODULES="atk-bridge",
-        )
+        mount_closed = self.simulate_mounted_appimage(appdir, candidate)
+        browser_exit = opened.with_suffix(".exit")
+        browser_finished = opened.with_suffix(".finished")
         preference = Path(self.environment.home) / ".config/org.torrplay.help/language"
         preference.parent.mkdir(parents=True)
         preference.write_text("en-US", encoding="utf-8")
-        self.environment.variables["TORRPLAY_PREVIEW_HELP"] = "1"
         self.environment.variables["TORRPLAY_SMOKE_HELP_OPENED"] = str(opened)
         self.environment.variables.pop("XDG_DATA_DIRS", None)
         qt_plugins = Path(self.environment.home) / "qt-plugins"
@@ -2515,7 +2550,7 @@ os.execv({self.environment.binary!r}, [{self.environment.binary!r}, *sys.argv[1:
         stub = Path(self.environment.root) / "bin/xdg-open"
         stub.write_text(
             """#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 result = Path(os.environ["TORRPLAY_SMOKE_HELP_OPENED"])
@@ -2529,6 +2564,10 @@ environment = {
 }
 pending.write_text(json.dumps({"guide": sys.argv[1], "env": environment, "cwd": os.getcwd()}))
 pending.replace(result)
+deadline = time.monotonic() + 45
+while not result.with_suffix(".exit").exists() and time.monotonic() < deadline:
+    time.sleep(0.05)
+result.with_suffix(".finished").touch()
 """,
             encoding="utf-8",
         )
@@ -2542,13 +2581,25 @@ pending.replace(result)
         )
         wait_until(lambda: len(self.windows.closable()) == 2, 10, "the browser recovery prompt")
         self.assertFalse(opened.exists())
-        subprocess.run(
-            [sys.executable, "-c", NATIVE_BUTTON_ACTION, "", "Open in browser"],
-            env=self.environment.variables,
-            check=True,
-            timeout=20,
-        )
-        wait_until(opened.is_file, 10, "the host Help opener")
+        try:
+            subprocess.run(
+                [sys.executable, "-c", NATIVE_BUTTON_ACTION, "", "Open in browser"],
+                env=self.environment.variables,
+                check=True,
+                timeout=20,
+            )
+            wait_until(opened.is_file, 10, "the host Help opener")
+            self.windows.close_all()
+            self.assertEqual(process.wait(STOP_SECONDS), 0)
+            self.assert_stopped_cleanly()
+            wait_until(
+                mount_closed.exists, 15, "the mount keepalive to close while the browser is open"
+            )
+            self.assertFalse(browser_finished.exists())
+        finally:
+            browser_exit.touch()
+            if opened.exists():
+                wait_until(browser_finished.exists, 5, "the test browser to close")
         self.assertFalse(executed.exists())
         invocation = json.loads(opened.read_text(encoding="utf-8"))
         guide = Path(invocation["guide"])
@@ -2563,11 +2614,55 @@ pending.replace(result)
             "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0",
         ):
             self.assertNotIn(setting, invocation["env"])
-        self.windows.close_all()
-        self.assertEqual(process.wait(STOP_SECONDS), 0)
-        self.assert_stopped_cleanly()
         self.assertEqual(guide.read_bytes(), expected)
         self.assertEqual((guide.parent / "ru/index.html").read_bytes(), expected_russian)
+
+    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires the unpacked AppImage")
+    def test_appimage_failed_browser_keeps_the_saved_help_language(self):
+        appdir = Path(os.environ["TORRPLAY_SMOKE_APPDIR"]).resolve()
+        self.environment.variables.update(
+            APPDIR=str(appdir), APPIMAGE=str(Path(self.environment.root) / "missing.AppImage"),
+            LANGUAGE="en_US", LC_ALL="C.UTF-8", NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
+        )
+        preference = Path(self.environment.home) / ".config/org.torrplay.help/language"
+        preference.parent.mkdir(parents=True)
+        preference.write_text("ru", encoding="utf-8")
+        stub = Path(self.environment.root) / "bin/xdg-open"
+        stub.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$1" > "$HOME/help-attempted"\nexit 3\n',
+            encoding="utf-8",
+        )
+        process = self.start_and_open()
+        try:
+            [main] = self.windows.closable()
+            subprocess.run(
+                [sys.executable, "-c", NATIVE_BUTTON_ACTION, "TorrPlay", "Help"],
+                env=self.environment.variables, check=True, timeout=20,
+            )
+            [prompt] = wait_until(
+                lambda: [window for window in self.windows.closable() if window != main],
+                10, "the browser recovery prompt",
+            )
+            subprocess.run(
+                [sys.executable, "-c", NATIVE_BUTTON_ACTION, "", "Открыть в браузере"],
+                env=self.environment.variables, check=True, timeout=20,
+            )
+            [manual] = wait_until(
+                lambda: [window for window in self.windows.closable() if window not in (main, prompt)],
+                10, "the recovery dialog after the browser fails",
+            )
+            subprocess.run(
+                [sys.executable, "-c", NATIVE_BUTTON_ACTION, "Не удалось открыть справку TorrPlay."],
+                env=self.environment.variables, check=True, timeout=20,
+            )
+            attempted = Path((Path(self.environment.home) / "help-attempted").read_text().strip())
+            self.assertEqual(attempted.parent.name, "ru")
+            self.assertEqual(attempted.parent.parent.parent, Path(self.environment.home) / "TorrPlay Help")
+            self.windows.close(manual)
+            self.windows.close(main)
+            self.assertEqual(process.wait(STOP_SECONDS), 0)
+        finally:
+            self.windows.close_all()
 
     def test_closing_the_window_stops_cleanly(self):
         process = self.start_and_open()

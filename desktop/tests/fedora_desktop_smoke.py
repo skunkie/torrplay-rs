@@ -20,9 +20,7 @@ import urllib.request
 import smoke
 
 CLIENT = "/usr/bin/torrplay-client"
-HELP = Path("/usr/share/doc/torrplay-client/help/index.html").as_uri()
 HELP_TITLE = "TorrPlay Client Help"
-HELP_HANDLER = "org.torrplay.test.Help.desktop"
 SEED_PORT = 18644
 AUDIO_SINK = "torrplay_test"
 FIXTURES = Path(__file__).resolve().parent
@@ -194,78 +192,58 @@ def play(driver, address, work, media, announce):
         stop(seeder)
 
 
-def show_help(uri):
-    import gi
-    gi.require_version("Gtk", "3.0")
-    gi.require_version("WebKit2", "4.1")
-    from gi.repository import Gio, GLib, Gtk, WebKit2
-
-    uri = Gio.File.new_for_commandline_arg(uri).get_uri()
-    if uri != HELP:
-        raise AssertionError(f"the HTML handler received {uri!r}, expected {HELP!r}")
-    window = Gtk.Window()
-    view = WebKit2.WebView()
-    window.add(view)
-    window.show_all()
-    loaded = False
-    verified = False
-
-    def check_title(*_):
-        nonlocal verified
-        if loaded and view.get_uri() == HELP and view.get_title() == HELP_TITLE:
-            verified = True
-            Gtk.main_quit()
-
-    def load_changed(_view, event):
-        nonlocal loaded
-        if event == WebKit2.LoadEvent.FINISHED:
-            loaded = True
-            check_title()
-
-    view.connect("load-changed", load_changed)
-    view.connect("notify::title", check_title)
-    GLib.timeout_add_seconds(45, Gtk.main_quit)
-    view.load_uri(uri)
-    Gtk.main()
-    if not verified:
-        raise AssertionError(f"the offline Help page did not load: {view.get_uri()}, {view.get_title()}")
-    Path(os.environ["TORRPLAY_HELP_RESULT"]).write_text(uri, encoding="utf-8")
-
-
-def check_help(work):
+def check_help():
     import pyatspi
 
-    handler = Path.home() / ".local/share/applications" / HELP_HANDLER
-    handler.parent.mkdir(parents=True, exist_ok=True)
-    handler.write_text(
-        "[Desktop Entry]\nType=Application\nName=TorrPlay test HTML viewer\n"
-        f"Exec=/usr/bin/python3 {__file__} --view-help %u\n"
-        "MimeType=text/html;\nNoDisplay=true\n",
-        encoding="utf-8",
-    )
-    subprocess.run(["xdg-mime", "default", HELP_HANDLER, "text/html"], check=True, timeout=20)
-    if subprocess.check_output(["xdg-mime", "query", "default", "text/html"],
-                               text=True, timeout=20).strip() != HELP_HANDLER:
-        raise AssertionError("the disposable user's HTML viewer was not selected")
-    opened = work / "help-opened"
-
-    print("== open offline Help from the applications-menu entry", flush=True)
-    subprocess.run(["gtk-launch", "org.torrplay.client.help"], check=True, timeout=30)
-    smoke.wait_until(opened.is_file, 60, "the HTML handler to load Help from the desktop entry")
-    opened.unlink()
-
-    print("== open offline Help from the client's title-bar button", flush=True)
     desktop = pyatspi.Registry.getDesktop(0)
-    button = smoke.wait_until(
-        lambda: pyatspi.findDescendant(
-            desktop, lambda item: item.getRole() == pyatspi.ROLE_PUSH_BUTTON and item.name == "Help"
-        ),
-        30,
-        "the GTK Help button",
-    )
-    if not button.queryAction().doAction(0):
-        raise AssertionError("the GTK Help button refused activation")
-    smoke.wait_until(opened.is_file, 60, "the HTML handler to load Help from the title-bar button")
+    viewers = set()
+
+    def help_is_ready():
+        for application in desktop:
+            for window in application:
+                if window.name == HELP_TITLE and pyatspi.findDescendant(
+                    window, lambda item: item.name == "Find in Help"
+                ):
+                    pid = window.get_process_id()
+                    if pid > 0:
+                        viewers.add(pid)
+        return bool(viewers)
+
+    smoke.DISPLAY = os.environ["DISPLAY"]
+    windows = smoke.Windows()
+    original = set(windows.closable())
+
+    def close_help():
+        for window in set(windows.closable()) - original:
+            windows.close(window)
+        smoke.wait_until(
+            lambda: set(windows.closable()) <= original and
+            all(not Path(f"/proc/{pid}").exists() for pid in viewers),
+            15, "Help to exit",
+        )
+        viewers.clear()
+
+    try:
+        print("== open offline Help from the applications-menu entry", flush=True)
+        subprocess.run(["gtk-launch", "org.torrplay.client.help"], check=True, timeout=30)
+        smoke.wait_until(help_is_ready, 60, "the dedicated Help viewer from the launcher")
+        close_help()
+
+        print("== open offline Help from the client's title-bar button", flush=True)
+        button = smoke.wait_until(
+            lambda: pyatspi.findDescendant(
+                desktop, lambda item: item.getRole() == pyatspi.ROLE_PUSH_BUTTON and item.name == "Help"
+            ),
+            30, "the GTK Help button",
+        )
+        if not button.queryAction().doAction(0):
+            raise AssertionError("the GTK Help button refused activation")
+        smoke.wait_until(help_is_ready, 60, "the dedicated Help viewer from the title bar")
+    finally:
+        try:
+            close_help()
+        finally:
+            windows.close_display()
 
 
 def main(address, mode):
@@ -280,8 +258,6 @@ def main(address, mode):
         ], check=True, timeout=20)
     with tempfile.TemporaryDirectory(prefix="torrplay-fedora-desktop-") as temporary:
         work = Path(temporary)
-        # The native client inherits this before either Help launcher runs.
-        os.environ["TORRPLAY_HELP_RESULT"] = str(work / "help-opened")
         if mode == "connection":
             with packaged_client(address):
                 return
@@ -289,13 +265,11 @@ def main(address, mode):
             with smoke.local_tracker(SEED_PORT) as announce:
                 for name in ("test-pattern.webm", "test-pattern.mp4"):
                     play(driver, address, work, FIXTURES / name, announce)
-            check_help(work)
+            check_help()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--view-help":
-        show_help(sys.argv[2])
-    elif len(sys.argv) == 3:
+    if len(sys.argv) == 3:
         main(sys.argv[1], sys.argv[2])
     else:
         sys.exit(f"usage: {sys.argv[0]} SERVICE_ADDRESS desktop|connection")

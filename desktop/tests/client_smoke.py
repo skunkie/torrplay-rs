@@ -290,7 +290,10 @@ class ClientLifecycleTests(unittest.TestCase):
             )
 
         self.assertTrue(run_it("--version").stdout.startswith("torrplay-client "))
-        self.assertTrue(run_it("--help").stdout.startswith("Usage: torrplay-client"))
+        help_output = run_it("--help")
+        self.assertEqual(help_output.returncode, 0)
+        self.assertTrue(help_output.stdout.startswith("Usage: torrplay-client"))
+        self.assertRegex(help_output.stdout, r"--offline-help[^\n]+Use as the only argument\.")
         self.assertEqual(run_it("--data-dir", "/invented").returncode, 2)
 
 

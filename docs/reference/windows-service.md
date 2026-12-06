@@ -106,6 +106,17 @@ Restart the service after the operation succeeds:
 
 ## Troubleshoot the optional client {#troubleshooting}
 
+Open **TorrPlay Service Help** from Start to use the viewer offline,
+even while the service is stopped. If the viewer cannot start, open
+`help\index.html` in the installation folder.
+
+If the WebView2 Runtime is missing or damaged, use a computer with
+internet access to download the **Evergreen Standalone Installer** from
+Microsoft's WebView2 Runtime download page
+(`developer.microsoft.com/en-us/microsoft-edge/webview2/`). Choose the
+version for your Windows device (**x64** or **ARM64**), copy the installer
+to that device, and run it as an administrator.
+
 If you installed TorrPlay Client, open it from Start. Press **F1** while the
 client is focused to open this guide. The client checks
 that the listener at the selected address and port belongs to the running

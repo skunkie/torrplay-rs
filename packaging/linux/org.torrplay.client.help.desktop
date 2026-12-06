@@ -6,7 +6,7 @@
 Type=Application
 Name=TorrPlay Client Help
 Name[ru]=Справка по клиенту TorrPlay
-Exec=xdg-open /usr/share/doc/torrplay-client/help/index.html
+Exec=torrplay-client --offline-help
 Icon=org.torrplay.client.help
 Terminal=false
 Categories=AudioVideo;Video;

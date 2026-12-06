@@ -52,8 +52,8 @@ settings file. A torrent file or magnet URI opens on the add page, in the
 running client if there is one.
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print the version
+  -h, --help      Print help
+  -V, --version   Print the version
 ";
 
 /// What the command line asks for.
@@ -287,6 +287,8 @@ pub fn main() -> ExitCode {
         Ok(Command::Open(requests)) => requests,
         Ok(Command::Help) => {
             print!("{USAGE}");
+            #[cfg(any(target_os = "linux", windows))]
+            println!("{}", crate::help_viewer::USAGE_OPTION);
             return ExitCode::SUCCESS;
         }
         Ok(Command::Version) => {

@@ -396,11 +396,10 @@ after the product, `torr-play`, with no setting for it, so
 
 Both packages include the standalone **TorrPlay Help** guide with the
 application version. The app's 32-pixel title bar follows the web
-interface's theme. Its **Help** button opens the packaged guide in the
-system's HTML handler through `xdg-open`. The Debian package depends on
-`xdg-utils`. The AppImage uses the host's `xdg-open` and copies the guide
-to `~/TorrPlay Help` so the browser can read it after the AppImage closes.
-It reuses the same copy while the guide content stays the same.
+interface's theme. Its **Help** button opens the dedicated viewer. The
+AppImage stages both languages under `~/TorrPlay Help`. If the viewer
+cannot open, choose **Open in browser** to read the staged guide after
+the AppImage closes. The Debian package supplies `xdg-utils` for recovery.
 The Debian package installs the guide at
 `/usr/share/doc/torrplay/help/index.html`. To read it without launching the
 AppImage, run `./torrplay.AppImage --appimage-extract` and open
@@ -546,9 +545,9 @@ checks the target and installer version before bundling the page.
 
 After installation, open **TorrPlay Help** from Start (**Справка TorrPlay**
 on a Russian Windows desktop), or press **F1** while TorrPlay is focused.
-Both open `help\index.html` from the install directory with the default
-HTML handler, even offline. The installed `torrplay.exe --help` also prints
-the page's absolute path.
+Both open the dedicated viewer offline. If the viewer cannot start, open
+the HTML guide at the path shown in the recovery dialog. The installed
+`torrplay.exe --help` also prints the English guide's absolute path.
 Setup preserves user-owned Help shortcuts in Start and updates its own shortcut
 when the installation directory changes. It uses the other Help shortcut name
 when a user-owned shortcut occupies the preferred name and the alternate is
@@ -561,10 +560,11 @@ machine's registry and checks that the installer refuses, then installs the
 application, checks its files, versions, and shortcuts, verifies that a
 silent install leaves the startup settings alone, and starts the application
 with a configured download directory and hostname before uninstalling it.
-It also checks the HTML, shortcut target, CLI help path, and removal in a
-custom directory containing spaces and non-ASCII characters. It exercises
-silent installs without shortcuts, Start menu name collisions, and Help
-shortcut cleanup after relocation or a locked shortcut.
+It also checks the HTML, shortcut target and arguments, CLI help path, and
+removal in a custom directory containing spaces and non-ASCII characters.
+It exercises silent installs without shortcuts, Start menu name collisions,
+and Help shortcut cleanup after relocation or a locked shortcut. It
+verifies that setup and uninstall preserve a shortcut repurposed in place.
 It changes the system and needs an elevated PowerShell, so CI runs it on
 disposable `windows-latest` and `windows-11-arm` runners, in the application
 installer jobs.
@@ -764,12 +764,10 @@ The client package command verifies the staged HTML at
 It accepts a reference staged by CI or generated locally with `stage-help`.
 The page must match the Debian client target and the full package version,
 including the Debian revision. The Linux client has a separate 32-pixel title
-bar that follows the web interface's theme. After installation, click **Help**
-in the title bar to open
-`/usr/share/doc/torrplay-client/help/index.html` in the system's HTML handler.
-If the service is stopped and the client window cannot open, choose
-**TorrPlay Client Help** from the applications menu. That launcher uses
-`xdg-open` from `xdg-utils`. Both routes work offline.
+bar that follows the web interface's theme. Use **Help** in that bar or
+**TorrPlay Client Help** in the applications menu to open the viewer
+offline. The applications menu also works while the service is stopped.
+For manual recovery, open `/usr/share/doc/torrplay-client/help/index.html`.
 
 The package smoke test requires `desktop-file-utils`. It checks the installed
 HTML and its links, the launcher target, the settings conffile, and what
@@ -826,9 +824,9 @@ when absent and applies the systemd preset. Run
 `sudo systemctl enable --now torrplay` to start the service now and at boot.
 The service RPM includes a firewalld profile for the default ports. Use the
 `torrplay(1)` man page to enable it in the appropriate zone.
-The client includes its man page and opens
-`/usr/share/doc/torrplay-client/help/index.html` through the title-bar
+The client includes its man page. Open the viewer with the title-bar
 **Help** button or the **TorrPlay Client Help** applications-menu entry.
+For manual recovery, open `/usr/share/doc/torrplay-client/help/index.html`.
 
 ### Migrating a hand installation to the Fedora RPM
 
@@ -922,9 +920,9 @@ The tests run as an ordinary user on an isolated X11 display after the guest
 disconnects its external network. The installed client plays VP9/Opus
 WebM and H.264/AAC MP4 served by the installed service from a synthetic
 loopback swarm. The test verifies decoded video and records audio through
-the session's PipeWire monitor. The title-bar **Help** button and the
-installed applications-menu entry both open the local HTML through the test
-user's configured HTML handler, which renders the page in WebKitGTK.
+the session's PipeWire monitor. The test checks that the title-bar
+**Help** button and the installed applications-menu entry both open the
+dedicated viewer and load the bundled guide.
 
 The job validates the installed references and restarts the client after
 an upgrade and after a removal and reinstall. Each launch must discover
@@ -1010,10 +1008,8 @@ The AppImage includes the application edition's Help entry and icon for
 desktop integration. An unintegrated AppImage may show the shell's
 generic icon on Wayland.
 
-Set `TORRPLAY_PREVIEW_HELP=1` in the desktop application's environment to
-exercise its menu, F1 shortcut, or title-bar button with the viewer before
-the package rollout. The installed app normally opens the HTML guide during
-this validation. Launch the AppImage normally to test FUSE and with
+Use the installed Help menu, shortcut, or title-bar button to verify
+that it opens the viewer. Launch the AppImage normally to test FUSE and with
 `APPIMAGE_EXTRACT_AND_RUN=1` from a writable directory to test independent
 extraction. Set `TMPDIR` to an empty, writable directory for that run. Open
 Help, close the main window, and verify that Help remains usable. Close
@@ -1026,11 +1022,10 @@ the packaged image path as `TORRPLAY_SMOKE_APPIMAGE` on a host with FUSE.
 
 On a clean Windows 11 VM with a signed-in desktop, follow the
 [Windows MSI build and upgrade steps](#running-the-service-on-windows).
-Add `-PreviewHelpViewer` to both calls to `scripts/build-service-msi.ps1`,
-then run the smoke test with the same switch.
+Run the smoke test with `-TestHelpWindow` to exercise the viewer in that session.
 
 ```powershell
-scripts/test-windows-service.ps1 -Package target/msi/torrplay-service.msi -Upgrade $upgrade -PreviewHelpViewer
+scripts/test-windows-service.ps1 -Package target/msi/torrplay-service.msi -Upgrade $upgrade -TestHelpWindow
 ```
 
 The smoke test omits the optional Client feature and checks that
@@ -1227,9 +1222,9 @@ version from `target/reference/msi/upgrade/version.txt`. The build checks that
 the reference is the Windows service guide and matches the selected version.
 
 Open **TorrPlay Service Help** from Start. The shortcut is available to all
-users, including when the service is installed without the client. It opens
-`help\index.html` from the selected program directory with the system's HTML
-handler. Press **F1** while TorrPlay Client is focused to open the same guide.
+users, including when the service is installed without the client. The
+shortcut and **F1** in TorrPlay Client open the dedicated viewer. If it
+cannot start, open `help\index.html` from the selected program directory.
 From the program directory, `.\torrplay.exe --help` prints the absolute path.
 
 With `-Package`, the service test installs the MSI and uses `-Upgrade`
@@ -1245,9 +1240,9 @@ checks that a standard user can read the shortcut and guide with the service
 installed alone in a custom directory, and checks that upgrades replace the
 guide and removal deletes it and its shortcut. With `-Wizard`, the test also
 uses Node.js 24 to send **F1** through the installed client's WebView2 and
-checks that Windows accepts the request to open the guide. CI builds the
-upgrade MSI with the next patch version, matching help, and a distinct
-notice fixture.
+verifies that a new Help viewer shows the guide's language link and search
+field. CI builds the upgrade MSI with the next patch version, matching
+help, and a distinct notice fixture.
 The service installer jobs test both packages on disposable `windows-latest`
 and `windows-11-arm` runners.
 
@@ -1343,9 +1338,10 @@ Open the resulting image in Finder with the path bar and status bar visible.
 Check that both icons and labels fit without scrolling, then drag TorrPlay
 onto Applications. Confirm that Finder copies the app.
 
-Use **Help → TorrPlay Help** to open the reference in the system's HTML
-handler. If the app cannot start, select **Show Package Contents** on
-`TorrPlay.app` in Finder and open `Contents/Resources/help/index.html`. The
+Use **Help → TorrPlay Help** to open the dedicated viewer. To open just
+Help from Terminal, run the bundle executable with `--offline-help`. For
+HTML recovery, select **Show Package Contents** on `TorrPlay.app` in
+Finder and open `Contents/Resources/help/index.html`. The
 path is also printed in startup diagnostics for the bundled application.
 
 For manual acceptance, disconnect the network and open help from the menu

@@ -192,12 +192,10 @@ the bundler's when the Tauri CLI is upgraded.
                 {{/each~}}
                 {{/each~}}
             </Component>
-            <?if $(env.TAURI_TORRPLAY_PREVIEW_HELP) = "1" ?>
             <Component Id="TorrPlayServiceHelpViewer" Guid="*" Win64="$(var.Win64)">
                 <File Id="TorrPlayServiceHelpExecutable" Name="torrplay-help.exe"
                       Source="{{main_binary_path}}" KeyPath="yes" Checksum="yes" />
             </Component>
-            <?endif?>
             {{#each binaries as |bin| ~}}
             <Component Id="{{ bin.id }}" Guid="{{bin.guid}}" Win64="$(var.Win64)">
                 <File Id="Bin_{{ bin.id }}" Source="{{bin.path}}" KeyPath="yes"/>
@@ -253,15 +251,9 @@ the bundler's when the Tauri CLI is upgraded.
         <DirectoryRef Id="ProgramMenuFolder">
             <!-- Non-advertised shortcuts need a registry key path of their own. -->
             <Component Id="TorrPlayServiceHelpShortcut" Guid="*" Win64="$(var.Win64)">
-                <?if $(env.TAURI_TORRPLAY_PREVIEW_HELP) = "1" ?>
                 <Shortcut Id="TorrPlayServiceHelpLink" Name="TorrPlay Service Help"
                           Target="[#TorrPlayServiceHelpExecutable]" Arguments="--offline-help"
                           WorkingDirectory="INSTALLDIR" Icon="TorrPlayHelp.ico" IconIndex="0" />
-                <?else?>
-                <Shortcut Id="TorrPlayServiceHelpLink" Name="TorrPlay Service Help"
-                          Target="[#TorrPlayServiceHelpFile]"
-                          WorkingDirectory="INSTALLDIR" Icon="TorrPlayHelp.ico" IconIndex="0" />
-                <?endif?>
                 <RegistryValue Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}"
                                Name="Service Help Shortcut" Type="integer" Value="1" KeyPath="yes" />
             </Component>
@@ -290,9 +282,7 @@ the bundler's when the Tauri CLI is upgraded.
             <ComponentRef Id="RegistryEntries"/>
             <ComponentRef Id="CMP_UninstallShortcut" />
             <ComponentRef Id="TorrPlayServiceHelpShortcut" />
-            <?if $(env.TAURI_TORRPLAY_PREVIEW_HELP) = "1" ?>
             <ComponentRef Id="TorrPlayServiceHelpViewer" />
-            <?endif?>
             {{#each component_group_refs as |id| ~}}
             <ComponentGroupRef Id="{{ id }}"/>
             {{/each~}}
