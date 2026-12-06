@@ -4,10 +4,16 @@
 
 set -euo pipefail
 
-if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
-    echo "Build TorrPlayer on an Apple Silicon Mac." >&2
+if [[ "$(uname -s)" != Darwin ]]; then
+    echo "Build TorrPlayer on a Mac." >&2
     exit 1
 fi
+arch=$(uname -m)
+case "$arch" in
+    arm64) target=aarch64-apple-darwin ;;
+    x86_64) target=x86_64-apple-darwin ;;
+    *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
+esac
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo"
@@ -24,10 +30,10 @@ if [[ ! -f "$mpv_includedir/mpv/render.h" || ! -f "$mpv_libdir/libmpv.dylib" ]];
 fi
 target_dir="$repo/target/gpui-player"
 out="$repo/target/torrplayer-macos"
-export MACOSX_DEPLOYMENT_TARGET=15.0
+export MACOSX_DEPLOYMENT_TARGET=26.0
 
 cargo build --locked --release --manifest-path player/Cargo.toml \
-    --target aarch64-apple-darwin --target-dir "$target_dir"
+    --target "$target" --target-dir "$target_dir"
 
 mkdir -p "$out"
 staging=$(mktemp -d "$out/.bundle.XXXXXX")
@@ -41,11 +47,11 @@ mkdir -p "$executables" "$renderer_app/Contents/MacOS" "$contents/Resources"
 cp player/macos-renderer.plist "$renderer_app/Contents/Info.plist"
 cp desktop/icons/torrplayer.icns "$contents/Resources/TorrPlayer.icns"
 
-xcrun clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror \
+xcrun clang -arch "$arch" -std=c11 -O2 -Wall -Wextra -Werror \
     -I "$mpv_includedir" player/mpv-surface.c -L "$mpv_libdir" -lmpv \
     -Wl,-headerpad_max_install_names "-Wl,-rpath,$mpv_libdir" \
     -o "$renderer"
-install -m 755 "$target_dir/aarch64-apple-darwin/release/torrplayer" \
+install -m 755 "$target_dir/$target/release/torrplayer" \
     "$executables/torrplayer"
 
 cat > "$contents/Info.plist" <<'EOF'
@@ -65,7 +71,7 @@ cat > "$contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
-    <string>15.0</string>
+    <string>26.0</string>
 </dict>
 </plist>
 EOF
@@ -76,9 +82,9 @@ mkdir "$catalog"
 xcrun actool "$staging/Icon.icon" --compile "$catalog" \
     --output-format human-readable-text --notices --warnings \
     --output-partial-info-plist "$catalog/Info.plist" \
-    --app-icon Icon --include-all-app-icons --accent-color AccentColor \
+    --app-icon Icon --include-all-app-icons \
     --enable-on-demand-resources NO --development-region en \
-    --target-device mac --minimum-deployment-target 26.0 --platform macosx
+    --target-device mac --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" --platform macosx
 icon_name=$(assetutil --info "$catalog/Assets.car" | python3 -c '
 import json, sys
 for asset in json.load(sys.stdin):
@@ -93,7 +99,8 @@ plutil -insert CFBundleIconName -string "$icon_name" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist" "$renderer_app/Contents/Info.plist"
 bash scripts/check-macos-icon.sh "$app" desktop/icons/torrplayer.icns
 cellar=$(brew --cellar)
-python3 scripts/bundle-macos-player-libraries.py "$contents" "$cellar" "$staging/homebrew-kegs.txt"
+python3 scripts/bundle-macos-player-libraries.py "$arch" "$contents" "$cellar" \
+    "$staging/homebrew-kegs.txt"
 runtime_notices="$contents/Resources/runtime-notices"
 mkdir -p "$runtime_notices"
 {

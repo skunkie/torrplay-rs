@@ -1,0 +1,100 @@
+// !$*UTF8*$!
+// SPDX-FileCopyrightText: 2026 TorrPlay
+// SPDX-License-Identifier: MIT
+{
+  archiveVersion = 1;
+  classes = {};
+  objectVersion = 56;
+  objects = {
+    A10000000000000000000001 = {
+      isa = PBXProject;
+      buildConfigurationList = A10000000000000000000008;
+      compatibilityVersion = "Xcode 14.0";
+      developmentRegion = en;
+      knownRegions = (en, Base);
+      mainGroup = A10000000000000000000002;
+      productRefGroup = A10000000000000000000003;
+      projectDirPath = "";
+      projectRoot = "";
+      targets = (A10000000000000000000004);
+    };
+    A10000000000000000000002 = {
+      isa = PBXGroup;
+      children = (A10000000000000000000005, A10000000000000000000003);
+      sourceTree = "<group>";
+    };
+    A10000000000000000000003 = {
+      isa = PBXGroup;
+      children = (A10000000000000000000006);
+      name = Products;
+      sourceTree = "<group>";
+    };
+    A10000000000000000000004 = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = A10000000000000000000009;
+      buildPhases = (A10000000000000000000007);
+      buildRules = ();
+      dependencies = ();
+      name = ChooserSmoke;
+      productName = ChooserSmoke;
+      productReference = A10000000000000000000006;
+      productType = "com.apple.product-type.bundle.ui-testing";
+    };
+    A10000000000000000000005 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = ChooserSmoke.swift;
+      sourceTree = "<group>";
+    };
+    A10000000000000000000006 = {
+      isa = PBXFileReference;
+      explicitFileType = wrapper.cfbundle;
+      path = ChooserSmoke.xctest;
+      sourceTree = BUILT_PRODUCTS_DIR;
+    };
+    A10000000000000000000007 = {
+      isa = PBXSourcesBuildPhase;
+      buildActionMask = 2147483647;
+      files = (A1000000000000000000000A);
+      runOnlyForDeploymentPostprocessing = 0;
+    };
+    A10000000000000000000008 = {
+      isa = XCConfigurationList;
+      buildConfigurations = (A1000000000000000000000B);
+      defaultConfigurationIsVisible = 0;
+      defaultConfigurationName = Debug;
+    };
+    A10000000000000000000009 = {
+      isa = XCConfigurationList;
+      buildConfigurations = (A1000000000000000000000C);
+      defaultConfigurationIsVisible = 0;
+      defaultConfigurationName = Debug;
+    };
+    A1000000000000000000000A = {
+      isa = PBXBuildFile;
+      fileRef = A10000000000000000000005;
+    };
+    A1000000000000000000000B = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        MACOSX_DEPLOYMENT_TARGET = 26.0;
+        SDKROOT = macosx;
+        SWIFT_VERSION = 5.0;
+      };
+      name = Debug;
+    };
+    A1000000000000000000000C = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        ALWAYS_SEARCH_USER_PATHS = NO;
+        CODE_SIGN_IDENTITY = "-";
+        COPY_PHASE_STRIP = NO;
+        GENERATE_INFOPLIST_FILE = YES;
+        PRODUCT_BUNDLE_IDENTIFIER = org.torrplay.chooser-smoke;
+        PRODUCT_NAME = "$(TARGET_NAME)";
+      };
+      name = Debug;
+    };
+  };
+  rootObject = A10000000000000000000001;
+}

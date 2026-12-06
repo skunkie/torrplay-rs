@@ -1498,12 +1498,12 @@ scripts/test-windows-service.ps1 @testOptions
 
 ### Developing TorrPlayer on Apple Silicon
 
-Build on an Apple Silicon Mac with Xcode 26 or later and its Metal
-toolchain, the Rust Apple Silicon target, Python 3.11 or later, and
-Homebrew's libmpv. The build creates an ad hoc signed `TorrPlayer.app`
-with the renderer helper and its private libmpv libraries. CI installs
-mpv and FFmpeg from the Homebrew core revision pinned in the Apple
-Silicon packaging job.
+Build on an Apple Silicon Mac running macOS 26 or later. Install Xcode 26
+or later and its Metal toolchain, the Rust Apple Silicon target, Python
+3.11 or later, and Homebrew's libmpv. The build creates an ad hoc signed
+`TorrPlayer.app` with the renderer helper and its private libmpv libraries.
+CI installs mpv and FFmpeg from the Homebrew core revision pinned in the
+Apple Silicon packaging job.
 
 ```sh
 rustup target add aarch64-apple-darwin
@@ -1590,9 +1590,10 @@ For startup failure, run the same Python command with
 when it shows the playback error. Verify a nonzero exit status, no
 `closed` event, and no new `torrplay-mpv-surface` process left over.
 
-Repeat playback after moving the bundle to another directory on a test
-Mac without Homebrew. Use the integrated DMG below to check desktop
-player selection, authenticated handoff, and profile-based resume.
+Use an Apple Silicon test Mac running macOS 26 or later without Homebrew.
+Move the bundle to another directory on that Mac and repeat playback.
+Use the integrated DMG below to check desktop player selection,
+authenticated handoff, and profile-based resume.
 
 ### Apple Silicon package with TorrPlayer
 
@@ -1662,6 +1663,45 @@ enabled and a test torrent whose seeder you can pause and restart.
 
 The universal macOS package also offers the installed application picker.
 The package with bundled TorrPlayer targets Apple Silicon on macOS 26 or later.
+
+### Intel macOS package validation
+
+The **macOS DMG validation** workflow runs on pull requests that change the
+desktop app, player, macOS packaging, or related checks. It also supports
+manual dispatch. One Linux job prepares the web bundle and macOS Help. Native
+jobs for Apple Silicon and Intel check each mounted DMG, start the desktop
+application, and play a local fixture through TorrPlayer.
+Both select and launch TorrPlayer through the same desktop chooser test
+using Xcode UI automation. On success they upload
+`validation-macos-arm64-dmg` or `validation-macos-x86_64-dmg` with its
+matching runtime source archive. Release CI runs its standard package checks.
+
+Build an Intel test image on an Intel Mac running macOS 26 with Xcode 26.
+Prepare the web bundle, offline Help, and DMG tools as for the Apple
+Silicon package. Use the Homebrew core revision pinned by the
+[macOS TorrPlayer workflow](../.github/workflows/macos-torrplayer-package.yml).
+Use the workflow's Intel Homebrew core snapshot and disable Homebrew API
+installs. That snapshot still has compatible Intel Sonoma bottles for mpv
+and FFmpeg that can run on Tahoe.
+
+```sh
+export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1
+brew install --formula --force-bottle homebrew/core/mpv homebrew/core/ffmpeg
+rustup target add x86_64-apple-darwin
+bash scripts/build-torrplayer-macos.sh
+bash scripts/build-application-macos.sh target/dmg/TorrPlay-x86_64.dmg \
+  target/torrplayer-macos/TorrPlayer.app
+```
+
+On a clean Intel Mac without Homebrew, verify the mounted image's code
+signature and run the
+[packaged playback checks](#apple-silicon-package-with-torrplayer).
+Check startup, authenticated preload and handoff, visible video and
+overlays, seeking, progress recovery, and shutdown. Before distributing
+the image, collect the matching Homebrew runtime sources and notices using
+`scripts/archive-macos-player-sources.sh` with `HOMEBREW_CORE_REVISION` set
+to the pinned checkout. The Intel archive is
+`torrplayer-macos-x86_64-runtime-source.tar.gz`.
 
 ### macOS unnotarized updates
 
