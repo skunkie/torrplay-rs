@@ -1304,10 +1304,13 @@ reinstall preserve the settings file.
 
 CI builds the production web bundle once per run. Browser and packaging jobs
 download that bundle. The Ubuntu 24.04 service and application packages also
-share the release service executable for their architecture. Each package
-still goes through its own install and runtime checks. The web bundle, package
-notices, and Ubuntu executables are kept for 30 days so individual jobs can
-reuse them on reruns. Package reference artifacts expire after seven days.
+share the release service executable for their architecture. The Windows
+application NSIS and service MSI installers share the TorrPlayer runtime
+built for their architecture. Each package still goes through its own
+install and runtime checks. The web bundle, package notices, Ubuntu
+executables, and Windows TorrPlayer runtimes are kept for 30 days so
+individual jobs can reuse them on reruns. Package reference artifacts expire
+after seven days.
 After they expire, rerun the full workflow to regenerate the references for
 packaging jobs that need them.
 
