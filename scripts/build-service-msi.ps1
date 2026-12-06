@@ -24,6 +24,8 @@ generating it. The bundler downloads
 WiX itself and checks it against the hash it carries.
 PreviewHelpViewer includes the independent viewer in the required Service
 feature and targets it from the all-users shortcut for native testing.
+TorrPlayer supplies the staged Windows x64 companion for the optional client
+feature. Omit it for packages without that feature.
 
   scripts\build-service-msi.ps1 target\msi\torrplay-service.msi
 #>
@@ -34,7 +36,8 @@ param(
     [string] $Version,
     [string] $Notices,
     [string] $HelpFile = 'target/reference/msi/help/index.html',
-    [switch] $PreviewHelpViewer
+    [switch] $PreviewHelpViewer,
+    [string] $TorrPlayer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,6 +56,17 @@ if ($Version) { $checkHelp += @('--version', $Version) }
 Invoke-Checked python $checkHelp
 $helpPath = (Resolve-Path -LiteralPath $HelpFile).Path
 $russianHelpPath = Join-Path (Split-Path -Parent $helpPath) 'ru/index.html'
+$playerPath = $null
+if ($TorrPlayer) {
+    $target = (rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
+    if ($target -ne 'x86_64-pc-windows-msvc') { throw 'TorrPlayer requires a Windows x64 service installer.' }
+    $playerPath = (Resolve-Path -LiteralPath $TorrPlayer).Path
+    foreach ($file in 'torrplayer.exe', 'torrplay-mpv-surface.exe', 'libmpv-2.dll', 'LICENSE.LGPL', 'NATIVE-NOTICES.txt') {
+        if (-not (Test-Path -LiteralPath (Join-Path $playerPath $file) -PathType Leaf)) {
+            throw "The TorrPlayer runtime is missing $file."
+        }
+    }
+}
 
 $repository = (Get-Location).Path
 # The variables this sets, which a script shares with the session that runs
@@ -60,7 +74,8 @@ $repository = (Get-Location).Path
 $variables = @('CARGO_TARGET_DIR', 'TAURI_TORRPLAY_SERVICE_EXE', 'TAURI_TORRPLAY_SETTINGS_TEMPLATE',
     'TAURI_TORRPLAY_SETTINGS_ACTION', 'TAURI_TORRPLAY_LICENSE', 'TAURI_TORRPLAY_LICENSE_RTF',
     'TAURI_TORRPLAY_NOTICES', 'TAURI_TORRPLAY_SERVICE_HELP', 'TAURI_TORRPLAY_SERVICE_HELP_RU',
-    'TAURI_TORRPLAY_HELP_ICON', 'TAURI_TORRPLAY_PREVIEW_HELP')
+    'TAURI_TORRPLAY_HELP_ICON', 'TAURI_TORRPLAY_PREVIEW_HELP',
+    'TAURI_TORRPLAY_MSI_WITH_PLAYER', 'TAURI_TORRPLAY_MSI_PLAYER')
 $saved = @{}
 foreach ($variable in $variables) {
     $saved[$variable] = [Environment]::GetEnvironmentVariable($variable)
@@ -73,7 +88,9 @@ try {
     if ($Notices) {
         Copy-Item -LiteralPath $Notices -Destination $noticePath
     } else {
-        Invoke-Checked python @('scripts/build-notices.py', $noticePath)
+        $noticeArguments = @('scripts/build-notices.py', $noticePath)
+        if ($playerPath) { $noticeArguments += @('--gpui-target', $target) }
+        Invoke-Checked python $noticeArguments
     }
     # The fragment's sources, which candle reads from the environment; the
     # bundler passes it only variables whose names start with TAURI.
@@ -86,6 +103,8 @@ try {
     $env:TAURI_TORRPLAY_SERVICE_HELP_RU = $russianHelpPath
     $env:TAURI_TORRPLAY_HELP_ICON = Join-Path $repository 'desktop/icons/help.ico'
     $env:TAURI_TORRPLAY_PREVIEW_HELP = if ($PreviewHelpViewer) { '1' } else { '0' }
+    $env:TAURI_TORRPLAY_MSI_WITH_PLAYER = if ($playerPath) { '1' } else { '0' }
+    [Environment]::SetEnvironmentVariable('TAURI_TORRPLAY_MSI_PLAYER', $playerPath)
 
     # Give WiX the RTF directly so Tauri does not convert it as plain text.
     $license = [IO.File]::ReadAllText($env:TAURI_TORRPLAY_LICENSE)
@@ -112,8 +131,9 @@ try {
     }
     Push-Location desktop
     try {
+        $features = if ($playerPath) { 'windows-client-player' } else { 'client' }
         Invoke-Checked cargo (@('tauri', 'build', '--bundles', 'msi') + $configs +
-            @('--', '--locked', '--no-default-features', '--features', 'client'))
+            @('--', '--locked', '--no-default-features', '--features', $features))
     } finally {
         Pop-Location
         if ($versionConfig) { Remove-Item -Path $versionConfig }

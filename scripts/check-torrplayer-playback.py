@@ -4,15 +4,18 @@
 
 """Verify that a packaged TorrPlayer plays a local fixture and shuts down."""
 
+import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
 import select
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Thread
 import time
 
@@ -120,14 +123,139 @@ def check_playback(executable, url):
             raise
 
 
+def assert_msi_upgrade_waits_for_player(upgrade):
+    with TemporaryDirectory(prefix="torrplay-busy-upgrade-") as directory:
+        log = Path(directory) / "setup.log"
+        setup = subprocess.run(
+            ["msiexec.exe", "/i", upgrade, "/qn", "/norestart", "/l*v", log],
+            timeout=60,
+        )
+        output = log.read_bytes()
+        message = "Close TorrPlayer and try again."
+        if setup.returncode != 1603 or not any(
+            message.encode(encoding) in output for encoding in ("ascii", "utf-16-le")
+        ):
+            raise RuntimeError(
+                f"MSI upgrade should refuse during playback and identify TorrPlayer, "
+                f"got status {setup.returncode}"
+            )
+    print("The MSI refused the upgrade while TorrPlayer was playing and named the blocker.")
+
+
+def check_windows_playback(executable, url, upgrade=None):
+    import ctypes
+    from ctypes import wintypes
+
+    # Ask the Windows shell for the executable's embedded icon groups.
+    extract_icons = ctypes.WinDLL("shell32").ExtractIconExW
+    extract_icons.argtypes = (
+        wintypes.LPCWSTR, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
+    )
+    extract_icons.restype = wintypes.UINT
+    if extract_icons(str(executable), -1, None, None, 0) != 1:
+        raise RuntimeError("The installed TorrPlayer executable has no application icon")
+
+    renderer = "torrplay-mpv-surface.exe"
+
+    def renderer_running():
+        output = subprocess.check_output(
+            ["tasklist.exe", "/FI", f"IMAGENAME eq {renderer}", "/FO", "CSV", "/NH"],
+            timeout=5,
+        )
+        return f'"{renderer}"'.encode() in output.lower()
+
+    if renderer_running():
+        raise RuntimeError("Close any running TorrPlayer before running the playback smoke test")
+    with subprocess.Popen(
+        [executable, "--desktop-session", "0"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=os.environ | {"TORRPLAYER_DIAGNOSTICS": "1"},
+    ) as player:
+        lines = Queue()
+
+        def read_output():
+            for line in player.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        reader = Thread(target=read_output, daemon=True)
+        reader.start()
+        try:
+            player.stdin.write(f"{url}\n".encode())
+            player.stdin.flush()
+            frame = position = False
+            deadline = time.monotonic() + 30
+            while not (frame and position) and (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    line = lines.get(timeout=remaining)
+                except Empty:
+                    break
+                if line is None:
+                    raise RuntimeError("TorrPlayer exited before producing a frame and progress")
+                if line.startswith(b"{"):
+                    event = json.loads(line)
+                    if event["event"] == "position":
+                        position |= 0 < event["position"] <= event["duration"]
+                else:
+                    print(line.decode(errors="replace").rstrip())
+                    frame |= line.rstrip() == b"TorrPlayer received its first video frame"
+            if not (frame and position):
+                raise TimeoutError(f"TorrPlayer playback timed out (frame={frame}, position={position})")
+
+            if upgrade is not None:
+                assert_msi_upgrade_waits_for_player(upgrade)
+                if player.poll() is not None or not renderer_running():
+                    raise RuntimeError("MSI setup stopped active playback")
+
+            player.stdin.close()
+            if player.wait(timeout=15):
+                raise RuntimeError(f"TorrPlayer exited with status {player.returncode}")
+            reader.join(timeout=5)
+            if reader.is_alive():
+                raise RuntimeError("TorrPlayer left its output open after exiting")
+            events = [json.loads(line) for line in iter(lines.get_nowait, None) if line.startswith(b"{")]
+            if sum(event["event"] == "closed" for event in events) != 1:
+                raise RuntimeError("TorrPlayer did not report exactly one clean close")
+            if renderer_running():
+                raise RuntimeError("TorrPlayer left a renderer process running")
+        finally:
+            if player.poll() is None:
+                try:
+                    subprocess.run(
+                        ["taskkill.exe", "/F", "/T", "/PID", str(player.pid)],
+                        timeout=5,
+                        check=False,
+                    )
+                finally:
+                    player.kill()
+            reader.join(timeout=5)
+
+
 def main():
-    executable, fixture = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("--check-msi-upgrade", type=Path)
+    arguments = parser.parse_args()
+    executable = arguments.executable.resolve(strict=True)
+    fixture = arguments.fixture.resolve(strict=True)
+    upgrade = arguments.check_msi_upgrade
+    if upgrade is not None:
+        if sys.platform != "win32":
+            parser.error("--check-msi-upgrade requires Windows")
+        upgrade = upgrade.resolve(strict=True)
     handler = fixture_handler(fixture.read_bytes())
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         serving = Thread(target=server.serve_forever)
         serving.start()
         try:
-            check_playback(executable, f"http://127.0.0.1:{server.server_port}/fixture.webm")
+            url = f"http://127.0.0.1:{server.server_port}/fixture.webm"
+            if sys.platform == "win32":
+                check_windows_playback(executable, url, upgrade)
+            else:
+                check_playback(executable, url)
         finally:
             server.shutdown()
             serving.join()

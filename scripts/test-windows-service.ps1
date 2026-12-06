@@ -43,6 +43,8 @@ param(
     [Parameter(ParameterSetName = 'Package')]
     [switch] $Wizard,
     [Parameter(ParameterSetName = 'Package')]
+    [switch] $WithTorrPlayer,
+    [Parameter(ParameterSetName = 'Package')]
     [switch] $PreviewHelpViewer
 )
 
@@ -125,7 +127,7 @@ function Assert-NoInstalledHelp {
     }
 }
 
-function Assert-ClientF1Help([string] $Client) {
+function Assert-ClientF1Help([string] $Client, [string] $PlaybackFixture) {
     $log = Join-Path $env:LOCALAPPDATA 'org.torrplay.client\logs\client.log'
     $helpFile = Join-Path $programDirectory 'help\index.html'
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -156,7 +158,9 @@ function Assert-ClientF1Help([string] $Client) {
             [Microsoft.Win32.RegistryValueKind]::String)
         $process = Start-Process -FilePath $Client -WorkingDirectory $env:SystemRoot -PassThru
         try {
-            & node (Join-Path $PSScriptRoot 'press-webview-f1.mjs') $port 'http://127.0.0.1:8642'
+            $arguments = @($port, 'http://127.0.0.1:8642')
+            if ($PlaybackFixture) { $arguments += @('--expect-torrplayer', $PlaybackFixture, $process.Id) }
+            & node (Join-Path $PSScriptRoot 'press-webview-f1.mjs') @arguments
             if ($LASTEXITCODE -ne 0 -or -not (Wait-Until {
                 (Test-Path -LiteralPath $log) -and
                     (Select-String -LiteralPath $log -SimpleMatch -Pattern 'opened offline help' |
@@ -607,6 +611,9 @@ try {
         }
         if (-not (Wait-Until { Test-Ready 8642 } 60)) { Fail 'the service alone did not become ready' }
         if (Test-Path -Path $client) { Fail 'the service alone came with the client' }
+        if (Test-Path -LiteralPath (Join-Path $programDirectory 'TorrPlayer')) {
+            Fail 'the service alone came with TorrPlayer'
+        }
         Assert-InstalledNotices $Package
         Assert-InstalledHelp $packageVersion
         Assert-HelpReadableByStandardUser
@@ -641,6 +648,9 @@ try {
         }
         if (-not (Wait-Until { Test-Ready 8642 } 60)) { Fail 'the upgraded service did not become ready' }
         if (Test-Path -Path $client) { Fail 'the upgrade added the client left out' }
+        if (Test-Path -LiteralPath (Join-Path $programDirectory 'TorrPlayer')) {
+            Fail 'the upgrade added TorrPlayer to the service-only install'
+        }
         Assert-InstalledNotices $Upgrade
         Assert-InstalledHelp $upgradeVersion
         if ($Wizard -and (Get-FileHash -LiteralPath $settings).Hash -ne $wizardSettingsHash) {
@@ -667,11 +677,32 @@ try {
     Assert-SilentSettings ($Wizard ? $wizardSettingsHash : $previousSettingsHash)
     if ($packaged) {
         if (-not (Test-Path -Path $client)) { Fail 'the MSI installed no client by default' }
+        $playerDirectory = Join-Path $programDirectory 'TorrPlayer'
+        if (Test-Path -LiteralPath $playerDirectory) { Fail 'the default MSI installed TorrPlayer' }
         Assert-InstalledNotices $Package
         Assert-InstalledHelp $packageVersion
         if ($Wizard) {
             Write-Host '== F1 in the installed client'
             Assert-ClientF1Help $client
+        }
+        if ($WithTorrPlayer) {
+            Write-Host '== add the optional TorrPlayer component to the installed client'
+            $code = Invoke-Msi @('/i', "`"$Package`"", 'ADDLOCAL=Service,Client,TorrPlayer')
+            if ($code -notin @(0, 3010)) { Fail "adding TorrPlayer exited with $code" }
+            if (-not (Wait-Until { Test-Ready 8642 } 60)) { Fail 'the service did not return after adding TorrPlayer' }
+            $player = Join-Path $playerDirectory 'torrplayer.exe'
+            $fixture = Join-Path $PSScriptRoot '../client/e2e/fixtures/test-pattern.webm'
+            Assert-ClientF1Help $client -PlaybackFixture $fixture
+            if (-not (Wait-Until { -not (Get-Process torrplayer, torrplay-mpv-surface -ErrorAction SilentlyContinue) } 15)) {
+                Fail 'the installed client left the native player running'
+            }
+            $serviceBeforeUpgrade = (Get-TorrPlay).ProcessId
+            & python (Join-Path $PSScriptRoot 'check-torrplayer-playback.py') $player $fixture --check-msi-upgrade $Upgrade
+            if ($LASTEXITCODE -ne 0) { Fail 'the installed TorrPlayer playback and busy upgrade check failed' }
+            if ((Get-TorrPlay).ProcessId -ne $serviceBeforeUpgrade) {
+                Fail 'the refused upgrade restarted the service'
+            }
+            Assert-InstalledHelp $packageVersion
         }
         if ((Get-TorrPlay).PathName -ne "`"$executable`" service") {
             Fail "the service runs $((Get-TorrPlay).PathName)"
@@ -732,6 +763,9 @@ try {
     if ($packaged) {
         Assert-InstalledNotices $Upgrade
         Assert-InstalledHelp $upgradeVersion
+        if ($WithTorrPlayer -and -not (Test-Path -LiteralPath $player -PathType Leaf)) {
+            Fail 'the upgrade removed the selected TorrPlayer component'
+        }
     }
     Assert-DownloadDirectory $downloadDir
     Assert-Hostname 8643 'torrplay' '200'

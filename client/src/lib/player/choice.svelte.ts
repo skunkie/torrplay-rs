@@ -23,6 +23,7 @@ interface Options {
   torrplayer_buffer: { preset: TorrPlayerBuffer; revision: number };
   installed: string | null;
   installed_configured: boolean;
+  installed_picker?: boolean;
   installed_active: boolean;
   external: boolean;
   torrplay_active?: boolean;

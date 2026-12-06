@@ -6,6 +6,14 @@ SPDX-License-Identifier: MIT
 
 <!-- include: getting-started.md -->
 
+## Как выбрать плеер {#player-choice}
+
+В Windows x64 выберите **TorrPlayer** в разделе **TorrPlay Client** на
+странице выбора компонентов. Плеер работает со службой на этом
+компьютере.
+
+<!-- include: torrplayer-buffer.md -->
+
 ## Управление службой {#service-administration}
 
 Установщик регистрирует службу `torrplay`. Чтобы проверить её состояние

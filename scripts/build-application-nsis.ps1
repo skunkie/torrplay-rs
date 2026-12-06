@@ -26,7 +26,8 @@ when given, supplies the prebuilt third-party notices to bundle.
 param(
     [Parameter(Mandatory)]
     [string] $Out,
-    [string] $Notices
+    [string] $Notices,
+    [string] $TorrPlayer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,18 @@ Set-StrictMode -Version Latest
 function Invoke-Checked([string] $Command, [string[]] $Arguments) {
     & $Command @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Command $Arguments exited with $LASTEXITCODE" }
+}
+
+$target = (rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
+$playerPath = $null
+if ($TorrPlayer) {
+    if ($target -ne 'x86_64-pc-windows-msvc') { throw 'TorrPlayer requires an x64 Windows installer.' }
+    $playerPath = (Resolve-Path -LiteralPath $TorrPlayer).Path
+    foreach ($file in 'torrplayer.exe', 'torrplay-mpv-surface.exe', 'libmpv-2.dll', 'LICENSE.LGPL', 'NATIVE-NOTICES.txt') {
+        if (-not (Test-Path -LiteralPath (Join-Path $playerPath $file) -PathType Leaf)) {
+            throw "The TorrPlayer runtime is missing $file."
+        }
+    }
 }
 
 if (-not (Test-Path -Path 'client/dist/index.html')) {
@@ -59,9 +72,10 @@ if ($Notices) {
         Copy-Item -LiteralPath $sourceNotices.FullName -Destination $destination
     }
 } else {
-    Invoke-Checked python @('scripts/build-notices.py', $noticesFile)
+    $noticeArguments = @('scripts/build-notices.py', $noticesFile)
+    if ($playerPath) { $noticeArguments += @('--gpui-target', $target) }
+    Invoke-Checked python $noticeArguments
 }
-$target = (rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
 New-Item -ItemType Directory -Force -Path 'desktop/binaries' | Out-Null
 Copy-Item -Path 'target/release/torrplay.exe' -Destination "desktop/binaries/torrplay-$target.exe"
 
@@ -69,13 +83,26 @@ $bundles = 'desktop/target/release/bundle/nsis'
 Remove-Item -Recurse -Force -Path $bundles -ErrorAction SilentlyContinue
 $settingsCheckVariable = 'TAURI_TORRPLAY_SETTINGS_CHECK_EXE'
 $savedSettingsCheck = [Environment]::GetEnvironmentVariable($settingsCheckVariable)
+$playerVariable = 'TAURI_TORRPLAY_PLAYER_FILE_PREFIX'
+$savedPlayer = [Environment]::GetEnvironmentVariable($playerVariable)
+$includePlayerVariable = 'TAURI_TORRPLAY_WITH_PLAYER'
+$savedIncludePlayer = [Environment]::GetEnvironmentVariable($includePlayerVariable)
 Push-Location desktop
 try {
     $env:TAURI_TORRPLAY_SETTINGS_CHECK_EXE = (Resolve-Path '../target/release/torrplay.exe').Path
+    if ($playerPath) {
+        $playerFilePrefix = $playerPath.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+        [Environment]::SetEnvironmentVariable($playerVariable, $playerFilePrefix)
+    } else {
+        [Environment]::SetEnvironmentVariable($playerVariable, $null)
+    }
+    [Environment]::SetEnvironmentVariable($includePlayerVariable, $(if ($playerPath) { '1' } else { '0' }))
     Invoke-Checked cargo @('tauri', 'build', '--bundles', 'nsis', '--config', 'tauri.bundle.conf.json',
         '--config', 'tauri.notices.conf.json', '--config', 'tauri.nsis-help.conf.json', '--', '--locked')
 } finally {
     [Environment]::SetEnvironmentVariable($settingsCheckVariable, $savedSettingsCheck)
+    [Environment]::SetEnvironmentVariable($playerVariable, $savedPlayer)
+    [Environment]::SetEnvironmentVariable($includePlayerVariable, $savedIncludePlayer)
     Pop-Location
 }
 $built = @(Get-ChildItem -Path $bundles -Filter '*.exe' -File)

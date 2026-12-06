@@ -111,6 +111,36 @@ it("can remove an unavailable installed player from playback settings", async ()
   expect(screen.getByRole("button", { name: "Choose application" })).toHaveFocus();
 });
 
+it("offers TorrPlayer without an application picker when the desktop only supports TorrPlayer", async () => {
+  const options: NonNullable<typeof playerChoice.options> = {
+    player: "torrplay",
+    torrplay: true,
+    torrplayer_buffer: { preset: "standard", revision: 0 },
+    installed: null,
+    installed_configured: false,
+    installed_picker: false,
+    generation: 0,
+    installed_active: false,
+    launch_pending: false,
+    torrplay_starting: false,
+    installed_starting: false,
+    external: false,
+    unconfirmed: false,
+  };
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    vi.fn(async () => options),
+    {
+      playbackAction: () => undefined,
+    },
+  );
+  playerChoice.supported = true;
+  navigate(settingsPath("playback"));
+  render(App, { backend: backend() });
+
+  expect(await screen.findByText("TorrPlayer", { selector: "button span" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Choose application" })).not.toBeInTheDocument();
+});
+
 it("keeps TorrPlayer buffer presets under a collapsed disclosure and saves a selection", async () => {
   let status: NonNullable<typeof playerChoice.options> = {
     player: "built_in",

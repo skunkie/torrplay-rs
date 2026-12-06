@@ -11,10 +11,25 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const MSI_VIEWERS: [&str; 2] = ["torrplay-help.exe", "torrplay-client.exe"];
+const MSI_VIEWERS: [&str; 3] = [
+    "torrplay-help.exe",
+    "torrplay-client.exe",
+    "TorrPlayer/torrplayer.exe",
+];
 const MSI_MARKER: &str = "torrplay-help.msi-update";
 const NSIS_MARKER: &str = "torrplay-help.nsis-update";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+pub struct TorrPlayerInUse;
+
+impl std::fmt::Display for TorrPlayerInUse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TorrPlayer is still open")
+    }
+}
+
+impl std::error::Error for TorrPlayerInUse {}
 
 fn exists(path: &Path) -> io::Result<bool> {
     match path.symlink_metadata() {
@@ -208,7 +223,19 @@ fn wait_until_help_closes(executable: &Path, deadline: Instant) -> io::Result<()
                     POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
                 );
             }
-            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::TimedOut.into()),
+            Err(TryLockError::WouldBlock) => {
+                let timeout = io::ErrorKind::TimedOut;
+                return Err(
+                    if executable
+                        .file_name()
+                        .is_some_and(|name| name == "torrplayer.exe")
+                    {
+                        io::Error::new(timeout, TorrPlayerInUse)
+                    } else {
+                        timeout.into()
+                    },
+                );
+            }
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }

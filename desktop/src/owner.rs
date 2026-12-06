@@ -13,6 +13,9 @@ use std::net::SocketAddr;
 
 use anyhow::bail;
 
+#[cfg(all(windows, feature = "client"))]
+mod probe;
+
 /// The service's account on Linux, and its name with the Windows service manager. On
 /// Linux the check looks the account up in `/etc/passwd`, so the service runs as a
 /// `torrplay` account that `sysusers.d` creates, never as a systemd dynamic user, whose
@@ -32,6 +35,11 @@ pub fn trusted(address: SocketAddr) -> anyhow::Result<bool> {
         let _ = address;
         bail!("this system cannot say who listens at the service's address");
     }
+}
+
+#[cfg(all(windows, feature = "windows-client-player"))]
+pub fn trusted_connection(peer: SocketAddr, local: SocketAddr) -> anyhow::Result<bool> {
+    windows::check(windows::SocketOwner::Connection { peer, local })
 }
 
 /// Whether a listener on `local` takes connections to `address`: on its port, at its
@@ -102,6 +110,23 @@ mod tables {
     /// language, unlike the state's name.
     #[cfg_attr(not(all(windows, feature = "client")), allow(dead_code))]
     pub fn netstat_listeners(output: &str, address: SocketAddr) -> Vec<u32> {
+        netstat_owners(output, |local, remote| {
+            remote.port() == 0 && super::covers(local, address)
+        })
+    }
+
+    #[cfg(any(test, all(windows, feature = "windows-client-player")))]
+    pub fn netstat_connection(output: &str, peer: SocketAddr, local: SocketAddr) -> Vec<u32> {
+        // netstat shows both ends of a loopback connection. Match the server's row.
+        fn canonical(address: SocketAddr) -> SocketAddr {
+            SocketAddr::new(address.ip().to_canonical(), address.port())
+        }
+        netstat_owners(output, |server, client| {
+            canonical(server) == canonical(peer) && canonical(client) == canonical(local)
+        })
+    }
+
+    fn netstat_owners(output: &str, matches: impl Fn(SocketAddr, SocketAddr) -> bool) -> Vec<u32> {
         output
             .lines()
             .filter_map(|line| {
@@ -112,7 +137,7 @@ mod tables {
                 let local: SocketAddr = fields.get(1)?.parse().ok()?;
                 let remote: SocketAddr = fields.get(2)?.parse().ok()?;
                 let process = fields.last()?.parse().ok()?;
-                (remote.port() == 0 && super::covers(local, address)).then_some(process)
+                matches(local, remote).then_some(process)
             })
             .collect()
     }
@@ -157,48 +182,101 @@ mod linux {
 
 #[cfg(all(windows, feature = "client"))]
 mod windows {
+    use std::io::{Read, Seek, SeekFrom};
     use std::net::SocketAddr;
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+    use std::time::Duration;
 
     use anyhow::{Context, bail};
     use windows_service::service::ServiceAccess;
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
+    use super::probe::{Probe, ProbeProcess};
     use super::tables::netstat_listeners;
 
     /// What keeps a console program started from a window from opening a console.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const NETSTAT_TIMEOUT: Duration = Duration::from_secs(2);
+    const OWNERSHIP_TIMEOUT: Duration = Duration::from_secs(4);
+    static OWNER_PROBE: OnceLock<std::io::Result<Probe<SocketOwner, anyhow::Result<bool>>>> =
+        OnceLock::new();
+
+    pub(super) enum SocketOwner {
+        Listener(SocketAddr),
+        #[cfg(feature = "windows-client-player")]
+        Connection {
+            peer: SocketAddr,
+            local: SocketAddr,
+        },
+    }
 
     /// Whether the processes that listen at `address` are the running service's. Unlike
     /// on Linux, a listener of this user's own is not trusted, since Windows names a
     /// listener's process rather than its user.
     pub fn trusted(address: SocketAddr) -> anyhow::Result<bool> {
+        check(SocketOwner::Listener(address))
+    }
+
+    pub(super) fn check(socket: SocketOwner) -> anyhow::Result<bool> {
+        OWNER_PROBE
+            .get_or_init(|| {
+                let mut process = ProbeProcess::default();
+                Probe::start(move |address| probe_owner(address, &mut process))
+            })
+            .as_ref()
+            .context("starting the Windows listener ownership probe")?
+            .query(socket, OWNERSHIP_TIMEOUT)
+            .context("waiting for the Windows listener ownership probe")?
+    }
+
+    fn probe_owner(socket: SocketOwner, process: &mut ProbeProcess) -> anyhow::Result<bool> {
         // From the system's own directory, so nothing earlier on the path stands in.
         let system = std::env::var_os("SystemRoot").context("no SystemRoot")?;
         let netstat = PathBuf::from(system).join("System32").join("netstat.exe");
-        let output = Command::new(netstat)
+        let mut output = tempfile::tempfile().context("opening the listener probe output")?;
+        // A file lets us wait without leaving a pipe reader blocked on stdout.
+        let mut command = Command::new(netstat);
+        command
             .arg("-ano")
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(output.try_clone()?)
+            .stderr(Stdio::null());
+        let status = process
+            .run(&mut command, NETSTAT_TIMEOUT)
             .context("listing the listening sockets")?;
-        if !output.status.success() {
-            bail!("netstat failed: {}", output.status);
+        if !status.success() {
+            bail!("netstat failed: {status}");
         }
-        let owners = netstat_listeners(&String::from_utf8_lossy(&output.stdout), address);
+        const MAX_TABLE_BYTES: u64 = 16 * 1024 * 1024;
+        output.seek(SeekFrom::Start(0))?;
+        let mut table = Vec::new();
+        output.take(MAX_TABLE_BYTES + 1).read_to_end(&mut table)?;
+        if table.len() as u64 > MAX_TABLE_BYTES {
+            bail!("netstat returned too many socket entries");
+        }
+        let table = String::from_utf8_lossy(&table);
+        let owners = match socket {
+            SocketOwner::Listener(address) => netstat_listeners(&table, address),
+            #[cfg(feature = "windows-client-player")]
+            SocketOwner::Connection { peer, local } => {
+                super::tables::netstat_connection(&table, peer, local)
+            }
+        };
         let service = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
             .and_then(|manager| manager.open_service(super::SERVICE, ServiceAccess::QUERY_STATUS))
             .and_then(|service| service.query_status())
             .context("asking the service manager for the TorrPlay service")?;
-        let trusted: Vec<u32> = service.process_id.into_iter().collect();
-        super::judge(&owners, &trusted)
+        super::judge(&owners, service.process_id.as_slice())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::tables::{listening_owners, netstat_listeners, user_id};
+    use super::tables::{listening_owners, netstat_connection, netstat_listeners, user_id};
     use super::*;
 
     fn address(text: &str) -> SocketAddr {
@@ -240,6 +318,7 @@ Active Connections
   TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1004
   TCP    127.0.0.1:8642         0.0.0.0:0              ABH\u{d6}REN         4321
   TCP    127.0.0.1:8642         127.0.0.1:50000        ESTABLISHED     4321
+  TCP    127.0.0.1:50000        127.0.0.1:8642         ESTABLISHED     9999
   TCP    [::]:8642              [::]:0                 LISTENING       4321
   TCP    [fe80::1%5]:8642       [::]:0                 LISTENING       7
   UDP    0.0.0.0:8642           *:*                                    99
@@ -250,6 +329,22 @@ Active Connections
         );
         assert_eq!(netstat_listeners(output, address("127.0.0.1:135")), [1004]);
         assert!(netstat_listeners(output, address("127.0.0.1:9000")).is_empty());
+        assert_eq!(
+            netstat_connection(
+                output,
+                address("[::ffff:127.0.0.1]:8642"),
+                address("127.0.0.1:50000")
+            ),
+            [4321]
+        );
+        assert!(
+            netstat_connection(
+                output,
+                address("127.0.0.1:8642"),
+                address("127.0.0.1:50001")
+            )
+            .is_empty()
+        );
     }
 
     #[test]

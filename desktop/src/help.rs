@@ -28,7 +28,7 @@ fn bundle_help_path(executable: &Path) -> Option<PathBuf> {
     bundle_help_candidate(executable).filter(|path| path.is_file())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "engine"))]
 pub(crate) fn macos_help_candidate() -> Option<PathBuf> {
     bundle_help_candidate(&std::env::current_exe().ok()?.canonicalize().ok()?)
 }

@@ -31,3 +31,14 @@ gpui = { version = "=0.2.2", default-features = false, features = ["x11"] }
 # GPUI 0.2.2 pulls in xattr 0.2, which still uses Linux libc::ENOATTR.
 libc = "=0.2.189"
 x11rb = "0.13"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+getrandom = "0.4"
+interprocess = "2.4"
+torrplay-help-install = { path = "../crates/torrplay-help-install" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"

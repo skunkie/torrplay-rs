@@ -52,7 +52,12 @@ extern "system" fn PrepareTorrPlayHelp(session: MSIHANDLE) -> u32 {
             };
             write_property(session, HELP_PREFLIGHT, &owned).map_err(std::io::Error::other)
         })
-        .map_err(|error| error.to_string())
+        .map_err(|error| {
+            setup_lease_error(
+                &read_property(session, "ProductLanguage").unwrap_or_default(),
+                error,
+            )
+        })
     });
     report_help_result(session, result)
 }
@@ -85,9 +90,9 @@ fn run_help_action(
     action: impl FnOnce(&Path, &str, &str) -> std::io::Result<()>,
 ) -> u32 {
     let result = read_property(session, "CustomActionData").and_then(|data| {
-        let mut fields = data.rsplitn(3, '|');
-        let (Some(upgrading_product), Some(product), Some(directory)) =
-            (fields.next(), fields.next(), fields.next())
+        let mut fields = data.rsplitn(4, '|');
+        let (Some(language), Some(upgrading_product), Some(product), Some(directory)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             return Err("Invalid TorrPlay Help setup data.".into());
         };
@@ -100,7 +105,7 @@ fn run_help_action(
         } else {
             upgrading_product
         };
-        action(directory, product, transaction).map_err(|error| error.to_string())
+        action(directory, product, transaction).map_err(|error| setup_lease_error(language, error))
     });
     report_help_result(session, result)
 }
@@ -108,16 +113,27 @@ fn run_help_action(
 fn report_help_result(session: MSIHANDLE, result: Result<(), String>) -> u32 {
     match result {
         Ok(()) => ERROR_SUCCESS,
-        Err(reason) => {
-            report_error(
-                session,
-                &format!(
-                    "Windows Setup could not prepare TorrPlay Help. Close Help in the session where it is open and retry. {reason}"
-                ),
-            );
+        Err(message) => {
+            report_error(session, &message);
             ERROR_INSTALL_FAILURE
         }
     }
+}
+
+fn setup_lease_error(language: &str, error: std::io::Error) -> String {
+    if error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<torrplay_help_install::TorrPlayerInUse>())
+    {
+        return if language == "1049" {
+            "Закройте TorrPlayer и попробуйте ещё раз.".into()
+        } else {
+            "Close TorrPlayer and try again.".into()
+        };
+    }
+    format!(
+        "Windows Setup could not prepare TorrPlay Help. Close Help in the session where it is open and retry. {error}"
+    )
 }
 
 #[unsafe(no_mangle)]

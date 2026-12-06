@@ -20,6 +20,12 @@
 !define TORRPLAY_HELP_SHORTCUT_KEY "Software\${BUNDLEID}\OfflineHelp"
 !define TORRPLAY_HELP_UNREADABLE "unreadable"
 
+!if "$%TAURI_TORRPLAY_WITH_PLAYER%" == "1"
+  !define TORRPLAY_WITH_PLAYER
+  Var TorrPlayPlayerChoice
+  Var TorrPlayPlayerCheckbox
+!endif
+
 Var TorrPlayDownloadDirectory
 Var TorrPlayAllowedHosts
 Var TorrPlayDownloadEdit
@@ -85,7 +91,7 @@ Var TorrPlayHelpGate
     !insertmacro TorrPlayCheckMsiHelpGate
     ${If} $3 = 0
     ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-    ${AndIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe\."
+    ${AndIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe\*.*"
       System::Call 'kernel32::CreateFileW(w "$INSTDIR\${MAINBINARYNAME}.exe", i 0x80000000, i 7, p 0, i 3, i 0x80, p 0) p .r1'
       ${If} $1 P= -1
         StrCpy $3 1
@@ -135,6 +141,53 @@ Var TorrPlayHelpGate
   Pop $0
 !macroend
 
+!macro TorrPlayProbePlayerFile name
+  ${If} $1 == 0
+  ${AndIf} ${FileExists} "$INSTDIR\TorrPlayer\${name}"
+    ; Request write and delete access before setup changes any installed files.
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\TorrPlayer\${name}", i 0x40010000, i 0, p 0, i 3, i 0x80, p 0) p .r2'
+    ${If} $2 P= -1
+      StrCpy $1 1
+    ${Else}
+      System::Call 'kernel32::CloseHandle(p r2)'
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro TorrPlayWaitForPlayer
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $0 0
+  ${Do}
+    StrCpy $1 0
+    !insertmacro TorrPlayProbePlayerFile "torrplayer.exe"
+    !insertmacro TorrPlayProbePlayerFile "torrplay-mpv-surface.exe"
+    !insertmacro TorrPlayProbePlayerFile "libmpv-2.dll"
+    !insertmacro TorrPlayProbePlayerFile "LICENSE.LGPL"
+    !insertmacro TorrPlayProbePlayerFile "NATIVE-NOTICES.txt"
+    ${If} $1 == 0
+      ${ExitDo}
+    ${EndIf}
+    ${If} $0 >= 25
+      !insertmacro TorrPlayReleaseHelpGate
+      DetailPrint "TorrPlayer files are in use."
+      ${If} $LANGUAGE == 1049
+        MessageBox MB_ICONSTOP|MB_OK "Закройте TorrPlayer и попробуйте ещё раз." /SD IDOK
+      ${Else}
+        MessageBox MB_ICONSTOP|MB_OK "Close TorrPlayer and try again." /SD IDOK
+      ${EndIf}
+      SetErrorLevel 1
+      Abort "TorrPlayer files are in use."
+    ${EndIf}
+    IntOp $0 $0 + 1
+    Sleep 200
+  ${Loop}
+  Pop $2
+  Pop $1
+  Pop $0
+!macroend
+
 !macro TorrPlayRunSettingsCheck arguments
   Delete "$PLUGINSDIR\torrplay-error.txt"
   ; Read errors separately so nsExec only has to pass ASCII status text.
@@ -165,13 +218,56 @@ Var TorrPlayHelpGate
   !define TORRPLAY_DESKTOP_SETTINGS "$APPDATA\${BUNDLEID}\torrplay.env"
   !insertmacro TorrPlaySettingsFunctions
   Page custom TorrPlaySettingsPage TorrPlaySettingsLeave
+  !ifdef TORRPLAY_WITH_PLAYER
+    Page custom TorrPlayPlayerPage TorrPlayPlayerLeave
+  !endif
 !macroend
 
 !macro TorrPlaySettingsFunctions
 Function TorrPlayDetectPreviousInstall
   ; The reinstall page can run the old uninstaller before we get here.
   ReadRegStr $TorrPlayExistingInstall SHCTX "${UNINSTKEY}" "UninstallString"
+  !ifdef TORRPLAY_WITH_PLAYER
+    Call TorrPlayInitPlayerChoice
+  !endif
 FunctionEnd
+
+!ifdef TORRPLAY_WITH_PLAYER
+Function TorrPlayInitPlayerChoice
+  ${If} $TorrPlayPlayerChoice == ""
+    StrCpy $TorrPlayPlayerChoice ${BST_UNCHECKED}
+    ${If} ${FileExists} "$INSTDIR\TorrPlayer\torrplayer.exe"
+      StrCpy $TorrPlayPlayerChoice ${BST_CHECKED}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function TorrPlayPlayerPage
+  ${If} $PassiveMode = 1
+  ${OrIf} $UpdateMode = 1
+    Abort
+  ${EndIf}
+  Call TorrPlayInitPlayerChoice
+  ${If} $LANGUAGE == 1049
+    !insertmacro MUI_HEADER_TEXT "TorrPlayer" "Дополнительный плеер"
+  ${Else}
+    !insertmacro MUI_HEADER_TEXT "TorrPlayer" "Optional player"
+  ${EndIf}
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateCheckbox} 0 12u 100% 12u "TorrPlayer"
+  Pop $TorrPlayPlayerCheckbox
+  ${NSD_SetState} $TorrPlayPlayerCheckbox $TorrPlayPlayerChoice
+  nsDialogs::Show
+FunctionEnd
+
+Function TorrPlayPlayerLeave
+  ${NSD_GetState} $TorrPlayPlayerCheckbox $TorrPlayPlayerChoice
+FunctionEnd
+!endif
 
 Function .onGUIEnd
   ${If} $TorrPlaySettingsCreated == "saved"
@@ -290,6 +386,10 @@ FunctionEnd
     Abort "TorrPlay Service is installed on this computer."
   ${EndIf}
   !insertmacro TorrPlayBlockHelp
+  !ifdef TORRPLAY_WITH_PLAYER
+    !insertmacro TorrPlayWaitForPlayer
+    Call TorrPlayInitPlayerChoice
+  !endif
 
   ; Keep a failed write retryable as a fresh install. The helper leaves an
   ; existing settings file alone, including one created by another setup.
@@ -517,7 +617,38 @@ FunctionEnd
   Pop $R0
 !macroend
 
+!macro TorrPlayRemovePlayer
+  Delete "$INSTDIR\TorrPlayer\torrplayer.exe"
+  Delete "$INSTDIR\TorrPlayer\torrplay-mpv-surface.exe"
+  Delete "$INSTDIR\TorrPlayer\libmpv-2.dll"
+  Delete "$INSTDIR\TorrPlayer\LICENSE.LGPL"
+  Delete "$INSTDIR\TorrPlayer\NATIVE-NOTICES.txt"
+  RMDir "$INSTDIR\TorrPlayer"
+  ${If} ${FileExists} "$INSTDIR\TorrPlayer\torrplayer.exe"
+  ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\torrplay-mpv-surface.exe"
+  ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\libmpv-2.dll"
+  ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\LICENSE.LGPL"
+  ${OrIf} ${FileExists} "$INSTDIR\TorrPlayer\NATIVE-NOTICES.txt"
+    DetailPrint "Could not remove the TorrPlayer component."
+    SetErrorLevel 1
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
+  !ifdef TORRPLAY_WITH_PLAYER
+    ${If} $TorrPlayPlayerChoice == ${BST_CHECKED}
+      SetOutPath "$INSTDIR\TorrPlayer"
+      File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%torrplayer.exe"
+      File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%torrplay-mpv-surface.exe"
+      File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%libmpv-2.dll"
+      File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%LICENSE.LGPL"
+      File "$%TAURI_TORRPLAY_PLAYER_FILE_PREFIX%NATIVE-NOTICES.txt"
+      SetOutPath "$INSTDIR"
+    ${Else}
+      !insertmacro TorrPlayRemovePlayer
+    ${EndIf}
+  !endif
+
   ; Files and registration are in place, so retain the settings when setup closes.
   StrCpy $TorrPlaySettingsCreated ""
 
@@ -562,12 +693,18 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  ${If} ${FileExists} "$INSTDIR\."
+  ${If} ${FileExists} "$INSTDIR\*.*"
     !insertmacro TorrPlayBlockHelp
+    ${If} $UpdateMode <> 1
+      !insertmacro TorrPlayWaitForPlayer
+    ${EndIf}
   ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+    !insertmacro TorrPlayRemovePlayer
+  ${EndIf}
   ; Tauri's uninstall registration is shared by installs in different
   ; directories. Match the saved target to this uninstaller's directory.
   !insertmacro TorrPlayReadHelpShortcuts

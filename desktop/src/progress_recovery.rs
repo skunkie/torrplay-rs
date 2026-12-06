@@ -100,6 +100,7 @@ impl Journal {
         serde_json::to_writer(file.as_file(), self)?;
         file.as_file().sync_all()?;
         file.persist(path)?;
+        #[cfg(unix)]
         File::open(directory)?.sync_all()?;
         Ok(())
     }
@@ -116,6 +117,28 @@ pub(crate) struct ProgressRecovery {
     client: Client,
     path: PathBuf,
     confirmed: Option<(ProgressKey, String)>,
+    #[cfg(all(windows, feature = "windows-client-player"))]
+    service: Option<(
+        std::net::SocketAddr,
+        crate::service_playback::ServicePlayback,
+    )>,
+}
+
+pub(crate) struct NativeMediaUrl {
+    url: Url,
+    #[cfg(all(windows, feature = "windows-client-player"))]
+    _registration: Option<crate::service_playback::MediaRegistration>,
+}
+
+impl NativeMediaUrl {
+    pub fn as_str(&self) -> &str {
+        self.url.as_str()
+    }
+
+    #[cfg(unix)]
+    pub fn into_url(self) -> Url {
+        self.url
+    }
 }
 
 impl ProgressRecovery {
@@ -140,10 +163,44 @@ impl ProgressRecovery {
             client,
             path: data_dir.join("player-progress.json"),
             confirmed: None,
+            #[cfg(all(windows, feature = "windows-client-player"))]
+            service: None,
         })
     }
 
-    pub fn server_request(
+    #[cfg(all(windows, feature = "windows-client-player"))]
+    pub fn require_local_service(&mut self) -> Result<()> {
+        let address = self
+            .origin
+            .socket_addrs(|| None)?
+            .into_iter()
+            .next()
+            .context("the local service has no address")?;
+        let relay = crate::service_playback::ServicePlayback::start(
+            address,
+            crate::owner::trusted_connection,
+        )?;
+        self.service = Some((address, relay));
+        Ok(())
+    }
+
+    pub fn native_media_url(&self, url: Url) -> Result<NativeMediaUrl> {
+        #[cfg(all(windows, feature = "windows-client-player"))]
+        if let Some((_, relay)) = &self.service {
+            let (url, registration) = relay.media_url(&url)?;
+            return Ok(NativeMediaUrl {
+                url,
+                _registration: Some(registration),
+            });
+        }
+        Ok(NativeMediaUrl {
+            url,
+            #[cfg(all(windows, feature = "windows-client-player"))]
+            _registration: None,
+        })
+    }
+
+    pub async fn server_request(
         &self,
         method: Method,
         path: &str,
@@ -154,11 +211,7 @@ impl ProgressRecovery {
             url.origin() == self.origin.origin(),
             "invalid local server request"
         );
-        let request = self.client.request(method, url);
-        Ok(match credential {
-            Some(token) => request.bearer_auth(token),
-            None => request,
-        })
+        self.authorized_request(method, url, credential).await
     }
 
     async fn read(&self) -> Result<Journal> {
@@ -172,7 +225,7 @@ impl ProgressRecovery {
         tokio::task::spawn_blocking(move || journal.write(&path)).await?
     }
 
-    fn request(
+    async fn request(
         &self,
         method: Method,
         key: &ProgressKey,
@@ -181,23 +234,50 @@ impl ProgressRecovery {
         credential: Option<&str>,
     ) -> Result<RequestBuilder> {
         let mut url = self.origin.clone();
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("invalid progress origin"))?;
-        segments.clear().extend([
-            "api",
-            "v1",
-            "profiles",
-            &key.profile_id,
-            "torrents",
-            torrent_id,
-            "progress",
-            &key.file_id,
-        ]);
-        if issue {
-            segments.push("write-permit");
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|()| anyhow::anyhow!("invalid progress origin"))?;
+            segments.clear().extend([
+                "api",
+                "v1",
+                "profiles",
+                &key.profile_id,
+                "torrents",
+                torrent_id,
+                "progress",
+                &key.file_id,
+            ]);
+            if issue {
+                segments.push("write-permit");
+            }
         }
-        drop(segments);
+        self.authorized_request(method, url, credential).await
+    }
+
+    pub async fn verify_local_service(&self) -> Result<()> {
+        #[cfg(all(windows, feature = "windows-client-player"))]
+        if let Some((address, _)) = &self.service {
+            let address = *address;
+            ensure!(
+                tokio::task::spawn_blocking(move || crate::owner::trusted(address)).await??,
+                "the TorrPlay service no longer owns its listen address"
+            );
+        }
+        Ok(())
+    }
+
+    async fn authorized_request(
+        &self,
+        method: Method,
+        url: Url,
+        credential: Option<&str>,
+    ) -> Result<RequestBuilder> {
+        #[cfg(all(windows, feature = "windows-client-player"))]
+        let url = match &self.service {
+            Some((_, relay)) => relay.api_url(&url),
+            None => url,
+        };
         let request = self.client.request(method, url);
         Ok(match credential {
             Some(token) => request.bearer_auth(token),
@@ -210,25 +290,34 @@ impl ProgressRecovery {
         key: &ProgressKey,
         torrent_id: &str,
         credential: Option<&str>,
+        admit: &impl Fn() -> Result<()>,
     ) -> Result<ProgressWritePermit> {
-        Ok(self
-            .request(Method::POST, key, torrent_id, true, credential)?
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        let request = self
+            .request(Method::POST, key, torrent_id, true, credential)
+            .await?;
+        admit()?;
+        Ok(request.send().await?.error_for_status()?.json().await?)
     }
 
-    async fn submit(&self, pending: &PendingSave, credential: Option<&str>) -> Result<Progress> {
-        Ok(self
+    async fn submit(
+        &self,
+        pending: &PendingSave,
+        credential: Option<&str>,
+        admit: &impl Fn() -> Result<()>,
+    ) -> Result<Progress> {
+        let request = self
             .request(
                 Method::PUT,
                 &pending.key,
                 &pending.torrent_id,
                 false,
                 credential,
-            )?
+            )
+            .await?;
+        // The ownership probe can finish after playback was canceled. Leave
+        // the journal recoverable and check admission immediately before PUT.
+        admit()?;
+        Ok(request
             .header("Progress-Write-Permit", &pending.permit)
             .json(&pending.sample)
             .send()
@@ -247,9 +336,13 @@ impl ProgressRecovery {
         credential: Option<&str>,
         may_submit: impl Fn() -> bool,
     ) -> Result<Option<Progress>> {
+        let admit = || {
+            ensure!(may_submit(), "progress recovery was canceled");
+            Ok(())
+        };
         let mut journal = self.read().await?;
-        ensure!(may_submit(), "progress recovery was canceled");
-        let current = self.issue(key, torrent_id, credential).await?;
+        admit()?;
+        let current = self.issue(key, torrent_id, credential, &admit).await?;
         let mut revision = current.revision.clone();
         let Some(entry) = journal.pending.iter_mut().find(|entry| entry.key == *key) else {
             self.confirmed = Some((key.clone(), revision));
@@ -269,11 +362,8 @@ impl ProgressRecovery {
             entry.sample.viewed = current.progress.is_some_and(|saved| saved.viewed);
             let entry = entry.clone();
             self.persist(&journal).await?;
-            // Cancellation can arrive while the permit request or journal
-            // write is in flight. Leave the entry recoverable, without a PUT.
-            ensure!(may_submit(), "progress recovery was canceled");
             revision.clone_from(&entry.permit);
-            Some(self.submit(&entry, credential).await?)
+            Some(self.submit(&entry, credential, &admit).await?)
         } else {
             current.progress
         };
@@ -336,6 +426,36 @@ impl ProgressRecovery {
         result
     }
 
+    /// Keep the outgoing file's revision if the service can no longer receive
+    /// the incoming file's playback request. A recovery failure alone still
+    /// permits playback with an unconfirmed progress save.
+    pub async fn recover_for_handoff(
+        &mut self,
+        key: &ProgressKey,
+        torrent_id: &str,
+        credential: Option<&str>,
+        completed: bool,
+        may_submit: impl Fn() -> bool,
+    ) -> Result<Result<Option<Progress>>> {
+        let outgoing_revision = self.confirmed.clone();
+        let result = if completed {
+            self.recover_completion(key, torrent_id, credential, &may_submit)
+                .await
+        } else {
+            self.recover_while(key, torrent_id, credential, &may_submit)
+                .await
+        };
+        let handoff = self.verify_local_service().await.and_then(|()| {
+            ensure!(may_submit(), "playback handoff was canceled");
+            Ok(())
+        });
+        if let Err(error) = handoff {
+            self.confirmed = outgoing_revision;
+            return Err(error);
+        }
+        Ok(result)
+    }
+
     /// An empty journal cannot confirm a completion that failed before its
     /// sample was recorded. Keep reporting an unconfirmed save in that case.
     pub async fn recover_completion(
@@ -388,8 +508,12 @@ impl ProgressRecovery {
         terminal: bool,
         may_submit: impl Fn() -> bool,
     ) -> Result<Progress> {
+        let admit = || {
+            ensure!(may_submit(), "progress save was canceled");
+            Ok(())
+        };
         let mut journal = self.read().await?;
-        ensure!(may_submit(), "progress save was canceled");
+        admit()?;
         if let Some(previous) = journal.pending.iter_mut().find(|entry| entry.key == *key) {
             if terminal && !previous.terminal {
                 previous.following_completion = Some(sample);
@@ -397,13 +521,14 @@ impl ProgressRecovery {
             }
             anyhow::bail!("a previous progress save needs recovery");
         }
-        let current = self.issue(key, torrent_id, credential).await;
+        let current = self.issue(key, torrent_id, credential, &admit).await;
         let (permit, base_revision) = match current {
             Ok(current) => {
                 sample.viewed = current.progress.is_some_and(|saved| saved.viewed);
                 (current.permit, current.revision)
             }
             Err(error) => {
+                admit()?;
                 // A completion may arrive while the local server is restarting.
                 // Its last observed revision lets recovery decide if it is still current.
                 if terminal
@@ -435,8 +560,7 @@ impl ProgressRecovery {
         };
         journal.pending.push(pending.clone());
         self.persist(&journal).await?;
-        ensure!(may_submit(), "progress save was canceled");
-        let progress = self.submit(&pending, credential).await?;
+        let progress = self.submit(&pending, credential, &admit).await?;
         self.confirmed = Some((key.clone(), pending.permit));
         journal.remove(key);
         self.persist(&journal).await?;
@@ -448,6 +572,7 @@ impl ProgressRecovery {
 mod tests {
     use std::io::{BufRead, Read, Write};
     use std::net::{TcpListener, TcpStream};
+    #[cfg(unix)]
     use std::time::Instant;
 
     use serde_json::{Value, json};
@@ -535,6 +660,7 @@ mod tests {
         Ok((start, permit, body))
     }
 
+    #[cfg(unix)]
     fn next_request(listener: &TcpListener, deadline: Instant) -> Result<(TcpStream, MockRequest)> {
         loop {
             match listener.accept() {
@@ -564,6 +690,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     async fn start_test_companion(
         player: &Path,
         origin: &Url,
@@ -596,32 +723,38 @@ mod tests {
         .await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_open_companion_retries_a_dropped_completion_without_more_samples() -> Result<()> {
         check_open_companion_retry(false).await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_companion_retries_an_outgoing_completion_after_switching_episodes() -> Result<()> {
         check_open_companion_retry(true).await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn companion_retries_with_a_fresh_grant_and_offers_add_after_removal() -> Result<()> {
         check_companion_grace_recovery(FailedDuring::Playback).await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn companion_recovers_before_its_first_playback_sample() -> Result<()> {
         check_companion_grace_recovery(FailedDuring::Launch).await
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn companion_offers_add_if_the_torrent_is_removed_during_an_episode_switch() -> Result<()>
     {
         check_companion_grace_recovery(FailedDuring::EpisodeSwitch).await
     }
 
+    #[cfg(unix)]
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FailedDuring {
         Launch,
@@ -629,6 +762,7 @@ mod tests {
         EpisodeSwitch,
     }
 
+    #[cfg(unix)]
     async fn check_companion_grace_recovery(failure: FailedDuring) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         use tokio::sync::{mpsc, oneshot, watch};
@@ -726,6 +860,7 @@ printf '%s\n' '{"event":"add"}'
         } else {
             EpisodeOrder::default()
         };
+        let media = recovery.native_media_url(origin.clone())?;
         let mut navigation = EpisodeNavigation::new(order, origin, file);
         let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let called = Arc::clone(&opened);
@@ -736,6 +871,7 @@ printf '%s\n' '{"event":"add"}'
         let session = companion.run(
             &mut recovery,
             playback,
+            media,
             navigation,
             SessionControl {
                 action: stop,
@@ -756,6 +892,7 @@ printf '%s\n' '{"event":"add"}'
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn graceful_finish_saves_the_close_position_after_a_pending_save() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -832,9 +969,11 @@ printf '%s\n' '{"event":"add"}'
         let (ready, started) = oneshot::channel();
         let (file, _current) = watch::channel(playback.key.file_id.clone());
         let mut recovery = ProgressRecovery::new(origin.clone(), directory.path())?;
+        let media = recovery.native_media_url(origin.clone())?;
         let session = companion.run(
             &mut recovery,
             playback,
+            media,
             EpisodeNavigation::new(EpisodeOrder::default(), origin, file),
             SessionControl {
                 action: stop,
@@ -880,6 +1019,7 @@ printf '%s\n' '{"event":"add"}'
         Ok(())
     }
 
+    #[cfg(unix)]
     async fn check_open_companion_retry(switch_episodes: bool) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
@@ -994,9 +1134,11 @@ printf '%s\n' '{"event":"add"}'
             unconfirmed,
             authority: ProgressIdentity::default().authority(),
         };
+        let media = recovery.native_media_url(origin.clone())?;
         let session = companion.run(
             &mut recovery,
             playback,
+            media,
             EpisodeNavigation::new(order, origin, file),
             control,
         );

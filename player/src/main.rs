@@ -4,8 +4,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::{self, BufRead, Read, Write};
-use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+#[cfg(unix)]
+use std::os::{fd::OwnedFd, unix::net::UnixStream};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -30,11 +32,22 @@ use url::{Host, Url};
 
 #[cfg(target_os = "linux")]
 mod linux_video;
+#[cfg(any(windows, test))]
+mod pending_writes;
 mod playback_state;
 mod surface_frames;
 #[cfg(target_os = "linux")]
 mod title_bar;
 mod track_menu;
+#[cfg(windows)]
+mod windows_ipc;
+
+#[cfg(unix)]
+type RendererIpc = UnixStream;
+#[cfg(windows)]
+use windows_ipc::RendererIpc;
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[cfg(target_os = "linux")]
 use gpui::{Subscription, WindowDecorations};
@@ -95,7 +108,10 @@ fn surface_helper(executable: &std::path::Path) -> Option<PathBuf> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Some(executable.with_file_name("torrplay-mpv-surface"))
+        Some(executable.with_file_name(format!(
+            "torrplay-mpv-surface{}",
+            std::env::consts::EXE_SUFFIX
+        )))
     }
 }
 
@@ -127,6 +143,30 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    #[cfg(windows)]
+    let _setup_lease = {
+        let executable = std::env::current_exe().context("locate TorrPlayer")?;
+        let client = executable
+            .parent()
+            .filter(|directory| {
+                directory
+                    .file_name()
+                    .is_some_and(|name| name == "TorrPlayer")
+            })
+            .and_then(|directory| directory.parent())
+            .map(|directory| directory.join("torrplay-client.exe"))
+            .filter(|client| client.is_file());
+        client
+            .map(|client| {
+                let lease = torrplay_help_install::viewer_lease(&executable)?;
+                if torrplay_help_install::updating(&client)? {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Ok::<_, io::Error>(lease)
+            })
+            .transpose()
+            .context("lease TorrPlayer while it is open")?
+    };
     let managed = mode.as_deref() == Some(std::ffi::OsStr::new("--desktop-session"));
     let reporter = match mode.as_deref().and_then(|argument| argument.to_str()) {
         None if mode.is_none() => None,
@@ -147,9 +187,9 @@ fn run() -> Result<()> {
     if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
         bail!("the GPUI player needs an X11 display");
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     if helper.is_none() {
-        bail!("TorrPlayer needs the libmpv renderer in Contents/Helpers/TorrPlayerRenderer.app");
+        bail!("TorrPlayer needs its bundled libmpv renderer");
     }
     // Accept the URL over stdin so scoped playback tokens stay out of process arguments.
     let mut input = String::new();
@@ -559,7 +599,7 @@ impl VideoTarget {
 
 struct Playback {
     child: Child,
-    ipc: UnixStream,
+    ipc: RendererIpc,
     events: PlaybackEvents,
     frames: Option<SurfaceFrames>,
     pending_load: Option<(Url, Instant)>,
@@ -577,8 +617,6 @@ impl Playback {
         buffer: BufferPreset,
         frame_ready: &channel::Sender<()>,
     ) -> Result<Self> {
-        let (ipc, child_ipc) = UnixStream::pair()?;
-        ipc.set_nonblocking(true)?;
         let mute = if muted { "yes" } else { "no" };
         let start = reporter.as_ref().map_or(0.0, |reporter| reporter.start);
         let mut command = match target {
@@ -617,10 +655,31 @@ impl Playback {
                 command
             }
         };
+        #[cfg(unix)]
+        let ipc = {
+            let (ipc, child_ipc) = UnixStream::pair()?;
+            ipc.set_nonblocking(true)?;
+            command.stdin(Stdio::from(OwnedFd::from(child_ipc)));
+            ipc
+        };
+        #[cfg(windows)]
         command
-            .stdin(Stdio::from(OwnedFd::from(child_ipc)))
-            .stderr(Stdio::null());
-        let child = command.spawn().context("start mpv")?;
+            .arg(std::process::id().to_string())
+            .stdin(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        let child = command.stderr(Stdio::null()).spawn().context("start mpv")?;
+        #[cfg(windows)]
+        let (child, ipc) = {
+            let mut child = child;
+            match RendererIpc::start(&mut child) {
+                Ok(ipc) => (child, ipc),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            }
+        };
         let mut playback = Self {
             child,
             ipc,
@@ -649,7 +708,14 @@ impl Playback {
     fn send(&mut self, command: Value) -> io::Result<()> {
         let mut message = json!({ "command": command }).to_string();
         message.push('\n');
-        self.ipc.write_all(message.as_bytes())
+        #[cfg(unix)]
+        {
+            self.ipc.write_all(message.as_bytes())
+        }
+        #[cfg(windows)]
+        {
+            self.ipc.enqueue(message.as_bytes())
+        }
     }
 
     fn poll(&mut self) -> Result<Option<bool>> {
@@ -661,7 +727,10 @@ impl Playback {
             if frames.poll_finished()? {
                 bail!("libmpv frame stream closed before playback started");
             }
-            if self.child.try_wait()?.is_none() && frames.is_ready() {
+            let running = self.child.try_wait()?.is_none();
+            #[cfg(windows)]
+            let running = running && self.ipc.connect()?;
+            if running && frames.is_ready() {
                 if let Some((url, _)) = self.pending_load.take() {
                     self.load(&url)?;
                 }
@@ -680,6 +749,8 @@ impl Playback {
                 Err(error) => return Err(error.into()),
             }
         }
+        #[cfg(windows)]
+        self.ipc.flush_pending()?;
         if let Some(reporter) = &self.reporter {
             reporter.sample(self.events.state)?;
         }
@@ -702,6 +773,7 @@ impl Playback {
 impl Drop for Playback {
     fn drop(&mut self) {
         // Closing the inherited socket also tells mpv to quit if the parent exits abruptly.
+        #[cfg(unix)]
         let _ = self.ipc.shutdown(std::net::Shutdown::Both);
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -788,7 +860,7 @@ impl Player {
         };
         #[cfg(target_os = "linux")]
         let target = VideoTarget::new(helper, window);
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "linux"))]
         let target = helper
             .context("missing libmpv surface helper")
             .map(VideoTarget::Surface);
@@ -947,6 +1019,13 @@ impl Player {
                 let state = playback.events.state;
                 let tracks = playback.events.tracks.clone();
                 if let Some(frame) = playback.frames.as_ref().and_then(SurfaceFrames::take) {
+                    #[cfg(windows)]
+                    if self.frame.is_none()
+                        && std::env::var_os("TORRPLAYER_DIAGNOSTICS").as_deref()
+                            == Some(std::ffi::OsStr::new("1"))
+                    {
+                        eprintln!("TorrPlayer received its first video frame");
+                    }
                     if let Some(previous) = self.frame.replace(frame) {
                         let _ = window.drop_image(previous);
                     }
@@ -2154,15 +2233,17 @@ impl Render for Player {
 
 #[cfg(test)]
 mod tests {
+    use super::{BufferPreset, TransportSizing, Url, load_command};
+    #[cfg(unix)]
     use super::{
-        BufferPreset, Duration, Instant, OwnedFd, Playback, PlaybackEvents, Stdio, SurfaceFrames,
-        TransportSizing, UnixStream, Url, channel, load_command,
+        Duration, Instant, OwnedFd, Playback, PlaybackEvents, Stdio, SurfaceFrames, UnixStream,
+        channel,
     };
     use serde_json::json;
     #[cfg(target_os = "linux")]
     use std::path::Path;
-    use std::process::Command;
-    use std::thread;
+    #[cfg(unix)]
+    use std::{process::Command, thread};
 
     #[test]
     fn limits_mpv_readahead_for_loopback_streams() {
@@ -2214,6 +2295,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     const LOAD_AND_SEND_FRAME: &str = r#"
         printf 'R'
         while IFS= read -r message; do
@@ -2222,6 +2304,7 @@ mod tests {
         printf '\001\000\001\000\001\002\003\377'
     "#;
 
+    #[cfg(unix)]
     fn run_renderer(script: &str) -> anyhow::Result<bool> {
         let (ipc, child_ipc) = UnixStream::pair().unwrap();
         ipc.set_nonblocking(true).unwrap();
@@ -2267,11 +2350,13 @@ mod tests {
         result
     }
 
+    #[cfg(unix)]
     #[test]
     fn renderer_exits_successfully_after_a_complete_frame() {
         assert!(run_renderer(LOAD_AND_SEND_FRAME).expect("clean helper exit"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn renderer_fails_before_readiness_even_with_zero_exit_status() {
         for (script, expected) in [
@@ -2290,6 +2375,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn renderer_fails_on_a_truncated_frame_after_startup() {
         for (partial, expected) in [

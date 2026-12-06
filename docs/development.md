@@ -367,13 +367,13 @@ cargo test --locked --no-default-features --features client
 dbus-run-session -- python3 tests/client_smoke.py ../target/debug/torrplay-desktop
 ```
 
-On Linux and macOS, TorrPlayer defaults to a five-second forward cache
-target with a 64 MiB byte limit for loopback stream URLs. The desktop
-application stores the preset alongside the default player in the app's
-local `player.json`. TorrPlayer reads the preset when it starts and uses
-it for subsequent episodes in the same window. TorrPlay's torrent readahead
-follows the player's HTTP reader. For other stream URLs, TorrPlayer uses
-mpv's cache defaults.
+TorrPlayer defaults to a five-second forward cache target with a 64 MiB byte
+limit for loopback stream URLs. The desktop application and the local Service
+MSI client store the preset alongside the default player in their local
+`player.json`. TorrPlayer reads the preset when it starts and uses it for
+subsequent episodes in the same window. TorrPlay's torrent readahead follows
+the player's HTTP reader. For other stream URLs, TorrPlayer uses mpv's cache
+defaults.
 
 ### Linux application packages
 
@@ -1402,6 +1402,45 @@ stopped.
    service starts and both notice files are present in the service-only install.
    Sign in as a standard user who did not run the installer and open
    **TorrPlay Service Help** from Start. Verify that the reference opens offline.
+
+### Developing TorrPlayer on Windows
+
+The Windows x64 application installer includes TorrPlayer as an unchecked
+option. The standard x64 packaging job runs the component tests before upload.
+The x64 Service MSI offers TorrPlayer under **TorrPlay Client** in Custom Setup with
+the feature off by default. For an unattended install use
+`ADDLOCAL=Service,Client,TorrPlayer`. Locally, pass
+`-TorrPlayer target/torrplayer-windows` to `scripts/build-service-msi.ps1`
+after building the companion and staging the Service Help.
+The MSI smoke test opens a local torrent from Watch in the installed client,
+launches TorrPlayer, and verifies progress saved to the service. It also
+attempts a quiet upgrade during a separate playback check. It expects Windows
+Installer error 1603 and a message in the setup log asking the user to close
+TorrPlayer. It retries the upgrade after playback closes.
+Run the compile check locally in a Windows x64 developer shell:
+
+```powershell
+cargo check --locked --all-targets --manifest-path player/Cargo.toml --target x86_64-pc-windows-msvc --target-dir target/gpui-player
+```
+
+After preparing the web bundle, Help, and package tools for NSIS, build
+and check the x64 installer from PowerShell on a disposable Windows VM:
+
+```powershell
+scripts/build-torrplayer-windows.ps1
+scripts/build-application-nsis.ps1 target/nsis/torrplay-setup.exe -TorrPlayer target/torrplayer-windows
+scripts/test-application-nsis.ps1 target/nsis/torrplay-setup.exe -TorrPlayerOnly
+```
+
+The installer build includes the Windows x64 player in its generated
+notices. When supplying prebuilt notices with `-Notices`, generate them
+with `--gpui-target x86_64-pc-windows-msvc`.
+The component test uses an English-language desktop to check clean
+installs with and without TorrPlayer, quiet updates in both states,
+interactive removal, and uninstall cleanup. It verifies that a locked
+component leaves the application installed. It plays a local video through
+the installed companion and checks for a video frame, playback progress, and
+clean shutdown.
 
 ### Developing TorrPlayer on Apple Silicon
 

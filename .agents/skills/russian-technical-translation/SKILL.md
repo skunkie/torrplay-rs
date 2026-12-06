@@ -131,6 +131,7 @@ English message.
 | Default player | Плеер по умолчанию | Local playback preference |
 | Built-in player | Встроенный плеер | Playback in the TorrPlay window |
 | TorrPlayer | TorrPlayer | Branded name of the companion player. Keep the Latin spelling. |
+| Optional player | Дополнительный плеер | Heading description for the optional TorrPlayer component in Windows Setup |
 | Advanced | Дополнительно | Disclosure for optional player settings |
 | TorrPlayer buffer | Буфер TorrPlayer | Local setting for how much video TorrPlayer reads ahead |
 | Standard / Larger / Largest | Стандартный / Увеличенный / Максимальный | TorrPlayer buffer presets |

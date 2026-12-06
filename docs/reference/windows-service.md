@@ -6,6 +6,13 @@ SPDX-License-Identifier: MIT
 
 <!-- include: getting-started.md -->
 
+## Choose a player {#player-choice}
+
+On Windows x64, select **TorrPlayer** under **TorrPlay Client** in Custom
+Setup to use it with the service on this computer.
+
+<!-- include: torrplayer-buffer.md -->
+
 ## Service administration {#service-administration}
 
 The installer registers the `torrplay` service. Use an elevated PowerShell
