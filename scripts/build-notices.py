@@ -41,6 +41,7 @@ PLAYER_TARGETS = (
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
 )
 NOTICE_FILENAME = "THIRD-PARTY-NOTICES.txt"
 LICENSE_FILES = ("LICENSE", "LICENCE", "COPYING")

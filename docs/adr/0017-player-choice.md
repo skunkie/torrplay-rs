@@ -108,14 +108,14 @@ The first desktop rollout is the standalone Linux application. It offers
 GPUI when the companion is available on X11 or XWayland. The standalone
 macOS application offers installed players in the universal macOS 15+
 package. The Apple Silicon package for macOS 26 or later also offers
-bundled TorrPlayer. The standalone Windows x64 application can offer
-TorrPlayer when its optional component is installed. The Windows x64
-Service MSI offers the same optional companion for its client when connected
+bundled TorrPlayer. The Windows x64 and ARM64 standalone installers offer
+TorrPlayer as an optional component. The corresponding Windows Service MSIs
+offer the same companion for their clients when connected
 to the local service over loopback. Its native playback requests use a
 private loopback relay that verifies the service owns each upstream TCP
 connection before sending credentials. TorrPlayer receives a relay URL
-scoped to the file. Windows ARM64, other service
-clients, and remote Tauri windows use the built-in player. Service-only
+scoped to the file. Other service clients and remote Tauri windows use the
+built-in player. Service-only
 installs have no player dependency. Remote windows follow
 [ADR 15](0015-remote-service-client.md#local-integration).
 
@@ -671,8 +671,8 @@ and AppImage.
 
 ### Windows installer
 
-The standalone x64 NSIS installer can include TorrPlayer as an optional
-component. The installer follows
+The standalone x64 and ARM64 NSIS installers offer TorrPlayer as an
+optional component. The installers follow
 [ADR 13](0013-packaging.md#the-application). Leave it unselected on fresh
 installs. Interactive upgrades preselect the installed state and let
 users add or remove the component. Quiet upgrades preserve whether the

@@ -30,6 +30,8 @@ service data.
 Add -PreviewHelpViewer when both MSI files were built with that option to
 verify the service-only viewer, Ctrl+F, and its all-users shortcut on a
 signed-in desktop.
+With -WithTorrPlayer, pass -PackageWithoutTorrPlayer to also test upgrading
+from an MSI built without the player feature.
 #>
 
 [CmdletBinding(DefaultParameterSetName = 'Binary')]
@@ -44,6 +46,8 @@ param(
     [switch] $Wizard,
     [Parameter(ParameterSetName = 'Package')]
     [switch] $WithTorrPlayer,
+    [Parameter(ParameterSetName = 'Package')]
+    [string] $PackageWithoutTorrPlayer,
     [Parameter(ParameterSetName = 'Package')]
     [switch] $PreviewHelpViewer
 )
@@ -447,7 +451,7 @@ function Assert-RejectedDirectoryEvent([string] $Directory, [datetime] $Started,
     }
 }
 
-function Read-MsiValue([string] $Msi, [string] $Query) {
+function Read-MsiValue([string] $Msi, [string] $Query, [switch] $AllowMissing) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $database = $null
     $view = $null
@@ -458,7 +462,10 @@ function Read-MsiValue([string] $Msi, [string] $Query) {
         [void] $view.Execute()
         $record = $view.Fetch()
         [void] $view.Close()
-        if (-not $record) { Fail "the MSI at $Msi returned no row for $Query" }
+        if (-not $record) {
+            if ($AllowMissing) { return }
+            Fail "the MSI at $Msi returned no row for $Query"
+        }
         $record.StringData(1)
     } finally {
         # Released now, not when the collector runs, since msiexec opens the
@@ -484,6 +491,17 @@ try {
         $packageVersion = [version](Read-MsiValue $Package $versionQuery)
         $upgradeVersion = [version](Read-MsiValue $Upgrade $versionQuery)
         if ($upgradeVersion -le $packageVersion) { Fail 'the upgrade MSI must have a later version' }
+        if ($PackageWithoutTorrPlayer) {
+            if (-not $WithTorrPlayer) { Fail '-PackageWithoutTorrPlayer requires -WithTorrPlayer' }
+            $PackageWithoutTorrPlayer = (Resolve-Path -LiteralPath $PackageWithoutTorrPlayer).Path
+            $featureQuery = "SELECT ``Feature`` FROM ``Feature`` WHERE ``Feature`` = 'TorrPlayer'"
+            if (Read-MsiValue $PackageWithoutTorrPlayer $featureQuery -AllowMissing) {
+                Fail 'the earlier MSI fixture offers TorrPlayer'
+            }
+            if ([version](Read-MsiValue $PackageWithoutTorrPlayer $versionQuery) -ge $upgradeVersion) {
+                Fail 'the MSI without TorrPlayer must be older than the upgrade MSI'
+            }
+        }
         Write-Host '== the license agreement'
         $license = Get-Content -Raw -Path (Join-Path $PSScriptRoot '../LICENSES/MIT.txt')
         $expected = @($license.Trim() -split '(?:\r?\n){2,}' | ForEach-Object { $_ -replace '\s+', ' ' })
@@ -829,6 +847,31 @@ try {
     if (-not (Test-Path -Path $settings)) { Fail 'removal deleted the settings' }
     if (-not (Test-Path -Path (Join-Path $dataDirectory 'torrplay.db'))) { Fail 'removal deleted the data' }
     if (@(Get-Listeners 8642).Count -ne 0) { Fail 'something still listens on port 8642' }
+
+    if ($WithTorrPlayer) {
+        $previousPackages = @($Package)
+        if ($PackageWithoutTorrPlayer) { $previousPackages += $PackageWithoutTorrPlayer }
+        foreach ($previousPackage in $previousPackages) {
+            Write-Host "== keep TorrPlayer omitted when upgrading from $previousPackage"
+            Install-TorrPlay $previousPackage
+            if (-not (Wait-Until { Test-Ready 8642 } 60)) { Fail 'the service without TorrPlayer did not become ready' }
+            if (-not (Test-Path -LiteralPath $client -PathType Leaf)) { Fail 'the initial MSI did not install the client' }
+            if (Test-Path -LiteralPath $playerDirectory) { Fail 'the initial MSI installed TorrPlayer by default' }
+
+            Install-TorrPlay $Upgrade
+            if (-not (Wait-Until { Test-Ready 8642 } 60)) { Fail 'the upgraded service without TorrPlayer did not become ready' }
+            if (-not (Test-Path -LiteralPath $client -PathType Leaf)) { Fail 'the upgrade removed the client' }
+            if (Test-Path -LiteralPath $playerDirectory) { Fail 'the upgrade added TorrPlayer to the client' }
+            Assert-InstalledNotices $Upgrade
+            Assert-InstalledHelp $upgradeVersion
+
+            $code = Invoke-Msi @('/x', "`"$Upgrade`"")
+            if ($code -notin @(0, 3010)) { Fail "removing the upgraded MSI without TorrPlayer exited with $code" }
+            if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Fail 'removal left the service registered' }
+            if (Test-Path -LiteralPath $programDirectory) { Fail "removal left $programDirectory" }
+            Assert-NoInstalledHelp
+        }
+    }
 
     Write-Host 'all service tests passed'
 } catch {

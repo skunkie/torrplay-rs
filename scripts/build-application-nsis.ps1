@@ -41,13 +41,8 @@ function Invoke-Checked([string] $Command, [string[]] $Arguments) {
 $target = (rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
 $playerPath = $null
 if ($TorrPlayer) {
-    if ($target -ne 'x86_64-pc-windows-msvc') { throw 'TorrPlayer requires an x64 Windows installer.' }
-    $playerPath = (Resolve-Path -LiteralPath $TorrPlayer).Path
-    foreach ($file in 'torrplayer.exe', 'torrplay-mpv-surface.exe', 'libmpv-2.dll', 'LICENSE.LGPL', 'NATIVE-NOTICES.txt') {
-        if (-not (Test-Path -LiteralPath (Join-Path $playerPath $file) -PathType Leaf)) {
-            throw "The TorrPlayer runtime is missing $file."
-        }
-    }
+    . (Join-Path $PSScriptRoot 'windows-torrplayer-runtime.ps1')
+    $playerPath = Resolve-TorrPlayerRuntime $TorrPlayer $target
 }
 
 if (-not (Test-Path -Path 'client/dist/index.html')) {
