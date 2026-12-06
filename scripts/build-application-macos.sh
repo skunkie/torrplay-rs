@@ -7,7 +7,7 @@
 # Run from the repository root with Xcode 26, the Tauri CLI, cargo-about,
 # dmgbuild, the built web client, and staged offline help.
 # The universal build needs both Rust macOS targets. Passing the TorrPlayer
-# bundle builds the Apple Silicon package with the aarch64 target. Set
+# bundle builds a single-architecture package matching the build host. Set
 # TORRPLAY_NOTICES_FILE to package a prebuilt third-party notice.
 #
 #   scripts/build-application-macos.sh target/dmg/TorrPlay.dmg
@@ -41,15 +41,20 @@ macos_target=universal-apple-darwin
 macos_version=15.0
 build_targets=(aarch64-apple-darwin x86_64-apple-darwin)
 if [[ -n "$companion" ]]; then
-  [[ $(uname -m) == arm64 && -d "$companion" ]] || {
-    echo "build the player on Apple Silicon and pass the path to TorrPlayer.app" >&2
+  [[ -d "$companion" ]] || {
+    echo "build the player on this Mac and pass the path to TorrPlayer.app" >&2
     exit 1
   }
+  arch=$(uname -m)
+  case "$arch" in
+    arm64) macos_target=aarch64-apple-darwin ;;
+    x86_64) macos_target=x86_64-apple-darwin ;;
+    *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
+  esac
   codesign --verify --deep --strict "$companion"
-  lipo "$companion/Contents/MacOS/torrplayer" -verify_arch arm64
+  lipo "$companion/Contents/MacOS/torrplayer" -verify_arch "$arch"
   lipo "$companion/Contents/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface" \
-    -verify_arch arm64
-  macos_target=aarch64-apple-darwin
+    -verify_arch "$arch"
   macos_version=26.0
   build_targets=("$macos_target")
 fi

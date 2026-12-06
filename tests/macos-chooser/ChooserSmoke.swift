@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2026 TorrPlay
+// SPDX-License-Identifier: MIT
+
+import Foundation
+import XCTest
+
+final class ChooserSmoke: XCTestCase {
+    @MainActor
+    func testLaunchesBundledTorrPlayerFromChooser() throws {
+        continueAfterFailure = false
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["TORRPLAY_SMOKE_APP"])
+        let bundle = URL(fileURLWithPath: path, isDirectory: true)
+        let app = XCUIApplication(url: bundle)
+        let player = XCUIApplication(url: bundle.appendingPathComponent("Contents/Helpers/TorrPlayer.app"))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            if player.state != .notRunning { player.terminate() }
+            if app.state != .notRunning { app.terminate() }
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let fixture = directory.appendingPathComponent("chooser.torrent")
+        let name = "Chooser Smoke.webm"
+        // This test exercises handoff before download. The fixture playback smoke
+        // separately verifies that the same bundled executable can render video.
+        let tracker = "http://127.0.0.1:1/announce"
+        let metainfo = "d8:announce\(tracker.utf8.count):\(tracker)4:infod6:lengthi16384e4:name\(name.utf8.count):\(name)"
+            + "12:piece lengthi16384e6:pieces20:012345678901234567897:privatei1eee"
+        try Data(metainfo.utf8).write(to: fixture)
+        app.launchArguments = ["--data-dir", directory.appendingPathComponent("data").path,
+                               "--listen", "127.0.0.1:18643", "--peer-port", "0",
+                               "--no-dht", fixture.path]
+        app.launchEnvironment = ["LC_ALL": "en_US.UTF-8", "HOME": directory.path]
+        app.launch()
+
+        let add = app.buttons["Add to library"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 45), app.debugDescription)
+        add.click()
+        let chooser = app.buttons["Built-in player"].firstMatch
+        XCTAssertTrue(chooser.waitForExistence(timeout: 20), app.debugDescription)
+        chooser.click()
+        let option = app.buttons["TorrPlayer"].firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 10), app.debugDescription)
+        option.click()
+        let play = app.links["Play"].firstMatch
+        XCTAssertTrue(play.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(player.state, .notRunning)
+        play.click()
+        let skip = app.buttons["Play now"].firstMatch
+        XCTAssertTrue(skip.waitForExistence(timeout: 15), app.debugDescription)
+        skip.click()
+
+        XCTAssertTrue(player.windows.firstMatch.waitForExistence(timeout: 25),
+                      "TorrPlayer did not open a window from the desktop chooser: \(player.debugDescription)")
+    }
+}

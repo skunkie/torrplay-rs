@@ -95,17 +95,36 @@ def wait_for_process_group_exit(group):
         time.sleep(0.1)
 
 
+def report_macos_timeout(pid):
+    if sys.platform != "darwin":
+        return
+    try:
+        report = subprocess.run(
+            ["/usr/bin/sample", str(pid), "1", "10", "-file", "/dev/stdout"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=8,
+        )
+        print("TorrPlayer startup sample:", file=sys.stderr)
+        print("\n".join(report.stdout.splitlines()[:100]), file=sys.stderr)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Could not sample TorrPlayer: {error}", file=sys.stderr)
+
+
 def check_playback(executable, url):
     with subprocess.Popen(
         [executable, "--desktop-session", "0"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        start_new_session=True,
+        # Keep the runner's GUI session while isolating cleanup to this player.
+        process_group=0,
     ) as player:
         try:
             player.stdin.write(f"{url}\n".encode())
             player.stdin.flush()
-            _, pending = wait_for_position(player)
+            try:
+                _, pending = wait_for_position(player)
+            except TimeoutError:
+                report_macos_timeout(player.pid)
+                raise
             player.stdin.close()
             player.stdin = None
             output, _ = player.communicate(timeout=15)
