@@ -1015,10 +1015,13 @@ exercise its menu, F1 shortcut, or title-bar button with the viewer before
 the package rollout. The installed app normally opens the HTML guide during
 this validation. Launch the AppImage normally to test FUSE and with
 `APPIMAGE_EXTRACT_AND_RUN=1` from a writable directory to test independent
-extraction. Close the main window and verify that Help remains usable.
+extraction. Set `TMPDIR` to an empty, writable directory for that run. Open
+Help, close the main window, and verify that Help remains usable. Close
+Help and verify that its extraction directory disappears from `TMPDIR`.
 Keep the app open while moving or replacing its outer AppImage, then open
 Help to check the staged HTML fallback. To run the FUSE smoke test, pass
 the packaged image path as `TORRPLAY_SMOKE_APPIMAGE` on a host with FUSE.
+
 ### Testing the Windows Help viewer
 
 On a clean Windows 11 VM with a signed-in desktop, follow the
