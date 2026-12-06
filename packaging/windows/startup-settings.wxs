@@ -44,9 +44,9 @@ SPDX-License-Identifier: MIT
             DllEntry="ReleaseTorrPlayHelpPreflight" Execute="immediate" Return="ignore" />
         <CustomAction Id="ReleaseTorrPlayPreflightSuspended" BinaryKey="TorrPlaySettingsCA"
             DllEntry="ReleaseTorrPlayHelpPreflight" Execute="immediate" Return="ignore" />
-        <CustomAction Id="SetCloseTorrPlayHelp" Property="CloseTorrPlayHelp" Value="[INSTALLDIR]|[ProductCode]|[UPGRADINGPRODUCTCODE]" />
-        <CustomAction Id="SetRollbackTorrPlayHelp" Property="RollbackTorrPlayHelp" Value="[INSTALLDIR]|[ProductCode]|[UPGRADINGPRODUCTCODE]" />
-        <CustomAction Id="SetCommitTorrPlayHelp" Property="CommitTorrPlayHelp" Value="[INSTALLDIR]|[ProductCode]|[UPGRADINGPRODUCTCODE]" />
+        <CustomAction Id="SetCloseTorrPlayHelp" Property="CloseTorrPlayHelp" Value="[INSTALLDIR]|[ProductCode]|[UPGRADINGPRODUCTCODE]|[ProductLanguage]" />
+        <CustomAction Id="SetRollbackTorrPlayHelp" Property="RollbackTorrPlayHelp" Value="[INSTALLDIR]|[ProductCode]|[UPGRADINGPRODUCTCODE]|[ProductLanguage]" />
+        <CustomAction Id="SetCommitTorrPlayHelp" Property="CommitTorrPlayHelp" Value="[INSTALLDIR]|[ProductCode]|[UPGRADINGPRODUCTCODE]|[ProductLanguage]" />
         <CustomAction Id="RollbackTorrPlayHelp" BinaryKey="TorrPlaySettingsCA"
             DllEntry="ReleaseTorrPlayHelp" Execute="rollback" Impersonate="no" Return="check" />
         <CustomAction Id="CommitTorrPlayHelp" BinaryKey="TorrPlaySettingsCA"

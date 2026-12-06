@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use torrplay_api::{ProgressUpdate, TorrentFilePage};
 
 use crate::player_choice::playback_url;
-use crate::progress_recovery::{ProgressAuthority, ProgressKey, ProgressRecovery};
+use crate::progress_recovery::{NativeMediaUrl, ProgressAuthority, ProgressKey, ProgressRecovery};
 
 const START_TIMEOUT: Duration = Duration::from_secs(12);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -99,7 +99,8 @@ impl EpisodeOrder {
             let mut numbered = Vec::new();
             while let Some(link) = next {
                 let page: TorrentFilePage = recovery
-                    .server_request(Method::GET, &link, playback.credential.as_deref())?
+                    .server_request(Method::GET, &link, playback.credential.as_deref())
+                    .await?
                     .send()
                     .await?
                     .error_for_status()?
@@ -212,6 +213,7 @@ async fn recovery_action(
     let path = format!("/api/v1/torrents/{}", playback.torrent_id);
     let request = recovery
         .server_request(Method::GET, &path, playback.credential.as_deref())
+        .await
         .ok()?;
     let response = timeout(Duration::from_secs(5), request.send())
         .await
@@ -256,6 +258,8 @@ impl Companion {
             "TORRPLAY_TITLE_BAR_THEME",
             crate::linux_title_bar::player_title_bar_theme(),
         );
+        #[cfg(windows)]
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -333,6 +337,7 @@ impl Companion {
         mut self,
         recovery: &mut ProgressRecovery,
         mut playback: FilePlayback,
+        mut media: NativeMediaUrl,
         navigation: EpisodeNavigation,
         control: SessionControl,
     ) -> Result<()> {
@@ -380,6 +385,9 @@ impl Companion {
         let mut suspended = unconfirmed.load(Ordering::Acquire);
         let mut changed = false;
         let mut outgoing_unconfirmed = VecDeque::new();
+        // Keep the outgoing address valid until the player reports on its new
+        // sequence. Unsent or rejected handoffs only drop their staged address.
+        let mut outgoing_media = None;
         // A save already in preparation may settle during a graceful close.
         // An identity change still prevents it from proceeding to submission.
         let may_finish =
@@ -444,6 +452,7 @@ impl Companion {
                 if event.sequence != sequence {
                     continue;
                 }
+                drop(outgoing_media.take());
                 match event.event {
                     EventType::Failed => {
                         recovery_offer = self.offer_recovery(recovery, &playback, &navigation, playing).await?;
@@ -454,7 +463,12 @@ impl Companion {
                         if !playing() {
                             break;
                         }
-                        if let Ok(Ok(url)) = url {
+                        if let Ok(Ok(url)) = url
+                            && recovery.verify_local_service().await.is_ok()
+                        {
+                            if !playing() {
+                                break;
+                            }
                             let load = LoadEpisode {
                                 url: url.as_str(),
                                 start_at: if completed {
@@ -470,6 +484,7 @@ impl Companion {
                             };
                             self.send_command(b'l', &load).await?;
                             sequence = load.sequence;
+                            outgoing_media = Some(std::mem::replace(&mut media, url));
                             recovery_offer = None;
                         } else {
                             let missing = recovery_action(recovery, &playback).await == Some(RecoveryAction::Add);
@@ -589,14 +604,19 @@ impl Companion {
                     let pending_completion = outgoing_unconfirmed
                         .iter()
                         .any(|(key, terminal)| *terminal && key == &incoming.key);
-                    let recovered = if pending_completion {
-                        recovery
-                            .recover_completion(&incoming.key, &incoming.torrent_id, credential, playing)
-                            .await
-                    } else {
-                        recovery
-                            .recover_while(&incoming.key, &incoming.torrent_id, credential, playing)
-                            .await
+                    let recovered = match recovery
+                        .recover_for_handoff(&incoming.key, &incoming.torrent_id, credential, pending_completion, playing)
+                        .await
+                    {
+                        Ok(recovered) => recovered,
+                        Err(error) => {
+                            tracing::warn!(%error, "could not verify the local service for the next file");
+                            if !playing() {
+                                break;
+                            }
+                            self.send(b"r").await?;
+                            continue;
+                        }
                     };
                     suspended = recovered.is_err();
                     if !suspended || !pending_completion {
@@ -626,6 +646,7 @@ impl Companion {
                         sent = self.send_command(b'l', &load) => sent?,
                     }
                     sequence = load.sequence;
+                    outgoing_media = Some(std::mem::replace(&mut media, url));
                     playback = incoming;
                     navigation
                         .current

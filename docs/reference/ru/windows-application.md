@@ -6,6 +6,14 @@ SPDX-License-Identifier: MIT
 
 <!-- include: getting-started.md -->
 
+## Как выбрать плеер {#player-choice}
+
+В Windows x64 отметьте **TorrPlayer** при установке. После этого его можно
+выбрать в настройке **Плеер по умолчанию** в разделе **Настройки →
+Воспроизведение и кеш**.
+
+<!-- include: torrplayer-buffer.md -->
+
 ## Настройки запуска {#startup-settings}
 
 Приложение читает `%APPDATA%\org.torrplay.desktop\torrplay.env`. При

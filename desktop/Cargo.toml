@@ -34,6 +34,10 @@ engine = [
 # The client connects to the local service and uses the service manager to find it on
 # Windows. Build with `--no-default-features --features client`.
 client = ["dep:gtk", "dep:tauri-plugin-shell", "dep:webkit2gtk", "dep:windows-service"]
+windows-client-player = [
+    "client", "dep:getrandom", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
+    "dep:reqwest", "dep:serde", "dep:socket2", "dep:tokio", "dep:torrplay-api", "dep:tower-service", "tokio/net",
+]
 
 [build-dependencies]
 serde_json = "1"
@@ -51,7 +55,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync"], optional = true }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"], optional = true }
 torrplay = { path = "../crates/torrplay", optional = true }
 torrplay-engine = { path = "../crates/torrplay-engine", optional = true }
 torrplay-settings-file = { path = "../crates/torrplay-settings-file" }
@@ -65,14 +69,19 @@ png = "0.18"
 torrplay-help-install = { path = "../crates/torrplay-help-install" }
 webview2-com = "0.39"
 windows-core = "0.62"
-windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows-service = { version = "0.8", optional = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 getrandom = { version = "0.3", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
+socket2 = { version = "0.6", optional = true }
 torrplay-api = { path = "../crates/torrplay-api", optional = true }
+tower-service = { version = "0.3", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }

@@ -5,7 +5,9 @@
 //! Playback preferences and native application selection in the standalone application.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,7 +26,7 @@ use torrplay_api::{PlaybackToken, PlaybackTokenCreation, ProgressUpdate, Torrent
 use crate::player_session::{
     Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
 };
-use crate::progress_recovery::{ProgressIdentity, ProgressKey, ProgressRecovery};
+use crate::progress_recovery::{NativeMediaUrl, ProgressIdentity, ProgressKey, ProgressRecovery};
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +80,7 @@ pub(crate) struct Options {
     torrplayer_buffer: BufferOption,
     installed: Option<String>,
     installed_configured: bool,
+    installed_picker: bool,
     external: bool,
     torrplay_active: bool,
     launch_pending: bool,
@@ -558,14 +561,14 @@ impl LiveSession {
 struct LaunchIdentity {
     #[cfg(target_os = "linux")]
     installed_dispatch: AsyncMutex<()>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     installed_dispatch: Mutex<()>,
     stopping: AtomicBool,
     generation: AtomicU64,
 }
 
 impl LaunchIdentity {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn dispatch_lock(&self) -> MutexGuard<'_, ()> {
         self.installed_dispatch
             .lock()
@@ -584,6 +587,7 @@ impl LaunchIdentity {
         !self.is_stopping() && self.generation() == generation
     }
 
+    #[cfg(unix)]
     fn submit<T>(&self, generation: u64, submit: impl FnOnce() -> T) -> Result<T> {
         // Order the OS handoff against invalidation. Linux calls this on a
         // blocking worker and the GIO call submits without waiting for the app
@@ -628,6 +632,10 @@ pub(crate) struct NativePlayers {
 }
 
 impl NativePlayers {
+    pub fn available() -> bool {
+        !cfg!(windows) || configured_player().is_some()
+    }
+
     pub fn attach(app: &AppHandle, origin: Url, data_dir: &Path) -> Result<()> {
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -649,10 +657,14 @@ impl NativePlayers {
             .to_string()
             .as_str(),
         )?;
-        let recovery = Arc::new(AsyncMutex::new(ProgressRecovery::new(
-            origin.clone(),
-            data_dir,
-        )?));
+        let recovery = ProgressRecovery::new(origin.clone(), data_dir)?;
+        #[cfg(all(windows, feature = "windows-client-player"))]
+        let recovery = {
+            let mut recovery = recovery;
+            recovery.require_local_service()?;
+            recovery
+        };
+        let recovery = Arc::new(AsyncMutex::new(recovery));
         ensure!(
             app.manage(Self {
                 origin,
@@ -767,10 +779,11 @@ impl NativePlayers {
     fn change(
         &self,
         preferences: &Preferences,
-        sync_directory: impl FnOnce(&File) -> std::io::Result<()>,
+        #[cfg(unix)] sync_directory: impl FnOnce(&File) -> std::io::Result<()>,
     ) -> Result<()> {
         let directory = self.settings.parent().context("locating player settings")?;
         fs::create_dir_all(directory)?;
+        #[cfg(unix)]
         let directory_handle =
             File::open(directory).context("opening the player settings directory")?;
         let file = tempfile::NamedTempFile::new_in(directory)?;
@@ -779,6 +792,7 @@ impl NativePlayers {
         file.persist(&self.settings)?;
         // The new file is already visible. Publish the same preferences in
         // memory even if the rename cannot be confirmed durable.
+        #[cfg(unix)]
         if let Err(error) = sync_directory(&directory_handle) {
             tracing::warn!(%error, "player settings were updated but their directory could not be synced");
         }
@@ -843,7 +857,10 @@ impl NativePlayers {
                     return Ok(self.options(&next));
                 }
             }
+            #[cfg(unix)]
             self.change(&next, File::sync_all)?;
+            #[cfg(windows)]
+            self.change(&next)?;
             if preferences.torrplayer_buffer != next.torrplayer_buffer {
                 next.torrplayer_buffer_revision += 1;
                 self.torrplayer_buffer.send_replace(next.torrplayer_buffer);
@@ -908,6 +925,7 @@ impl NativePlayers {
             },
             installed,
             installed_configured: preferences.application_id.is_some(),
+            installed_picker: !cfg!(windows),
             installed_active,
             unconfirmed: self.unconfirmed.load(Ordering::Acquire),
             external,
@@ -1080,6 +1098,19 @@ impl NativePlayers {
         reservations.cancel(None);
     }
 
+    #[cfg(windows)]
+    async fn launch_installed(
+        &self,
+        _id: String,
+        _target: PlayTarget,
+        _stopped_installed: bool,
+        _generation: u64,
+        _submission: LaunchSubmission,
+    ) -> Result<()> {
+        anyhow::bail!("installed applications are unavailable on Windows")
+    }
+
+    #[cfg(unix)]
     async fn launch_installed(
         &self,
         id: String,
@@ -1103,6 +1134,7 @@ impl NativePlayers {
         }
         let recovery = self.recovery.lock().await;
         let (_, url) = prepare(&recovery, &self.origin, target).await?;
+        let url = url.into_url();
         #[cfg(target_os = "linux")]
         {
             let identity = self.launch_identity.clone();
@@ -1160,7 +1192,7 @@ impl NativePlayers {
         {
             #[cfg(target_os = "linux")]
             let _dispatch = self.launch_identity.installed_dispatch.lock().await;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             let _dispatch = self.launch_identity.dispatch_lock();
             self.invalidate_pending_launches(|| {
                 if action == SessionAction::Cancel {
@@ -1184,7 +1216,7 @@ impl NativePlayers {
                 dispatch = self.launch_identity.installed_dispatch.lock() => Some(dispatch),
                 () = &mut hurry => None,
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             let _dispatch = self.launch_identity.dispatch_lock();
             self.invalidate_pending_launches(|| {
                 self.launch_identity.stopping.store(true, Ordering::Release)
@@ -1342,8 +1374,22 @@ impl NativePlayers {
                         return;
                     }
                     playback.start_at = Some(start_at);
+                    #[cfg(windows)]
+                    let _setup_lease = match windows_player_lease(&path) {
+                        Ok(lease) => lease,
+                        Err(error) => {
+                            tracing::warn!(%error, "could not lease the TorrPlayer executable");
+                            let _ = send.send(Some(false));
+                            return;
+                        }
+                    };
                     #[cfg(target_os = "linux")]
                     let dispatch_guard = identity.installed_dispatch.lock().await;
+                    if let Err(error) = recovery.verify_local_service().await {
+                        tracing::warn!(%error, "could not verify the local service for TorrPlayer");
+                        let _ = send.send(Some(false));
+                        return;
+                    }
                     let companion = match Companion::start(
                         &path,
                         url.as_str(),
@@ -1352,7 +1398,7 @@ impl NativePlayers {
                         |command| {
                             #[cfg(target_os = "linux")]
                             let _dispatch = dispatch_guard;
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", windows))]
                             let _dispatch = identity.dispatch_lock();
                             ensure!(identity.admits(generation), "playback identity changed");
                             submission.check_deadline()?;
@@ -1385,6 +1431,7 @@ impl NativePlayers {
                         companion.run(
                             &mut recovery,
                             playback,
+                            url,
                             EpisodeNavigation::new(episodes, origin, current_file)
                                 .with_window(window),
                             SessionControl {
@@ -1443,7 +1490,7 @@ async fn prepare(
     recovery: &ProgressRecovery,
     origin: &Url,
     target: PlayTarget,
-) -> Result<(FilePlayback, Url)> {
+) -> Result<(FilePlayback, NativeMediaUrl)> {
     let playback = file_playback(recovery, target).await?;
     let url = playback_url(recovery, origin, &playback).await?;
     Ok((playback, url))
@@ -1453,14 +1500,15 @@ pub(crate) async fn playback_url(
     recovery: &ProgressRecovery,
     origin: &Url,
     playback: &FilePlayback,
-) -> Result<Url> {
+) -> Result<NativeMediaUrl> {
     let credential = playback.credential.as_deref();
     let mut url = origin.join(&format!(
         "/api/v1/torrents/{}/files/{}/content",
         playback.torrent_id, playback.key.file_id,
     ))?;
     let response = recovery
-        .server_request(Method::POST, "/api/v1/playback-tokens", credential)?
+        .server_request(Method::POST, "/api/v1/playback-tokens", credential)
+        .await?
         .json(&PlaybackTokenCreation {
             torrent_id: Some(Some(playback.torrent_id.clone())),
             expires_in_seconds: Some(86_400),
@@ -1472,7 +1520,7 @@ pub(crate) async fn playback_url(
         let token = response.json::<PlaybackToken>().await?;
         url.query_pairs_mut().append_pair("token", &token.token);
     }
-    Ok(url)
+    recovery.native_media_url(url)
 }
 
 async fn file_playback(recovery: &ProgressRecovery, target: PlayTarget) -> Result<FilePlayback> {
@@ -1491,7 +1539,8 @@ async fn file_playback(recovery: &ProgressRecovery, target: PlayTarget) -> Resul
     let credential = target.credential.as_deref();
     let path = format!("/api/v1/torrents/{}", target.torrent_id);
     let torrent: Torrent = recovery
-        .server_request(Method::GET, &path, credential)?
+        .server_request(Method::GET, &path, credential)
+        .await?
         .send()
         .await?
         .error_for_status()?
@@ -1522,6 +1571,7 @@ async fn file_playback(recovery: &ProgressRecovery, target: PlayTarget) -> Resul
     })
 }
 
+#[cfg(unix)]
 pub(super) fn executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.is_absolute()
@@ -1550,7 +1600,7 @@ fn configured_player() -> Option<PathBuf> {
     None
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(all(test, unix), target_os = "macos"))]
 fn bundled_player(launcher: &Path) -> Option<PathBuf> {
     let macos = launcher.parent()?;
     let contents = macos.parent()?;
@@ -1567,6 +1617,59 @@ fn bundled_player(launcher: &Path) -> Option<PathBuf> {
     (executable(&companion) && executable(&renderer)).then_some(companion)
 }
 
+#[cfg(windows)]
+fn configured_player() -> Option<PathBuf> {
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    bundled_windows_player(&std::env::current_exe().ok()?)
+}
+
+#[cfg(any(windows, test))]
+fn bundled_windows_player(launcher: &Path) -> Option<PathBuf> {
+    let directory = launcher.parent()?.join("TorrPlayer");
+    let player = directory.join("torrplayer.exe");
+    (directory.is_absolute()
+        && player.is_file()
+        && directory.join("torrplay-mpv-surface.exe").is_file()
+        && directory.join("libmpv-2.dll").is_file())
+    .then_some(player)
+}
+
+#[cfg(windows)]
+fn windows_player_lease(player: &Path) -> std::io::Result<(fs::File, Option<fs::File>)> {
+    use std::io::ErrorKind::WouldBlock;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    // Setup creates the gate before probing the player files. Either it sees
+    // this lease or we see the gate and decline to launch.
+    let launcher = std::env::current_exe()?;
+    // Hold the MSI playback lease through the handoff and managed session.
+    let client_lease = if cfg!(feature = "windows-client-player") {
+        Some(torrplay_help_install::viewer_lease(player)?)
+    } else {
+        None
+    };
+    if torrplay_help_install::updating(&launcher)? {
+        return Err(WouldBlock.into());
+    }
+    const FILE_SHARE_READ: u32 = 1;
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(player)?;
+    if torrplay_help_install::updating(&launcher)? {
+        return Err(WouldBlock.into());
+    }
+    Ok((lease, client_lease))
+}
+
+#[cfg(windows)]
+fn installed_player_name(_id: &str) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
 fn installed_player_name(id: &str) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -1681,9 +1784,26 @@ pub(crate) async fn player_choice(
             window.label() == crate::window::MAIN_WINDOW
                 && state.capability_key == key
                 && window.url()?.origin() == state.origin.origin(),
-            "player choices require the standalone window"
+            "player choices require the trusted local window"
         );
+        #[cfg(all(windows, feature = "windows-client-player"))]
+        if matches!(&choice, Choice::ReserveLaunch { .. }) {
+            let address = state
+                .origin
+                .socket_addrs(|| None)?
+                .into_iter()
+                .next()
+                .context("the local service has no address")?;
+            ensure!(
+                tokio::task::spawn_blocking(move || crate::owner::trusted(address)).await??,
+                "the TorrPlay service no longer owns its listen address"
+            );
+        }
         let picked: Option<String> = match choice {
+            #[cfg(windows)]
+            Choice::PickApplication => {
+                anyhow::bail!("installed applications are unavailable on Windows")
+            }
             #[cfg(target_os = "linux")]
             Choice::PickApplication => pick_application(&window).await?,
             #[cfg(target_os = "macos")]
@@ -1842,6 +1962,7 @@ pub(crate) async fn player_choice(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn finds_only_the_complete_executable_companion_in_the_app_bundle() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -1874,6 +1995,23 @@ mod tests {
         assert_eq!(
             bundled_player(&directory.path().join("torrplay-desktop")),
             None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_requires_the_companion_renderer_and_private_runtime() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let launcher = temp.path().join("torrplay-desktop.exe");
+        let directory = temp.path().join("TorrPlayer");
+        fs::create_dir(&directory)?;
+        for file in ["torrplayer.exe", "torrplay-mpv-surface.exe", "libmpv-2.dll"] {
+            assert_eq!(bundled_windows_player(&launcher), None);
+            fs::write(directory.join(file), [])?;
+        }
+        assert_eq!(
+            bundled_windows_player(&launcher),
+            Some(directory.join("torrplayer.exe"))
         );
         Ok(())
     }
@@ -1970,6 +2108,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_directory_sync_does_not_report_the_replaced_preferences_as_rejected() -> Result<()>
     {
@@ -2371,8 +2510,9 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn a_queued_launch_cannot_adopt_the_next_generation() -> Result<()> {
+    async fn a_queued_installed_launch_cannot_adopt_the_next_generation() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let players = test_players(directory.path())?;
         let outgoing = players.options(&Preferences::default()).generation;

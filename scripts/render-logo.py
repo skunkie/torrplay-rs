@@ -27,6 +27,7 @@ also draws the installation artwork:
   icons, where the full-bleed icon.png looks larger;
 - desktop/icons/torrplayer.icns, the light grid and play mark sized to
   the same macOS icon grid;
+- desktop/icons/torrplayer.ico, the same artwork at Windows icon sizes;
 - desktop/icons/help.png and desktop/icons/help.ico, the open guide over
   the same grid, for the Help viewer, shortcuts, and embedded favicon;
 - desktop/icons/icon.icon and desktop/icons/torrplayer.icon, layered
@@ -388,7 +389,10 @@ def main():
     mac_icon(bitmap(MAC_TILE, rounded=True, palette=LIGHT, supersample=MAC_SUPERSAMPLE)).save(
         DESKTOP / "icon.icns"
     )
-    mac_icon(player_tile(LIGHT)).save(DESKTOP / "torrplayer.icns")
+    player = player_tile(LIGHT)
+    mac_icon(player).save(DESKTOP / "torrplayer.icns")
+    windows_sizes = (16, 24, 32, 48, 64, 128, 256)
+    player.save(DESKTOP / "torrplayer.ico", sizes=[(size, size) for size in windows_sizes])
     help_tile(128).save(DESKTOP / "help.png", optimize=True)
     sizes = (16, 24, 32, 48, 64)
     frames = [help_tile(size) for size in sizes]

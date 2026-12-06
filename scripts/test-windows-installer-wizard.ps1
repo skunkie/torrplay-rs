@@ -18,6 +18,8 @@ param(
     [string] $UnwritableDownloadDirectory,
     [string] $DownloadCollision,
     [switch] $ExpectServiceStartFailure,
+    [ValidateSet('Omit', 'Add', 'Remove')]
+    [string] $TorrPlayerChoice,
     [switch] $UseDefaults
 )
 
@@ -35,6 +37,7 @@ if ($PSVersionTable.PSEdition -eq 'Core') {
     if ($ApplicationFailure) { $arguments += @('-ApplicationFailure', $ApplicationFailure) }
     if ($InstallDirectory) { $arguments += @('-InstallDirectory', "`"$InstallDirectory`"") }
     if ($ExpectServiceStartFailure) { $arguments += '-ExpectServiceStartFailure' }
+    if ($TorrPlayerChoice) { $arguments += @('-TorrPlayerChoice', $TorrPlayerChoice) }
     if ($UseDefaults) { $arguments += '-UseDefaults' }
     if ($DownloadCollision) {
         $arguments += @('-DownloadCollision', "`"$DownloadCollision`"")
@@ -248,18 +251,23 @@ try {
         $setup = Start-Process @installerArguments
         Click-Button $next '^Welcome to .* Setup$'
         Click-Button '^I Agree$'
+        if ($TorrPlayerChoice -eq 'Remove') { Click-Button $next '^Already Installed$' }
         Click-Button $next '^Choose Install Location$'
-        $page = '^TorrPlay settings$'
-        if (-not $UseDefaults) {
-            $fields = Get-SettingsFields $page
-            if ($UnwritableDownloadDirectory) {
-                # Verify that Browse opens the shell picker. The runner's
-                # shell tree may omit the test account's temporary folders.
-                Post-ButtonClick $fields.Browse
-                Click-Button '^Cancel$' '^(Choose the TorrPlay download directory|Browse For Folder)$'
+        if ($TorrPlayerChoice -eq 'Remove') {
+            $page = '^Optional player$'
+        } else {
+            $page = '^TorrPlay settings$'
+            if (-not $UseDefaults) {
                 $fields = Get-SettingsFields $page
+                if ($UnwritableDownloadDirectory) {
+                    # Verify that Browse opens the shell picker. The runner's
+                    # shell tree may omit the test account's temporary folders.
+                    Post-ButtonClick $fields.Browse
+                    Click-Button '^Cancel$' '^(Choose the TorrPlay download directory|Browse For Folder)$'
+                    $fields = Get-SettingsFields $page
+                }
+                Set-Field $fields.Directory $DownloadDirectory
             }
-            Set-Field $fields.Directory $DownloadDirectory
         }
     } else {
         $log = [IO.Path]::GetTempFileName()
@@ -283,21 +291,23 @@ try {
             Click-Button '^Cancel$' '^(Choose Download Directory|Look in)$'
         }
     }
-    $fields = Get-SettingsFields $page
-    $selected = $fields.Directory.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
-    $expectedDirectory = $DownloadDirectory
-    if ($UseDefaults) { $expectedDirectory = '' }
-    if ($selected.TrimEnd('\') -ne $expectedDirectory.TrimEnd('\')) {
-        throw "Expected '$expectedDirectory' in the download directory field, got '$selected'."
+    if ($TorrPlayerChoice -ne 'Remove') {
+        $fields = Get-SettingsFields $page
+        $selected = $fields.Directory.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+        $expectedDirectory = $DownloadDirectory
+        if ($UseDefaults) { $expectedDirectory = '' }
+        if ($selected.TrimEnd('\') -ne $expectedDirectory.TrimEnd('\')) {
+            throw "Expected '$expectedDirectory' in the download directory field, got '$selected'."
+        }
+        $expectedHosts = $AllowedHosts
+        if ($UseDefaults) {
+            $expectedHosts = ''
+        } elseif ($Edition -eq 'Application') {
+            Set-Field $fields.Hosts $AllowedHosts
+        }
+        $shownHosts = $fields.Hosts.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+        if ($shownHosts -cne $expectedHosts) { throw "Expected '$expectedHosts' in the allowed hostnames field, got '$shownHosts'." }
     }
-    $expectedHosts = $AllowedHosts
-    if ($UseDefaults) {
-        $expectedHosts = ''
-    } elseif ($Edition -eq 'Application') {
-        Set-Field $fields.Hosts $AllowedHosts
-    }
-    $shownHosts = $fields.Hosts.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
-    if ($shownHosts -cne $expectedHosts) { throw "Expected '$expectedHosts' in the allowed hostnames field, got '$shownHosts'." }
 
     if ($Edition -eq 'Application') {
         if ($DownloadCollision) {
@@ -317,6 +327,17 @@ try {
             Click-Button '^OK$' "(?s)^Check the TorrPlay settings\..*The download directory $rejectedPath cannot be used"
             $fields = Get-SettingsFields $page
             Set-Field $fields.Directory $DownloadDirectory
+        }
+        if ($TorrPlayerChoice) {
+            if ($TorrPlayerChoice -ne 'Remove') { Click-Button $next $page }
+            $box = Wait-Control ([System.Windows.Automation.ControlType]::CheckBox) '^TorrPlayer$' '^Optional player$'
+            $toggle = $box.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+            $selected = $toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On
+            if ($selected -ne ($TorrPlayerChoice -eq 'Remove')) {
+                throw 'TorrPlayer did not default to the installed state.'
+            }
+            Set-Checkbox '^TorrPlayer$' ($TorrPlayerChoice -eq 'Add')
+            $page = '^Optional player$'
         }
         Click-Button '^(Next\s*>?|Install)$' $page
         if ($ApplicationFailure) {

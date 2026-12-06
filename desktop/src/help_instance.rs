@@ -42,7 +42,7 @@ pub(crate) struct Instance {
 }
 
 impl Instance {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "engine"))]
     pub(crate) fn open(identifier: &str) -> io::Result<Option<Self>> {
         // A per-user directory under /tmp keeps paths below sockaddr_un's
         // limit even when the user has a long home or temporary directory.

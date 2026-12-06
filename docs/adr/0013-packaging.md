@@ -187,6 +187,11 @@ Silicon package.
     upgrade keeps that choice. Tauri's template has no features to choose
     from, so the MSI uses a copy of it, `packaging/windows/main.wxs`,
     adapted for the service edition;
+  - the x64 MSI offers TorrPlayer under **TorrPlay Client** in Custom
+    Setup, off by default. A quiet install can select it with
+    `ADDLOCAL=Service,Client,TorrPlayer`. Upgrades preserve the selection.
+    The player runs in the signed-in user's client and connects to the
+    local service over loopback;
   - a WiX fragment, `packaging/windows/service.wxs`, installs `torrplay.exe`
     and registers it as `scripts/windows-service.ps1` does: `torrplay.exe
     service` as `NT SERVICE\torrplay`, starting at boot, restarted after

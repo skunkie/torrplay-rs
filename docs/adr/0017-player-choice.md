@@ -108,9 +108,15 @@ The first desktop rollout is the standalone Linux application. It offers
 GPUI when the companion is available on X11 or XWayland. The standalone
 macOS application offers installed players in the universal macOS 15+
 package. The Apple Silicon package for macOS 26 or later also offers
-bundled TorrPlayer. The Linux service client, Windows bundles,
-and remote Tauri window use the built-in player. Headless server and service packages
-have no player dependency. Remote windows follow
+bundled TorrPlayer. The standalone Windows x64 application can offer
+TorrPlayer when its optional component is installed. The Windows x64
+Service MSI offers the same optional companion for its client when connected
+to the local service over loopback. Its native playback requests use a
+private loopback relay that verifies the service owns each upstream TCP
+connection before sending credentials. TorrPlayer receives a relay URL
+scoped to the file. Windows ARM64, other service
+clients, and remote Tauri windows use the built-in player. Service-only
+installs have no player dependency. Remote windows follow
 [ADR 15](0015-remote-service-client.md#local-integration).
 
 Accept a native launch only for an explicit user playback action
@@ -665,8 +671,8 @@ and AppImage.
 
 ### Windows installer
 
-When TorrPlayer is available on Windows, offer it as an optional
-component in the standalone NSIS installer from
+The standalone x64 NSIS installer can include TorrPlayer as an optional
+component. The installer follows
 [ADR 13](0013-packaging.md#the-application). Leave it unselected on fresh
 installs. Interactive upgrades preselect the installed state and let
 users add or remove the component. Quiet upgrades preserve whether the
@@ -727,10 +733,10 @@ spike worktree.
   disappeared. The same probe ran from a minimal AppImage using the
   host GTK/GIO libraries and a synthetic app.
 - **Original Windows and macOS spikes.** Both NSIS fixture versions
-  compiled using placeholder companion and runtime files. Quiet-upgrade
-  behavior still needs a Windows run. The Windows GPUI cross-check
-  stopped at a missing compiler and the macOS check stopped at a missing
-  Rust target.
+  compiled using placeholder companion and runtime files. The Windows GPUI
+  cross-check stopped at a missing compiler and the macOS check stopped at
+  a missing Rust target. See [current Windows verification](#macos-and-windows-verification)
+  for native builds and installer upgrades.
 
 ## Verification
 
@@ -982,7 +988,7 @@ that **Space** still toggles playback, **Enter** activates its focused
 button or track without activating one that gained focus mid-press, and
 arrow keys still repeat for seeking and volume.
 
-### macOS verification and future Windows port
+### macOS and Windows verification
 
 Test the standalone Apple Silicon build with a local synthetic stream
 to verify visible video and overlays, renderer readiness and mpv

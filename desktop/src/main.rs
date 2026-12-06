@@ -48,12 +48,32 @@ mod merge_patch;
 mod opening;
 #[cfg(feature = "client")]
 mod owner;
-#[cfg(all(feature = "engine", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(
+    all(
+        feature = "engine",
+        any(target_os = "linux", target_os = "macos", windows)
+    ),
+    all(windows, feature = "windows-client-player")
+))]
 mod player_choice;
-#[cfg(all(feature = "engine", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(
+    all(
+        feature = "engine",
+        any(target_os = "linux", target_os = "macos", windows)
+    ),
+    all(windows, feature = "windows-client-player")
+))]
 mod player_session;
-#[cfg(all(feature = "engine", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(
+    all(
+        feature = "engine",
+        any(target_os = "linux", target_os = "macos", windows)
+    ),
+    all(windows, feature = "windows-client-player")
+))]
 mod progress_recovery;
+#[cfg(all(feature = "windows-client-player", any(windows, test)))]
+mod service_playback;
 mod window;
 
 use std::process::ExitCode;

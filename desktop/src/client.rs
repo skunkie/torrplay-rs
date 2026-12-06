@@ -215,6 +215,17 @@ fn open(app: &AppHandle) {
             return fail(app, Notice::ClientCouldNotStart, &format!("{error:#}"));
         }
     }
+    #[cfg(all(windows, feature = "windows-client-player"))]
+    if address.ip().is_loopback()
+        && crate::player_choice::NativePlayers::available()
+        && let Err(error) = app
+            .path()
+            .app_local_data_dir()
+            .map_err(Into::into)
+            .and_then(|data| crate::player_choice::NativePlayers::attach(app, url.clone(), &data))
+    {
+        tracing::warn!(%error, "could not enable TorrPlayer for the local service");
+    }
     tracing::info!(%url, source, "opening the service's page");
     if let Err(error) = window::open_window(app, url) {
         fail(app, Notice::ClientCouldNotStart, &format!("{error:#}"));
@@ -318,8 +329,14 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
         .plugin(tauri_plugin_opener::init());
     #[cfg(target_os = "linux")]
     let app = app.plugin(tauri_plugin_shell::init());
+    #[cfg(all(windows, feature = "windows-client-player"))]
+    let app = app.invoke_handler(tauri::generate_handler![
+        crate::player_choice::player_choice,
+        opening::pick_torrent_file
+    ]);
+    #[cfg(not(all(windows, feature = "windows-client-player")))]
+    let app = app.invoke_handler(tauri::generate_handler![opening::pick_torrent_file]);
     let app = app
-        .invoke_handler(tauri::generate_handler![opening::pick_torrent_file])
         .manage(Pages::default())
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -333,7 +350,33 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
         })
         .build(crate::context())
         .context("starting the client")?;
-    app.run(|_app, _event| {
+    #[cfg(all(windows, feature = "windows-client-player"))]
+    let mut finishing_player = false;
+    app.run(move |_app, _event| {
+        #[cfg(all(windows, feature = "windows-client-player"))]
+        if let tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } = &_event
+            && _app
+                .try_state::<crate::player_choice::NativePlayers>()
+                .is_some()
+        {
+            api.prevent_exit();
+            if !std::mem::replace(&mut finishing_player, true) {
+                let app = _app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(players) = app.try_state::<crate::player_choice::NativePlayers>() {
+                        let shutdown = players.shutdown(std::future::pending());
+                        match tokio::time::timeout(Duration::from_secs(15), shutdown).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => tracing::warn!(%error, "could not finish TorrPlayer before exiting"),
+                            Err(error) => tracing::warn!(%error, "timed out finishing TorrPlayer before exiting"),
+                        }
+                    }
+                    app.exit(0);
+                });
+            }
+        }
         // How macOS asks an application to open something, rather than a command line.
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Opened { urls } = _event {

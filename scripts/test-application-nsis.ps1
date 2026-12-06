@@ -23,7 +23,9 @@ English-language desktop.
 param(
     [Parameter(Mandatory)]
     [string] $Setup,
-    [switch] $Wizard
+    [switch] $Wizard,
+    [switch] $WithTorrPlayer,
+    [switch] $TorrPlayerOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -107,10 +109,11 @@ function Assert-DownloadDirectory([string] $Log, [string] $Directory) {
 }
 
 # Runs the installer silently and returns its exit code.
-function Invoke-Setup([string] $Directory = '', [switch] $NoShortcuts) {
+function Invoke-Setup([string] $Directory = '', [switch] $NoShortcuts, [switch] $Update) {
     # NSIS requires /D= last and takes the rest of the command line literally.
     $arguments = '/S'
     if ($NoShortcuts) { $arguments += ' /NS' }
+    if ($Update) { $arguments += ' /UPDATE' }
     if ($Directory) { $arguments += " /D=$Directory" }
     (Start-Process -FilePath $Setup -ArgumentList $arguments -Wait -PassThru).ExitCode
 }
@@ -192,7 +195,12 @@ function Assert-OfflineHelp([string] $Directory, [string] $Version, [string] $Wo
     }
 }
 
-function Invoke-StagedUninstaller([string] $Directory, [scriptblock] $AfterStart, [int] $Expected = 0) {
+function Invoke-StagedUninstaller(
+    [string] $Directory,
+    [scriptblock] $AfterStart,
+    [int] $Expected = 0,
+    [switch] $ExpectHelpLock
+) {
     $remove = Join-Path $Directory 'uninstall.exe'
     $staging = [IO.Directory]::CreateTempSubdirectory('torrplay-uninstall-').FullName
     $process = $null
@@ -206,7 +214,7 @@ function Invoke-StagedUninstaller([string] $Directory, [scriptblock] $AfterStart
         if ($AfterStart) { & $AfterStart $process }
         if (-not $process.WaitForExit(60000)) { Fail "the uninstaller at $remove did not exit" }
         if ($process.ExitCode -ne $Expected) { Fail "the uninstaller at $remove exited with $($process.ExitCode), expected $Expected" }
-        if ($Expected -ne 0) {
+        if ($ExpectHelpLock) {
             $log = Join-Path $env:TEMP "TorrPlay-help-setup-$($process.Id).log"
             try {
                 if (-not (Select-String -LiteralPath $log -SimpleMatch 'Close it in the session where it is open and retry.')) {
@@ -301,6 +309,26 @@ function Remove-TestShortcuts {
     }
 }
 
+function Assert-TorrPlayer([bool] $Expected) {
+    $directory = Join-Path $installDirectory 'TorrPlayer'
+    if (-not $Expected) {
+        if (Test-Path -LiteralPath $directory) { Fail 'the omitted TorrPlayer component left files behind' }
+        return
+    }
+    foreach ($file in 'torrplayer.exe', 'torrplay-mpv-surface.exe', 'libmpv-2.dll', 'LICENSE.LGPL', 'NATIVE-NOTICES.txt') {
+        if (-not (Test-Path -LiteralPath (Join-Path $directory $file) -PathType Leaf)) {
+            Fail "the TorrPlayer component is missing $file"
+        }
+    }
+    $process = Start-Process -FilePath (Join-Path $directory 'torrplayer.exe') `
+        -ArgumentList '--surface-version' -NoNewWindow -PassThru
+    if (-not $process.WaitForExit(15000)) {
+        $process.Kill($true)
+        Fail 'the installed TorrPlayer renderer check timed out'
+    }
+    if ($process.ExitCode -ne 0) { Fail 'the installed TorrPlayer could not load its private renderer' }
+}
+
 $previousDownloadDirectory = $env:TORRPLAY_DOWNLOAD_DIR
 try {
     $env:TORRPLAY_DOWNLOAD_DIR = $null
@@ -309,6 +337,59 @@ try {
     $savedInstallLocation = Get-SavedInstallLocation
     $restoreInstallLocation = $true
     Set-SavedInstallLocation $null
+
+    if ($TorrPlayerOnly) {
+        $testInstallDirectory = $installDirectory
+        $wizardScript = Join-Path $PSScriptRoot 'test-windows-installer-wizard.ps1'
+        $arguments = @{
+            Edition = 'Application'
+            Installer = $Setup
+            DownloadDirectory = $env:TEMP
+            AllowedHosts = 'example.invalid'
+            UseDefaults = $true
+        }
+        Write-Host '== fresh install and quiet update with TorrPlayer omitted'
+        & $wizardScript @arguments -TorrPlayerChoice Omit
+        Assert-TorrPlayer $false
+        if ((Invoke-Setup -Update) -ne 0) { Fail 'the quiet update without TorrPlayer failed' }
+        Assert-TorrPlayer $false
+        Uninstall-TestApplication $installDirectory
+
+        Write-Host '== fresh install and quiet update with TorrPlayer selected'
+        & $wizardScript @arguments -TorrPlayerChoice Add
+        Assert-TorrPlayer $true
+        $player = Join-Path $installDirectory 'TorrPlayer/torrplayer.exe'
+        $fixture = Join-Path $PSScriptRoot '../client/e2e/fixtures/test-pattern.webm'
+        & python (Join-Path $PSScriptRoot 'check-torrplayer-playback.py') $player $fixture
+        if ($LASTEXITCODE -ne 0) { Fail 'the installed TorrPlayer did not play the local fixture' }
+
+        Write-Host '== preserve the installation when a component file is in use'
+        $dll = Join-Path $installDirectory 'TorrPlayer/libmpv-2.dll'
+        $lock = [IO.File]::Open($dll, 'Open', 'Read', 'Read')
+        try {
+            if ((Invoke-Setup -Update) -ne 1) { Fail 'setup did not refuse the locked component' }
+            Invoke-StagedUninstaller $installDirectory -Expected 1
+            foreach ($path in $application, $uninstaller, $uninstallKey, $player, $dll) {
+                if (-not (Test-Path -LiteralPath $path)) { Fail "the locked operation removed $path" }
+            }
+        } finally {
+            $lock.Dispose()
+        }
+        if ((Invoke-Setup -Update) -ne 0) { Fail 'the quiet update with TorrPlayer failed' }
+        Assert-TorrPlayer $true
+        Write-Host '== remove TorrPlayer in the installer'
+        & $wizardScript @arguments -TorrPlayerChoice Remove
+        Assert-TorrPlayer $false
+        Uninstall-TestApplication $installDirectory
+
+        Write-Host '== uninstall the application with TorrPlayer selected'
+        & $wizardScript @arguments -TorrPlayerChoice Add
+        Assert-TorrPlayer $true
+        Uninstall-TestApplication $installDirectory
+        Assert-TorrPlayer $false
+        Write-Host 'Optional TorrPlayer component tests passed.'
+        return
+    }
 
     Write-Host '== refusal while the service edition is installed'
     # From the client's configuration, so the hook's packed copy of its upgrade
@@ -374,6 +455,7 @@ try {
             DownloadDirectory = $downloads
             AllowedHosts = $hostname
         }
+        if ($WithTorrPlayer) { $wizardArguments.TorrPlayerChoice = 'Omit' }
         Write-Host '== blank wizard fields check the default download folder without saving settings'
         $defaultData = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'torrplay\data'
         $defaultDownloads = Join-Path $defaultData 'downloads'
@@ -516,12 +598,31 @@ try {
 
     Write-Host '== uninstall refuses while Help cannot close'
     $viewerExecutable = Join-Path $customDirectory 'torrplay-desktop.exe'
-    $lease = [IO.File]::Open($viewerExecutable, 'Open', 'ReadWrite', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    # If the Help gate fails, Restart Manager can terminate the process holding
+    # the executable open. Keep the lock outside the smoke test process.
+    $lockJob = Start-Job -ArgumentList $viewerExecutable -ScriptBlock {
+        param($Executable)
+        $ErrorActionPreference = 'Stop'
+        $lease = [IO.File]::Open($Executable, 'Open', 'ReadWrite', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $lease.Lock(0, 1)
+            Write-Output 'locked'
+            Start-Sleep -Seconds 90
+        } finally {
+            $lease.Dispose()
+        }
+    }
     try {
-        $lease.Lock(0, 1)
-        Invoke-StagedUninstaller $customDirectory -Expected 1
+        if (-not (Wait-Until {
+            $lockJob.State -notin @('NotStarted', 'Running') -or
+                (Receive-Job -Job $lockJob -Keep) -eq 'locked'
+        } 15) -or (Receive-Job -Job $lockJob) -ne 'locked' -or $lockJob.State -ne 'Running') {
+            Fail "the Help lock worker did not lock the executable (job state: $($lockJob.State))"
+        }
+        Invoke-StagedUninstaller $customDirectory -Expected 1 -ExpectHelpLock
+        if ($lockJob.State -ne 'Running') { Fail 'the uninstaller terminated the Help lock worker' }
     } finally {
-        $lease.Dispose()
+        Remove-Job -Job $lockJob -Force
     }
     Assert-OfflineHelp $customDirectory $version $data
     if (Test-Path -LiteralPath (Join-Path $customDirectory 'torrplay-help.nsis-update')) {
@@ -694,7 +795,6 @@ try {
         }
     }
 
-    Write-Host 'all installer tests passed'
 } finally {
     $env:TORRPLAY_DOWNLOAD_DIR = $previousDownloadDirectory
     if ($running) {
@@ -735,3 +835,5 @@ try {
         }
     }
 }
+if (Test-Path -LiteralPath $settings) { Fail 'desktop startup settings remained after the test' }
+Write-Host 'all installer tests passed'
