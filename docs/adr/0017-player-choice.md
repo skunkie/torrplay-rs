@@ -110,12 +110,15 @@ macOS application offers installed players in the universal macOS 15+
 package. The Apple Silicon package for macOS 26 or later also offers
 bundled TorrPlayer. The Windows x64 and ARM64 standalone installers offer
 TorrPlayer as an optional component. The corresponding Windows Service MSIs
-offer the same companion for their clients when connected
-to the local service over loopback. Its native playback requests use a
+offer the same companion for their clients when connected to the local
+service over loopback. Both editions can also launch a user-selected
+Windows executable that opens M3U playlists, regardless of whether the
+TorrPlayer component is installed. The shell opens a temporary playlist
+with the selected executable. The Service Client's native playback uses a
 private loopback relay that verifies the service owns each upstream TCP
-connection before sending credentials. TorrPlayer receives a relay URL
-scoped to the file. Other service clients and remote Tauri windows use the
-built-in player. Service-only
+connection before sending credentials. Each player receives a relay URL
+scoped to the file. Other service clients and remote Tauri windows use
+the built-in player. Service-only
 installs have no player dependency. Remote windows follow
 [ADR 15](0015-remote-service-client.md#local-integration).
 
@@ -337,13 +340,17 @@ retention while no response is streaming. An
 [application viewing](../lifecycle.md#viewings) keeps its final estimate
 readable until its own expiry after torrent removal.
 
-The generic desktop installed player receives the file's content URL
-with the scoped playback token when required. On macOS the native picker
-selects an application bundle that declares M3U support. Launch Services
-opens a private playlist in that application. TorrPlay holds the playlist until the
-viewer confirms playback stopped or TorrPlay exits. If Launch Services
-does not confirm the open in time, TorrPlay removes the playlist and
-still asks the viewer to stop any external playback before switching.
+Installed players receive a content URL. A standalone launch includes the
+scoped playback token when the server requires one. A local Windows
+Service Client launch uses the file-scoped loopback relay URL. On macOS
+the native picker selects an application bundle that declares M3U support,
+and Launch Services opens a private playlist in that application. Windows
+opens a private playlist with the executable chosen in the file picker.
+TorrPlay removes the playlist when the viewer confirms playback stopped
+or TorrPlay exits. On Windows, invalidating the playback identity also
+removes the playlist and releases any relay URL. If Launch Services does
+not confirm the open in time, TorrPlay removes the playlist and still
+asks the viewer to stop any external playback before switching.
 A moved or removed application must be selected again. TorrPlay sends
 no resume position and preserves its previously saved progress. The
 installed app controls where playback starts.

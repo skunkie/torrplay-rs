@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! A private loopback relay for the Windows Service Client's native player.
-//! Both the client and mpv use HTTP, so verify each upstream TCP connection
-//! before Hyper can send either a request or its credentials on that socket.
+//! A private loopback relay for native playback from the Windows Service Client.
+//! Verify each upstream TCP connection before Hyper can send a request or its
+//! credentials on that socket.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -389,12 +389,33 @@ mod tests {
         let original = Url::parse(&format!(
             "http://{address}/api/v1/torrents/example/content?token=service-grant"
         ))?;
-        let (playback, _active) = relay.media_url(&original)?;
+        let (playback, active) = relay.media_url(&original)?;
         for _ in 0..(MAX_MEDIA_URLS + 1) {
             let (_url, _rejected_handoff) = relay.media_url(&original)?;
         }
         assert!(playback.query().is_none());
-        let upstream = tokio::spawn(async move {
+        #[cfg(windows)]
+        let playlist = crate::player_choice::windows_playlist(playback.as_str())?;
+        #[cfg(windows)]
+        let playback = {
+            use std::io::Read as _;
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            const FILE_SHARE_READ: u32 = 1;
+            let mut content = String::new();
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&playlist)?
+                .read_to_string(&mut content)?;
+            let mut lines = content.lines();
+            assert_eq!(lines.next(), Some("#EXTM3U"));
+            let player_url = Url::parse(lines.next().context("the playlist has no media URL")?)?;
+            assert_eq!(player_url, playback);
+            assert!(lines.next().is_none());
+            player_url
+        };
+        let upstream = async move {
             let (socket, _) = listener.accept().await?;
             hyper::server::conn::http1::Builder::new()
                 .serve_connection(
@@ -403,28 +424,38 @@ mod tests {
                         assert_eq!(request.uri().query(), Some("token=service-grant"));
                         assert_eq!(request.headers()[header::RANGE], "bytes=2-4");
                         assert_eq!(request.headers()[header::HOST], address.to_string());
-                        let response = Response::builder()
+                        Response::builder()
                             .status(StatusCode::PARTIAL_CONTENT)
                             .header(header::CONTENT_RANGE, "bytes 2-4/6")
                             .header(header::CONTENT_LENGTH, "3")
                             .header(header::CONNECTION, "close")
-                            .body(Full::new(Bytes::from_static(b"cde")));
-                        response
+                            .body(Full::new(Bytes::from_static(b"cde")))
                     }),
                 )
                 .await?;
             Ok::<_, anyhow::Error>(())
-        });
+        };
         let client = test_client()?;
-        let response = client
-            .get(playback)
-            .header(header::RANGE, "bytes=2-4")
-            .send()
-            .await?;
-        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 2-4/6");
-        assert_eq!(response.bytes().await?.as_ref(), b"cde");
-        tokio::time::timeout(Duration::from_secs(5), upstream).await???;
+        let request = async {
+            let response = client
+                .get(playback.clone())
+                .header(header::RANGE, "bytes=2-4")
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 2-4/6");
+            assert_eq!(response.bytes().await?.as_ref(), b"cde");
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::try_join!(upstream, request)
+        })
+        .await??;
+        drop(active);
+        assert_eq!(
+            client.get(playback).send().await?.status(),
+            StatusCode::NOT_FOUND
+        );
         Ok(())
     }
 }

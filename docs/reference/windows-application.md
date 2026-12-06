@@ -11,6 +11,10 @@ SPDX-License-Identifier: MIT
 Select **TorrPlayer** during Setup to make it available
 under **Default player** in **Settings → Playback and cache**.
 
+To use an installed player, select **Choose application** in the same
+section and select the player's `.exe` file. The player must be able to open
+M3U playlists. You can then select it under **Default player**.
+
 <!-- include: torrplayer-buffer.md -->
 
 ## Startup settings {#startup-settings}

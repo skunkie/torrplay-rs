@@ -108,18 +108,10 @@ try {
     if (result.value === true) break;
     await bound(delay(250));
   }
-  if (mode === "--expect-torrplayer") {
-    stage = "checking the installed TorrPlayer bridge";
-    const { result, exceptionDetails } = await call("Runtime.evaluate", {
-      expression: `window.__TORRPLAY_PLAYER_CHOICE__?.({action: "options"}).then(
-        options => options?.torrplay === true && options.installed_picker === false
-      )`,
-      returnByValue: true,
-      awaitPromise: true,
-    });
-    if (exceptionDetails || result.value !== true) {
-      throw new Error("Installed TorrPlay Client did not offer TorrPlayer.");
-    }
+  stage = "checking the installed client's player options";
+  const options = await evaluate('window.__TORRPLAY_PLAYER_CHOICE__?.({action: "options"})');
+  if (options?.torrplay !== (mode === "--expect-torrplayer")) {
+    throw new Error("Installed TorrPlay Client reported incorrect player availability.");
   }
   if (fixture) {
     if (!/^[1-9][0-9]*$/.test(clientPid)) throw new Error("Expected the installed client's process ID.");

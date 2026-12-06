@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The standalone player's durable record of a submitted progress save.
+//! Durable records of progress saves submitted by the desktop player bridge.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader};
@@ -149,15 +149,15 @@ impl ProgressRecovery {
                     .host_str()
                     .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
                     .is_some_and(|host| host.is_loopback()),
-            "progress recovery requires the standalone server's loopback origin",
+            "progress recovery requires an HTTP loopback origin",
         );
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()?;
-        // Keep this under the server's data directory. A standalone run on a
-        // different port that uses the same progress database can recover it.
+        // Keep the record in the edition's data directory so recovery can
+        // find it even when the server changes ports.
         Ok(Self {
             origin,
             client,

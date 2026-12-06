@@ -66,7 +66,6 @@ fn serve(
                 let opened = window::window_url(listening).and_then(|own| {
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if (listening.ip().is_loopback() || listening.ip().is_unspecified())
-                        && crate::player_choice::NativePlayers::available()
                         && let Err(error) = config.data_dir().and_then(|data_dir| {
                             crate::player_choice::NativePlayers::attach(
                                 &opener,

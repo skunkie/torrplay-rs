@@ -126,9 +126,8 @@ try {
     }
     Push-Location desktop
     try {
-        $features = if ($playerPath) { 'windows-client-player' } else { 'client' }
         Invoke-Checked cargo (@('tauri', 'build', '--bundles', 'msi') + $configs +
-            @('--', '--locked', '--no-default-features', '--features', $features))
+            @('--', '--locked', '--no-default-features', '--features', 'windows-client-player'))
     } finally {
         Pop-Location
         if ($versionConfig) { Remove-Item -Path $versionConfig }

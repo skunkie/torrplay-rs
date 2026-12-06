@@ -136,6 +136,7 @@ English message.
 | TorrPlayer buffer | Буфер TorrPlayer | Local setting for how much video TorrPlayer reads ahead |
 | Standard / Larger / Largest | Стандартный / Увеличенный / Максимальный | TorrPlayer buffer presets |
 | Installed player | Установленный плеер | An application chosen with the system picker |
+| Playlist | Плейлист | Keep the M3U format name in Latin letters |
 | Audio track | Звуковая дорожка | `Дорожка` alone once the context is clear; not `аудиотрек`. Menus label a track by its language from `Intl.DisplayNames`, capitalized at the start: `Английский (AC-3, 5.1)` |
 | Mono / Stereo / channels | Моно / Стерео / `6 каналов` | Surround layouts stay `5.1` and `7.1` |
 | Unknown language | Язык не указан | A track whose container names no language |

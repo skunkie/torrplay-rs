@@ -82,32 +82,30 @@ SPDX-License-Identifier: MIT
         onchange={(player) => update({ action: "set", player })}
       />
     </div>
-    {#if options.installed_picker !== false}
-      <div class="flex flex-wrap items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        class="btn btn-secondary"
+        bind:this={chooseApplication}
+        disabled={busy}
+        onclick={() => update({ action: "pick_application" })}
+      >
+        {t().playerChoice.chooseApplication}
+      </button>
+      {#if options.installed}
+        <span class="min-w-0 text-meta wrap-break-word text-text-muted">{options.installed}</span>
+      {/if}
+      {#if options.installed_configured}
         <button
           type="button"
           class="btn btn-secondary"
-          bind:this={chooseApplication}
           disabled={busy}
-          onclick={() => update({ action: "pick_application" })}
+          onclick={() => update({ action: "clear_application" })}
         >
-          {t().playerChoice.chooseApplication}
+          {t().playerChoice.removeApplication}
         </button>
-        {#if options.installed}
-          <span class="min-w-0 text-meta wrap-break-word text-text-muted">{options.installed}</span>
-        {/if}
-        {#if options.installed_configured}
-          <button
-            type="button"
-            class="btn btn-secondary"
-            disabled={busy}
-            onclick={() => update({ action: "clear_application" })}
-          >
-            {t().playerChoice.removeApplication}
-          </button>
-        {/if}
-      </div>
-    {/if}
+      {/if}
+    </div>
     {#if options.torrplay}
       <details>
         <summary class="w-fit cursor-pointer py-2 text-sm font-semibold">
