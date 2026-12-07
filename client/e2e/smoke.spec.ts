@@ -631,7 +631,8 @@ test.describe("profiles", () => {
             return {
               player: "built_in" as const,
               torrplay: false,
-              torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+              preferences_revision: 0,
+              torrplayer_buffer: "standard" as const,
               installed: null,
               installed_configured: false,
               generation: 0,
@@ -915,7 +916,8 @@ test.describe("on the real server", () => {
         return {
           player: "installed" as const,
           torrplay: true,
-          torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+          preferences_revision: 0,
+          torrplayer_buffer: "standard" as const,
           installed: "Test Media App",
           installed_configured: true,
           generation: 0,
@@ -1020,7 +1022,8 @@ test.describe("on the real server", () => {
       const options = {
         player: useExternalDefault ? ("torrplay" as const) : ("built_in" as const),
         torrplay: true,
-        torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+        preferences_revision: 0,
+        torrplayer_buffer: "standard" as const,
         installed: null,
         installed_configured: false,
         generation: 0,

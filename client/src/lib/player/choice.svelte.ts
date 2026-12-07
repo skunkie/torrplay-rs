@@ -19,8 +19,9 @@ type TorrPlayerBuffer = "standard" | "larger" | "largest";
 interface Options {
   player: Player;
   generation: number;
+  preferences_revision: number;
   torrplay: boolean;
-  torrplayer_buffer: { preset: TorrPlayerBuffer; revision: number };
+  torrplayer_buffer: TorrPlayerBuffer;
   installed: string | null;
   installed_configured: boolean;
   installed_active: boolean;
@@ -118,25 +119,36 @@ export async function updateChoice(
     // An unrelated launch can be declined while another player is pending.
     if (next === null) return;
     const current = playerChoice.options;
-    // A slow poll can return after the launch or invalidation it overlapped.
-    if (
-      next &&
-      current &&
-      (next.generation < current.generation ||
-        (next.generation === current.generation && request < appliedChoiceRequest))
-    ) {
-      // A later poll can read preferences before an earlier save commits.
-      // Order buffer snapshots by the native preference revision.
-      if (next.torrplayer_buffer.revision > current.torrplayer_buffer.revision) {
-        playerChoice.options = { ...current, torrplayer_buffer: next.torrplayer_buffer };
-      }
+    if (!next || !current) {
+      playerChoice.options = next;
+      appliedChoiceRequest = request;
       return;
     }
-    playerChoice.options =
-      next && current && next.torrplayer_buffer.revision < current.torrplayer_buffer.revision
-        ? { ...next, torrplayer_buffer: current.torrplayer_buffer }
-        : next;
-    appliedChoiceRequest = request;
+    // A slow poll can return after the launch or invalidation it overlapped.
+    const freshStatus =
+      next.generation > current.generation ||
+      (next.generation === current.generation && request >= appliedChoiceRequest);
+    const status = freshStatus ? next : current;
+    // A poll can capture old settings while a save is in progress.
+    const preferences =
+      next.preferences_revision === current.preferences_revision
+        ? status
+        : next.preferences_revision > current.preferences_revision
+          ? next
+          : current;
+    if (freshStatus) appliedChoiceRequest = request;
+    if (status !== preferences) {
+      playerChoice.options = {
+        ...status,
+        player: preferences.player,
+        preferences_revision: preferences.preferences_revision,
+        installed: preferences.installed,
+        installed_configured: preferences.installed_configured,
+        torrplayer_buffer: preferences.torrplayer_buffer,
+      };
+    } else if (freshStatus) {
+      playerChoice.options = next;
+    }
   }
 }
 

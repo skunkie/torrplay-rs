@@ -1778,12 +1778,15 @@ event('completed', 2, 100)
             next_run.wait(STOP_SECONDS)
 
     def test_a_one_launch_choice_uses_the_saved_installed_app(self):
-        self.launch_saved_installed_app()
+        self.exercise_installed_app_launch()
+
+    def test_a_one_launch_choice_uses_an_app_picked_after_startup(self):
+        self.exercise_installed_app_launch(pick=True)
 
     def test_repeated_installed_launches_join_the_pending_handoff(self):
-        self.launch_saved_installed_app(repeat=True)
+        self.exercise_installed_app_launch(repeat=True)
 
-    def launch_saved_installed_app(self, repeat=False):
+    def exercise_installed_app_launch(self, repeat=False, pick=False):
         environment = self.environment
         application_id = "org.torrplay.TestPlayer.desktop"
         applications = os.path.join(environment.variables["XDG_DATA_HOME"], "applications")
@@ -1798,15 +1801,45 @@ event('completed', 2, 100)
                 "[Desktop Entry]\nType=Application\nName=Sample Media App\n"
                 f'Exec="{helper}" %u\nMimeType=video/mp4;\n'
             )
-        config = os.path.join(environment.variables["XDG_CONFIG_HOME"], "org.torrplay.desktop")
-        os.makedirs(config)
-        with open(os.path.join(config, "player.json"), "w", encoding="utf-8") as settings:
-            json.dump({"player": "built_in", "application_id": application_id}, settings)
+        config = Path(environment.variables["XDG_CONFIG_HOME"])
+        if pick:
+            environment.variables.update(LANGUAGE="en_US", LC_ALL="C.UTF-8")
+            config.mkdir()
+            (config / "mimeapps.list").write_text(
+                f"[Default Applications]\nvideo/mp4={application_id};\n"
+                f"[Added Associations]\nvideo/mp4={application_id};\n",
+                encoding="utf-8",
+            )
+        else:
+            settings = config / "org.torrplay.desktop" / "player.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text(
+                json.dumps({"player": "built_in", "application_id": application_id}),
+                encoding="utf-8",
+            )
 
         driver = Driver(environment)
         try:
+            if pick:
+                driver.go("/settings/playback")
+                driver.click("//button[normalize-space()='Choose application']")
+                subprocess.run(
+                    [sys.executable, "-c", NATIVE_BUTTON_ACTION, "Select Application", "Select"],
+                    env=environment.variables,
+                    check=True,
+                    timeout=10,
+                )
+                wait_until(
+                    lambda: driver.script("return document.body.innerText.includes('Sample Media App')"),
+                    10,
+                    "the picked application to appear in playback settings",
+                )
             torrent = self.upload_video()
-            driver.go("/titles/" + torrent["id"])
+            if pick:
+                driver.click("//header/a[@href='/']")
+                driver.click(f"//a[@href='/titles/{torrent['id']}']")
+            else:
+                driver.go("/titles/" + torrent["id"])
             watch = wait_until(
                 lambda: driver.script(
                     "return document.querySelector('a[data-playback-choice]')?.pathname;"

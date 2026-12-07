@@ -22,7 +22,9 @@ use gtk::{gio, prelude::*};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Url, WebviewWindow};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot, watch,
+};
 use torrplay_api::{PlaybackToken, PlaybackTokenCreation, ProgressUpdate, Torrent, TorrentKind};
 
 use crate::player_session::{
@@ -30,7 +32,7 @@ use crate::player_session::{
 };
 use crate::progress_recovery::{NativeMediaUrl, ProgressIdentity, ProgressKey, ProgressRecovery};
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Player {
     #[default]
@@ -58,19 +60,13 @@ impl TorrPlayerBuffer {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
 struct Preferences {
     player: Player,
     application_id: Option<String>,
     #[serde(default)]
     torrplayer_buffer: TorrPlayerBuffer,
     #[serde(skip)]
-    torrplayer_buffer_revision: u64,
-}
-
-#[derive(Serialize)]
-struct BufferOption {
-    preset: TorrPlayerBuffer,
     revision: u64,
 }
 
@@ -78,8 +74,9 @@ struct BufferOption {
 pub(crate) struct Options {
     player: Player,
     generation: u64,
+    preferences_revision: u64,
     torrplay: bool,
-    torrplayer_buffer: BufferOption,
+    torrplayer_buffer: TorrPlayerBuffer,
     installed: Option<String>,
     installed_configured: bool,
     external: bool,
@@ -620,7 +617,7 @@ pub(crate) struct NativePlayers {
     // Launches read the saved preset at dispatch without waiting on settings I/O.
     torrplayer_buffer: watch::Sender<TorrPlayerBuffer>,
     recovery: Arc<AsyncMutex<ProgressRecovery>>,
-    session: AsyncMutex<Option<LiveSession>>,
+    session: RwLock<Option<LiveSession>>,
     reservations: Mutex<LaunchReservations>,
     installed_active: AtomicBool,
     #[cfg(target_os = "macos")]
@@ -670,7 +667,7 @@ impl NativePlayers {
                 torrplayer_buffer: watch::Sender::new(preferences.torrplayer_buffer),
                 preferences: Mutex::new(preferences),
                 recovery,
-                session: AsyncMutex::new(None),
+                session: RwLock::new(None),
                 reservations: Mutex::new(LaunchReservations::default()),
                 installed_active: AtomicBool::new(false),
                 #[cfg(target_os = "macos")]
@@ -860,8 +857,10 @@ impl NativePlayers {
             self.change(&next, File::sync_all)?;
             #[cfg(windows)]
             self.change(&next)?;
+            if *preferences != next {
+                next.revision += 1;
+            }
             if preferences.torrplayer_buffer != next.torrplayer_buffer {
-                next.torrplayer_buffer_revision += 1;
                 self.torrplayer_buffer.send_replace(next.torrplayer_buffer);
             }
             *preferences = next.clone();
@@ -884,7 +883,7 @@ impl NativePlayers {
             torrplay_starting,
             installed_starting,
         ) = {
-            let session = self.session.try_lock();
+            let session = self.session.try_read();
             let installed_active = self.installed_active.load(Ordering::Acquire);
             let (launch_pending, installed_starting) = {
                 let mut reservations = self.launch_reservations();
@@ -917,11 +916,9 @@ impl NativePlayers {
         Options {
             player: preferences.player,
             generation: self.launch_identity.generation(),
+            preferences_revision: preferences.revision,
             torrplay,
-            torrplayer_buffer: BufferOption {
-                preset: preferences.torrplayer_buffer,
-                revision: preferences.torrplayer_buffer_revision,
-            },
+            torrplayer_buffer: preferences.torrplayer_buffer,
             installed,
             installed_configured: preferences.application_id.is_some(),
             installed_active,
@@ -950,7 +947,8 @@ impl NativePlayers {
         } else {
             None
         };
-        let session = self.session.try_lock();
+        // Share session access with options polling while still detecting an active handoff.
+        let session = self.session.try_read();
         let mut reservations = self.launch_reservations();
         let now = Instant::now();
         ensure!(
@@ -1116,7 +1114,7 @@ impl NativePlayers {
         generation: u64,
         submission: LaunchSubmission,
     ) -> Result<()> {
-        let mut active = self.session.lock().await;
+        let mut active = self.session.write().await;
         ensure!(
             !active.as_ref().is_some_and(LiveSession::starting),
             "another player is starting"
@@ -1230,7 +1228,7 @@ impl NativePlayers {
                 }
             });
         }
-        let mut active = self.session.lock().await;
+        let mut active = self.session.write().await;
         #[cfg(windows)]
         if action == SessionAction::Cancel {
             self.withdraw_installed_playback();
@@ -1263,7 +1261,7 @@ impl NativePlayers {
         }
         let active = tokio::select! {
             biased;
-            active = self.session.lock() => Some(active),
+            active = self.session.write() => Some(active),
             () = &mut hurry => None,
         };
         #[cfg(target_os = "macos")]
@@ -1285,7 +1283,7 @@ impl NativePlayers {
     ) -> Result<()> {
         let mut active = self
             .session
-            .try_lock()
+            .try_write()
             .context("another player is starting")?;
         ensure!(
             !self.launch_reservations().is_pending(Instant::now()),
@@ -1317,7 +1315,7 @@ impl NativePlayers {
     ) -> Result<()> {
         let authority = self.progress_identity.authority();
         let mut ready = {
-            let mut active = self.session.lock().await;
+            let mut active = self.session.write().await;
             ensure!(
                 self.launch_identity.generation() == generation,
                 "playback identity changed"
@@ -2157,6 +2155,7 @@ mod tests {
             drop(preferences);
 
             let options = players.preference_options(Choice::ClearApplication, None)?;
+            assert_eq!(options.preferences_revision, 1);
             assert!(!options.installed_configured);
             assert!(options.installed.is_none());
             assert_eq!(serde_json::to_value(options.player)?, expected);
@@ -2185,12 +2184,12 @@ mod tests {
         ] {
             let options =
                 players.preference_options(Choice::SetTorrplayerBuffer { preset }, None)?;
-            assert_eq!(options.torrplayer_buffer.preset, preset);
-            assert_eq!(options.torrplayer_buffer.revision, revision);
+            assert_eq!(options.torrplayer_buffer, preset);
+            assert_eq!(options.preferences_revision, revision);
             assert_eq!(*launch_buffer.borrow(), preset);
             let saved: Preferences = serde_json::from_slice(&fs::read(&players.settings)?)?;
             assert_eq!(saved.torrplayer_buffer, preset);
-            assert_eq!(saved.torrplayer_buffer_revision, 0);
+            assert_eq!(saved.revision, 0);
             assert_eq!(saved.torrplayer_buffer.as_str(), name);
             assert!(matches!(saved.player, Player::Installed));
             assert_eq!(saved.application_id.as_deref(), Some("test.desktop"));
@@ -2269,7 +2268,7 @@ mod tests {
                 directory,
             )?)),
             origin,
-            session: AsyncMutex::new(None),
+            session: RwLock::new(None),
             reservations: Mutex::new(LaunchReservations::default()),
             installed_active: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
@@ -2312,6 +2311,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_options_read_does_not_block_an_installed_player_reservation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        players.preferences()?.application_id = Some("invented.desktop".into());
+
+        // Hold the same session access as an overlapping options poll.
+        let options_session = players.session.try_read()?;
+        let options = players.preference_options(Choice::Options, None)?;
+        assert!(!options.external);
+        let reservation = reserve(&players, installed_request(0))?;
+        assert!(!reservation.joined);
+        assert!(options_session.is_none());
+        drop(options_session);
+        players.launch_reservations().cancel(Some(reservation.id));
+
+        let handoff_session = players.session.write().await;
+        assert!(reserve(&players, installed_request(0)).is_err());
+        drop(handoff_session);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn matching_installed_requests_share_one_success_or_failure() -> Result<()> {
         for succeeds in [true, false] {
             let directory = tempfile::tempdir()?;
@@ -2338,7 +2359,7 @@ mod tests {
             }
 
             // Native dispatch holds the session lock until the OS result.
-            let session = players.session.lock().await;
+            let session = players.session.write().await;
             let active = reserve(&players, installed_request(0))?;
             assert!(active.joined);
             let dispatch = LaunchDispatch {
@@ -2579,7 +2600,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let _ = stop.changed().await;
         });
-        *players.session.lock().await = Some(LiveSession {
+        *players.session.write().await = Some(LiveSession {
             target,
             file,
             action,
@@ -2605,7 +2626,7 @@ mod tests {
             }
         );
         started?;
-        let session = players.session.lock().await;
+        let session = players.session.write().await;
         let (repeated, ()) = tokio::join!(
             players.launch_reserved(next?.id, None, None, Arc::default()),
             async {
@@ -2813,7 +2834,7 @@ mod tests {
             let directory = tempfile::tempdir()?;
             let players = test_players(directory.path())?;
             let launch = if forced {
-                Some(players.session.lock().await)
+                Some(players.session.write().await)
             } else {
                 None
             };
@@ -2835,7 +2856,7 @@ mod tests {
     async fn a_second_stop_can_hurry_shutdown_while_an_installed_launch_is_pending() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let players = test_players(directory.path())?;
-        let dispatch = players.session.lock().await;
+        let dispatch = players.session.write().await;
         let (force, forced) = oneshot::channel();
         let shutdown = players.shutdown(async {
             let _ = forced.await;
