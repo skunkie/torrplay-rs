@@ -1688,18 +1688,25 @@ The universal macOS package also offers the installed application picker.
 The Apple Silicon and Intel packages with bundled TorrPlayer require macOS
 26 or later.
 
-### Intel macOS package validation
+### macOS DMG validation
 
 The **macOS DMG validation** workflow runs on pull requests that change the
-desktop app, player, macOS packaging, or related checks. It also supports
-manual dispatch. One Linux job prepares the web bundle and macOS Help. Native
-jobs for Apple Silicon and Intel check each mounted DMG, start the desktop
-application, and play a local fixture through TorrPlayer.
-Both select and launch TorrPlayer through the same desktop chooser test
-using Xcode UI automation. On success they upload
-`validation-macos-arm64-dmg` or `validation-macos-x86_64-dmg` with its
-matching runtime source archive. Regular CI runs the standard package
-checks and uploads both architecture-specific images and source archives.
+desktop app, player, macOS packaging, or related checks. Pull requests use
+macOS 26 on both architectures. Manual dispatch offers **Validate on macOS
+15 runners** (off by default) and **Architectures to validate** (`both` by
+default, or `arm64` or `x86_64`).
+
+One Linux job prepares the web bundle and macOS Help. The selected native
+jobs check each mounted DMG, launch TorrPlayer from the desktop chooser
+through Xcode UI automation, and play a local fixture. The macOS 15 jobs
+also verify that each executable and bundled library slice declares a
+minimum system version of 15.0 or earlier.
+
+Successful validation runs upload `validation-macos-{arch}-dmg` for macOS 26
+or `validation-macos-15-{arch}-dmg` for macOS 15. Each image has a matching
+`torrplayer-macos-{arch}-runtime-source` archive in the same run. Regular CI
+runs the standard package checks and uploads both macOS 26 images and their
+source archives.
 
 Build the Intel image on an Intel Mac running macOS 26 with Xcode 26.
 Prepare the web bundle, offline Help, and DMG tools as for the Apple

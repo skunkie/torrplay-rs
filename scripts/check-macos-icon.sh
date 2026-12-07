@@ -25,16 +25,20 @@ fail() {
   exit 1
 }
 
-version=$(actool --version --output-format human-readable-text |
-  sed -n 's/^ *short-bundle-version: //p') ||
-  fail "actool, from Xcode 26 or later, cannot run"
-[[ ${version%%.*} -ge 26 ]] || fail "actool $version cannot compile Icon Composer icons"
-
 file=$(plutil -extract CFBundleIconFile raw "$plist") ||
   fail "the bundle names no icon file"
 [[ -f "$resources/${file%.icns}.icns" ]] || fail "the bundle has no $file"
 cmp -s "$resources/${file%.icns}.icns" "$expected" ||
   fail "the bundle's $file differs from $expected"
+if [[ "${TORRPLAY_MACOS_MINIMUM:-26.0}" == 15.0 ]]; then
+  echo "the macOS 15 validation bundle has its fallback icon: $file"
+  exit 0
+fi
+
+version=$(actool --version --output-format human-readable-text |
+  sed -n 's/^ *short-bundle-version: //p') ||
+  fail "actool, from Xcode 26 or later, cannot run"
+[[ ${version%%.*} -ge 26 ]] || fail "actool $version cannot compile Icon Composer icons"
 
 name=$(plutil -extract CFBundleIconName raw "$plist") ||
   fail "the bundle names no icon in an asset catalog"

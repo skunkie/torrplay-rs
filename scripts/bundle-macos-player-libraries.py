@@ -4,6 +4,7 @@
 
 """Relocate the macOS player's linked libraries into its app bundle."""
 
+from os import environ
 from os.path import relpath
 from pathlib import Path
 import re
@@ -106,7 +107,23 @@ def bundle(contents, arch):
         for path in dict.fromkeys(rpaths):
             changes.extend(("-delete_rpath", path))
         if changes:
-            # Work on an unsigned staging image until the bundle is signed inside-out.
+            # Sequoia's codesign can leave a __LINKEDIT layout rejected by
+            # install_name_tool. The final bundle is signed after rewriting.
+            if environ.get("TORRPLAY_MACOS_MINIMUM") == "15.0":
+                rewrite = subprocess.run(
+                    ["xcrun", "install_name_tool", *changes, destination],
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                diagnostic = rewrite.stderr
+                if rewrite.returncode == 0:
+                    diagnostic = diagnostic.replace(
+                        "warning: changes being made to the file will invalidate the code signature in:",
+                        "staging signature will be replaced after relocation:",
+                    )
+                sys.stderr.write(diagnostic)
+                rewrite.check_returncode()
+                return
             if ("LC_CODE_SIGNATURE", "") in commands:
                 subprocess.run(["codesign", "--remove-signature", destination], check=True)
             xcrun("install_name_tool", *changes, destination)

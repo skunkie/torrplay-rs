@@ -30,7 +30,7 @@ if [[ ! -f "$mpv_includedir/mpv/render.h" || ! -f "$mpv_libdir/libmpv.dylib" ]];
 fi
 target_dir="$repo/target/gpui-player"
 out="$repo/target/torrplayer-macos"
-export MACOSX_DEPLOYMENT_TARGET=26.0
+export MACOSX_DEPLOYMENT_TARGET="${TORRPLAY_MACOS_MINIMUM:-26.0}"
 
 cargo build --locked --release --manifest-path player/Cargo.toml \
     --target "$target" --target-dir "$target_dir"
@@ -70,22 +70,23 @@ cat > "$contents/Info.plist" <<'EOF'
     <string>TorrPlayer</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>26.0</string>
 </dict>
 </plist>
 EOF
-# Use the catalog name the standard TorrPlay bundler uses.
-cp -R desktop/icons/torrplayer.icon "$staging/Icon.icon"
-catalog="$staging/catalog"
-mkdir "$catalog"
-xcrun actool "$staging/Icon.icon" --compile "$catalog" \
-    --output-format human-readable-text --notices --warnings \
-    --output-partial-info-plist "$catalog/Info.plist" \
-    --app-icon Icon --include-all-app-icons \
-    --enable-on-demand-resources NO --development-region en \
-    --target-device mac --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" --platform macosx
-icon_name=$(assetutil --info "$catalog/Assets.car" | python3 -c '
+plutil -insert LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$contents/Info.plist"
+# Xcode's Icon Composer agent fails on the macOS 15 validation runner.
+if [[ "$MACOSX_DEPLOYMENT_TARGET" != 15.0 ]]; then
+    # Use the catalog name the standard TorrPlay bundler uses.
+    cp -R desktop/icons/torrplayer.icon "$staging/Icon.icon"
+    catalog="$staging/catalog"
+    mkdir "$catalog"
+    xcrun actool "$staging/Icon.icon" --compile "$catalog" \
+        --output-format human-readable-text --notices --warnings \
+        --output-partial-info-plist "$catalog/Info.plist" \
+        --app-icon Icon --include-all-app-icons \
+        --enable-on-demand-resources NO --development-region en \
+        --target-device mac --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" --platform macosx
+    icon_name=$(assetutil --info "$catalog/Assets.car" | python3 -c '
 import json, sys
 for asset in json.load(sys.stdin):
     if asset.get("AssetType") == "Icon Image" and asset.get("Name"):
@@ -94,8 +95,9 @@ for asset in json.load(sys.stdin):
 else:
     sys.exit("the TorrPlayer catalog has no app icon")
 ')
-cp "$catalog/Assets.car" "$contents/Resources/"
-plutil -insert CFBundleIconName -string "$icon_name" "$contents/Info.plist"
+    cp "$catalog/Assets.car" "$contents/Resources/"
+    plutil -insert CFBundleIconName -string "$icon_name" "$contents/Info.plist"
+fi
 plutil -lint "$contents/Info.plist" "$renderer_app/Contents/Info.plist"
 bash scripts/check-macos-icon.sh "$app" desktop/icons/torrplayer.icns
 cellar=$(brew --cellar)
