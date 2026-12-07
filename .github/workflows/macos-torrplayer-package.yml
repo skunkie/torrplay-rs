@@ -40,6 +40,9 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           build-warnings: warn
+          # Regular CI owns the shared Apple Silicon cache. Intel validation
+          # still saves its architecture-specific cache.
+          cache-save-if: ${{ !inputs.validation || inputs.intel }}
           cache-workspaces: |
             . -> target
             player -> ../target/gpui-player
@@ -122,6 +125,7 @@ jobs:
           name: torrplayer-macos-${{ env.PLAYER_ARCH }}-runtime-source
           path: target/torrplayer-macos/torrplayer-macos-${{ env.PLAYER_ARCH }}-runtime-source.tar.gz
           if-no-files-found: error
+          overwrite: ${{ github.run_attempt > 1 }}
           retention-days: 7
           compression-level: 0
       # Regular CI supplies the web bundle and notices from shared jobs.
@@ -239,5 +243,6 @@ jobs:
           name: ${{ inputs.validation && format('validation-macos-{0}-dmg', env.PLAYER_ARCH) || format('application-macos-{0}', env.PLAYER_ARCH) }}
           path: target/dmg/TorrPlay-${{ env.PLAYER_ARCH }}.dmg
           if-no-files-found: error
+          overwrite: ${{ github.run_attempt > 1 }}
           retention-days: 7
           compression-level: 0
