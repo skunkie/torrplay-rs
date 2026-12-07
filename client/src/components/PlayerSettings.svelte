@@ -123,7 +123,7 @@ SPDX-License-Identifier: MIT
             label={t().playerChoice.buffer}
             describedBy="torrplayer-buffer-hint"
             class="field max-w-full self-start"
-            value={options.torrplayer_buffer.preset}
+            value={options.torrplayer_buffer}
             options={bufferPresets.map(({ value, seconds, mebibytes }) => ({
               value,
               label: t().playerChoice.bufferPreset(

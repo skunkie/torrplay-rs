@@ -9,10 +9,12 @@ import {
   changePlaybackIdentity,
   checkLaunchPreparation,
   explicitPlayback,
+  followPlaybackAction,
   playbackAction,
   playerChoice,
   preservingOutgoingPlayback,
   saveBuiltIn,
+  selectPlaybackPlayer,
   updateChoice,
 } from "./choice.svelte";
 
@@ -49,7 +51,8 @@ it.each([
     const status = {
       player: "torrplay" as const,
       torrplay: true,
-      torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+      preferences_revision: 0,
+      torrplayer_buffer: "standard" as const,
       installed: null,
       installed_configured: false,
       external: false,
@@ -64,7 +67,7 @@ it.each([
       async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
         if (choice.action === "set_torrplayer_buffer") {
           await saved.pending;
-          return { ...status, torrplayer_buffer: { preset: "largest", revision: 1 } as const };
+          return { ...status, preferences_revision: 1, torrplayer_buffer: "largest" as const };
         }
         await polled.pending;
         return { ...status, torrplay_active: true };
@@ -89,10 +92,65 @@ it.each([
     polled.open();
     await poll;
 
-    expect(playerChoice.options?.torrplayer_buffer).toEqual({ preset: "largest", revision: 1 });
+    expect(playerChoice.options?.torrplayer_buffer).toBe("largest");
     expect(playerChoice.options?.torrplay_active).toBe(true);
   },
 );
+
+it("requests launch for the newly picked player after a poll captured old settings", async () => {
+  const picked = gate();
+  const unavailable = {
+    player: "built_in" as const,
+    generation: 0,
+    torrplay: false,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
+    installed: null,
+    installed_configured: false,
+    installed_active: false,
+    external: false,
+    launch_pending: false,
+    torrplay_starting: false,
+    installed_starting: false,
+    unconfirmed: false,
+  };
+  const available = {
+    ...unavailable,
+    preferences_revision: 1,
+    installed: "Test Media App",
+    installed_configured: true,
+  };
+  const invoke = vi.fn(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "pick_application") {
+        await picked.pending;
+        return available;
+      }
+      return choice.action === "launch" ? available : unavailable;
+    },
+  );
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  playerChoice.options = unavailable;
+
+  const pick = updateChoice({ action: "pick_application" });
+  await updateChoice({ action: "options" });
+  picked.open();
+  await pick;
+
+  const path = "/watch/torrent/file";
+  try {
+    selectPlaybackPlayer(path, "installed");
+    expect(followPlaybackAction(path, true)).toBe(true);
+    expect(invoke).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "launch", player: "installed" }),
+      expect.any(Function),
+    );
+    await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
+  } finally {
+    selectPlaybackPlayer(path, undefined);
+  }
+});
 
 it("closes the old player before a credential mutation and blocks a new launch meanwhile", async () => {
   const closed = gate();
@@ -104,7 +162,8 @@ it("closes the old player before a credential mutation and blocks a new launch m
       return {
         player: "torrplay" as const,
         torrplay: true,
-        torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+        preferences_revision: 0,
+        torrplayer_buffer: "standard" as const,
         installed: null,
         installed_configured: false,
         external: false,
@@ -136,7 +195,8 @@ it("reserves external playback before releasing the preload and dispatches after
   const status = {
     player: "torrplay" as const,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: null,
     installed_configured: false,
     external: false,
@@ -214,7 +274,8 @@ it.each(["the deadline passes", "the viewer leaves"])(
     const status = {
       player: "built_in" as const,
       torrplay: true,
-      torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+      preferences_revision: 0,
+      torrplayer_buffer: "standard" as const,
       installed: null,
       installed_configured: false,
       external: false,
@@ -273,7 +334,8 @@ it("retains a temporary torrent when a deferred Play action dispatches externall
   const status = {
     player: "torrplay" as const,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: null,
     installed_configured: false,
     external: false,
@@ -306,7 +368,8 @@ it("honors the first Play click while the saved default is still loading", async
   const status = {
     player: "torrplay" as const,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: null,
     installed_configured: false,
     external: false,
@@ -349,7 +412,8 @@ it("forwards a repeated TorrPlayer request during startup while built-in recover
   const status = {
     player: "torrplay" as const,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: null,
     installed_configured: false,
     external: true,
@@ -380,7 +444,8 @@ it("joins a pending installed launch without repeating the outgoing handoff", as
   const status = {
     player: "installed" as const,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: "Test Media App",
     installed_configured: true,
     external: true,
@@ -426,7 +491,8 @@ it("ignores a busy response for a different file without consuming its one-time 
   const status = {
     player: "built_in" as const,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: "Test Media App",
     installed_configured: true,
     external: true,
@@ -462,7 +528,8 @@ it("refreshes the installed-player handoff before allowing recovery from a launc
   const status = {
     player: "installed" as const,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: "Test Media App",
     installed_configured: true,
     external: false,
@@ -502,7 +569,8 @@ it("ignores a native options response from before identity invalidation", async 
     player: "built_in" as const,
     generation: 1,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: null,
     installed_configured: false,
     installed_active: false,
@@ -528,7 +596,8 @@ it("keeps a completed installed-player handoff when an older poll returns", asyn
     player: "installed" as const,
     generation: 0,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: "Test Media App",
     installed_configured: true,
     installed_active: false,
@@ -584,7 +653,8 @@ function externalLaunch(
   const status = {
     player,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: "Example",
     installed_configured: true,
     external: false,

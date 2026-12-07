@@ -4,6 +4,7 @@
 
 import { createHttp, unwrap } from "../api/http";
 import { httpBackend } from "../backend";
+import { requestConfirmation } from "../confirmation.svelte";
 import { t } from "../i18n/index.svelte";
 import { location, navigate, navigatePlayback } from "../navigation.svelte";
 import { profiles } from "../profile.svelte";
@@ -19,8 +20,9 @@ type TorrPlayerBuffer = "standard" | "larger" | "largest";
 interface Options {
   player: Player;
   generation: number;
+  preferences_revision: number;
   torrplay: boolean;
-  torrplayer_buffer: { preset: TorrPlayerBuffer; revision: number };
+  torrplayer_buffer: TorrPlayerBuffer;
   installed: string | null;
   installed_configured: boolean;
   installed_active: boolean;
@@ -104,6 +106,22 @@ export const playerChoice = $state({
   unconfirmed: false,
 });
 
+export async function confirmInstalledStop(): Promise<boolean> {
+  const visit = location.visit;
+  const generation = playerChoice.options?.generation;
+  const profile = profiles.current?.id;
+  const credential = session.token;
+  const stopped = await requestConfirmation(t().playerChoice.stopInstalled, t().common.play);
+  return (
+    stopped &&
+    !playerChoice.changingIdentity &&
+    location.visit === visit &&
+    playerChoice.options?.generation === generation &&
+    profiles.current?.id === profile &&
+    session.token === credential
+  );
+}
+
 let choiceRequest = 0;
 let appliedChoiceRequest = 0;
 
@@ -118,25 +136,36 @@ export async function updateChoice(
     // An unrelated launch can be declined while another player is pending.
     if (next === null) return;
     const current = playerChoice.options;
-    // A slow poll can return after the launch or invalidation it overlapped.
-    if (
-      next &&
-      current &&
-      (next.generation < current.generation ||
-        (next.generation === current.generation && request < appliedChoiceRequest))
-    ) {
-      // A later poll can read preferences before an earlier save commits.
-      // Order buffer snapshots by the native preference revision.
-      if (next.torrplayer_buffer.revision > current.torrplayer_buffer.revision) {
-        playerChoice.options = { ...current, torrplayer_buffer: next.torrplayer_buffer };
-      }
+    if (!next || !current) {
+      playerChoice.options = next;
+      appliedChoiceRequest = request;
       return;
     }
-    playerChoice.options =
-      next && current && next.torrplayer_buffer.revision < current.torrplayer_buffer.revision
-        ? { ...next, torrplayer_buffer: current.torrplayer_buffer }
-        : next;
-    appliedChoiceRequest = request;
+    // A slow poll can return after the launch or invalidation it overlapped.
+    const freshStatus =
+      next.generation > current.generation ||
+      (next.generation === current.generation && request >= appliedChoiceRequest);
+    const status = freshStatus ? next : current;
+    // A poll can capture old settings while a save is in progress.
+    const preferences =
+      next.preferences_revision === current.preferences_revision
+        ? status
+        : next.preferences_revision > current.preferences_revision
+          ? next
+          : current;
+    if (freshStatus) appliedChoiceRequest = request;
+    if (status !== preferences) {
+      playerChoice.options = {
+        ...status,
+        player: preferences.player,
+        preferences_revision: preferences.preferences_revision,
+        installed: preferences.installed,
+        installed_configured: preferences.installed_configured,
+        torrplayer_buffer: preferences.torrplayer_buffer,
+      };
+    } else if (freshStatus) {
+      playerChoice.options = next;
+    }
   }
 }
 
@@ -311,6 +340,7 @@ export function explicitPlayback(
   invoke?: InvokeChoice,
   onAccepted?: () => void,
   onLaunched?: () => void,
+  installedStopConfirmed = false,
 ): boolean {
   if (!playerChoice.supported) return false;
   if (playerChoice.pending || playerChoice.changingIdentity) return true;
@@ -356,8 +386,13 @@ export function explicitPlayback(
   if (launchPending(selected)) return true;
   const needsStop =
     current.installed_active && !(selected === "installed" && current.installed_starting);
-  const stopped_installed = needsStop && confirm(t().playerChoice.stopInstalled);
-  if (needsStop && !stopped_installed) return true;
+  if (needsStop && !installedStopConfirmed) {
+    void confirmInstalledStop().then((stopped) => {
+      if (stopped)
+        explicitPlayback(path, selected, handoff, authorized, onAccepted, onLaunched, true);
+    });
+    return true;
+  }
   if (selected === "built_in" && !current.external) {
     onAccepted?.();
     return false;
@@ -475,7 +510,7 @@ export function explicitPlayback(
       action: "launch",
       player: selected,
       generation: current.generation,
-      stopped_installed,
+      stopped_installed: needsStop && installedStopConfirmed,
       target: playTarget,
     },
     ready,

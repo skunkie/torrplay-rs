@@ -631,7 +631,8 @@ test.describe("profiles", () => {
             return {
               player: "built_in" as const,
               torrplay: false,
-              torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+              preferences_revision: 0,
+              torrplayer_buffer: "standard" as const,
               installed: null,
               installed_configured: false,
               generation: 0,
@@ -897,14 +898,14 @@ test.describe("on the real server", () => {
       type Bridge = NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>;
       type Choice = Parameters<Bridge>[0];
       let expired = false;
-      const confirm = window.confirm.bind(window);
-      window.confirm = (message) => {
-        const accepted = confirm(message);
-        // Model a prompt that stays open until WebKit's click activation expires.
-        expired = true;
-        return accepted;
-      };
-      window.addEventListener("click", () => (expired = false), { capture: true });
+      window.addEventListener(
+        "click",
+        (event) => {
+          // Model the original click's activation expiring while the prompt is open.
+          expired = event.target instanceof Element && !!event.target.closest("dialog");
+        },
+        { capture: true },
+      );
 
       async function dispatch(choice: Choice, before?: () => Promise<number | undefined>) {
         await before?.();
@@ -915,7 +916,8 @@ test.describe("on the real server", () => {
         return {
           player: "installed" as const,
           torrplay: true,
-          torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+          preferences_revision: 0,
+          torrplayer_buffer: "standard" as const,
           installed: "Test Media App",
           installed_configured: true,
           generation: 0,
@@ -997,16 +999,17 @@ test.describe("on the real server", () => {
     expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
     await expect(page).toHaveURL(/\/titles\/[^/]+$/);
 
-    const canceled = page.waitForEvent("dialog").then((prompt) => prompt.dismiss());
+    const prompt = page.getByRole("dialog", {
+      name: "Have you stopped playback in the installed player?",
+    });
     await resume.click();
-    await canceled;
+    await prompt.getByRole("button", { name: "Cancel" }).click();
     await expect(chooser).toHaveAccessibleName("TorrPlayer");
     await expect(resume).toBeVisible();
     expect(await page.evaluate(() => sessionStorage.getItem("selected-player"))).toBeNull();
 
-    const confirmed = page.waitForEvent("dialog").then((prompt) => prompt.accept());
     await resume.click();
-    await confirmed;
+    await prompt.getByRole("button", { name: "Play" }).click();
     await expect
       .poll(() => page.evaluate(() => sessionStorage.getItem("selected-player")))
       .toBe("torrplay");
@@ -1020,7 +1023,8 @@ test.describe("on the real server", () => {
       const options = {
         player: useExternalDefault ? ("torrplay" as const) : ("built_in" as const),
         torrplay: true,
-        torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+        preferences_revision: 0,
+        torrplayer_buffer: "standard" as const,
         installed: null,
         installed_configured: false,
         generation: 0,

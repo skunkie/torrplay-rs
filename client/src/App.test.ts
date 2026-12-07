@@ -75,7 +75,8 @@ it("can remove an unavailable installed player from playback settings", async ()
   let status: NonNullable<typeof playerChoice.options> = {
     player: "installed",
     torrplay: false,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: null,
     installed_configured: true,
     generation: 0,
@@ -115,7 +116,8 @@ it("offers the application picker without bundled TorrPlayer", async () => {
   const options: NonNullable<typeof playerChoice.options> = {
     player: "built_in",
     torrplay: false,
-    torrplayer_buffer: { preset: "standard", revision: 0 },
+    preferences_revision: 0,
+    torrplayer_buffer: "standard",
     installed: null,
     installed_configured: false,
     generation: 0,
@@ -142,7 +144,8 @@ it("keeps TorrPlayer buffer presets under a collapsed disclosure and saves a sel
   let status: NonNullable<typeof playerChoice.options> = {
     player: "built_in",
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 },
+    preferences_revision: 0,
+    torrplayer_buffer: "standard",
     installed: null,
     installed_configured: false,
     generation: 0,
@@ -156,7 +159,7 @@ it("keeps TorrPlayer buffer presets under a collapsed disclosure and saves a sel
   const invoke = vi.fn(
     async (request: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
       if (request.action === "set_torrplayer_buffer") {
-        status = { ...status, torrplayer_buffer: { preset: request.preset, revision: 1 } };
+        status = { ...status, preferences_revision: 1, torrplayer_buffer: request.preset };
       }
       return status;
     },
@@ -194,7 +197,8 @@ it("skips recovery for a profile superseded during native invalidation", async (
   const options = {
     player: "built_in" as const,
     torrplay: true,
-    torrplayer_buffer: { preset: "standard", revision: 0 } as const,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
     installed: null,
     installed_configured: false,
     generation: 0,
