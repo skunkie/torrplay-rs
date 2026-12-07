@@ -212,6 +212,20 @@ palette; `pnpm exec eslint . --fix` sorts and rewrites what it can.
 `pnpm test` runs Vitest, and `pnpm build` writes the production bundle to
 `client/dist`. CI runs the same commands.
 
+The client aims to be fully responsive across screen and window sizes.
+When changing layouts, check narrow phone screens, short landscape viewports,
+and wide desktop windows. Verify that content wraps and controls stay reachable
+with long translations and enlarged text.
+
+Use in-app dialogs and inline validation for client interactions. Browser
+popups from `alert()`, `confirm()`, `prompt()`, `beforeunload`, and native
+form validation are prohibited because desktop webviews handle them
+inconsistently. For confirmations, reuse
+[`ConfirmDialog.svelte`](../client/src/components/ConfirmDialog.svelte).
+Use `novalidate` on forms with input constraints and
+handle validation in the client. In-app navigation can ask before discarding
+unsaved edits. Closing or reloading the page proceeds without a prompt.
+
 The browser smoke test needs Google Chrome and `aria2c` installed, and runs the
 real application with the client it was just given:
 

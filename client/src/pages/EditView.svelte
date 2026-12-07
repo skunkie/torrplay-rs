@@ -126,7 +126,7 @@ SPDX-License-Identifier: MIT
 
   $effect(() => {
     if (!dirty) return;
-    return guardNavigation(() => confirm(t().common.leave));
+    return guardNavigation();
   });
 
   function submit(event: SubmitEvent): void {

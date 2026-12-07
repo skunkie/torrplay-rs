@@ -68,6 +68,7 @@ SPDX-License-Identifier: MIT
 
   async function create(event: SubmitEvent): Promise<void> {
     event.preventDefault();
+    if (busy || password === "") return;
     if (!(await oncreate(password))) return;
     password = "";
     await tick();
@@ -81,7 +82,7 @@ SPDX-License-Identifier: MIT
 </script>
 
 {#snippet createForm(action: string, classes: string)}
-  <form class="flex flex-col gap-2 md:flex-row md:items-end" onsubmit={create}>
+  <form class="flex flex-col gap-2 md:flex-row md:items-end" novalidate onsubmit={create}>
     <label class="flex flex-col gap-1.5 text-meta font-semibold md:w-65">
       {t().common.currentPassword}
       <input
@@ -93,7 +94,11 @@ SPDX-License-Identifier: MIT
         class="field bg-surface font-normal"
       />
     </label>
-    <button type="submit" class="btn self-start md:self-auto {classes}" disabled={busy}>
+    <button
+      type="submit"
+      class="btn self-start md:self-auto {classes}"
+      disabled={busy || password === ""}
+    >
       {action}
     </button>
   </form>

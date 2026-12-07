@@ -84,6 +84,7 @@ SPDX-License-Identifier: MIT
             {#if renaming === profile.id}
               <form
                 class="flex min-w-0 grow flex-wrap items-center gap-2"
+                novalidate
                 onsubmit={async (event) => {
                   event.preventDefault();
                   renameBlank = renamed.trim() === "";
@@ -191,6 +192,7 @@ SPDX-License-Identifier: MIT
 
     <form
       class="flex flex-col gap-2"
+      novalidate
       onsubmit={async (event) => {
         event.preventDefault();
         newBlank = newName.trim() === "";

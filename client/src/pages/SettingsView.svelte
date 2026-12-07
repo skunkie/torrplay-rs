@@ -180,6 +180,7 @@ SPDX-License-Identifier: MIT
     <form
       id="settings-form"
       class="flex flex-col gap-7"
+      novalidate
       onsubmit={(event) => {
         event.preventDefault();
         if (changes > 0 && !invalid && !busy) onsave();

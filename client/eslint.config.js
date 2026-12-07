@@ -28,6 +28,19 @@ export default ts.config(
       ],
       // Messages write non-breaking spaces as \u00A0, which a reviewer can see.
       "no-irregular-whitespace": ["error", { skipStrings: false, skipTemplates: false }],
+      // Desktop webviews do not consistently implement JavaScript dialogs.
+      "no-restricted-globals": [
+        "error",
+        { globals: ["alert", "confirm", "prompt", "onbeforeunload"], checkGlobalObject: true },
+      ],
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "CallExpression[callee.property.name='addEventListener'][arguments.0.value='beforeunload']",
+          message: "Use the in-app navigation confirmation instead of a browser unload prompt.",
+        },
+      ],
       // An empty arrow function is a deliberate no-op, as in test doubles.
       "@typescript-eslint/no-empty-function": ["error", { allow: ["arrowFunctions"] }],
       "@typescript-eslint/consistent-type-imports": ["error", { fixStyle: "inline-type-imports" }],

@@ -35,8 +35,9 @@ seek index. The plan keeps them.
 
 - Svelte 5 with runes, built by Vite into a single-page application in
   TypeScript, under `client/`, with pnpm.
-- Bits UI for accessible headless components: dialogs, menus, selects,
-  sliders, tabs, and toasts, with focus trapping and restoration.
+- Shared Svelte components for dialogs, menus, selects, sliders, tabs, and
+  toasts. Confirmations use the HTML `<dialog>` element, which makes the
+  background inert while open and restores focus on close.
 - Tailwind CSS 4 for styling, through design tokens for color, spacing, and
   type, with a dark and a light theme. Each device follows the system or keeps
   its own choice from the menu; a small script runs before the first paint, so
@@ -322,9 +323,9 @@ the tokens.
   or discards them together and sends only what changed, and they survive moving
   between sections. A value out of its bounds holds back saving, what the server
   refuses shows beside its setting, and a change made elsewhere comes in under
-  what was typed. A link or the browser's Back button that leaves with changes
-  unsaved asks first, and so does closing the page. DLNA says that it opens
-  the library to the local network.
+  what was typed. The client asks for confirmation before navigating away from
+  the form with unsaved changes. DLNA says that it opens the library to the local
+  network.
 - **Profiles.** A section of the settings adds, renames, and deletes people, each
   with an avatar, which the menu and the chooser show in place of the initial.
   Avatars are read with the page's playback token, as posters are.
@@ -398,11 +399,14 @@ set, so sign-in has none, and a failed read leaves it out.
 - That arrow and the player's Back links go back through the history when the
   previous entry is where they lead, so a remote's back key does not then return to
   the page just left. Otherwise they open that page as a new entry.
-- A page holding something unsaved, Settings or Edit, asks before a link, the
-  back and forward buttons, a dropped file, or closing takes it away.
-- A dropped or pasted file opens the Add page unless its type names something
-  else, as an image's does. The Add page takes any file, and says when the
-  server refuses it, since the server has the last word on what a torrent is.
+- Settings and Edit use an in-app confirmation before unsaved changes are lost
+  by following a client link, moving through client history, or opening Add
+  with a torrent file or magnet URI. Closing or reloading the page proceeds
+  without a prompt.
+- Dropping a file or pasting one outside a text field opens Add unless its type
+  names something else, as an image's does. Pasting a magnet URI outside a text
+  field also opens Add. The Add page takes any file, and says when the server
+  refuses it, since the server has the last word on what a torrent is.
 - Signing out revokes this device's access token, whose secret would otherwise
   go on working. Signing in creates one that does not expire, so a device stays
   signed in until then.

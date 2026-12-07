@@ -244,6 +244,8 @@ not `выберите плеера`. Genitives are unaffected: `для внеш�
   (`Введите пароль`, `Попробуйте ещё раз`).
 - Questions that confirm an action mirror the button:
   `Удалить «Night Ferry»?` with `Удалить` / `Отмена`.
+- Leave without saving: `Уйти без сохранения`. Use it alongside `Отмена`
+  when leaving a form would discard unsaved edits.
 
 ### C. Capitalization After a Colon or Arrow
 

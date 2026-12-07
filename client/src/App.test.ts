@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
@@ -246,7 +246,6 @@ it("keeps what was typed when moving from the settings page to one of its sectio
 });
 
 it("asks before the back button leaves what was typed, and stays when told to", async () => {
-  const refuse = vi.spyOn(window, "confirm").mockReturnValue(false);
   navigate(settingsPath("playback"));
   render(App, { backend: backend() });
   await fireEvent.input(await screen.findByLabelText("Memory for pieces"), {
@@ -257,7 +256,8 @@ it("asks before the back button leaves what was typed, and stays when told to", 
   window.history.replaceState(null, "", homePath);
   window.dispatchEvent(new PopStateEvent("popstate"));
 
-  expect(refuse).toHaveBeenCalledOnce();
+  const prompt = await screen.findByRole("dialog", { name: en.common.leave });
+  await fireEvent(prompt, new Event("cancel", { cancelable: true }));
   expect(location.path).toBe(here);
   expect(window.location.pathname).toBe(here);
 });
@@ -428,7 +428,6 @@ it("says why when another file is dropped on the add page itself", async () => {
 });
 
 it("does not let a dropped file take away what was typed without asking", async () => {
-  const refuse = vi.spyOn(window, "confirm").mockReturnValue(false);
   navigate(settingsPath("playback"));
   render(App, { backend: backend() });
   await fireEvent.input(await screen.findByLabelText("Memory for pieces"), {
@@ -437,7 +436,8 @@ it("does not let a dropped file take away what was typed without asking", async 
 
   await fireEvent.drop(window, { dataTransfer: holding([METAINFO]) });
 
-  expect(refuse).toHaveBeenCalledOnce();
+  const prompt = await screen.findByRole("dialog", { name: en.common.leave });
+  await fireEvent.click(within(prompt).getByRole("button", { name: en.common.cancel }));
   expect(location.path).toBe(settingsPath("playback"));
 });
 

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { type Magnet, parseMagnet } from "./magnet";
-import { location, mayLeaveFor, navigate } from "./navigation.svelte";
+import { leaveFor, location, navigate } from "./navigation.svelte";
 import { addPath, match, pagePath } from "./routes";
 
 /** What is being added: a torrent file, or a magnet URI. */
@@ -15,9 +15,10 @@ export const addition = $state<{ source: AdditionSource | undefined }>({ source:
 
 /** Opens the add page with `source`, if the page shown lets it. */
 export function add(source: AdditionSource): void {
-  if (!mayLeaveFor(addPath)) return;
-  addition.source = source;
-  navigate(addPath);
+  leaveFor(addPath, () => {
+    addition.source = source;
+    navigate(addPath);
+  });
 }
 
 /** Whether the add page is the page shown. */

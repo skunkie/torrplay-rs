@@ -364,24 +364,22 @@ it("saves only the poster again after it failed once the rest was saved", async 
 });
 
 it("asks before leaving with unsaved changes, and only then", async () => {
-  const refuse = vi.spyOn(window, "confirm").mockReturnValue(false);
   await open(backend());
   const original = (screen.getByLabelText(/^Title/) as HTMLInputElement).value;
 
   await fireEvent.input(screen.getByLabelText(/^Title/), { target: { value: "New name" } });
   await fireEvent.click(screen.getByRole("link", { name: "Cancel" }));
-  expect(refuse).toHaveBeenCalledOnce();
+  const prompt = await screen.findByRole("dialog", { name: en.common.leave });
+  await fireEvent.click(within(prompt).getByRole("button", { name: en.common.cancel }));
   expect(location.path).toBe(editPath(shown.id));
 
   await fireEvent.input(screen.getByLabelText(/^Title/), { target: { value: original } });
   await fireEvent.click(screen.getByRole("link", { name: "Cancel" }));
-  expect(refuse).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("dialog", { name: en.common.leave })).toBeNull();
   expect(location.path).toBe(titlePath(shown.id));
-  refuse.mockRestore();
 });
 
 it("says what a failed poster left saved, and asks only about the poster", async () => {
-  const refuse = vi.spyOn(window, "confirm").mockReturnValue(false);
   const setPoster = vi.fn().mockRejectedValue(new ApiError(500, undefined));
   const getConfiguration = vi
     .fn()
@@ -397,6 +395,5 @@ it("says what a failed poster left saved, and asks only about the poster", async
   expect(await screen.findByText(en.edit.savedExceptPoster)).toBeInTheDocument();
   await waitFor(() => expect(getConfiguration).toHaveBeenCalledTimes(2));
   await fireEvent.click(screen.getByRole("link", { name: "Cancel" }));
-  expect(refuse).toHaveBeenCalledOnce();
-  refuse.mockRestore();
+  expect(await screen.findByRole("dialog", { name: en.common.leave })).toBeInTheDocument();
 });

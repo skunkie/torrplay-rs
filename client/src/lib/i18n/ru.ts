@@ -15,6 +15,7 @@ export const ru: Messages = {
     rate: (size: string) => `${size}/с`,
     noVideos: "В торренте нет видеофайлов.",
     leave: "Уйти, не сохранив изменения?",
+    leaveWithoutSaving: "Уйти без сохранения",
     save: "Сохранить",
     back: "Назад",
     unknownLanguage: "Язык не указан",

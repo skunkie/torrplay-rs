@@ -109,6 +109,19 @@ it.each([
   expect(setPassword).not.toHaveBeenCalled();
 });
 
+it("keeps an incomplete password form from submitting without native validation", async () => {
+  const setPassword = vi.fn(async () => {});
+  show(fakeBackend({ setPassword }));
+  const submit = await screen.findByRole("button", { name: "Set password" });
+  const form = submit.closest("form");
+  expect(form).toHaveAttribute("novalidate");
+  await fill("New password", NEW_PASSWORD);
+  expect(submit).toBeDisabled();
+  if (!form) throw new Error("The password form is missing");
+  await fireEvent.submit(form);
+  expect(setPassword).not.toHaveBeenCalled();
+});
+
 it("changes the password with the current one and keeps the session", async () => {
   signIn({ secret: "tpa_old", id: "atk_a" });
   const backend = withPassword();

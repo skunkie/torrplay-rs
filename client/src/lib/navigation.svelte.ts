@@ -2,8 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { untrack } from "svelte";
+import { tick, untrack } from "svelte";
 
+import { finishConfirmation, requestConfirmation } from "./confirmation.svelte";
+import { t } from "./i18n/index.svelte";
 import { demo, homePath, isDemoPath, libraryPath, match, pagePath } from "./routes";
 
 /** The page's location, which the history API changes without reloading:
@@ -19,6 +21,9 @@ let newest = 0;
 
 /** Tells this history entry from others, across the back and forward buttons. */
 let entry = entryOf(window.history.state) ?? newEntry();
+
+/** The entry's position in this history, so cancel can return without pushing. */
+let historyIndex = historyIndexOf(window.history.state) ?? 0;
 
 /** The list recorded for the current torrent's history entry. */
 let listOrigin: string | undefined;
@@ -54,6 +59,11 @@ const RESTORE_MS = 3000;
 function entryOf(state: unknown): number | undefined {
   const held = (state as { entry?: unknown } | null)?.entry;
   return typeof held === "number" ? held : undefined;
+}
+
+function historyIndexOf(state: unknown): number | undefined {
+  const held = (state as { historyIndex?: unknown } | null)?.historyIndex;
+  return typeof held === "number" && Number.isSafeInteger(held) ? held : undefined;
 }
 
 function newEntry(): number {
@@ -183,7 +193,9 @@ export function navigate(target: string): void {
     positions.set(entry, window.scrollY);
     noteLinkFollowed();
     entry = newEntry();
-    window.history.pushState({ entry, from, listOrigin: origin }, "", target);
+    // A browser traversal can move ahead of the displayed page during confirmation.
+    historyIndex = (historyIndexOf(window.history.state) ?? historyIndex) + 1;
+    window.history.pushState({ entry, historyIndex, from, listOrigin: origin }, "", target);
     follow();
     stopRestoring?.();
     // A new page starts at its top; the history's own moves restore theirs.
@@ -252,25 +264,33 @@ export function here(): string {
   return location.path + location.search;
 }
 
-/** What a link within the client asks before it is followed. */
+/** Which destinations keep the current form's unsaved edits. */
 let guard: ((path: string) => boolean) | undefined;
 
-/** Whether the page shown lets the client go to `path`. */
-export function mayLeaveFor(path: string): boolean {
-  return guard?.(path) ?? true;
+/** Follows an unguarded action immediately to preserve the triggering click. */
+export function leaveFor(path: string, proceed: () => void, cancel?: () => void): void {
+  if (!guard || guard(path)) {
+    proceed();
+    return;
+  }
+  const visit = location.visit;
+  void confirmLeaving().then((accepted) => {
+    if (location.visit !== visit) return;
+    if (accepted) proceed();
+    else cancel?.();
+  });
 }
 
-/** Asks `allow` before the client leaves the page, by a link, the back and
- * forward buttons, or a file dropped on the window, and has the browser ask before
- * the page closes, until the returned function is called. For a page holding
- * something unsaved. */
-export function guardNavigation(allow: (path: string) => boolean): () => void {
-  guard = allow;
-  const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-  window.addEventListener("beforeunload", warn);
+function confirmLeaving(): Promise<boolean> {
+  return requestConfirmation(t().common.leave, t().common.leaveWithoutSaving);
+}
+
+/** Protects unsaved edits when following links, moving through client history,
+ * or opening a dropped file, until the returned function is called. */
+export function guardNavigation(staysInForm: (path: string) => boolean = () => false): () => void {
+  guard = staysInForm;
   return () => {
-    window.removeEventListener("beforeunload", warn);
-    if (guard === allow) guard = undefined;
+    if (guard === staysInForm) guard = undefined;
   };
 }
 
@@ -279,19 +299,53 @@ export function guardNavigation(allow: (path: string) => boolean): () => void {
 export function startNavigation(
   onPlayback?: (path: string, useSelection: boolean) => boolean,
 ): () => void {
+  let confirmingTraversal = false;
+  let stopped = false;
+  const followTraversal = () => {
+    positions.set(entry, window.scrollY);
+    noteLinkFollowed();
+    entry = entryOf(window.history.state) ?? newEntry();
+    historyIndex = historyIndexOf(window.history.state) ?? 0;
+    follow();
+    restoreScroll(positions.get(entry) ?? 0);
+    restoreFocus();
+  };
   const popped = () => {
-    if (mayLeaveFor(window.location.pathname)) {
-      positions.set(entry, window.scrollY);
-      noteLinkFollowed();
-      entry = entryOf(window.history.state) ?? newEntry();
-      follow();
-      restoreScroll(positions.get(entry) ?? 0);
-      restoreFocus();
-    } else {
-      // The history has moved already: this puts the page held back on top.
-      const from = window.location.pathname + window.location.search;
-      window.history.pushState({ entry, from, listOrigin }, "", here());
+    const destination = () => window.location.pathname + window.location.search;
+    const atCurrentEntry = () =>
+      entryOf(window.history.state) === entry && destination() === here();
+    if (atCurrentEntry()) {
+      if (confirmingTraversal) finishConfirmation(false);
+      return;
     }
+    // Keep one question open. Back and Forward can keep moving the browser
+    // while the form stays on screen, so use its position when the user answers.
+    if (confirmingTraversal) return;
+    if (!guard || guard(window.location.pathname)) {
+      followTraversal();
+      return;
+    }
+    confirmingTraversal = true;
+    const source = entry;
+    void confirmLeaving().then((accepted) => {
+      confirmingTraversal = false;
+      if (stopped || entry !== source || atCurrentEntry()) return;
+      if (accepted) {
+        followTraversal();
+        return;
+      }
+      const targetIndex = historyIndexOf(window.history.state);
+      if (targetIndex !== undefined && targetIndex !== historyIndex) {
+        window.history.go(historyIndex - targetIndex);
+      } else {
+        // A history entry outside the client has no relative position.
+        window.history.pushState(
+          { entry, historyIndex, from: destination(), listOrigin },
+          "",
+          here(),
+        );
+      }
+    });
   };
   const pressed = () => (usingKeys = true);
   const pointed = () => (usingKeys = false);
@@ -314,21 +368,51 @@ export function startNavigation(
     if (link.origin !== window.location.origin || link.pathname.startsWith("/api/")) {
       return;
     }
+    const popover = link.closest<HTMLElement>("[popover][id]");
+    const invoker =
+      popover && document.querySelector<HTMLElement>(`[popovertarget="${CSS.escape(popover.id)}"]`);
+    const visit = location.visit;
+    const restoreInvoker =
+      popover && invoker
+        ? () => {
+            // Opening the modal can hide the link before the dialog restores focus.
+            void tick().then(() => {
+              const focused = document.activeElement;
+              if (
+                location.visit === visit &&
+                !popover.matches(":popover-open") &&
+                (focused === document.body ||
+                  popover.contains(focused) ||
+                  focused?.closest("dialog:not([open])"))
+              ) {
+                invoker.focus({ preventScroll: true });
+              }
+            });
+          }
+        : undefined;
     // Between the demo and the client, the page loads again for its backend.
     if (isDemoPath(link.pathname) !== demo) {
+      event.preventDefault();
+      const target = link.href;
+      leaveFor(link.pathname, () => window.location.assign(target), restoreInvoker);
       return;
     }
     event.preventDefault();
-    if (!mayLeaveFor(link.pathname)) return;
     const target = link.pathname + link.search + link.hash;
-    if (link.hasAttribute("data-playback")) {
-      if (!onPlayback?.(target, link.hasAttribute("data-playback-choice")))
-        navigatePlayback(target);
-      return;
-    }
-    // Links that lead back to where a page was reached from say so.
-    if (link.hasAttribute("data-returns")) returnTo(target);
-    else navigate(target);
+    leaveFor(
+      link.pathname,
+      () => {
+        if (link.hasAttribute("data-playback")) {
+          if (!onPlayback?.(target, link.hasAttribute("data-playback-choice")))
+            navigatePlayback(target);
+          return;
+        }
+        // Links that lead back to where a page was reached from say so.
+        if (link.hasAttribute("data-returns")) returnTo(target);
+        else navigate(target);
+      },
+      restoreInvoker,
+    );
   };
   // The page the client opened on may be the list a title goes back to. Untracked:
   // starting from an effect must not make every navigation start this again.
@@ -336,12 +420,13 @@ export function startNavigation(
   // Pages fill in after they appear, so this client restores them itself.
   window.history.scrollRestoration = "manual";
   // The page the client opened on is an entry to come back to as well.
-  window.history.replaceState({ ...window.history.state, entry }, "");
+  window.history.replaceState({ ...window.history.state, entry, historyIndex }, "");
   window.addEventListener("popstate", popped);
   document.addEventListener("click", clicked);
   window.addEventListener("keydown", pressed, { capture: true });
   window.addEventListener("pointerdown", pointed, { capture: true });
   return () => {
+    stopped = true;
     stopRestoring?.();
     stopFocusing?.();
     window.removeEventListener("popstate", popped);
