@@ -522,12 +522,32 @@ jobs:
     with:
       intel: ${{ matrix.intel }}
 
+  macos-universal-companion:
+    name: Universal TorrPlayer input (${{ matrix.arch }})
+    needs: stage
+    if: needs.stage.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            intel: false
+          - arch: x86_64
+            intel: true
+    uses: ./.github/workflows/macos-torrplayer-package.yml
+    with:
+      intel: ${{ matrix.intel }}
+      macos15: true
+      companion_only: true
+
   macos-package:
-    name: Application package (macOS universal)
-    needs: [package-references, web-client-build, package-notices]
+    name: Assemble the macOS universal package
+    needs: [package-references, web-client-build, package-notices, macos-universal-companion]
     # Xcode 26's actool compiles the Icon Composer icon; earlier ones cannot.
     runs-on: macos-26
     timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.candidate.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -555,6 +575,12 @@ jobs:
         with:
           name: macos-reference
           path: target/reference/macos
+      - name: Download the native companions and matching sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: universal-macos-player-*
+          merge-multiple: true
+          path: target/universal-native
       - name: Install dmgbuild
         run: |
           python3 -m venv "${RUNNER_TEMP}/dmgbuild"
@@ -563,9 +589,11 @@ jobs:
           echo "${RUNNER_TEMP}/dmgbuild/bin" >> "$GITHUB_PATH"
       - name: Build the disk image
         env:
-          TORRPLAY_NOTICES_FILE: target/package-notices/THIRD-PARTY-NOTICES.txt
-        run: scripts/build-application-macos.sh target/dmg/TorrPlay.dmg
-      - name: Check and run the packaged application
+          TORRPLAY_NOTICES_FILE: target/package-notices/universal-apple-darwin/THIRD-PARTY-NOTICES.txt
+        run: |
+          bash scripts/build-universal-macos-companion.sh target/universal-native target/universal/TorrPlayer.app
+          scripts/build-application-macos.sh target/dmg/TorrPlay.dmg target/universal/TorrPlayer.app
+      - name: Check the packaged application
         run: |
           mount=$(mktemp -d "${RUNNER_TEMP}/torrplay-dmg.XXXXXX")
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" target/dmg/TorrPlay.dmg <<< Y
@@ -584,16 +612,80 @@ jobs:
           python3 scripts/check-reference.py --macos-help "$help" --version "$version"
           lipo "$app/Contents/MacOS/torrplay-desktop" -verify_arch arm64 x86_64
           lipo "$app/Contents/MacOS/torrplay" -verify_arch arm64 x86_64
-          "$app/Contents/MacOS/torrplay" --version
-          bash scripts/check-macos-application-startup.sh "$app"
+          player="$app/Contents/Helpers/TorrPlayer.app/Contents"
+          renderer="$player/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"
+          lipo "$player/MacOS/torrplayer" -verify_arch arm64 x86_64
+          lipo "$renderer" -verify_arch arm64 x86_64
+          python3 scripts/check-macos-deployment-target.py 15.0 \
+            "$app/Contents/MacOS/torrplay-desktop" "$app/Contents/MacOS/torrplay" \
+            "$player/MacOS/torrplayer" "$renderer" "$player"/Frameworks/*.dylib
           hdiutil detach "$mount"
           trap - EXIT
+          cp target/universal-native/torrplayer-macos-*-runtime-source.tar.gz target/dmg/
+      - name: Upload the image and its matching source archives for testing
+        id: candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-macos-universal-attempt-${{ github.run_attempt }}
+          path: target/dmg/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  macos-universal-smoke:
+    name: Test the universal DMG without Homebrew (${{ matrix.arch }})
+    needs: macos-package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.macos-package.outputs.artifact-id }}
+          path: target/dmg
+      - name: Set up Python for the playback check
+        id: smoke-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+          update-environment: false
+      - name: Test the drag-installed application and companion
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          SMOKE_PYTHON: ${{ steps.smoke-python.outputs.python-path }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          bash scripts/check-universal-macos-release-dmg.sh target/dmg/TorrPlay.dmg "$SMOKE_PYTHON"
+
+  macos-universal-artifact:
+    name: Publish the tested universal macOS artifact
+    needs: [macos-package, macos-universal-smoke]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.macos-package.outputs.artifact-id }}
+          path: target/dmg
       - name: Upload the tested disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: application-macos-universal
-          path: target/dmg/TorrPlay.dmg
+          path: target/dmg/
           if-no-files-found: error
+          overwrite: ${{ github.run_attempt > 1 }}
           retention-days: 7
           compression-level: 0
 

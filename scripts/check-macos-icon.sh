@@ -31,7 +31,7 @@ file=$(plutil -extract CFBundleIconFile raw "$plist") ||
 cmp -s "$resources/${file%.icns}.icns" "$expected" ||
   fail "the bundle's $file differs from $expected"
 if [[ "${TORRPLAY_MACOS_MINIMUM:-26.0}" == 15.0 ]]; then
-  echo "the macOS 15 validation bundle has its fallback icon: $file"
+  echo "the macOS 15 bundle has its fallback icon: $file"
   exit 0
 fi
 

@@ -59,7 +59,7 @@ For the service edition's Windows installer:
 | --- | --- | --- | --- |
 | Linux: Debian 13+, Ubuntu 24.04+ | x86_64, aarch64 | `.deb`, AppImage | `.deb` |
 | Windows 11 | x86_64, arm64 | NSIS installer | MSI installer |
-| macOS 15+ | one universal build for arm64 and x86_64 | `.dmg` with the `.app` | none |
+| macOS 15+ | one universal build for arm64 and x86_64 | `.dmg` with TorrPlayer and private libmpv for both architectures | none |
 | macOS 26+ | arm64, x86_64 | separate `.dmg` for each architecture with TorrPlayer and private libmpv | none |
 
 The Linux versions are the first with systemd 254, which the unit's
@@ -88,11 +88,12 @@ renderer under the client's private libexec directory. They use the
 distribution's mpv and libmpv and include the player's third-party
 notices. Service-only installs have no player dependencies.
 
-The universal macOS `.dmg` supports both architectures and provides the
-built-in player and installed-player selection. For macOS 26 and later,
-the separate Apple Silicon and Intel disk images also bundle TorrPlayer.
-CI uploads the universal image and both architecture-specific images,
-with a matching runtime source archive for each TorrPlayer image.
+The universal macOS `.dmg` bundles TorrPlayer for both architectures on
+macOS 15 and later. The separate Apple Silicon and Intel disk images for
+macOS 26 and later also bundle TorrPlayer. CI tests the same universal
+image on fresh Intel and Apple Silicon macOS 15 runners with Homebrew
+unavailable, then uploads it with both matching runtime source archives.
+Each macOS 26 image has an archive for its own runtime.
 
 ### The application
 
@@ -288,9 +289,12 @@ with a matching runtime source archive for each TorrPlayer image.
 - [ADR 17](0017-player-choice.md#linux-packages) adds TorrPlayer to the
   Linux application packages. The Debian package depends on mpv and
   libmpv2. The AppImage includes both and their notices and ships with
-  a matching mpv source archive. The macOS 26 packages for Apple Silicon
-  and Intel bundle the player, its libmpv runtime, and native library
-  notices. A matching runtime source archive accompanies each disk image.
+  a matching mpv source archive.
+- The universal macOS 15+ package bundles TorrPlayer, its private libmpv
+  runtime, and native library notices for both architectures. Both matching
+  runtime source archives accompany the universal disk image. Each
+  architecture-specific macOS 26 disk image bundles the player, runtime,
+  and notices for its architecture and ships with its matching source archive.
 
 ### Signing
 
@@ -357,9 +361,10 @@ with a matching runtime source archive for each TorrPlayer image.
 - The Windows package smoke tests install, start, and remove both
   editions on x64 and arm64 and exercise the settings pages in both wizards.
   The MSI tests also upgrade the service and check the preshutdown timeout,
-  data directory permissions, and firewall rules. The macOS smoke test
-  checks both architecture slices and runs the CLI installed by
-  `bundle.externalBin` in `Contents/MacOS`.
+  data directory permissions, and firewall rules. The universal macOS
+  checks verify both architecture slices, run the packaged CLI and
+  application, launch TorrPlayer from the chooser, and play a local
+  fixture on each architecture.
 - Two checks still need interactive sessions:
   - The [Windows 11 manual install test](../development.md#windows-11-manual-install)
     checks wizard layout, installation as a standard user, and OS prompts.

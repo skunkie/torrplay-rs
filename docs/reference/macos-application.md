@@ -13,8 +13,9 @@ the built-in player, an installed player, or TorrPlayer when available.
 When the play action offers **Choose player**, you can pick a player for
 that video.
 
-The separate Intel and Apple Silicon packages for macOS 26 or later
-include TorrPlayer.
+The universal package for macOS 15 or later includes TorrPlayer on Intel
+and Apple Silicon. The separate packages for macOS 26 or later also
+include it.
 Select **TorrPlayer** in either player picker to open it in a separate
 window with the same audio and subtitle controls as the built-in player.
 

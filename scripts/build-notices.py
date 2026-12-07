@@ -256,6 +256,9 @@ def main():
             groups = deepcopy(common)
             collect_crates([(PLAYER_MANIFEST, ("--target", target))], groups)
             write_notices(args.out / target / NOTICE_FILENAME, header, groups, footer)
+        macos_targets = ("aarch64-apple-darwin", "x86_64-apple-darwin")
+        collect_crates([(PLAYER_MANIFEST, ("--target", target)) for target in macos_targets], common)
+        write_notices(args.out / "universal-apple-darwin" / NOTICE_FILENAME, header, common, footer)
     else:
         if args.gpui_target:
             collect_crates([(PLAYER_MANIFEST, ("--target", args.gpui_target))], common)
