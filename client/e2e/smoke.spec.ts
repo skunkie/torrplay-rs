@@ -534,16 +534,64 @@ test.describe("settings", () => {
   test("asks before a link leaves unsaved changes", async ({ page }) => {
     await page.goto("/settings/network");
     await page.getByLabel("Peers per torrent").fill("60");
-    let asked = false;
-    page.once("dialog", (dialog) => {
-      asked = true;
-      void dialog.dismiss();
-    });
-
     await page.getByRole("link", { name: "TorrPlay" }).click();
-
-    expect(asked).toBe(true);
+    const prompt = page.getByRole("dialog", { name: "Leave without saving your changes?" });
+    await prompt.getByRole("button", { name: "Cancel" }).click();
     await expect(page).toHaveURL("/settings/network");
+  });
+
+  test("distinguishes leaving without saving from canceling in Russian", async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.addInitScript(() => localStorage.setItem("torrplay.locale", "ru"));
+    await page.goto("/settings/playback");
+    const memory = page.getByLabel("Память для частей");
+    await memory.fill(String(Number(await memory.inputValue()) + 1));
+    await page.getByRole("link", { name: "TorrPlay", exact: true }).click();
+    const prompt = page.getByRole("dialog", { name: "Уйти, не сохранив изменения?" });
+    await expect(
+      prompt.getByRole("button", { name: "Уйти без сохранения", exact: true }),
+    ).toBeVisible();
+    await expect(prompt.getByRole("button", { name: "Отмена", exact: true })).toBeVisible();
+    expect(await prompt.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(
+      true,
+    );
+  });
+
+  test("keeps confirmation actions inside the dialog at 200% text size", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 256 });
+    await page.addInitScript(() => localStorage.setItem("torrplay.locale", "ru"));
+    await page.goto("/settings/playback");
+    await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+    const memory = page.getByLabel("Память для частей");
+    await memory.fill(String(Number(await memory.inputValue()) + 1));
+    await page.getByRole("link", { name: "TorrPlay", exact: true }).click();
+    const prompt = page.getByRole("dialog", { name: "Уйти, не сохранив изменения?" });
+    await expect(prompt).toBeVisible();
+    await expect(prompt).toBeInViewport({ ratio: 1 });
+    await expect
+      .poll(() =>
+        prompt.getByRole("heading").evaluate((heading) => {
+          const dialog = heading.closest("dialog")?.getBoundingClientRect();
+          const { top } = heading.getBoundingClientRect();
+          return dialog !== undefined && top >= dialog.top && top < dialog.bottom;
+        }),
+      )
+      .toBe(true);
+    expect(await prompt.evaluate((element) => element.scrollWidth)).toBe(
+      await prompt.evaluate((element) => element.clientWidth),
+    );
+    const cancel = prompt.getByRole("button", { name: "Отмена", exact: true });
+    await page.keyboard.press("Tab");
+    await expect(cancel).toBeFocused();
+    await expect(cancel).toBeInViewport({ ratio: 1 });
+    const leave = prompt.getByRole("button", { name: "Уйти без сохранения", exact: true });
+    await page.keyboard.press("Tab");
+    await expect(leave).toBeFocused();
+    await expect(leave).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Enter");
+    await expect(prompt).toBeHidden();
+    await expect(page).toHaveURL("/settings/playback");
   });
 
   test("asks before the back button leaves unsaved changes", async ({ page }) => {
@@ -554,15 +602,63 @@ test.describe("settings", () => {
     const held = await memory.inputValue();
     await memory.fill(String(Number(held) + 1));
 
-    let accept = false;
-    page.on("dialog", (dialog) => void (accept ? dialog.accept() : dialog.dismiss()));
+    const prompt = page.getByRole("dialog", { name: "Leave without saving your changes?" });
     await page.goBack({ waitUntil: "commit" }).catch(() => undefined);
+    await prompt.getByRole("button", { name: "Cancel" }).click();
     await expect(page).toHaveURL("/settings");
     await expect(memory).toHaveValue(String(Number(held) + 1));
 
-    accept = true;
     await page.goBack({ waitUntil: "commit" }).catch(() => undefined);
+    await prompt.getByRole("button", { name: "Leave without saving" }).click();
     await expect(page).toHaveURL("/");
+  });
+
+  test("preserves history across repeated Back while a discard prompt is open", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.getByRole("link", { name: "Library", exact: true }).first().click();
+    await page.getByRole("button", { name: /^(Menu|Profile)/ }).click();
+    await page.getByRole("link", { name: "Settings" }).click();
+    const memory = page.getByLabel("Memory for pieces");
+    const changed = String(Number(await memory.inputValue()) + 1);
+    await memory.fill(changed);
+    const depth = await page.evaluate(() => window.history.length);
+    const prompt = page.getByRole("dialog", { name: "Leave without saving your changes?" });
+
+    for (const action of ["Cancel", "Leave without saving"]) {
+      await page.goBack();
+      await expect(prompt).toBeVisible();
+      await page.goBack();
+      await expect(page).toHaveURL("/");
+      await prompt.getByRole("button", { name: action, exact: true }).click();
+      if (action === "Cancel") {
+        await expect(page).toHaveURL("/settings");
+        await expect(memory).toHaveValue(changed);
+      }
+    }
+
+    await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeHidden();
+    expect(await page.evaluate(() => window.history.length)).toBe(depth);
+    await page.goForward();
+    await expect(page).toHaveURL("/library");
+  });
+
+  test("reloads a dirty settings page without a browser warning", async ({ page }) => {
+    await page.goto("/settings/network");
+    const peers = page.getByLabel("Peers per torrent");
+    const saved = await peers.inputValue();
+    await peers.press("ControlOrMeta+a");
+    await peers.press(String(saved === "8" ? 9 : 8));
+    await expect(page.getByRole("button", { name: "Save" })).toBeEnabled();
+    const dialogs: string[] = [];
+    page.on("dialog", (dialog) => {
+      dialogs.push(dialog.type());
+      void dialog.accept();
+    });
+    await page.reload();
+    await expect(peers).toHaveValue(saved);
+    expect(dialogs).toEqual([]);
   });
 
   test("holds back a value out of bounds", async ({ page }) => {
@@ -741,9 +837,21 @@ test.describe("security", () => {
     let password = FIRST;
     try {
       await page.goto("/settings/security");
+      const setPassword = page.getByRole("button", { name: "Set password" });
+      await expect(setPassword).toBeDisabled();
+      expect(
+        await setPassword.evaluate((button: HTMLButtonElement) => {
+          const form = button.form;
+          if (!form) throw new Error("The password form is missing");
+          let invalid = false;
+          form.addEventListener("invalid", () => (invalid = true), { capture: true });
+          form.requestSubmit();
+          return invalid;
+        }),
+      ).toBe(false);
       await page.getByLabel("New password", { exact: true }).fill(FIRST);
       await page.getByLabel("Repeat the new password").fill(FIRST);
-      await page.getByRole("button", { name: "Set password" }).click();
+      await setPassword.click();
 
       // Stays signed in, on this page, with a token it knows for its own.
       await expect(page.getByText("This device")).toBeVisible();
@@ -2256,6 +2364,21 @@ test.describe("the demo", () => {
     await expect(page.getByRole("main").getByText("Cleo", { exact: true })).toBeHidden();
   });
 
+  test("wraps a long unbroken name in a confirmation on a narrow phone", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    const name = "LongUnbrokenName".repeat(4);
+    await page.goto("/demo/settings/profiles");
+    await page.getByLabel("New profile").fill(name);
+    await page.getByRole("button", { name: "Add", exact: true }).click();
+    await page.getByRole("button", { name: `Delete ${name}`, exact: true }).click();
+    const prompt = page.getByRole("dialog", { name: `Delete ${name}?`, exact: true });
+    await expect(prompt).toBeVisible();
+    expect(await prompt.evaluate((element) => element.scrollWidth)).toBe(
+      await prompt.evaluate((element) => element.clientWidth),
+    );
+    await expect(prompt.getByRole("button", { name: "Delete", exact: true })).toBeInViewport();
+  });
+
   test("leaves the real profile and session alone", async ({ page }) => {
     await page.goto("/library");
     await page.evaluate(() => {
@@ -2286,6 +2409,26 @@ test.describe("the demo", () => {
 
     await expect(page).toHaveURL("/");
     await expect(page.getByText("Demo", { exact: true })).toBeHidden();
+  });
+
+  test("asks before leaving the demo with unsaved settings", async ({ page }) => {
+    await page.goto("/demo/settings/playback");
+    const memory = page.getByLabel("Memory for pieces");
+    const changed = String(Number(await memory.inputValue()) + 1);
+    await memory.fill(changed);
+    const prompt = page.getByRole("dialog", { name: "Leave without saving your changes?" });
+    const menu = page.getByRole("button", { name: /^(Menu|Profile)/ });
+    for (const action of ["Cancel", "Leave without saving"]) {
+      await menu.press("Enter");
+      await page.getByRole("link", { name: "Leave the demo" }).press("Enter");
+      await prompt.getByRole("button", { name: action, exact: true }).press("Enter");
+      if (action === "Cancel") {
+        await expect(page).toHaveURL("/demo/settings/playback");
+        await expect(memory).toHaveValue(changed);
+        await expect(menu).toBeFocused();
+      }
+    }
+    await expect(page).toHaveURL("/");
   });
 });
 
@@ -2404,6 +2547,7 @@ test.describe("with only a remote's arrows and confirming key", () => {
   test("moves where a viewer expects, not only somewhere", async ({ page }) => {
     const cases: {
       path: string;
+      prepare?: (page: Page) => Promise<void>;
       from: (page: Page) => Locator;
       key: string;
       to: ((page: Page) => Locator) | "stays";
@@ -2454,6 +2598,7 @@ test.describe("with only a remote's arrows and confirming key", () => {
       },
       {
         path: "/demo/settings/stremio",
+        prepare: (held) => held.getByLabel("Current password").fill("demo-password"),
         from: (held) => held.getByRole("button", { name: "Create link" }),
         key: "ArrowDown",
         to: "stays",
@@ -2471,8 +2616,9 @@ test.describe("with only a remote's arrows and confirming key", () => {
         to: (held) => held.getByRole("link", { name: "Back" }),
       },
     ];
-    for (const { path, from, key, to } of cases) {
+    for (const { path, prepare, from, key, to } of cases) {
       await page.goto(path);
+      await prepare?.(page);
       const start = from(page);
       await start.focus();
       await page.keyboard.press(key);

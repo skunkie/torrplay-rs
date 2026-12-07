@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT
   import { ApiError } from "../lib/api/http";
   import { memberErrors, type Settings } from "../lib/backend";
   import { useBackend } from "../lib/context";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { failureMessage } from "../lib/i18n/index.svelte";
   import { guardNavigation } from "../lib/navigation.svelte";
   import { pagePath } from "../lib/routes";
   import {
@@ -78,7 +78,7 @@ SPDX-License-Identifier: MIT
   $effect(() => {
     if (changes === 0) return;
     // Moving between the sections of this form keeps what was typed.
-    return guardNavigation((path) => staysInForm(path) || confirm(t().common.leave));
+    return guardNavigation(staysInForm);
   });
 
   async function save(): Promise<void> {

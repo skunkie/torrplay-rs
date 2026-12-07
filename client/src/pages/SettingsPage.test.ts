@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../lib/api/http";
 import type { Backend } from "../lib/backend";
+import { confirmation, finishConfirmation } from "../lib/confirmation.svelte";
 import { backendContext } from "../lib/context";
 import { location, navigate, startNavigation } from "../lib/navigation.svelte";
 import type { SettingSection } from "../lib/settings";
@@ -401,7 +402,7 @@ it("ties an error to its field, for those who cannot see it", async () => {
 
 describe("with unsaved changes", () => {
   afterEach(() => {
-    vi.unstubAllGlobals();
+    finishConfirmation(false);
     navigate("/");
   });
 
@@ -422,65 +423,46 @@ describe("with unsaved changes", () => {
 
   it("asks before a link leaves the settings, and stays when told to", async () => {
     const stop = await changed();
-    const confirm = vi.fn(() => false);
-    vi.stubGlobal("confirm", confirm);
-
     await fireEvent.click(link("/library"));
 
-    expect(confirm).toHaveBeenCalledWith("Leave without saving your changes?");
+    expect(confirmation.prompt?.title).toBe("Leave without saving your changes?");
+    finishConfirmation(false);
     expect(location.path).toBe("/settings/playback");
     stop();
   });
 
   it("leaves when told to", async () => {
     const stop = await changed();
-    vi.stubGlobal(
-      "confirm",
-      vi.fn(() => true),
-    );
-
     await fireEvent.click(link("/library"));
 
-    expect(location.path).toBe("/library");
+    finishConfirmation(true);
+    await waitFor(() => expect(location.path).toBe("/library"));
     stop();
   });
 
   it("does not ask when moving between the sections", async () => {
     const stop = await changed();
-    const confirm = vi.fn(() => false);
-    vi.stubGlobal("confirm", confirm);
-
     await fireEvent.click(link("/settings/network"));
 
-    expect(confirm).not.toHaveBeenCalled();
+    expect(confirmation.prompt).toBeUndefined();
     expect(location.path).toBe("/settings/network");
     stop();
   });
 
   it("asks before moving to a page of the settings that is not this form", async () => {
     const stop = await changed();
-    const confirm = vi.fn(() => false);
-    vi.stubGlobal("confirm", confirm);
-
     await fireEvent.click(link("/settings/profiles"));
 
-    expect(confirm).toHaveBeenCalled();
+    expect(confirmation.prompt).toBeDefined();
     expect(location.path).toBe("/settings/playback");
     stop();
   });
 
-  it("warns before the page unloads, until nothing is unsaved", async () => {
+  it("allows page unload without a browser prompt even with unsaved changes", async () => {
     const stop = await changed();
-    const unload = () => {
-      const event = new Event("beforeunload", { cancelable: true });
-      window.dispatchEvent(event);
-      return event.defaultPrevented;
-    };
-    expect(unload()).toBe(true);
-
-    await fireEvent.click(screen.getByRole("button", { name: "Discard" }));
-
-    expect(unload()).toBe(false);
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
     stop();
   });
 });

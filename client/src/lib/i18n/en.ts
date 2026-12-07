@@ -14,6 +14,7 @@ export const en = {
     rate: (size: string) => `${size}/s`,
     noVideos: "This torrent has no video files.",
     leave: "Leave without saving your changes?",
+    leaveWithoutSaving: "Leave without saving",
     save: "Save",
     back: "Back",
     unknownLanguage: "Unknown language",

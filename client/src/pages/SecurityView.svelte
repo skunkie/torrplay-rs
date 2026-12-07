@@ -100,6 +100,9 @@ SPDX-License-Identifier: MIT
   let secretField = $state<HTMLInputElement>();
   let currentField = $state<HTMLInputElement>();
   let nameField = $state<HTMLInputElement>();
+  const passwordIncomplete = $derived(
+    (password && currentPassword === "") || newPassword === "" || repeated === "",
+  );
 
   async function openPasswordForm(): Promise<void> {
     changing = true;
@@ -141,6 +144,7 @@ SPDX-License-Identifier: MIT
 
   async function submitPassword(event: SubmitEvent): Promise<void> {
     event.preventDefault();
+    if (busy || passwordIncomplete) return;
     if (newPassword.length < PASSWORD_MIN_LENGTH) {
       passwordProblem = t().security.tooShort;
     } else if (newPassword !== repeated) {
@@ -158,6 +162,7 @@ SPDX-License-Identifier: MIT
 
   async function submitToken(event: SubmitEvent): Promise<void> {
     event.preventDefault();
+    if (busy || tokenPassword === "") return;
     const name = tokenName.trim();
     nameBlank = name === "";
     if (nameBlank) return;
@@ -195,7 +200,7 @@ SPDX-License-Identifier: MIT
           {password ? t().security.passwordSet : t().security.passwordNone}
         </p>
         {#if changing || !password}
-          <form class="flex max-w-100 flex-col gap-3" onsubmit={submitPassword}>
+          <form class="flex max-w-100 flex-col gap-3" novalidate onsubmit={submitPassword}>
             {#if password}
               <label class="flex flex-col gap-1.5 text-meta font-semibold">
                 {t().common.currentPassword}
@@ -250,7 +255,7 @@ SPDX-License-Identifier: MIT
               <InlineError message={failure.message} />
             {/if}
             <span class="flex flex-wrap gap-2">
-              <button type="submit" class="btn btn-primary" disabled={busy}>
+              <button type="submit" class="btn btn-primary" disabled={busy || passwordIncomplete}>
                 {password ? t().security.changePassword : t().security.setPassword}
               </button>
               {#if password}
@@ -306,7 +311,11 @@ SPDX-License-Identifier: MIT
         <p class="-mt-1 text-sm text-text-muted">{t().security.tokensIntro}</p>
 
         {#if creating}
-          <form class="flex flex-col gap-3 rounded-2xl bg-tile p-4" onsubmit={submitToken}>
+          <form
+            class="flex flex-col gap-3 rounded-2xl bg-tile p-4"
+            novalidate
+            onsubmit={submitToken}
+          >
             <div class="grid gap-3 md:grid-cols-2">
               <label class="flex flex-col gap-1.5 text-meta font-semibold">
                 {t().security.name}
@@ -364,7 +373,7 @@ SPDX-License-Identifier: MIT
               <InlineError message={failure.message} />
             {/if}
             <span class="flex flex-wrap gap-2">
-              <button type="submit" class="btn btn-primary" disabled={busy}>
+              <button type="submit" class="btn btn-primary" disabled={busy || tokenPassword === ""}>
                 {t().security.create}
               </button>
               <button type="button" class="btn btn-secondary" onclick={closeTokenForm}>

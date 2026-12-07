@@ -17,9 +17,10 @@ SPDX-License-Identifier: MIT
 
 <form
   class="mx-auto mt-8 flex max-w-sm flex-col gap-4 rounded-panel bg-tile p-6 md:mt-16"
+  novalidate
   onsubmit={(event) => {
     event.preventDefault();
-    onsubmit(password);
+    if (!busy && password !== "") onsubmit(password);
   }}
 >
   <h1 class="text-2xl font-bold">{t().signIn.title}</h1>
