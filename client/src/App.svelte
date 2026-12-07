@@ -8,6 +8,7 @@ SPDX-License-Identifier: MIT
 
   import AppMenu from "./components/AppMenu.svelte";
   import BuildInfo from "./components/BuildInfo.svelte";
+  import ConfirmDialog from "./components/ConfirmDialog.svelte";
   import DemoIntro from "./components/DemoIntro.svelte";
   import EngineBanner from "./components/EngineBanner.svelte";
   import ExternalPreloadScreen from "./components/ExternalPreloadScreen.svelte";
@@ -18,6 +19,7 @@ SPDX-License-Identifier: MIT
   import { createHttp } from "./lib/api/http";
   import { startArrowNavigation } from "./lib/arrows";
   import { type Backend, httpBackend, type System } from "./lib/backend";
+  import { confirmation, finishConfirmation } from "./lib/confirmation.svelte";
   import { provideBackend } from "./lib/context";
   import { intro } from "./lib/demo-intro.svelte";
   import { followDesktop } from "./lib/desktop-inbox";
@@ -70,6 +72,11 @@ SPDX-License-Identifier: MIT
     // The pending preparation belongs to the original visit and identity.
     void playerChoice.preparing;
     checkLaunchPreparation();
+  });
+
+  $effect(() => {
+    void location.visit;
+    return () => finishConfirmation(false);
   });
 
   /** Signs out and asks for the password, coming back here after. */
@@ -515,6 +522,16 @@ SPDX-License-Identifier: MIT
 {#if playerChoice.preparing}
   <ExternalPreloadScreen preparation={playerChoice.preparing} />
 {/if}
+
+<ConfirmDialog
+  open={!!confirmation.prompt}
+  title={confirmation.prompt?.title ?? ""}
+  confirm={confirmation.prompt?.confirm ?? ""}
+  cancel={t().common.cancel}
+  busy={false}
+  onconfirm={() => finishConfirmation(true)}
+  oncancel={() => finishConfirmation(false)}
+/>
 
 {#if dropping}
   <div role="status" class="pointer-events-none fixed inset-0 z-50 bg-scrim/80 p-6 text-hero-text">

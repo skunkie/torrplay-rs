@@ -25,6 +25,7 @@ SPDX-License-Identifier: MIT
   import { trackLabel } from "../lib/player/audio";
   import { AudioTracks } from "../lib/player/audio-tracks.svelte";
   import {
+    confirmInstalledStop,
     explicitPlayback,
     launchPending,
     playerChoice,
@@ -112,7 +113,8 @@ SPDX-License-Identifier: MIT
     }
     if (launchPending() || playerChoice.changingIdentity) return;
     const installed = playerChoice.options?.installed_active === true;
-    if (installed && !confirm(t().playerChoice.stopInstalled)) return;
+    if (installed && !(await confirmInstalledStop())) return;
+    if (launchPending() || playerChoice.changingIdentity) return;
     playerChoice.pending = true;
     try {
       await updateChoice({ action: "stop", stopped_installed: installed });

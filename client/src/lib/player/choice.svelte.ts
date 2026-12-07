@@ -4,6 +4,7 @@
 
 import { createHttp, unwrap } from "../api/http";
 import { httpBackend } from "../backend";
+import { requestConfirmation } from "../confirmation.svelte";
 import { t } from "../i18n/index.svelte";
 import { location, navigate, navigatePlayback } from "../navigation.svelte";
 import { profiles } from "../profile.svelte";
@@ -104,6 +105,22 @@ export const playerChoice = $state({
   holdAfterFailure: false,
   unconfirmed: false,
 });
+
+export async function confirmInstalledStop(): Promise<boolean> {
+  const visit = location.visit;
+  const generation = playerChoice.options?.generation;
+  const profile = profiles.current?.id;
+  const credential = session.token;
+  const stopped = await requestConfirmation(t().playerChoice.stopInstalled, t().common.play);
+  return (
+    stopped &&
+    !playerChoice.changingIdentity &&
+    location.visit === visit &&
+    playerChoice.options?.generation === generation &&
+    profiles.current?.id === profile &&
+    session.token === credential
+  );
+}
 
 let choiceRequest = 0;
 let appliedChoiceRequest = 0;
@@ -323,6 +340,7 @@ export function explicitPlayback(
   invoke?: InvokeChoice,
   onAccepted?: () => void,
   onLaunched?: () => void,
+  installedStopConfirmed = false,
 ): boolean {
   if (!playerChoice.supported) return false;
   if (playerChoice.pending || playerChoice.changingIdentity) return true;
@@ -368,8 +386,13 @@ export function explicitPlayback(
   if (launchPending(selected)) return true;
   const needsStop =
     current.installed_active && !(selected === "installed" && current.installed_starting);
-  const stopped_installed = needsStop && confirm(t().playerChoice.stopInstalled);
-  if (needsStop && !stopped_installed) return true;
+  if (needsStop && !installedStopConfirmed) {
+    void confirmInstalledStop().then((stopped) => {
+      if (stopped)
+        explicitPlayback(path, selected, handoff, authorized, onAccepted, onLaunched, true);
+    });
+    return true;
+  }
   if (selected === "built_in" && !current.external) {
     onAccepted?.();
     return false;
@@ -487,7 +510,7 @@ export function explicitPlayback(
       action: "launch",
       player: selected,
       generation: current.generation,
-      stopped_installed,
+      stopped_installed: needsStop && installedStopConfirmed,
       target: playTarget,
     },
     ready,

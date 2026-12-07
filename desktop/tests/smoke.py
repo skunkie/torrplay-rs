@@ -1778,15 +1778,15 @@ event('completed', 2, 100)
             next_run.wait(STOP_SECONDS)
 
     def test_a_one_launch_choice_uses_the_saved_installed_app(self):
-        self.exercise_installed_app_launch()
+        self.exercise_installed_app_launch(switch_to="TorrPlayer")
 
     def test_a_one_launch_choice_uses_an_app_picked_after_startup(self):
-        self.exercise_installed_app_launch(pick=True)
+        self.exercise_installed_app_launch(pick=True, switch_to="Built-in player")
 
     def test_repeated_installed_launches_join_the_pending_handoff(self):
         self.exercise_installed_app_launch(repeat=True)
 
-    def exercise_installed_app_launch(self, repeat=False, pick=False):
+    def exercise_installed_app_launch(self, repeat=False, pick=False, switch_to=None):
         environment = self.environment
         application_id = "org.torrplay.TestPlayer.desktop"
         applications = os.path.join(environment.variables["XDG_DATA_HOME"], "applications")
@@ -1946,6 +1946,43 @@ event('completed', 2, 100)
                 ),
                 "close the installed player before starting playback",
             )
+            if switch_to:
+                # Match a webview that does not implement JavaScript confirmation dialogs.
+                driver.script("window.confirm = () => false")
+                driver.click(WATCH_PLAYER_MENU + f"//button[normalize-space()='{switch_to}']")
+                play = (
+                    WATCH_PLAYER_CHOOSER
+                    + "/parent::div/parent::div/button[normalize-space()='Play' or normalize-space()='Resume']"
+                )
+                prompt = (
+                    "//dialog[@open][.//h2[normalize-space()='Have you stopped playback in the installed player?']]"
+                )
+                driver.click(play)
+                driver.click(prompt + "//button[normalize-space()='Cancel']")
+                self.assertTrue(driver.script(
+                    "return window.__TORRPLAY_PLAYER_CHOICE__({action:'options'})"
+                    ".then(options => options.installed_active && !options.launch_pending);"
+                ))
+                driver.click(play)
+                driver.click(prompt + "//button[normalize-space()='Play']")
+                if switch_to == "TorrPlayer":
+                    self.skip_external_preload(driver)
+                    wait_until(lambda: os.path.isfile(self.player_started), 10, "TorrPlayer to start")
+                else:
+                    driver.click("//*[@id='preloading']/../button[normalize-space()='Play now']")
+                    wait_until(lambda: driver.script("return !!document.querySelector('video')"),
+                               10, "the built-in video element")
+                wait_until(
+                    lambda: driver.script(
+                        "return window.__TORRPLAY_PLAYER_CHOICE__({action:'options'})"
+                        ".then(options => !options.installed_active && !options.launch_pending);"
+                    ),
+                    15,
+                    "the installed handoff to be cleared after switching",
+                )
+                self.assertFalse(driver.script(
+                    "return document.body.innerText.includes('The selected player could not start.')"
+                ))
             driver.go("/settings/playback")
             wait_until(
                 lambda: driver.script(

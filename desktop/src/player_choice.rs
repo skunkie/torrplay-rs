@@ -143,6 +143,7 @@ pub(crate) enum Choice {
 }
 
 const RESERVATION_TTL: Duration = Duration::from_secs(20);
+const SESSION_WRITE_WAIT: Duration = Duration::from_millis(100);
 // Allow the client's 10-second creation wait and 120-second preload lifetime.
 const PRELOAD_TTL: Duration = Duration::from_secs(130);
 const MAX_LAUNCH_FOLLOWERS: usize = 32;
@@ -1281,14 +1282,27 @@ impl NativePlayers {
         stopped_installed: bool,
         generation: Option<u64>,
     ) -> Result<()> {
-        let mut active = self
-            .session
-            .try_write()
+        let launch_sequence = {
+            let mut reservations = self.launch_reservations();
+            ensure!(
+                !reservations.is_pending(Instant::now()),
+                "another player is starting"
+            );
+            reservations.next
+        };
+        // Options reads only take a snapshot. Give them time to release the
+        // lock without queuing behind a long-running handoff indefinitely.
+        let mut active = tokio::time::timeout(SESSION_WRITE_WAIT, self.session.write())
+            .await
             .context("another player is starting")?;
-        ensure!(
-            !self.launch_reservations().is_pending(Instant::now()),
-            "another player is starting"
-        );
+        {
+            let mut reservations = self.launch_reservations();
+            // A launch can start and finish before the session writer wakes.
+            ensure!(
+                reservations.next == launch_sequence && !reservations.is_pending(Instant::now()),
+                "another player is starting"
+            );
+        }
         ensure!(
             !active.as_ref().is_some_and(LiveSession::starting),
             "another player is starting"
@@ -2329,6 +2343,70 @@ mod tests {
         let handoff_session = players.session.write().await;
         assert!(reserve(&players, installed_request(0)).is_err());
         drop(handoff_session);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switching_from_an_installed_player_waits_for_an_options_read() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        players.installed_active.store(true, Ordering::Release);
+        let options_session = players.session.try_read()?;
+        let switch = players.switch_to_built_in(true, Some(0));
+        tokio::pin!(switch);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut switch)
+                .await
+                .is_err()
+        );
+        assert!(players.installed_active.load(Ordering::Acquire));
+
+        drop(options_session);
+        switch.await?;
+        assert!(!players.options(&Preferences::default()).external);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switching_to_built_in_does_not_clear_an_overlapping_installed_launch() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        players.preferences()?.application_id = Some("invented.desktop".into());
+        players.installed_active.store(true, Ordering::Release);
+        let leader = reserve(
+            &players,
+            LaunchRequest {
+                stopped_installed: true,
+                ..installed_request(0)
+            },
+        )?;
+        players
+            .launch_reservations()
+            .take(leader.id, Instant::now())?;
+        let dispatch = LaunchDispatch {
+            players: &players,
+            id: leader.id,
+        };
+        let active = players.session.write().await;
+        players.installed_active.store(false, Ordering::Release);
+        let switch = players.switch_to_built_in(true, None);
+        tokio::pin!(switch);
+        let early = tokio::select! {
+            biased;
+            result = &mut switch => Some(result),
+            () = tokio::task::yield_now() => None,
+        };
+
+        // Finish the replacement before a queued switch can acquire the lock.
+        players.installed_active.store(true, Ordering::Release);
+        dispatch.report_installed(&Ok(()));
+        drop(active);
+        let result = match early {
+            Some(result) => result,
+            None => switch.await,
+        };
+        assert!(result.is_err());
+        assert!(players.options(&Preferences::default()).installed_active);
         Ok(())
     }
 
