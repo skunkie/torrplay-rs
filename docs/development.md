@@ -373,23 +373,23 @@ Windows file properties, which only a build through the Tauri CLI corrects. Each
 starts its log afresh:
 `~/.local/share/org.torrplay.client/logs/client.log` on Linux, and
 `%LOCALAPPDATA%\org.torrplay.client\logs\client.log` on Windows. Check it as the
-application, with the `client` feature in place of the `engine`, and run its smoke
-test, where a small HTTP server stands in for the service:
+application, using `service-player` for the Linux client with native
+playback. Its smoke test uses a small HTTP server in place of the service.
 
 ```sh
-cargo run --no-default-features --features client -- invented.torrent
-cargo clippy --locked --all-targets --no-default-features --features client -- -D warnings
-cargo test --locked --no-default-features --features client
-dbus-run-session -- python3 tests/client_smoke.py ../target/debug/torrplay-desktop
+cargo run --no-default-features --features service-player -- invented.torrent
+cargo clippy --locked --all-targets --no-default-features --features service-player -- -D warnings
+cargo test --locked --no-default-features --features service-player
+TORRPLAY_SMOKE_SERVICE_PLAYER=1 dbus-run-session -- python3 tests/client_smoke.py target/debug/torrplay-desktop
 ```
 
 TorrPlayer defaults to a five-second forward cache target with a 64 MiB byte
-limit for loopback stream URLs. The desktop application and the local Service
-MSI client store the preset alongside the default player in their local
-`player.json`. TorrPlayer reads the preset when it starts and uses it for
-subsequent episodes in the same window. TorrPlay's torrent readahead follows
-the player's HTTP reader. For other stream URLs, TorrPlayer uses mpv's cache
-defaults.
+limit for loopback stream URLs. The desktop application and local Linux
+and Windows service clients store the preset alongside the default player
+in their local `player.json`. TorrPlayer reads the preset when it starts and
+uses it for subsequent episodes in the same window. TorrPlay's torrent
+readahead follows the player's HTTP reader. For other stream URLs,
+TorrPlayer uses mpv's cache defaults.
 
 ### Linux application packages
 
@@ -742,7 +742,9 @@ decides: `torrplay-service` from `[package.metadata.deb]` in
 `crates/torrplay/Cargo.toml`, which holds `torrplay`, the files above, and a
 firewalld service and a ufw profile for the default ports, which the
 administrator enables, and `torrplay-client` from the one in `desktop/Cargo.toml`,
-which holds the client, its desktop entries, its icon, and its offline help.
+which holds the client, its desktop entries, offline help, and TorrPlayer.
+The client uses the distribution's mpv and libmpv. Install the same Linux
+player build dependencies as for the standalone application.
 The client manifest pins the service dependency to the same package version,
 and the smoke test checks the pin. The service package suggests the client so
 a server can install without desktop libraries. cargo-deb writes the maintainer scripts: they
@@ -759,10 +761,13 @@ and the client first, then package and test them:
 ```bash
 (cd client && pnpm build)
 cargo build --release --locked -p torrplay
-(cd desktop && cargo build --release --locked --no-default-features --features client --target-dir target/client)
+(cd desktop && cargo build --release --locked --no-default-features --features service-player --target-dir target/client)
+bash scripts/build-torrplayer-linux.sh target/linux-service-companion
 scripts/build-man-pages.sh target/man
 python3 scripts/build-debian-client.py stage-help
 python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt
+python3 scripts/build-notices.py target/notices/torrplay-client/THIRD-PARTY-NOTICES.txt \
+  --gpui-target "$(uname -m)-unknown-linux-gnu"
 cargo deb --no-build --locked -p torrplay --output target/debian/torrplay-service.deb
 python3 scripts/build-debian-client.py package target/debian/torrplay-client.deb
 scripts/test-linux-service.sh --package target/debian/torrplay-service.deb target/debian/torrplay-client.deb
@@ -810,7 +815,8 @@ sudo systemctl start torrplay
 [ADR 16](adr/0016-rpm-packaging.md) uses Fedora 45 build environments on
 x86_64 and aarch64. The `torrplay-service` RPM runs without a desktop.
 `torrplay-client` requires the matching service RPM, WebKitGTK 4.1, and
-`xdg-utils`. It recommends `gstreamer1-plugins-good`,
+`xdg-utils`. Its bundled TorrPlayer uses Fedora's `mpv`, `mpv-libs`, and
+`vulkan-loader`. The client recommends `gstreamer1-plugins-good`,
 `gstreamer1-plugins-bad-free`, and `gstreamer1-plugin-libav` for playback.
 
 On Fedora 45, use the repository's pinned Rust and Node.js toolchains,
@@ -820,12 +826,16 @@ and run the following from the checkout root:
 ```sh
 sudo dnf install gcc make pkgconf-pkg-config python3 desktop-file-utils groff-base \
     libxdo-devel librsvg2-devel webkit2gtk4.1-devel rpm-build \
-    redhat-rpm-config systemd-rpm-macros
+    redhat-rpm-config systemd-rpm-macros fontconfig-devel freetype-devel \
+    libxcb-devel libxkbcommon-x11-devel mpv-devel
 (cd client && corepack enable pnpm && pnpm install --frozen-lockfile && pnpm build)
 cargo build --release --locked -p torrplay
-(cd desktop && cargo build --release --locked --no-default-features --features client --target-dir target/client)
+(cd desktop && cargo build --release --locked --no-default-features --features service-player --target-dir target/client)
+bash scripts/build-torrplayer-linux.sh target/linux-service-companion
 cargo install cargo-about --version 0.9.2 --locked --features cli
 python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt
+python3 scripts/build-notices.py target/notices/torrplay-client/THIRD-PARTY-NOTICES.txt \
+  --gpui-target "$(uname -m)-unknown-linux-gnu"
 python3 scripts/build-fedora-rpms.py stage-references
 python3 scripts/build-fedora-rpms.py package target/fedora
 ```
@@ -936,7 +946,9 @@ The tests run as an ordinary user on an isolated X11 display after the guest
 disconnects its external network. The installed client plays VP9/Opus
 WebM and H.264/AAC MP4 served by the installed service from a synthetic
 loopback swarm. The test verifies decoded video and records audio through
-the session's PipeWire monitor. The test checks that the title-bar
+the session's PipeWire monitor. It also launches a synthetic installed
+player and verifies the bytes returned by a Range request through the
+packaged client's relay. The test checks that the title-bar
 **Help** button and the installed applications-menu entry both open the
 dedicated viewer and load the bundled guide.
 
@@ -961,7 +973,8 @@ fixtures=target/fedora-desktop/fixtures
 CI downloads and verifies the official Fedora 45 ARM64 Workstation disk
 for each run. The test installs both signed TorrPlay RPMs from scratch,
 checks the installed settings, service account, service preset, and Help
-file, and starts the service with SELinux enforcing. It polls over loopback
+file, and queries the packaged TorrPlayer renderer's version. It starts
+the service with SELinux enforcing and polls over loopback
 after disconnecting the guest's external network. Package lifecycle and
 signed DNF transaction checks also run on ARM64. Playback and graphical
 Help launch are covered by the x86_64 desktop job.

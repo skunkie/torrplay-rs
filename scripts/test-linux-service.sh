@@ -139,6 +139,7 @@ check_package_files() {
 
   # A server installs the service alone, without a desktop.
   [[ ! -e /usr/bin/torrplay-client ]] || fail "the service's package installed the client"
+  [[ ! -e /usr/libexec/torrplay-client/torrplayer ]] || fail "the service's package installed TorrPlayer"
   # GTK, and WebKitGTK, whose package names hold it too.
   [[ "$(dpkg-deb --field "$package" Depends)" != *gtk* ]] ||
     fail "the service's package depends on GTK"
@@ -148,6 +149,8 @@ check_package_files() {
     fail "the client's package does not depend on this version of the service's"
   dpkg-deb --field "$client_package" Depends | grep -Eq '(^|, )xdg-utils(,|$)' ||
     fail "the client's package does not depend on xdg-utils"
+  dpkg-deb --field "$client_package" Depends | grep -Fq 'mpv (>= 0.37.0)' ||
+    fail "the client's package does not require a supported mpv"
 }
 
 # Installs the client's package over the service's and checks what it adds.
@@ -162,13 +165,15 @@ install_client_package() {
     /usr/share/doc/torrplay-client/THIRD-PARTY-NOTICES.txt "$client_help" "$client_help_launcher"; do
     [[ -e $path ]] || fail "the client's package installed no $path"
   done
-  cmp -s /usr/share/doc/torrplay-service/THIRD-PARTY-NOTICES.txt \
-    /usr/share/doc/torrplay-client/THIRD-PARTY-NOTICES.txt ||
-    fail "the client and service packages installed different third-party notices"
+  grep -q '^  gpui ' /usr/share/doc/torrplay-client/THIRD-PARTY-NOTICES.txt ||
+    fail "the client's third-party notices omit TorrPlayer dependencies"
   # The client prints its version before it opens a window, so it needs no
   # display.
   [[ "$(/usr/bin/torrplay-client --version)" == "torrplay-client $version" ]] ||
     fail "/usr/bin/torrplay-client is not this version's client"
+  [[ -x /usr/libexec/torrplay-client/torrplayer && -x /usr/libexec/torrplay-client/torrplay-mpv-surface ]] ||
+    fail "the client package did not install the TorrPlayer executables"
+  /usr/libexec/torrplay-client/torrplayer --surface-version
   desktop-file-validate /usr/share/applications/org.torrplay.client.desktop "$client_help_launcher"
   grep -Fxq "Exec=torrplay-client --offline-help" "$client_help_launcher" ||
     fail "the Help launcher does not start the installed viewer"

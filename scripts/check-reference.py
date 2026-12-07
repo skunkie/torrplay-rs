@@ -25,6 +25,7 @@ GENERATOR = ROOT / "scripts/build-reference.py"
 SETTING_NAME = r"TORRPLAY_[A-Z0-9_]+"
 CLIENT_TITLE = "TorrPlay Client Help"
 CLIENT_SECTIONS = {"client-usage", "client-options", "client-connection", "troubleshooting"}
+LINUX_CLIENT_SECTIONS = CLIENT_SECTIONS | {"player-choice"}
 APPLICATION_SECTIONS = {"startup-settings", "options", "commands", "example"}
 LINUX_APPLICATION_SECTIONS = APPLICATION_SECTIONS | {"offline-guide", "player-choice"}
 MACOS_SECTIONS = APPLICATION_SECTIONS | {"startup-recovery", "player-choice"}
@@ -409,7 +410,7 @@ def check_debian_client_preflight(directory, version):
 
 
 def check_fedora_references(directory, version):
-    check_html_pair(directory / "help/index.html", CLIENT_TITLE, "Linux (Fedora)", version, CLIENT_SECTIONS)
+    check_html_pair(directory / "help/index.html", CLIENT_TITLE, "Linux (Fedora)", version, LINUX_CLIENT_SECTIONS)
     pages = {}
     for name in ("torrplay.1", "torrplay.env.5", "torrplay-client.1"):
         with gzip.open(directory / "man" / f"{name}.gz", "rt", encoding="utf-8") as page:
@@ -461,7 +462,7 @@ def main():
         if args.debian_client_help:
             if not args.version:
                 parser.error("--debian-client-help requires --version")
-            title, label, sections = CLIENT_TITLE, "Linux (Debian)", CLIENT_SECTIONS
+            title, label, sections = CLIENT_TITLE, "Linux (Debian)", LINUX_CLIENT_SECTIONS
             version = args.version
         elif args.msi_help:
             title, label, sections = MSI_TITLE, "Windows (MSI)", MSI_SECTIONS
@@ -509,7 +510,7 @@ def main():
         ]
         for distribution in ("debian", "fedora"):
             targets.append((("linux", "client", distribution), CLIENT_TITLE,
-                            f"Linux ({distribution.title()})", CLIENT_SECTIONS, client))
+                            f"Linux ({distribution.title()})", LINUX_CLIENT_SECTIONS, client))
         bundle_version = desktop_bundle_version(ROOT)
         msi_version = msi_product_version(bundle_version)
         for target, title, label, sections, names in targets:

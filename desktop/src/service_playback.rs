@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! A private loopback relay for native playback from the Windows Service Client.
+//! A private loopback relay for native playback from the local service client.
 //! Verify each upstream TCP connection before Hyper can send a request or its
 //! credentials on that socket.
 
@@ -57,6 +57,19 @@ impl Drop for MediaRegistration {
 
 impl ServicePlayback {
     pub fn start(upstream: SocketAddr, verify: VerifyPeer) -> Result<Self> {
+        Self::start_relay(
+            upstream,
+            verify,
+            #[cfg(target_os = "linux")]
+            crate::owner::client_uid()?,
+        )
+    }
+
+    fn start_relay(
+        upstream: SocketAddr,
+        verify: VerifyPeer,
+        #[cfg(target_os = "linux")] client_uid: u32,
+    ) -> Result<Self> {
         anyhow::ensure!(
             upstream.ip().is_loopback(),
             "the playback service must use loopback"
@@ -67,6 +80,8 @@ impl ServicePlayback {
         let api_prefix = format!("/request/{}", nonce()?);
         let media = Arc::new(MediaUrls::default());
         let relay = Arc::new(Relay {
+            #[cfg(target_os = "linux")]
+            client_uid,
             authority: format!("{upstream}").parse()?,
             host: address.to_string(),
             api_prefix: api_prefix.clone(),
@@ -199,6 +214,8 @@ impl Service<Uri> for VerifiedConnector {
 }
 
 struct Relay {
+    #[cfg(target_os = "linux")]
+    client_uid: u32,
     authority: hyper::http::uri::Authority,
     host: String,
     api_prefix: String,
@@ -312,9 +329,22 @@ async fn serve(listener: std::net::TcpListener, relay: Arc<Relay>) {
             _ = connections.join_next(), if !connections.is_empty() => {}
             client = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                 match client {
-                    Ok((socket, _)) => {
+                    Ok((socket, _peer)) => {
                         let relay = relay.clone();
                         connections.spawn(async move {
+                            #[cfg(target_os = "linux")]
+                            {
+                                let Ok(local) = socket.local_addr() else { return };
+                                let uid = relay.client_uid;
+                                if !matches!(
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::owner::client_connection(_peer, local, uid)
+                                    }).await,
+                                    Ok(Ok(true))
+                                ) {
+                                    return;
+                                }
+                            }
                             let _ = hyper::server::conn::http1::Builder::new()
                                 .timer(TokioTimer::new())
                                 .header_read_timeout(Duration::from_secs(5))
@@ -378,14 +408,39 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_media_url_cannot_be_used_by_a_socket_owned_by_another_user() -> Result<()> {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = upstream.local_addr()?;
+        let other_uid = crate::owner::client_uid()?.wrapping_add(1);
+        let relay = ServicePlayback::start_relay(address, |_, _| Ok(true), other_uid)?;
+        let original = Url::parse(&format!("http://{address}/api/v1/torrents/example/content"))?;
+        let (playback, _registration) = relay.media_url(&original)?;
+        tokio::select! {
+            reply = test_client()?.get(playback).header(header::RANGE, "bytes=2-4").send() => {
+                let error = reply.err().context("the relay accepted a request from the wrong user")?;
+                assert!(!error.is_timeout(), "the relay did not close the rejected connection");
+            }
+            connection = upstream.accept() => {
+                panic!("the relay connected upstream for the wrong user: {connection:?}");
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn the_verified_peer_serves_ranges_without_putting_the_grant_in_the_player_url()
     -> Result<()> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
-        let relay = ServicePlayback::start(address, |peer, local| {
+        #[cfg(target_os = "linux")]
+        let verify = crate::owner::trusted_connection;
+        #[cfg(not(target_os = "linux"))]
+        let verify: VerifyPeer = |peer, local| {
             Ok(peer.ip().is_loopback() && local.ip().is_loopback() && peer.port() != local.port())
-        })?;
+        };
+        let relay = ServicePlayback::start(address, verify)?;
         let original = Url::parse(&format!(
             "http://{address}/api/v1/torrents/example/content?token=service-grant"
         ))?;

@@ -22,8 +22,8 @@ can run by itself on a headless computer.
 Build separate `torrplay-service` and `torrplay-client` RPMs. The service
 package includes the service binary, systemd unit, startup settings
 template, and service man pages. The client package includes the desktop
-client, desktop entry, client man page, and the offline help specified in
-[ADR 14](0014-offline-help.md). Include the license and applicable
+client, TorrPlayer, desktop entry, client man page, and the offline help
+specified in [ADR 14](0014-offline-help.md). Include the license and applicable
 third-party notices in both packages.
 
 ### Support and package dependencies
@@ -42,9 +42,10 @@ and release, as ADR 13 already requires matching Debian package versions.
 Remote mode in ADR 15 keeps that dependency. The service RPM is usable
 alone and pulls in no desktop or playback dependencies. Verify the
 client's runtime dependencies on clean Fedora installs, including
-WebKitGTK, `xdg-utils`, and the GStreamer plugins needed for the supported
-playback paths. Document the required and recommended packages and
-exercise representative playback with the documented package set.
+WebKitGTK, `xdg-utils`, the distribution's mpv and libmpv, and the
+GStreamer plugins needed for the supported playback paths. Document the
+required and recommended packages and exercise representative playback
+with the documented package set.
 
 ### Service lifecycle
 

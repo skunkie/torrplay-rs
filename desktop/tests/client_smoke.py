@@ -112,6 +112,10 @@ class ClientWindowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.service = Service()
         cls.environment = ClientEnvironment()
+        if os.environ.get("TORRPLAY_SMOKE_SERVICE_PLAYER") == "1":
+            player = os.path.join(cls.environment.root, "bin", "torrplayer")
+            os.symlink("/bin/true", player)
+            cls.environment.variables["TORRPLAY_GPUI_PLAYER"] = player
         cls.torrent = write_torrent(cls.environment.root, "Invented Named")
         cls.driver = ClientDriver(cls.environment, [cls.torrent])
 
@@ -128,6 +132,20 @@ class ClientWindowTests(unittest.TestCase):
             "the service's page",
         )
         self.assertEqual(self.driver.script("return location.origin"), smoke.ORIGIN)
+
+    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_SERVICE_PLAYER") == "1", "native playback build")
+    def test_exposes_native_player_choices_in_the_local_service_window(self):
+        options = self.driver.script(
+            "return window.__TORRPLAY_PLAYER_CHOICE__({action: 'options'});"
+        )
+        self.assertTrue(options["torrplay"])
+        self.assertEqual(options["player"], "built_in")
+        self.assertFalse(options["installed_configured"])
+        self.assertTrue(self.driver.script("""
+            const iframe = document.createElement('iframe');
+            document.body.append(iframe);
+            return typeof iframe.contentWindow.__TORRPLAY_PLAYER_CHOICE__ === 'undefined';
+        """))
 
     def test_the_native_title_bar_is_32_pixels_and_follows_the_web_theme(self):
         import gi

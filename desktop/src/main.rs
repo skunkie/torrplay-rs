@@ -21,6 +21,8 @@ compile_error!(
     "build the application with the default `engine` feature, or the client with \
      `--no-default-features --features client`"
 );
+#[cfg(all(feature = "service-player", not(any(target_os = "linux", windows))))]
+compile_error!("native playback in the service client requires Linux or Windows");
 
 #[cfg(feature = "engine")]
 mod application;
@@ -53,7 +55,7 @@ mod owner;
         feature = "engine",
         any(target_os = "linux", target_os = "macos", windows)
     ),
-    all(windows, feature = "windows-client-player")
+    feature = "service-player"
 ))]
 mod player_choice;
 #[cfg(any(
@@ -61,7 +63,7 @@ mod player_choice;
         feature = "engine",
         any(target_os = "linux", target_os = "macos", windows)
     ),
-    all(windows, feature = "windows-client-player")
+    feature = "service-player"
 ))]
 mod player_session;
 #[cfg(any(
@@ -69,10 +71,10 @@ mod player_session;
         feature = "engine",
         any(target_os = "linux", target_os = "macos", windows)
     ),
-    all(windows, feature = "windows-client-player")
+    feature = "service-player"
 ))]
 mod progress_recovery;
-#[cfg(all(feature = "windows-client-player", any(windows, test)))]
+#[cfg(feature = "service-player")]
 mod service_playback;
 mod window;
 
