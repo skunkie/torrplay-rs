@@ -4306,6 +4306,17 @@ mod scenario {
         assert_eq!(listed.header(header::CACHE_CONTROL), Some("no-cache"));
         assert_eq!(listed.json()["items"], json!([]));
 
+        server
+            .engine
+            .set_torrent_statistics(
+                &torrent,
+                TorrentStatistics {
+                    peer_count: 3,
+                    download_rate_bytes_per_second: 1024,
+                    ..TorrentStatistics::default()
+                },
+            )
+            .unwrap();
         let preload = server
             .send(json_request(Method::POST, &preloads, &json!({})))
             .await;
@@ -4323,10 +4334,35 @@ mod scenario {
         );
         assert_eq!(body["links"]["file"], file["links"]["self"]);
         assert_eq!(body["links"]["torrent"], file["links"]["torrent"]);
+        assert_eq!(body["torrent_statistics"]["peer_count"], 3);
+        assert_eq!(
+            body["torrent_statistics"]["download_rate_bytes_per_second"],
+            1024
+        );
+
+        server
+            .engine
+            .set_torrent_statistics(
+                &torrent,
+                TorrentStatistics {
+                    peer_count: 5,
+                    download_rate_bytes_per_second: 2048,
+                    ..TorrentStatistics::default()
+                },
+            )
+            .unwrap();
         let read = server.get(&location).await;
         assert_eq!(read.status, StatusCode::OK);
         assert_eq!(read.header(header::CACHE_CONTROL), Some("no-cache"));
         assert_eq!(read.json()["id"], body["id"]);
+        let listed = server.get(&preloads).await.json();
+        for current in [&read.json(), &listed["items"][0]] {
+            assert_eq!(current["torrent_statistics"]["peer_count"], 5);
+            assert_eq!(
+                current["torrent_statistics"]["download_rate_bytes_per_second"],
+                2048
+            );
+        }
         let expires = |body: &Value| {
             let at = |member: &str| {
                 chrono::DateTime::parse_from_rfc3339(body[member].as_str().unwrap()).unwrap()
@@ -4420,9 +4456,22 @@ mod scenario {
         server
             .engine
             .set_preload_state(&torrent, &ids[1], PreloadState::Expired, None);
+        server
+            .engine
+            .set_torrent_statistics(
+                &torrent,
+                TorrentStatistics {
+                    peer_count: 7,
+                    download_rate_bytes_per_second: 4096,
+                    ..TorrentStatistics::default()
+                },
+            )
+            .unwrap();
         let expired = server.get(&format!("{preloads}/{}", ids[1])).await.json();
         assert_eq!(expired["state"], "expired");
         assert!(expired["ended_at"].is_string());
+        let statistics = json!({ "peer_count": 7, "download_rate_bytes_per_second": 4096 });
+        assert_eq!(expired["torrent_statistics"], statistics);
         assert_eq!(
             server
                 .send(json_request(Method::POST, &preloads, &json!({})))
@@ -4434,6 +4483,7 @@ mod scenario {
         let listed = server.get(&preloads).await.json();
         assert_eq!(listed["items"].as_array().unwrap().len(), 5);
         assert_eq!(listed["items"][1]["id"], ids[1].as_str(), "creation order");
+        assert_eq!(listed["items"][1]["torrent_statistics"], statistics);
 
         // Canceling removes a preload at once.
         let canceled = format!("{preloads}/{}", ids[0]);
@@ -4488,6 +4538,22 @@ mod scenario {
             ))
             .await;
         let failed = server.get(&format!("{preloads}/{}", ids[2])).await.json();
+        assert_eq!(failed["torrent_statistics"]["peer_count"], 0);
+        assert_eq!(
+            failed["torrent_statistics"]["download_rate_bytes_per_second"],
+            0
+        );
+        let statistics = server
+            .get(created.json()["links"]["statistics"].as_str().unwrap())
+            .await
+            .json();
+        assert_eq!(
+            failed["torrent_statistics"],
+            json!({
+                "peer_count": statistics["peer_count"],
+                "download_rate_bytes_per_second": statistics["download_rate_bytes_per_second"],
+            }),
+        );
         assert_eq!(failed["state"], "failed");
         assert_eq!(failed["failure"]["detail"], "The torrent was paused.");
         assert_problem(

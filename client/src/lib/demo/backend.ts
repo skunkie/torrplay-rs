@@ -942,12 +942,9 @@ export function demoBackend(now: () => number = Date.now): Backend {
     reconcileTransfers(at);
   }
 
-  function statisticsOf(item: Held): TorrentStatistics {
+  function arrivingPieceOf(item: Held, count: number, readers: DemoReader[]): number | undefined {
     const { torrent } = item;
-    advanceTransfers(now());
-    const count = Math.ceil((torrent.size_bytes ?? 0) / PIECE_BYTES);
-    const known = count > 0 && torrent.observed_state !== "failed";
-    const readers = readersOf(item);
+    if (torrent.observed_state !== "downloading") return undefined;
     const arrivingReader = readers.find(({ fetch }) => fetch?.readyAt !== undefined)?.piece;
     const preload = [...preloads.values()].find(
       (entry) =>
@@ -960,11 +957,21 @@ export function demoBackend(now: () => number = Date.now): Backend {
       torrent.storage_mode === "disk" && backgroundDownloadsRunning()
         ? nextMissingDiskPiece(item, count)
         : count;
-    const arriving =
+    return (
       arrivingReader ??
       preload?.pieces.find(({ index }) => !item.verifiedPieces.has(index))?.index ??
-      (background < count ? background : undefined);
-    const downloading = torrent.observed_state === "downloading" && arriving !== undefined;
+      (background < count ? background : undefined)
+    );
+  }
+
+  function statisticsOf(item: Held): TorrentStatistics {
+    const { torrent } = item;
+    advanceTransfers(now());
+    const count = Math.ceil((torrent.size_bytes ?? 0) / PIECE_BYTES);
+    const known = count > 0 && torrent.observed_state !== "failed";
+    const readers = readersOf(item);
+    const arriving = arrivingPieceOf(item, count, readers);
+    const downloading = arriving !== undefined;
     return {
       downloaded_bytes: item.downloadedBytes,
       uploaded_bytes: torrent.storage_mode === "disk" ? item.uploadedBytes : 0,
@@ -1009,6 +1016,9 @@ export function demoBackend(now: () => number = Date.now): Backend {
           : admittedAt === undefined
             ? "queued"
             : "downloading";
+    const { item } = preload;
+    const count = Math.ceil((item.torrent.size_bytes ?? 0) / PIECE_BYTES);
+    const downloading = arrivingPieceOf(item, count, readersOf(item)) !== undefined;
     const self = `/api/v1/preloads/${id}`;
     return {
       id,
@@ -1017,6 +1027,10 @@ export function demoBackend(now: () => number = Date.now): Backend {
       ranges: structuredClone(preload.ranges),
       target_bytes: preload.target,
       completed_bytes: preload.completedAtEnd ?? completedPreloadBytes(preload, at),
+      torrent_statistics: {
+        peer_count: downloading ? PEERS : 0,
+        download_rate_bytes_per_second: downloading ? DOWNLOAD_RATE : 0,
+      },
       created_at: new Date(preload.at).toISOString(),
       expires_at: new Date(preload.at + PRELOAD_LIFETIME_MS).toISOString(),
       ended_at: endedAt === undefined ? null : new Date(endedAt).toISOString(),

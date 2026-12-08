@@ -29,7 +29,9 @@ use crate::engine::{
 use crate::id::{InfoHashV1, PreloadId, TorrentId};
 use crate::lifecycle::{DesiredState, Failure, Readiness, StorageMode};
 use crate::metadata::{FileIndex, ReportedFile, ReportedMetadata};
-use crate::preload::{self, PreloadRequest, PreloadState, PreloadStatus};
+use crate::preload::{
+    self, PreloadRequest, PreloadState, PreloadStatus, TorrentTransferStatistics,
+};
 use crate::settings::Settings;
 
 /// The detail of a rejected torrent file.
@@ -95,6 +97,18 @@ struct Torrent {
     statistics: TorrentStatistics,
     /// Its preloads, in creation order.
     preloads: Vec<PreloadStatus>,
+}
+
+impl Torrent {
+    fn torrent_transfer_statistics(&self) -> TorrentTransferStatistics {
+        if self.desired_state != DesiredState::Started || self.failure.is_some() {
+            return TorrentTransferStatistics::default();
+        }
+        TorrentTransferStatistics {
+            peer_count: self.statistics.peer_count,
+            download_rate_bytes_per_second: self.statistics.download_rate_bytes_per_second,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -839,6 +853,7 @@ impl Engine for FakeEngine {
             target_bytes: ranges.iter().map(|range| range.len_bytes()).sum(),
             ranges,
             completed_bytes: 0,
+            torrent_statistics: Default::default(),
             created_at,
             expires_at: created_at + request.expires_in,
             ended_at: None,
@@ -858,7 +873,10 @@ impl Engine for FakeEngine {
             }
             true
         });
-        Ok(status)
+        Ok(PreloadStatus {
+            torrent_statistics: torrent.torrent_transfer_statistics(),
+            ..status
+        })
     }
 
     async fn preloads(
@@ -869,11 +887,15 @@ impl Engine for FakeEngine {
         let mut state = self.ready()?;
         let torrent = state.torrent(id)?;
         file_size(torrent, file)?;
+        let torrent_statistics = torrent.torrent_transfer_statistics();
         Ok(torrent
             .preloads
             .iter()
             .filter(|preload| preload.file == file)
-            .cloned()
+            .map(|preload| PreloadStatus {
+                torrent_statistics,
+                ..preload.clone()
+            })
             .collect())
     }
 
@@ -910,7 +932,14 @@ impl Engine for FakeEngine {
     }
 
     async fn torrent_statistics(&self, id: &TorrentId) -> Result<TorrentStatistics, EngineError> {
-        Ok(self.ready()?.torrent(id)?.statistics.clone())
+        let mut state = self.ready()?;
+        let torrent = state.torrent(id)?;
+        let transfer = torrent.torrent_transfer_statistics();
+        Ok(TorrentStatistics {
+            peer_count: transfer.peer_count,
+            download_rate_bytes_per_second: transfer.download_rate_bytes_per_second,
+            ..torrent.statistics.clone()
+        })
     }
 
     async fn cache_statistics(&self) -> Result<CacheStatistics, EngineError> {

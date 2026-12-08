@@ -60,7 +60,7 @@ use torrplay_core::engine::{
 use torrplay_core::id::{InfoHashV1, PreloadId, TorrentId};
 use torrplay_core::lifecycle::{DesiredState, Failure, Readiness, StorageMode};
 use torrplay_core::metadata::{FileIndex, ReportedMetadata};
-use torrplay_core::preload::{PreloadRequest, PreloadStatus};
+use torrplay_core::preload::{PreloadRequest, PreloadStatus, TorrentTransferStatistics};
 use torrplay_core::redact::redact;
 use torrplay_core::settings::Settings;
 use torrplay_core::telemetry::PieceWaitRecorder;
@@ -324,6 +324,18 @@ struct Torrent {
 impl Torrent {
     fn state(&self) -> MutexGuard<'_, TorrentState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn torrent_transfer_statistics(&self) -> TorrentTransferStatistics {
+        let handle = self.state().live.as_ref().map(|live| live.handle.clone());
+        let Some(live) = handle.and_then(|handle| handle.live()) else {
+            return TorrentTransferStatistics::default();
+        };
+        let peers = live.stats_snapshot().peer_stats;
+        TorrentTransferStatistics {
+            peer_count: u64::from(peers.live),
+            download_rate_bytes_per_second: live.down_speed_estimator().bps(),
+        }
     }
 }
 
@@ -820,19 +832,21 @@ impl LibrqbitEngine {
         }
     }
 
-    /// Checks that the torrent's metadata lists a file at `file`.
-    fn check_file(&self, id: &TorrentId, file: FileIndex) -> Result<(), EngineError> {
+    /// Returns the torrent after checking that its metadata lists the file.
+    fn torrent_with_file(
+        &self,
+        id: &TorrentId,
+        file: FileIndex,
+    ) -> Result<Arc<Torrent>, EngineError> {
         let torrent = self.torrent(id)?;
         let state = torrent.state();
         let metadata = state
             .metadata
             .as_ref()
             .ok_or(EngineError::MetadataUnavailable)?;
-        metadata
-            .files
-            .get(file.0)
-            .map(drop)
-            .ok_or(EngineError::UnknownFile)
+        metadata.files.get(file.0).ok_or(EngineError::UnknownFile)?;
+        drop(state);
+        Ok(torrent)
     }
 
     fn torrent(&self, id: &TorrentId) -> Result<Arc<Torrent>, EngineError> {
@@ -2291,9 +2305,11 @@ impl Engine for LibrqbitEngine {
             // As for a stream: the preload needs peers now.
             handle.reconnect_peers();
         }
-        running
+        let mut status = running
             .preloads
-            .create(id, &scheduler, &layout, file, preload, request)
+            .create(id, &scheduler, &layout, file, preload, request)?;
+        status.torrent_statistics = torrent.torrent_transfer_statistics();
+        Ok(status)
     }
 
     async fn preloads(
@@ -2302,8 +2318,15 @@ impl Engine for LibrqbitEngine {
         file: FileIndex,
     ) -> Result<Vec<PreloadStatus>, EngineError> {
         let running = self.running()?;
-        self.check_file(id, file)?;
-        Ok(running.preloads.of_file(id, file))
+        let torrent = self.torrent_with_file(id, file)?;
+        let mut preloads = running.preloads.of_file(id, file);
+        if !preloads.is_empty() {
+            let torrent_statistics = torrent.torrent_transfer_statistics();
+            for status in &mut preloads {
+                status.torrent_statistics = torrent_statistics;
+            }
+        }
+        Ok(preloads)
     }
 
     async fn preload(
@@ -2326,7 +2349,7 @@ impl Engine for LibrqbitEngine {
         preload: &PreloadId,
     ) -> Result<(), EngineError> {
         let running = self.running()?;
-        self.check_file(id, file)?;
+        self.torrent_with_file(id, file)?;
         running.preloads.cancel(id, file, preload)
     }
 

@@ -204,6 +204,7 @@ These scenarios accept the lifecycle's preloads (M6).
 | PRL-09 | Preload a disk torrent's file, change its storage mode, restart, and delete a torrent with preloads | The disk preload pins nothing and never queues; the transition keeps its preload; a restart and the deletion leave the preloads `not-found` |
 | PRL-10 | Preload a memory torrent's file with no peers, then another torrent's file | The first fails at once as reclaimed, and the second becomes `ready` |
 | PRL-11 | Reopen a memory torrent's file while the pieces needed for its preload are still verified in the cache and the preload has room to pin them | The first response is `201` with `ready` and `completed_bytes` equal to `target_bytes`, without fetching those pieces again |
+| PRL-12 | Preload a file, change the torrent's transfer statistics, and read and list the preload before and after it expires | Creation and both reads include the current connected peer count and download rate for the entire torrent, including while the expired preload remains readable |
 
 ### Viewings
 

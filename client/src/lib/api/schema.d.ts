@@ -2748,6 +2748,21 @@ export interface components {
              * @example 8388608
              */
             completed_bytes: number;
+            /** @description Current statistics for the entire torrent, including transfers for other files and readers. All preloads of the torrent share these measurements, including ended preloads that remain readable. */
+            torrent_statistics: {
+                /**
+                 * Format: int64
+                 * @description The number of connected peers, or 0 without a live torrent.
+                 * @example 12
+                 */
+                peer_count: number;
+                /**
+                 * Format: int64
+                 * @description The download rate, or 0 without a live torrent.
+                 * @example 1048576
+                 */
+                download_rate_bytes_per_second: number;
+            };
             /**
              * Format: date-time
              * @description When the preload was created, in UTC.
