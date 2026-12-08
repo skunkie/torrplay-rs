@@ -1724,6 +1724,27 @@ or `validation-macos-15-{arch}-dmg` for macOS 15. Each image has a matching
 runs the standard package checks and uploads both macOS 26 images and their
 source archives.
 
+To build a universal validation DMG, start a manual run on `main`,
+enable **Validate on macOS 15 runners**, and set **Architectures to
+validate** to **both**. Separate architecture runs from the same `main`
+revision also work. Confirm that both native jobs succeeded and that
+both DMGs and their matching runtime source archives are still available.
+
+In a new manual dispatch, enter both source run IDs in **macOS 15 Apple
+Silicon validation run ID for a universal DMG** and **macOS 15 Intel
+validation run ID for a universal DMG**. If both architectures passed in
+one run, enter that run ID twice. The two IDs select universal mode and
+the workflow tests both architectures. The OS and architecture controls
+apply only to architecture-specific validation.
+
+The assembly job summary links `validation-macos-15-universal-dmg` and
+its matching `validation-macos-15-universal-runtime-sources-attempt-{n}`
+artifact. Earlier source uploads stay available when the assembly is
+retried. The workflow verifies each archive against the bundled notices
+and smoke-tests the same universal image on hosted Intel and Apple
+Silicon runners. Clean-Mac testing is a separate step before release
+packaging.
+
 Build the Intel image on an Intel Mac running macOS 26 with Xcode 26.
 Prepare the web bundle, offline Help, and DMG tools as for the Apple
 Silicon package. Use the Homebrew core revision pinned by the

@@ -30,17 +30,27 @@ on:
           - arm64
           - x86_64
         default: both
+      universal_arm64_run:
+        description: macOS 15 Apple Silicon validation run ID for a universal DMG
+        type: string
+      universal_intel_run:
+        description: macOS 15 Intel validation run ID for a universal DMG
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.macos15 && '15' || '26' }}-${{ inputs.arch || 'both' }}
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}-${{
+      (inputs.universal_arm64_run || inputs.universal_intel_run) && 'universal' ||
+      format('{0}-{1}', inputs.macos15 && '15' || '26', inputs.arch || 'both') }}
   cancel-in-progress: true
 
 jobs:
   inputs:
     name: Build the web bundle and macOS Help
+    if: ${{ !inputs.universal_arm64_run && !inputs.universal_intel_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -90,3 +100,128 @@ jobs:
       intel: ${{ matrix.arch == 'x86_64' }}
       validation: true
       macos15: ${{ inputs.macos15 == true }}
+
+  universal:
+    name: Assemble and smoke-test the universal DMG on Apple Silicon
+    if: inputs.universal_arm64_run || inputs.universal_intel_run
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify native artifacts are from the same main revision
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARM_RUN: ${{ inputs.universal_arm64_run }}
+          INTEL_RUN: ${{ inputs.universal_intel_run }}
+        run: |
+          [[ "$ARM_RUN" =~ ^[0-9]+$ && "$INTEL_RUN" =~ ^[0-9]+$ ]]
+          revision() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1" --jq '
+              select(.event == "workflow_dispatch" and .head_branch == "main" and
+                     .path == ".github/workflows/macos-dmg-validation.yml" and .status == "completed")
+              | .head_sha'
+          }
+          arm=$(revision "$ARM_RUN")
+          intel=$(revision "$INTEL_RUN")
+          [[ "$arm" =~ ^[0-9a-f]{40}$ && "$arm" == "$intel" ]]
+          printf 'Combined macOS 15 artifacts from source commit %s.\n' "$arm" >> "$GITHUB_STEP_SUMMARY"
+          sw_vers
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.universal_arm64_run }}
+          name: validation-macos-15-arm64-dmg
+          path: target/native-dmgs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.universal_intel_run }}
+          name: validation-macos-15-x86_64-dmg
+          path: target/native-dmgs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.universal_arm64_run }}
+          name: torrplayer-macos-arm64-runtime-source
+          path: target/native-sources
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.universal_intel_run }}
+          name: torrplayer-macos-x86_64-runtime-source
+          path: target/native-sources
+      - name: Assemble the universal disk image
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmgbuild"
+          "$RUNNER_TEMP/dmgbuild/bin/python" -m pip install --require-hashes --only-binary=:all: \
+            -r packaging/macos/dmg-requirements.txt
+          export PATH="$RUNNER_TEMP/dmgbuild/bin:$PATH"
+          bash scripts/build-universal-macos-validation-dmg.sh \
+            target/native-dmgs/TorrPlay-arm64.dmg target/native-dmgs/TorrPlay-x86_64.dmg \
+            target/native-sources/torrplayer-macos-arm64-runtime-source.tar.gz \
+            target/native-sources/torrplayer-macos-x86_64-runtime-source.tar.gz \
+            target/dmg/TorrPlay-universal.dmg
+          bash scripts/check-universal-macos-validation-dmg.sh target/dmg/TorrPlay-universal.dmg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: universal-sources
+        with:
+          name: validation-macos-15-universal-runtime-sources-attempt-${{ github.run_attempt }}
+          path: target/native-sources/*.tar.gz
+          if-no-files-found: error
+          # Publish first and keep sources available through the DMG's retention.
+          retention-days: 8
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: universal-dmg
+        with:
+          name: validation-macos-15-universal-dmg
+          path: target/dmg/TorrPlay-universal.dmg
+          if-no-files-found: error
+          overwrite: ${{ github.run_attempt > 1 }}
+          retention-days: 7
+          compression-level: 0
+      - name: Link the image and its matching sources
+        env:
+          DMG_URL: ${{ steps.universal-dmg.outputs.artifact-url }}
+          SOURCE_URL: ${{ steps.universal-sources.outputs.artifact-url }}
+        run: |
+          printf '\n[Universal DMG](%s) · [Matching runtime sources](%s)\n' \
+            "$DMG_URL" "$SOURCE_URL" >> "$GITHUB_STEP_SUMMARY"
+
+  universal-intel:
+    name: Smoke-test the same universal DMG on Intel
+    needs: universal
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: validation-macos-15-universal-dmg
+          path: target/dmg
+      - name: Check the universal disk image
+        run: |
+          # The Intel hosted runner's icon agent can hang during lookup.
+          agent="gui/$(id -u)/com.apple.iconservices.iconservicesagent"
+          if launchctl print "$agent" >/dev/null 2>&1; then
+            launchctl bootout "$agent" || ! launchctl print "$agent" >/dev/null 2>&1
+          fi
+          launchctl disable "$agent"
+          sw_vers
+          python3 -m venv "$RUNNER_TEMP/dmgbuild"
+          "$RUNNER_TEMP/dmgbuild/bin/python" -m pip install --require-hashes --only-binary=:all: \
+            -r packaging/macos/dmg-requirements.txt
+          export PATH="$RUNNER_TEMP/dmgbuild/bin:$PATH"
+          bash scripts/check-universal-macos-validation-dmg.sh target/dmg/TorrPlay-universal.dmg
