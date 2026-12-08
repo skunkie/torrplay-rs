@@ -1352,7 +1352,7 @@ keeps these artifacts for seven days:
 | `service-linux-x86_64`, `service-linux-arm64` | Service and standalone client `.deb` files |
 | `application-windows-x64`, `application-windows-arm64` | Application NSIS installer |
 | `service-windows-x64`, `service-windows-arm64` | Service MSI |
-| `application-macos-universal` | `TorrPlay.dmg` for Intel and Apple Silicon on macOS 15+ |
+| `application-macos-universal` | `TorrPlay.dmg` with TorrPlayer for Intel and Apple Silicon on macOS 15+, plus both runtime source archives |
 | `application-macos-arm64` | `TorrPlay-arm64.dmg` with TorrPlayer for Apple Silicon on macOS 26+ |
 | `application-macos-x86_64` | `TorrPlay-x86_64.dmg` with TorrPlayer for Intel on macOS 26+ |
 | `torrplayer-macos-arm64-runtime-source` | Sources and notices for the runtime in `TorrPlay-arm64.dmg` |
@@ -1365,14 +1365,27 @@ gh run download RUN_ID -n application-linux-x86_64
 chmod +x appimage/torrplay.AppImage
 ```
 
-Tauri builds the ad hoc signed universal application with its bundled CLI
-and offline help. `dmgbuild` uses `packaging/macos/dmg-settings.py` to package
-it in an image with an Applications shortcut, a drag-to-install background,
-and the MIT license prompt. CI stages the help from the Linux reference job,
-then mounts the disk image and checks the Finder layout, bundled resources,
-help version, both architecture slices, signature, icons, and bundled CLI.
-To build locally, run from the repository root with Xcode 26, Python 3.11 or
-later as `python3`, and Pandoc 3.12.1.
+Tauri builds the ad hoc signed universal application with its bundled CLI,
+TorrPlayer, and offline Help. `dmgbuild` adds the Applications shortcut,
+drag-to-install background, and MIT license prompt. Regular CI builds both
+TorrPlayer slices on their native macOS 15 runners and combines them with
+their private runtimes on macOS 26. It checks the Finder layout, resources,
+Help, icons, signatures, architectures, and deployment targets.
+
+Fresh Intel and Apple Silicon macOS 15 runners each copy the app from the
+same DMG, then check startup, the native chooser, and playback with
+Homebrew and the `/usr/local/lib` fallback hidden. CI provisions Python
+separately for the playback check and uploads the final artifact after
+both jobs pass. The standard runner images start with
+Homebrew installed. A physical Mac without developer tools can still
+exercise Finder and Gatekeeper prompts.
+
+To build the universal package locally, use both `universal-macos-player-*`
+artifacts from the same regular CI run for the commit checked out locally.
+Extract the two companion ZIP files and their matching runtime source
+archives from the artifacts into `target/universal-native/`. Keep the
+companion ZIP files intact for the assembly script. Run from the repository
+root with Xcode 26, Python 3.11 or later as `python3`, and Pandoc 3.12.1.
 
 ```sh
 (cd client && pnpm install --frozen-lockfile && pnpm build)
@@ -1384,7 +1397,12 @@ python3 -m venv target/dmgbuild
 target/dmgbuild/bin/python -m pip install --require-hashes --only-binary=:all: \
   -r packaging/macos/dmg-requirements.txt
 export PATH="$PWD/target/dmgbuild/bin:$PATH"
-scripts/build-application-macos.sh target/dmg/TorrPlay.dmg
+python3 scripts/build-notices.py target/package-notices --package-variants
+bash scripts/build-universal-macos-companion.sh target/universal-native target/universal/TorrPlayer.app
+TORRPLAY_NOTICES_FILE=target/package-notices/universal-apple-darwin/THIRD-PARTY-NOTICES.txt \
+  scripts/build-application-macos.sh target/dmg/TorrPlay.dmg target/universal/TorrPlayer.app
+cp target/universal-native/torrplayer-macos-arm64-runtime-source.tar.gz \
+  target/universal-native/torrplayer-macos-x86_64-runtime-source.tar.gz target/dmg/
 ```
 
 With a staged reference from CI, skip the generation command. The build
@@ -1713,9 +1731,9 @@ enabled and a test torrent whose seeder you can pause and restart.
    chooser and the default returns to **Built-in player**.
 5. Confirm that a browser session shows no native player chooser.
 
-The universal macOS package also offers the installed application picker.
-The Apple Silicon and Intel packages with bundled TorrPlayer require macOS
-26 or later.
+The universal package offers TorrPlayer and installed-player selection on
+macOS 15 or later. The separate Apple Silicon and Intel packages require
+macOS 26 or later.
 
 ### macOS DMG validation
 

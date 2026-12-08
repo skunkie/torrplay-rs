@@ -6,8 +6,8 @@
 # Builds a disk image containing the macOS application and CLI.
 # Run from the repository root with Xcode 26, the Tauri CLI, cargo-about,
 # dmgbuild, the built web client, and staged offline help.
-# The universal build needs both Rust macOS targets. Passing the TorrPlayer
-# bundle builds a single-architecture package matching the build host. Set
+# The universal build needs both Rust macOS targets. A native TorrPlayer
+# bundle selects the build host's architecture. A universal bundle keeps both. Set
 # TORRPLAY_NOTICES_FILE to package a prebuilt third-party notice.
 #
 #   scripts/build-application-macos.sh target/dmg/TorrPlay.dmg
@@ -43,20 +43,31 @@ icon_config=
 build_targets=(aarch64-apple-darwin x86_64-apple-darwin)
 if [[ -n "$companion" ]]; then
   [[ -d "$companion" ]] || {
-    echo "build the player on this Mac and pass the path to TorrPlayer.app" >&2
+    printf 'TorrPlayer bundle not found at %s. Build a native or universal companion and pass its path.\n' \
+      "$companion" >&2
     exit 1
   }
-  arch=$(uname -m)
-  case "$arch" in
-    arm64) macos_target=aarch64-apple-darwin ;;
-    x86_64) macos_target=x86_64-apple-darwin ;;
-    *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
-  esac
   codesign --verify --deep --strict "$companion"
-  lipo "$companion/Contents/MacOS/torrplayer" -verify_arch "$arch"
-  lipo "$companion/Contents/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface" \
-    -verify_arch "$arch"
-  macos_version=${TORRPLAY_MACOS_MINIMUM:-26.0}
+  player="$companion/Contents/MacOS/torrplayer"
+  renderer="$companion/Contents/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"
+  if lipo "$player" -verify_arch arm64 x86_64; then
+    lipo "$renderer" -verify_arch arm64 x86_64
+    [[ -n "${TORRPLAY_NOTICES_FILE:-}" ]] || {
+      echo "provide combined macOS notices through TORRPLAY_NOTICES_FILE" >&2
+      exit 1
+    }
+  else
+    arch=$(uname -m)
+    case "$arch" in
+      arm64) macos_target=aarch64-apple-darwin ;;
+      x86_64) macos_target=x86_64-apple-darwin ;;
+      *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
+    esac
+    lipo "$player" -verify_arch "$arch"
+    lipo "$renderer" -verify_arch "$arch"
+    macos_version=${TORRPLAY_MACOS_MINIMUM:-26.0}
+    build_targets=("$macos_target")
+  fi
   companion_version=$(plutil -extract LSMinimumSystemVersion raw "$companion/Contents/Info.plist") || {
     echo "cannot read the TorrPlayer bundle's minimum macOS version" >&2
     exit 1
@@ -66,11 +77,10 @@ if [[ -n "$companion" ]]; then
       "$companion_version" "$macos_version" >&2
     exit 1
   fi
-  if [[ "$macos_version" == 15.0 ]]; then
-    # The macOS 15 validation uses the bundle's fallback icon.
+  if [[ "$macos_version" == 15.0 && "$macos_target" != universal-apple-darwin ]]; then
+    # Native macOS 15 builds use the bundle's fallback icon.
     icon_config='"icon":["icons/icon.png","icons/icon.icns","icons/icon.ico"],'
   fi
-  build_targets=("$macos_target")
 fi
 export MACOSX_DEPLOYMENT_TARGET="$macos_version"
 mkdir -p desktop/binaries

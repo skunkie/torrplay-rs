@@ -16,6 +16,9 @@ on:
       macos15:
         type: boolean
         default: false
+      companion_only:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,7 +26,7 @@ permissions:
 jobs:
   build:
     runs-on: ${{ inputs.macos15 && (inputs.intel && 'macos-15-intel' || 'macos-15') || (inputs.intel && 'macos-26-intel' || 'macos-26') }}
-    timeout-minutes: ${{ (inputs.intel || inputs.validation) && 90 || 60 }}
+    timeout-minutes: ${{ (inputs.intel || inputs.validation || inputs.macos15) && 90 || 60 }}
     env:
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       RUSTUP_AUTO_INSTALL: "0"
@@ -44,7 +47,6 @@ jobs:
         env:
           DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
         run: |
-          test "$VALIDATION" = true
           version=$(sw_vers -productVersion)
           [[ "${version%%.*}" == 15 ]]
           sw_vers
@@ -131,7 +133,7 @@ jobs:
           renderer="$player/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"
           python3 scripts/check-mpv-surface.py "$renderer"
       - name: Test the TorrPlayer crate
-        if: ${{ !inputs.validation }}
+        if: ${{ !inputs.validation && !inputs.companion_only }}
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ env.TORRPLAY_MACOS_MINIMUM }}
         run: >-
@@ -143,7 +145,25 @@ jobs:
         run: |
           bash scripts/archive-macos-player-sources.sh target/torrplayer-macos \
             2> >(bash scripts/format-macos-brew-diagnostics.sh >&2)
+      - name: Zip the companion for universal packaging
+        if: inputs.companion_only
+        run: |
+          ditto -c -k --keepParent target/torrplayer-macos/TorrPlayer.app \
+            "target/torrplayer-macos/TorrPlayer-$PLAYER_ARCH.zip"
+      - name: Upload the companion and its matching sources
+        if: inputs.companion_only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: universal-macos-player-${{ env.PLAYER_ARCH }}
+          path: |
+            target/torrplayer-macos/TorrPlayer-${{ env.PLAYER_ARCH }}.zip
+            target/torrplayer-macos/torrplayer-macos-${{ env.PLAYER_ARCH }}-runtime-source.tar.gz
+          if-no-files-found: error
+          overwrite: ${{ github.run_attempt > 1 }}
+          retention-days: 7
+          compression-level: 0
       - name: Upload sources and notices
+        if: ${{ !inputs.companion_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: torrplayer-macos-${{ env.PLAYER_ARCH }}-runtime-source
@@ -154,25 +174,28 @@ jobs:
           compression-level: 0
       # Regular CI supplies the web bundle and notices from shared jobs.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: inputs.validation
+        if: inputs.validation && !inputs.companion_only
         with:
           node-version-file: client/.node-version
       - name: Install the web client's dependencies
-        if: inputs.validation
+        if: inputs.validation && !inputs.companion_only
         working-directory: client
         run: |
           corepack enable pnpm
           pnpm install --frozen-lockfile
       - name: Download the production web bundle
+        if: ${{ !inputs.companion_only }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-client-dist
           path: client/dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !inputs.companion_only }}
         with:
           name: macos-reference
           path: target/reference/macos
       - name: Install packaging tools
+        if: ${{ !inputs.companion_only }}
         run: |
           python3 scripts/install-tauri-cli.py
           python3 -m venv "$RUNNER_TEMP/dmgbuild"
@@ -180,28 +203,29 @@ jobs:
             -r packaging/macos/dmg-requirements.txt
           echo "$RUNNER_TEMP/dmgbuild/bin" >> "$GITHUB_PATH"
       - name: Run the native desktop tests
-        if: ${{ !inputs.validation }}
+        if: ${{ !inputs.validation && !inputs.companion_only }}
         run: cargo test --locked --manifest-path desktop/Cargo.toml --target-dir target --target "$PLAYER_TARGET"
       - name: Download the package notices
-        if: ${{ !inputs.validation }}
+        if: ${{ !inputs.validation && !inputs.companion_only }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: package-notices
           path: target/package-notices
       - name: Generate validation package notices
-        if: inputs.validation
+        if: inputs.validation && !inputs.companion_only
         run: |
           cargo install --locked --features cli --version 0.9.2 cargo-about
           cargo about --version
           python3 scripts/build-notices.py target/package-notices/"$PLAYER_TARGET"/THIRD-PARTY-NOTICES.txt \
             --gpui-target "$PLAYER_TARGET"
       - name: Build the disk image
+        if: ${{ !inputs.companion_only }}
         run: |
           TORRPLAY_NOTICES_FILE="target/package-notices/$PLAYER_TARGET/THIRD-PARTY-NOTICES.txt" \
             bash scripts/build-application-macos.sh "target/dmg/TorrPlay-$PLAYER_ARCH.dmg" \
             target/torrplayer-macos/TorrPlayer.app
       - name: Work around the Intel runner icon service hang
-        if: inputs.intel
+        if: inputs.intel && !inputs.companion_only
         run: |
           # The disposable Intel VM's per-user agent crash-loops; AppKit then
           # blocks in icon lookup. Unloading it lets AppKit use generic icons.
@@ -216,6 +240,7 @@ jobs:
             exit 1
           fi
       - name: Check the integrated disk image
+        if: ${{ !inputs.companion_only }}
         run: |
           mount=$(mktemp -d "$RUNNER_TEMP/torrplay.XXXXXX")
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" \
@@ -271,6 +296,7 @@ jobs:
           python3 scripts/check-torrplayer-playback.py "$player/MacOS/torrplayer" \
             client/e2e/fixtures/test-pattern.webm
       - name: Upload the tested disk image
+        if: ${{ !inputs.companion_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.macos15 && format('validation-macos-15-{0}-dmg', env.PLAYER_ARCH) || (inputs.validation && format('validation-macos-{0}-dmg', env.PLAYER_ARCH) || format('application-macos-{0}', env.PLAYER_ARCH)) }}

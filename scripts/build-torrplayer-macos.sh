@@ -74,7 +74,7 @@ cat > "$contents/Info.plist" <<'EOF'
 </plist>
 EOF
 plutil -insert LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$contents/Info.plist"
-# Xcode's Icon Composer agent fails on the macOS 15 validation runner.
+# The hosted macOS 15 runners use the fallback icon because Icon Composer fails there.
 if [[ "$MACOSX_DEPLOYMENT_TARGET" != 15.0 ]]; then
     # Use the catalog name the standard TorrPlay bundler uses.
     cp -R desktop/icons/torrplayer.icon "$staging/Icon.icon"

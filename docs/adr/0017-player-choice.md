@@ -106,10 +106,11 @@ The web version uses only the built-in player. It shows neither the
 
 The first desktop rollout is the standalone Linux application. It offers
 GPUI when the companion is available on X11 or XWayland. The standalone
-macOS application offers installed players in the universal macOS 15+
-package. The separate Apple Silicon and Intel packages for macOS 26 or
-later also offer bundled TorrPlayer. The Windows x64 and ARM64 standalone
-installers offer TorrPlayer as an optional component. The Windows Service
+macOS application offers bundled TorrPlayer and installed-player
+selection in the universal macOS 15+ package. The separate Apple Silicon
+and Intel packages for macOS 26 or later also bundle TorrPlayer. The Windows
+x64 and ARM64 standalone installers offer TorrPlayer as an optional
+component. The Windows Service
 MSIs offer the same companion to clients connected to the local service
 over loopback. Both editions can also launch a user-selected
 Windows executable that opens M3U playlists, regardless of whether the
@@ -1018,8 +1019,10 @@ Homebrew. Test a DMG containing the ad hoc-signed app under
 [ADR 13's signing policy](0013-packaging.md#signing).
 Use the [regular Intel disk image](../development.md#downloading-ci-packages)
 to validate the Intel player and private runtime on macOS 26.
-TorrPlayer on macOS 15–25 requires separate validation before inclusion
-in the [universal package](0013-packaging.md#platforms).
+Regular CI tests the same [universal DMG](0013-packaging.md#platforms) on
+fresh Intel and Apple Silicon macOS 15 runners. It hides Homebrew and the
+system linker's `/usr/local/lib` fallback while checking startup, launching
+TorrPlayer from the chooser, and playing a local fixture.
 
 On Windows, run a native build and verify video presentation, mpv IPC,
 and shutdown with the packaged runtime. Test fresh installs with and
