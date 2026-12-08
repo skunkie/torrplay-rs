@@ -215,7 +215,7 @@ fn open(app: &AppHandle) {
             return fail(app, Notice::ClientCouldNotStart, &format!("{error:#}"));
         }
     }
-    #[cfg(all(windows, feature = "windows-client-player"))]
+    #[cfg(feature = "service-player")]
     if address.ip().is_loopback()
         && let Err(error) = app
             .path()
@@ -330,12 +330,12 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
         .plugin(tauri_plugin_opener::init());
     #[cfg(target_os = "linux")]
     let app = app.plugin(tauri_plugin_shell::init());
-    #[cfg(all(windows, feature = "windows-client-player"))]
+    #[cfg(feature = "service-player")]
     let app = app.invoke_handler(tauri::generate_handler![
         crate::player_choice::player_choice,
         opening::pick_torrent_file
     ]);
-    #[cfg(not(all(windows, feature = "windows-client-player")))]
+    #[cfg(not(feature = "service-player"))]
     let app = app.invoke_handler(tauri::generate_handler![opening::pick_torrent_file]);
     let app = app
         .manage(Pages::default())
@@ -351,10 +351,10 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
         })
         .build(crate::context())
         .context("starting the client")?;
-    #[cfg(all(windows, feature = "windows-client-player"))]
+    #[cfg(feature = "service-player")]
     let mut finishing_player = false;
     app.run(move |_app, _event| {
-        #[cfg(all(windows, feature = "windows-client-player"))]
+        #[cfg(feature = "service-player")]
         if let tauri::RunEvent::ExitRequested {
             code: None, api, ..
         } = &_event

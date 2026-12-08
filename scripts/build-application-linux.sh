@@ -71,20 +71,11 @@ fi
 if [[ $# -eq 2 ]]; then
   cargo build --release --locked -p torrplay --target-dir target
 fi
-cargo build --release --locked --manifest-path player/Cargo.toml \
-  --target-dir target/gpui-player
-mkdir -p desktop/binaries
+bash scripts/build-torrplayer-linux.sh desktop/binaries "-$target"
 sidecar="desktop/binaries/torrplay-$target"
 if [[ ! $torrplay_binary -ef $sidecar ]]; then
   cp -- "$torrplay_binary" "$sidecar"
 fi
-strip --strip-unneeded -o "desktop/binaries/torrplayer-$target" \
-  target/gpui-player/release/torrplayer
-read -r -a mpv_cflags <<< "$(pkg-config --cflags mpv)"
-read -r -a mpv_libs <<< "$(pkg-config --libs mpv)"
-cc -std=c11 -O2 -Wall -Wextra -Werror "${mpv_cflags[@]}" player/mpv-surface.c \
-  "${mpv_libs[@]}" -lm -o "desktop/binaries/torrplay-mpv-surface-$target"
-strip --strip-unneeded "desktop/binaries/torrplay-mpv-surface-$target"
 
 # The bundler downloads the AppImage's tools into its cache unless they are
 # there already, without checking them, and the AppImage plugin from a

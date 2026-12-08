@@ -35,8 +35,8 @@ fn help_shortcut_script(help_url: &Url) -> String {
     )
 }
 
-/// The address the window opens: the listener's port on loopback. It stays the same
-/// between runs, since the page's stored sign-in and language belong to its origin.
+/// Preserve an explicit listener address and use IPv4 loopback for a wildcard.
+/// A stable origin keeps the page's stored sign-in and language across runs.
 pub fn window_url(listening: SocketAddr) -> anyhow::Result<Url> {
     let ip = match listening.ip() {
         ip if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -280,7 +280,7 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
             feature = "engine",
             any(target_os = "linux", target_os = "macos", windows)
         ),
-        all(windows, feature = "windows-client-player")
+        feature = "service-player"
     ))]
     let builder = match app.try_state::<crate::player_choice::NativePlayers>() {
         Some(players) => builder.initialization_script(players.initialization_script()),

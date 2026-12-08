@@ -623,12 +623,17 @@ pub(crate) struct NativePlayers {
     installed_active: AtomicBool,
     #[cfg(target_os = "macos")]
     installed_playlist: Mutex<Option<tempfile::NamedTempFile>>,
-    #[cfg(windows)]
-    installed_playback: Mutex<Option<(tempfile::TempPath, NativeMediaUrl)>>,
+    #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
+    installed_playback: Mutex<Option<InstalledPlayback>>,
     launch_identity: Arc<LaunchIdentity>,
     progress_identity: ProgressIdentity,
     unconfirmed: Arc<AtomicBool>,
 }
+
+#[cfg(windows)]
+type InstalledPlayback = (tempfile::TempPath, NativeMediaUrl);
+#[cfg(all(target_os = "linux", feature = "service-player"))]
+type InstalledPlayback = NativeMediaUrl;
 
 impl NativePlayers {
     pub fn attach(app: &AppHandle, origin: Url, data_dir: &Path) -> Result<()> {
@@ -653,7 +658,7 @@ impl NativePlayers {
             .as_str(),
         )?;
         let recovery = ProgressRecovery::new(origin.clone(), data_dir)?;
-        #[cfg(all(windows, feature = "windows-client-player"))]
+        #[cfg(feature = "service-player")]
         let recovery = {
             let mut recovery = recovery;
             recovery.require_local_service()?;
@@ -673,7 +678,7 @@ impl NativePlayers {
                 installed_active: AtomicBool::new(false),
                 #[cfg(target_os = "macos")]
                 installed_playlist: Mutex::new(None),
-                #[cfg(windows)]
+                #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
                 installed_playback: Mutex::new(None),
                 launch_identity: Arc::default(),
                 progress_identity: ProgressIdentity::default(),
@@ -1058,7 +1063,7 @@ impl NativePlayers {
         if stopped {
             #[cfg(target_os = "macos")]
             self.remove_installed_playlist();
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
             self.withdraw_installed_playback();
             self.installed_active.store(false, Ordering::Release);
         }
@@ -1097,7 +1102,7 @@ impl NativePlayers {
         reservations.cancel(None);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
     fn withdraw_installed_playback(&self) {
         let playback = self
             .installed_playback
@@ -1130,9 +1135,9 @@ impl NativePlayers {
         }
         let recovery = self.recovery.lock().await;
         let (_, url) = prepare(&recovery, &self.origin, target).await?;
-        #[cfg(windows)]
+        #[cfg(any(target_os = "linux", windows))]
         drop(recovery);
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         let url = url.into_url();
         #[cfg(windows)]
         {
@@ -1167,10 +1172,20 @@ impl NativePlayers {
         #[cfg(target_os = "linux")]
         {
             let identity = self.launch_identity.clone();
-            tokio::task::spawn_blocking(move || {
-                launch_linux_application(&identity, generation, &id, &url, &submission)
+            let playback = tokio::task::spawn_blocking(move || {
+                launch_linux_application(&identity, generation, &id, url.url(), &submission)?;
+                Ok::<_, anyhow::Error>(url)
             })
             .await??;
+            #[cfg(feature = "service-player")]
+            {
+                *self
+                    .installed_playback
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(playback);
+            }
+            #[cfg(not(feature = "service-player"))]
+            drop(playback);
         }
         #[cfg(target_os = "macos")]
         {
@@ -1230,7 +1245,7 @@ impl NativePlayers {
             });
         }
         let mut active = self.session.write().await;
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
         if action == SessionAction::Cancel {
             self.withdraw_installed_playback();
         }
@@ -1269,7 +1284,7 @@ impl NativePlayers {
         self.remove_installed_playlist();
         let mut active =
             active.context("a pending player launch did not settle before forced shutdown")?;
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
         self.withdraw_installed_playback();
         if let Some(session) = active.take() {
             session.stop(SessionAction::Finish).await?;
@@ -1637,9 +1652,26 @@ fn configured_player() -> Option<PathBuf> {
     }
     let path = match std::env::var_os("TORRPLAY_GPUI_PLAYER") {
         Some(path) => PathBuf::from(path),
-        None => std::env::current_exe().ok()?.with_file_name("torrplayer"),
+        None => {
+            let launcher = std::env::current_exe().ok()?;
+            #[cfg(feature = "service-player")]
+            return bundled_linux_client_player(&launcher);
+            #[cfg(not(feature = "service-player"))]
+            launcher.with_file_name("torrplayer")
+        }
     };
     executable(&path).then_some(path)
+}
+
+#[cfg(all(target_os = "linux", feature = "service-player"))]
+fn bundled_linux_client_player(launcher: &Path) -> Option<PathBuf> {
+    let bin = launcher.parent()?;
+    if bin.file_name()? != "bin" {
+        return None;
+    }
+    let directory = bin.parent()?.join("libexec/torrplay-client");
+    let player = directory.join("torrplayer");
+    (executable(&player) && executable(&directory.join("torrplay-mpv-surface"))).then_some(player)
 }
 
 #[cfg(target_os = "macos")]
@@ -1692,7 +1724,7 @@ fn windows_player_lease(player: &Path) -> std::io::Result<(fs::File, Option<fs::
     // this lease or we see the gate and decline to launch.
     let launcher = std::env::current_exe()?;
     // Hold the MSI playback lease through the handoff and managed session.
-    let client_lease = if cfg!(feature = "windows-client-player") {
+    let client_lease = if cfg!(feature = "service-player") {
         Some(torrplay_help_install::viewer_lease(player)?)
     } else {
         None
@@ -1891,7 +1923,7 @@ pub(crate) async fn player_choice(
                 && window.url()?.origin() == state.origin.origin(),
             "player choices require the trusted local window"
         );
-        #[cfg(all(windows, feature = "windows-client-player"))]
+        #[cfg(feature = "service-player")]
         if matches!(&choice, Choice::ReserveLaunch { .. }) {
             let address = state
                 .origin
@@ -2062,6 +2094,34 @@ pub(crate) async fn player_choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", feature = "service-player"))]
+    #[test]
+    fn linux_service_client_discovery_uses_its_private_player_and_renderer() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("usr/bin");
+        let directory = root.path().join("usr/libexec/torrplay-client");
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(&directory)?;
+        let launcher = bin.join("torrplay-client");
+        let standalone = bin.join("torrplayer");
+        fs::write(&standalone, [])?;
+        fs::set_permissions(&standalone, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(bundled_linux_client_player(&launcher), None);
+
+        let player = directory.join("torrplayer");
+        fs::write(&player, [])?;
+        fs::set_permissions(&player, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(bundled_linux_client_player(&launcher), None);
+
+        let renderer = directory.join("torrplay-mpv-surface");
+        fs::write(&renderer, [])?;
+        fs::set_permissions(&renderer, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(bundled_linux_client_player(&launcher), Some(player));
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2287,7 +2347,7 @@ mod tests {
             installed_active: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             installed_playlist: Mutex::new(None),
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
             installed_playback: Mutex::new(None),
             launch_identity: Arc::default(),
             progress_identity: ProgressIdentity::default(),

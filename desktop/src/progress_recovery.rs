@@ -117,7 +117,7 @@ pub(crate) struct ProgressRecovery {
     client: Client,
     path: PathBuf,
     confirmed: Option<(ProgressKey, String)>,
-    #[cfg(all(windows, feature = "windows-client-player"))]
+    #[cfg(feature = "service-player")]
     service: Option<(
         std::net::SocketAddr,
         crate::service_playback::ServicePlayback,
@@ -126,7 +126,7 @@ pub(crate) struct ProgressRecovery {
 
 pub(crate) struct NativeMediaUrl {
     url: Url,
-    #[cfg(all(windows, feature = "windows-client-player"))]
+    #[cfg(feature = "service-player")]
     _registration: Option<crate::service_playback::MediaRegistration>,
 }
 
@@ -135,7 +135,12 @@ impl NativeMediaUrl {
         self.url.as_str()
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn into_url(self) -> Url {
         self.url
     }
@@ -163,12 +168,12 @@ impl ProgressRecovery {
             client,
             path: data_dir.join("player-progress.json"),
             confirmed: None,
-            #[cfg(all(windows, feature = "windows-client-player"))]
+            #[cfg(feature = "service-player")]
             service: None,
         })
     }
 
-    #[cfg(all(windows, feature = "windows-client-player"))]
+    #[cfg(feature = "service-player")]
     pub fn require_local_service(&mut self) -> Result<()> {
         let address = self
             .origin
@@ -185,7 +190,7 @@ impl ProgressRecovery {
     }
 
     pub fn native_media_url(&self, url: Url) -> Result<NativeMediaUrl> {
-        #[cfg(all(windows, feature = "windows-client-player"))]
+        #[cfg(feature = "service-player")]
         if let Some((_, relay)) = &self.service {
             let (url, registration) = relay.media_url(&url)?;
             return Ok(NativeMediaUrl {
@@ -195,7 +200,7 @@ impl ProgressRecovery {
         }
         Ok(NativeMediaUrl {
             url,
-            #[cfg(all(windows, feature = "windows-client-player"))]
+            #[cfg(feature = "service-player")]
             _registration: None,
         })
     }
@@ -256,7 +261,7 @@ impl ProgressRecovery {
     }
 
     pub async fn verify_local_service(&self) -> Result<()> {
-        #[cfg(all(windows, feature = "windows-client-player"))]
+        #[cfg(feature = "service-player")]
         if let Some((address, _)) = &self.service {
             let address = *address;
             ensure!(
@@ -273,7 +278,7 @@ impl ProgressRecovery {
         url: Url,
         credential: Option<&str>,
     ) -> Result<RequestBuilder> {
-        #[cfg(all(windows, feature = "windows-client-player"))]
+        #[cfg(feature = "service-player")]
         let url = match &self.service {
             Some((_, relay)) => relay.api_url(&url),
             None => url,

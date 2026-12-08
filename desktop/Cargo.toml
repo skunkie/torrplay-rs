@@ -34,10 +34,11 @@ engine = [
 # The client connects to the local service and uses the service manager to find it on
 # Windows. Build with `--no-default-features --features client`.
 client = ["dep:gtk", "dep:tauri-plugin-shell", "dep:webkit2gtk", "dep:windows-service"]
-windows-client-player = [
+service-player = [
     "client", "dep:getrandom", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
     "dep:reqwest", "dep:serde", "dep:socket2", "dep:tokio", "dep:torrplay-api", "dep:tower-service", "tokio/net",
 ]
+windows-client-player = ["service-player"]
 
 [build-dependencies]
 serde_json = "1"
@@ -103,7 +104,7 @@ plist = { version = "1", optional = true }
 tauri = { version = "2", features = ["test"] }
 
 # The service edition's client as a Linux package of its own, which ADR 13 decides:
-# the client build, which `cargo build --no-default-features --features client
+# the client build, which `cargo build --no-default-features --features service-player
 # --target-dir target/client` makes beside the application's, its desktop entry and
 # icon, manual page, and offline help. scripts/build-debian-client.py checks
 # the staged HTML before running cargo deb on the prebuilt client. The
@@ -118,16 +119,18 @@ license-file = ["../LICENSES/MIT.txt", "0"]
 extended-description = """\
 TorrPlay streams torrents to browsers, players, and televisions. This is its \
 service edition's client, TorrPlay Client, a window on the page of the TorrPlay \
-service that torrplay-service runs on this computer, which plays video in the \
-window."""
+service that torrplay-service runs on this computer. It plays video in the \
+window, in TorrPlayer, or in an installed player."""
 section = "net"
 priority = "optional"
-depends = "$auto, torrplay-service (= 0.1.0-1), xdg-utils"
+depends = "$auto, torrplay-service (= 0.1.0-1), xdg-utils, mpv (>= 0.37.0), libmpv2, libvulkan1"
 # The client plays video in its page through WebKitGTK, which loads GStreamer's
 # plugins at run time, where $auto cannot see them.
 recommends = "gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav"
 assets = [
     ["target/client/release/torrplay-desktop", "usr/bin/torrplay-client", "755"],
+    ["../target/linux-service-companion/torrplayer", "usr/libexec/torrplay-client/torrplayer", "755"],
+    ["../target/linux-service-companion/torrplay-mpv-surface", "usr/libexec/torrplay-client/torrplay-mpv-surface", "755"],
     ["../packaging/linux/org.torrplay.client.desktop", "usr/share/applications/", "644"],
     ["../packaging/linux/org.torrplay.client.help.desktop", "usr/share/applications/", "644"],
     ["icons/icon.png", "usr/share/icons/hicolor/512x512/apps/org.torrplay.client.png", "644"],
@@ -135,5 +138,5 @@ assets = [
     ["../target/man/torrplay-client.1.gz", "usr/share/man/man1/", "644"],
     ["../target/reference/debian/help/index.html", "usr/share/doc/torrplay-client/help/index.html", "644"],
     ["../target/reference/debian/help/ru/index.html", "usr/share/doc/torrplay-client/help/ru/index.html", "644"],
-    ["../target/notices/THIRD-PARTY-NOTICES.txt", "usr/share/doc/torrplay-client/", "644"],
+    ["../target/notices/torrplay-client/THIRD-PARTY-NOTICES.txt", "usr/share/doc/torrplay-client/", "644"],
 ]

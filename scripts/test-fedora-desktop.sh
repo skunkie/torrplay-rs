@@ -100,7 +100,9 @@ stage "install the signed Fedora service and client with their recommended playb
 rpmkeys --import "$fixtures/trusted.asc"
 dnf_checked install "$fixtures/repo/service.rpm" "$fixtures/repo/client.rpm"
 check_packages "$fixtures/repo/service.rpm" "$fixtures/repo/client.rpm"
-rpm -q webkit2gtk4.1 xdg-utils gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav
+rpm -q webkit2gtk4.1 xdg-utils mpv mpv-libs vulkan-loader \
+  gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav
+/usr/libexec/torrplay-client/torrplayer --surface-version
 
 stage "install the desktop test tools"
 # The Workstation environment supplied OpenH264 for the MP4 fixture.

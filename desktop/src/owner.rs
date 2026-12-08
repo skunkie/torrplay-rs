@@ -37,10 +37,13 @@ pub fn trusted(address: SocketAddr) -> anyhow::Result<bool> {
     }
 }
 
-#[cfg(all(windows, feature = "windows-client-player"))]
+#[cfg(all(windows, feature = "service-player"))]
 pub fn trusted_connection(peer: SocketAddr, local: SocketAddr) -> anyhow::Result<bool> {
     windows::check(windows::SocketOwner::Connection { peer, local })
 }
+
+#[cfg(all(target_os = "linux", feature = "service-player"))]
+pub use linux::{client_connection, client_uid, trusted_connection};
 
 /// Whether a listener on `local` takes connections to `address`: on its port, at its
 /// address or every address.
@@ -86,6 +89,31 @@ mod tables {
             .collect()
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "service-player")))]
+    pub fn connection_owners(table: &str, peer: SocketAddr, local: SocketAddr) -> Vec<u32> {
+        let peer = canonical(peer);
+        let local = canonical(local);
+        table
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                // Skip entries that do not yet have an attributable socket.
+                if *fields.get(3)? != "01" || fields.get(9)?.parse::<u64>().ok()? == 0 {
+                    return None;
+                }
+                let server = canonical(socket_address(fields.get(1)?)?);
+                let client = canonical(socket_address(fields.get(2)?)?);
+                (server == peer && client == local).then(|| fields.get(7)?.parse().ok())?
+            })
+            .collect()
+    }
+
+    #[cfg(any(test, feature = "service-player"))]
+    fn canonical(address: SocketAddr) -> SocketAddr {
+        SocketAddr::new(address.ip().to_canonical(), address.port())
+    }
+
     /// An address as the kernel's tables write it: the address's 32-bit words in
     /// hexadecimal, each as the host reads it, a colon, and the port.
     #[cfg(any(target_os = "linux", test))]
@@ -115,12 +143,9 @@ mod tables {
         })
     }
 
-    #[cfg(any(test, all(windows, feature = "windows-client-player")))]
+    #[cfg(any(test, all(windows, feature = "service-player")))]
     pub fn netstat_connection(output: &str, peer: SocketAddr, local: SocketAddr) -> Vec<u32> {
         // netstat shows both ends of a loopback connection. Match the server's row.
-        fn canonical(address: SocketAddr) -> SocketAddr {
-            SocketAddr::new(address.ip().to_canonical(), address.port())
-        }
         netstat_owners(output, |server, client| {
             canonical(server) == canonical(peer) && canonical(client) == canonical(local)
         })
@@ -161,6 +186,19 @@ mod linux {
 
     use super::tables::{listening_owners, user_id};
 
+    pub fn client_uid() -> anyhow::Result<u32> {
+        Ok(std::fs::metadata("/proc/self")
+            .context("reading who runs the client")?
+            .uid())
+    }
+
+    fn trusted_users() -> anyhow::Result<Vec<u32>> {
+        let mut trusted = vec![client_uid()?];
+        let passwd = std::fs::read_to_string("/etc/passwd").context("reading /etc/passwd")?;
+        trusted.extend(user_id(&passwd, super::SERVICE));
+        Ok(trusted)
+    }
+
     pub fn trusted(address: SocketAddr) -> anyhow::Result<bool> {
         let mut owners = Vec::new();
         for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
@@ -169,14 +207,65 @@ mod linux {
                 owners.extend(listening_owners(&contents, address));
             }
         }
-        let mut trusted = vec![
-            std::fs::metadata("/proc/self")
-                .context("reading who runs the client")?
-                .uid(),
-        ];
-        let passwd = std::fs::read_to_string("/etc/passwd").context("reading /etc/passwd")?;
-        trusted.extend(user_id(&passwd, super::SERVICE));
-        super::judge(&owners, &trusted)
+        super::judge(&owners, &trusted_users()?)
+    }
+
+    #[cfg(feature = "service-player")]
+    pub fn trusted_connection(peer: SocketAddr, local: SocketAddr) -> anyhow::Result<bool> {
+        use std::time::{Duration, Instant};
+
+        let trusted = trusted_users()?;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            let owners = connection_owners(peer, local)?;
+            if !owners.is_empty() {
+                return super::judge(&owners, &trusted);
+            }
+            // connect() can finish before the service has accepted the socket.
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the playback service did not accept the connection"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(feature = "service-player")]
+    pub fn client_connection(
+        peer: SocketAddr,
+        local: SocketAddr,
+        uid: u32,
+    ) -> anyhow::Result<bool> {
+        // Here the peer is the connecting socket, which already exists when accept returns.
+        let owners = connection_owners(peer, local)?;
+        Ok(!owners.is_empty() && owners.iter().all(|owner| *owner == uid))
+    }
+
+    #[cfg(feature = "service-player")]
+    fn connection_owners(peer: SocketAddr, local: SocketAddr) -> anyhow::Result<Vec<u32>> {
+        use std::io::{ErrorKind, Read as _};
+
+        const MAX_TABLE_BYTES: u64 = 16 * 1024 * 1024;
+        let mut owners = Vec::new();
+        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            let file = match std::fs::File::open(table) {
+                Ok(file) => file,
+                Err(error) if table == "/proc/net/tcp6" && error.kind() == ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => return Err(error).context("opening the TCP socket table"),
+            };
+            let mut contents = String::new();
+            file.take(MAX_TABLE_BYTES + 1)
+                .read_to_string(&mut contents)
+                .context("reading the TCP socket table")?;
+            anyhow::ensure!(
+                contents.len() as u64 <= MAX_TABLE_BYTES,
+                "the TCP socket table has too many entries"
+            );
+            owners.extend(super::tables::connection_owners(&contents, peer, local));
+        }
+        Ok(owners)
     }
 }
 
@@ -206,7 +295,7 @@ mod windows {
 
     pub(super) enum SocketOwner {
         Listener(SocketAddr),
-        #[cfg(feature = "windows-client-player")]
+        #[cfg(feature = "service-player")]
         Connection {
             peer: SocketAddr,
             local: SocketAddr,
@@ -261,7 +350,7 @@ mod windows {
         let table = String::from_utf8_lossy(&table);
         let owners = match socket {
             SocketOwner::Listener(address) => netstat_listeners(&table, address),
-            #[cfg(feature = "windows-client-player")]
+            #[cfg(feature = "service-player")]
             SocketOwner::Connection { peer, local } => {
                 super::tables::netstat_connection(&table, peer, local)
             }
@@ -276,7 +365,9 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
-    use super::tables::{listening_owners, netstat_connection, netstat_listeners, user_id};
+    use super::tables::{
+        connection_owners, listening_owners, netstat_connection, netstat_listeners, user_id,
+    };
     use super::*;
 
     fn address(text: &str) -> SocketAddr {
@@ -345,6 +436,23 @@ Active Connections
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn linux_only_attributes_accepted_server_sockets_to_the_service_user() {
+        let server = address("127.0.0.1:8642");
+        let client = address("127.0.0.1:54321");
+        let table = format!(
+            "{TCP}   3: 0100007F:D431 0100007F:21C2 01 0 0 0 1002 0 4\n\
+             4: 0100007F:21C2 0100007F:D431 01 0 0 0 0 0 0\n"
+        );
+        assert_eq!(connection_owners(&table, server, client), [1000]);
+        assert_eq!(connection_owners(&table, client, server), [1002]);
+        assert_eq!(
+            connection_owners(&table, address("[::ffff:127.0.0.1]:8642"), client),
+            [1000]
+        );
+        assert!(connection_owners(&table, server, address("127.0.0.1:54322")).is_empty());
     }
 
     #[test]

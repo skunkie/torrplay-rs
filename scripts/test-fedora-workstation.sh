@@ -60,6 +60,7 @@ preset=$(systemctl show "$unit" --property=UnitFilePreset --value)
   fail "installation did not apply the service preset"
 [[ -s /usr/share/doc/torrplay-client/help/index.html ]] ||
   fail "the installed client package is missing offline Help"
+/usr/libexec/torrplay-client/torrplayer --surface-version
 
 echo "== start the installed service and verify its loopback readiness"
 trap 'journalctl -u "$unit" --no-pager -n 60 || :' ERR

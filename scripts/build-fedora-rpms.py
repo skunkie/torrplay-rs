@@ -59,12 +59,13 @@ def check_packages(service, client, arch, version):
     isa = query("rpm", "--eval", "%{_isa}")
     if f"torrplay-service{isa} = {version}" not in requires:
         raise ValueError("the client RPM must require the matching service RPM")
-    if not {"webkit2gtk4.1", "xdg-utils"}.issubset(requires):
-        raise ValueError("the client RPM must require WebKitGTK 4.1 and xdg-utils")
+    if not {"webkit2gtk4.1", "xdg-utils", "mpv >= 0.37.0", "mpv-libs", "vulkan-loader"}.issubset(requires):
+        raise ValueError("the client RPM lacks required desktop or playback packages")
     service_requires = query("rpm", "-qpR", service).splitlines()
     if "firewalld-filesystem" not in service_requires or "firewalld" in service_requires:
         raise ValueError("the service RPM must require the firewall directory package")
     if any("webkit" in dep.lower() or "gstreamer" in dep.lower() or "torrplay-client" in dep
+           or "mpv" in dep.lower() or "vulkan" in dep.lower()
            for dep in service_requires):
         raise ValueError("the service RPM has a desktop or playback dependency")
     if not any(provided.startswith("user(torrplay) = ")
@@ -74,6 +75,9 @@ def check_packages(service, client, arch, version):
     help_dir = "/usr/share/doc/torrplay-client/help"
     if not {f"{help_dir}/index.html\t0", f"{help_dir}/ru/index.html\t0"}.issubset(flags.splitlines()):
         raise ValueError("the client help must be installed even with RPM documentation excluded")
+    player_dir = query("rpm", "--eval", "%{_libexecdir}") + "/torrplay-client"
+    if not {f"{player_dir}/torrplayer\t0", f"{player_dir}/torrplay-mpv-surface\t0"}.issubset(flags.splitlines()):
+        raise ValueError("the client RPM must include TorrPlayer and its renderer")
 
 
 def package(output, cargo_version, version, release, references, settings_template):
@@ -85,12 +89,15 @@ def package(output, cargo_version, version, release, references, settings_templa
     sources = {
         "torrplay": ROOT / "target/release/torrplay",
         "torrplay-client": ROOT / "desktop/target/client/release/torrplay-desktop",
+        "torrplayer": ROOT / "target/linux-service-companion/torrplayer",
+        "torrplay-mpv-surface": ROOT / "target/linux-service-companion/torrplay-mpv-surface",
         "icon.png": ROOT / "desktop/icons/icon.png",
         "help.png": ROOT / "desktop/icons/help.png",
         "index.html": references / "help/index.html",
         "help-ru.html": references / "help/ru/index.html",
         "MIT.txt": ROOT / "LICENSES/MIT.txt",
         "THIRD-PARTY-NOTICES.txt": ROOT / "target/notices/THIRD-PARTY-NOTICES.txt",
+        "torrplay-client-THIRD-PARTY-NOTICES.txt": ROOT / "target/notices/torrplay-client/THIRD-PARTY-NOTICES.txt",
         "torrplay.env": settings_template,
     }
     sources.update((name, LINUX / name) for name in (

@@ -479,11 +479,11 @@ jobs:
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Lint the client
-        run: cargo clippy --locked --all-targets --no-default-features --features client -- -D warnings
+        run: cargo clippy --locked --all-targets --no-default-features --features service-player -- -D warnings
       - name: Test
         run: cargo test --locked
       - name: Test the client
-        run: cargo test --locked --no-default-features --features client
+        run: cargo test --locked --no-default-features --features service-player
       - name: Download the production web bundle
         if: needs.web-client-build.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -500,9 +500,11 @@ jobs:
       # The service edition's client, built in place of the application.
       - name: Build the client
         if: needs.web-client-build.result == 'success'
-        run: cargo build --release --locked --no-default-features --features client
+        run: cargo build --release --locked --no-default-features --features service-player
       - name: Run the client's smoke test
         if: needs.web-client-build.result == 'success'
+        env:
+          TORRPLAY_SMOKE_SERVICE_PLAYER: "1"
         run: dbus-run-session -- python3 tests/client_smoke.py target/release/torrplay-desktop
 
   macos-torrplayer-package:

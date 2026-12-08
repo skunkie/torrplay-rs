@@ -7,7 +7,7 @@
 #[cfg(feature = "engine")]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "engine")]
+#[cfg(any(feature = "engine", feature = "service-player"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(feature = "engine", test))]
@@ -20,10 +20,10 @@ use crate::help_viewer::{Language, preferred_language};
 #[cfg(feature = "client")]
 const CLIENT_HELP_PATH: &str = "/usr/share/doc/torrplay-client/help/index.html";
 
-#[cfg(feature = "engine")]
+#[cfg(any(feature = "engine", feature = "service-player"))]
 static LIGHT_TITLE_BAR: AtomicBool = AtomicBool::new(false);
 
-#[cfg(feature = "engine")]
+#[cfg(any(feature = "engine", feature = "service-player"))]
 pub(crate) fn player_title_bar_theme() -> &'static str {
     if LIGHT_TITLE_BAR.load(Ordering::Relaxed) {
         "light"
@@ -151,7 +151,7 @@ fn follow_title_bar_theme(webview: &webkit2gtk::WebView, header: &gtk::HeaderBar
         let header = header.downgrade();
         manager.connect_script_message_received(Some(message), move |_, _| {
             if let Some(header) = header.upgrade() {
-                #[cfg(feature = "engine")]
+                #[cfg(any(feature = "engine", feature = "service-player"))]
                 LIGHT_TITLE_BAR.store(light, Ordering::Relaxed);
                 let style = header.style_context();
                 if light {

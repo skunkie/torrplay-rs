@@ -82,6 +82,12 @@ its newer runners. Windows packages build on `windows-latest`, Windows
 Server, for x86_64, and on `windows-11-arm` for arm64. Automated tests run
 on those same images. Interactive validation of the installer and OS prompts on
 Windows 11 is still pending.
+
+The Debian and Fedora desktop service clients package TorrPlayer and its
+renderer under the client's private libexec directory. They use the
+distribution's mpv and libmpv and include the player's third-party
+notices. Service-only installs have no player dependencies.
+
 The universal macOS `.dmg` supports both architectures and provides the
 built-in player and installed-player selection. For macOS 26 and later,
 the separate Apple Silicon and Intel disk images also bundle TorrPlayer.
@@ -143,12 +149,13 @@ with a matching runtime source archive for each TorrPlayer image.
 - On Linux, **cargo-deb** builds `torrplay-service`, since the settings file
   must be a conffile, and `torrplay-client`. The service's
   `[package.metadata.deb]` is in `crates/torrplay`, whose build makes
-  `torrplay`, and the client's in `desktop`, whose build with the `client`
-  feature makes the client, and `cargo deb --no-build` packages each.
+  `torrplay`, and the client's in `desktop`, whose build uses the
+  `service-player` feature. The command `cargo deb --no-build` packages each.
   `torrplay-client` holds `/usr/bin/torrplay-client`, its desktop entry, its
-  icon, and its manual page, recommends GStreamer's plugins, which
-  WebKitGTK plays its video with, and depends on `torrplay-service` at its
-  own version, which removing the service's package therefore removes;
+  icon, its manual page, and TorrPlayer and its renderer under
+  `/usr/libexec/torrplay-client/`. It recommends GStreamer plugins for
+  WebKitGTK playback and depends on the distribution's mpv, libmpv, Vulkan
+  loader, and matching `torrplay-service` version.
   `torrplay-service` only suggests it, which apt does not install by
   default. `torrplay-service` holds:
   - `/usr/bin/torrplay`;

@@ -8,6 +8,16 @@ SPDX-License-Identifier: MIT
 
 <!-- include: client-usage.md -->
 
+## Choose a player {#player-choice}
+
+When the client reaches the service at a loopback address such as
+`127.0.0.1` or `::1`, open **Settings → Playback and cache** and use
+**Default player** to choose the built-in player, TorrPlayer, or an
+installed player. You can also use **Choose player** for a single video.
+TorrPlayer opens in a separate window and needs X11 or XWayland.
+
+<!-- include: torrplayer-buffer.md -->
+
 ## Open Help offline {#offline-guide}
 
 Choose **TorrPlay Client Help** from the applications menu or click

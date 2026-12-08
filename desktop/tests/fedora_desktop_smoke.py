@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+import urllib.parse
 import urllib.request
 
 import smoke
@@ -104,7 +105,7 @@ class PackagedClientDriver(smoke.Driver):
 
 
 @contextlib.contextmanager
-def packaged_client(address):
+def packaged_client(address, *, variables=None):
     uid = str(os.getuid())
 
     def wait_for_client_exit():
@@ -127,7 +128,7 @@ def packaged_client(address):
         wait_for_client_exit()
 
     environment = SimpleNamespace(
-        binary=CLIENT, arguments=[], variables=os.environ.copy(), kill_processes=clean_up_client,
+        binary=CLIENT, arguments=[], variables=variables or os.environ.copy(), kill_processes=clean_up_client,
     )
     smoke.ORIGIN = address
     driver = PackagedClientDriver(environment, isolate_process_group=True)
@@ -158,7 +159,101 @@ def watch_path(address, torrent_file):
     return f"/watch/{torrent['id']}/{files[0]['id']}"
 
 
-def play(driver, address, work, media, announce):
+def fixture_player(result, url):
+    try:
+        request = urllib.request.Request(url, headers={"Range": "bytes=2-4"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=45) as reply:
+            outcome = {
+                "status": reply.status,
+                "range": reply.headers.get("Content-Range"),
+                "bytes": reply.read(4).hex(),
+            }
+        parsed = urllib.parse.urlsplit(url)
+        outcome["relay"] = (
+            parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
+            and parsed.path.startswith("/media/") and not parsed.query
+        )
+    except Exception as error:
+        outcome = {"error": str(error)}
+    pending = result.with_suffix(".tmp")
+    pending.write_text(json.dumps(outcome), encoding="utf-8")
+    pending.replace(result)
+
+
+def fixture_player_environment(work, result):
+    application_id = "org.torrplay.RangeFixture.desktop"
+    data = work / "data"
+    launcher = data / "applications" / application_id
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text(
+        "[Desktop Entry]\nType=Application\nName=TorrPlay Range Fixture\n"
+        f'Exec="{sys.executable}" "{Path(__file__).resolve()}" --fixture-player "{result}" %u\n'
+        "MimeType=video/webm;\n",
+        encoding="utf-8",
+    )
+    config = work / "config"
+    settings = config / "org.torrplay.client" / "player.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps({"player": "built_in", "application_id": application_id}),
+        encoding="utf-8",
+    )
+    data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    return {
+        **os.environ,
+        "XDG_DATA_DIRS": os.pathsep.join((str(data), data_dirs)),
+        "XDG_CONFIG_HOME": str(config),
+    }
+
+
+def check_relay_range(driver, address, path, media, result):
+    with urllib.request.urlopen(address + "/api/v1/profiles", timeout=10) as response:
+        profile = next(item for item in json.load(response)["items"] if item["kind"] == "person")
+    _, _, torrent, file = path.split("/")
+    driver.script("""
+        const target = { profile_id: arguments[0], torrent_id: arguments[1], file_id: arguments[2] };
+        const button = document.createElement('button');
+        button.id = 'relay-range';
+        button.textContent = 'Test installed player';
+        button.style.cssText = 'position: fixed; top: 0; right: 0; z-index: 99999;';
+        button.onclick = async () => {
+            try {
+                const bridge = window.__TORRPLAY_PLAYER_CHOICE__;
+                const launch = bridge.playbackAction();
+                const { generation } = await bridge({ action: 'options' });
+                await launch({ action: 'launch', player: 'installed', generation,
+                               stopped_installed: false, target }, async (_, preparation) => {
+                    // This fixture uses a seeded file and exercises the relay handoff.
+                    await preparation.begin();
+                    await preparation.finish();
+                });
+            } catch (error) {
+                button.dataset.error = String(error);
+            }
+        };
+        document.body.append(button);
+    """, profile["id"], torrent, file)
+    driver.click("//button[@id='relay-range']")
+
+    def received():
+        error = driver.script("return document.getElementById('relay-range')?.dataset.error;")
+        if error:
+            raise AssertionError(f"installed-player launch failed: {error}")
+        return result.is_file()
+
+    smoke.wait_until(received, 65, "the installed player to request a range through the relay")
+    media_bytes = media.read_bytes()
+    expected = {
+        "relay": True, "status": 206, "range": f"bytes 2-4/{len(media_bytes)}",
+        "bytes": media_bytes[2:5].hex(),
+    }
+    actual = json.loads(result.read_text(encoding="utf-8"))
+    if actual != expected:
+        raise AssertionError(f"installed-player relay response {actual!r}, expected {expected!r}")
+
+
+def play(driver, address, work, media, announce, *, relay_result=None):
     print(f"== play {media.name} from the installed service", flush=True)
     torrent_file = work / f"{media.name}.torrent"
     torrent_file.write_bytes(smoke.torrent_for(media, announce))
@@ -171,7 +266,8 @@ def play(driver, address, work, media, announce):
         "--console-log-level=warn", "--show-console-readout=false", str(torrent_file),
     ])
     try:
-        driver.go(watch_path(address, torrent_file))
+        path = watch_path(address, torrent_file)
+        driver.go(path)
 
         def position():
             if seeder.poll() is not None:
@@ -188,6 +284,8 @@ def play(driver, address, work, media, announce):
         smoke.wait_until(lambda: position() >= 1, 120, f"decoded {media.name} to play")
         verify_audio(work, media)
         driver.go("/")
+        if relay_result is not None:
+            check_relay_range(driver, address, path, media, relay_result)
     finally:
         stop(seeder)
 
@@ -261,15 +359,25 @@ def main(address, mode):
         if mode == "connection":
             with packaged_client(address):
                 return
-        with audio_output(), packaged_client(address) as driver:
+        result = work / "relay-range.json"
+        with audio_output(), packaged_client(
+            address, variables=fixture_player_environment(work, result),
+        ) as driver:
+            players = driver.script(
+                "return window.__TORRPLAY_PLAYER_CHOICE__({action: 'options'});"
+            )
+            if not players["torrplay"]:
+                raise AssertionError("the installed client did not offer its bundled TorrPlayer")
             with smoke.local_tracker(SEED_PORT) as announce:
-                for name in ("test-pattern.webm", "test-pattern.mp4"):
-                    play(driver, address, work, FIXTURES / name, announce)
+                play(driver, address, work, FIXTURES / "test-pattern.mp4", announce)
+                play(driver, address, work, FIXTURES / "test-pattern.webm", announce, relay_result=result)
             check_help()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3:
+    if len(sys.argv) == 4 and sys.argv[1] == "--fixture-player":
+        fixture_player(Path(sys.argv[2]), sys.argv[3])
+    elif len(sys.argv) == 3:
         main(sys.argv[1], sys.argv[2])
     else:
         sys.exit(f"usage: {sys.argv[0]} SERVICE_ADDRESS desktop|connection")
