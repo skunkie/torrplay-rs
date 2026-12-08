@@ -49,6 +49,11 @@ Without a root manifest, Rust jobs are explicitly skipped. The contract job
 checks the vacuum rules on every run and lints `api/openapi.yaml` once it
 exists.
 
+Successful regular CI jobs on `main` can save compiled Rust dependency
+caches. Pull requests and feature branch runs can restore matching caches.
+Standalone macOS DMG validation is restore-only, even when run on `main`.
+The cache keys distinguish the runner, toolchain, and workspace inputs.
+
 ## API contract checks
 
 [vacuum](https://quobix.com/vacuum/) lints `api/openapi.yaml` against the

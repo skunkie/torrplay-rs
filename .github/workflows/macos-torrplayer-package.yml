@@ -56,11 +56,12 @@ jobs:
         run: rustup toolchain install --no-self-update
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          cache-on-failure: false
           build-warnings: warn
           # Cargo can reuse compiled dependencies across deployment targets.
           cache-key: ${{ inputs.macos15 && 'macos-15' || '' }}
-          # Regular CI owns the shared macOS 26 Apple Silicon cache.
-          cache-save-if: ${{ !inputs.validation || inputs.intel || inputs.macos15 }}
+          # Standalone validation restores the caches written by regular CI on main.
+          cache-save-if: ${{ github.ref == 'refs/heads/main' && !inputs.validation }}
           cache-workspaces: |
             . -> target
             player -> ../target/gpui-player
