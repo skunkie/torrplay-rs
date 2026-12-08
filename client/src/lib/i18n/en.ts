@@ -163,7 +163,7 @@ export const en = {
     failed: "The demo could not be loaded. Reload the page to try again.",
     about: "About the demo",
     heading: "This is a demo of TorrPlay",
-    body: "The titles are invented, downloads are simulated, and every video plays the same test pattern. Nothing leaves this page, and reloading it starts everything over.",
+    body: "The demo starts with fictional titles. Downloads are simulated, and every video plays the same test pattern. Nothing leaves this page, and reloading it starts everything over.",
     tryHeading: "Things to try",
     tryPlay: "Press Resume to try the player, with its audio tracks and subtitles.",
     tryLibrary: "Open a title in the library to watch its download, part by part.",

@@ -285,6 +285,9 @@ backend and bundled media, so it needs no running TorrPlay server.
 Open the preview in a browser and authenticate if Deployment Protection
 prompts you. Visit `/` and confirm it redirects to `/demo`. Open
 `/demo/library` directly, reload it, and play a sample video.
+Then open `/demo/add` and choose a torrent file whose embedded name differs
+from its filename. Confirm the preview shows the embedded name and the sample
+video starts after the first Play click.
 
 For HTTP smoke checks, sign in to the Vercel CLI with `vercel login` and use
 [`vercel curl`](https://vercel.com/docs/cli/curl) with the full preview URL.

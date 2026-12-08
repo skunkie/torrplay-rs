@@ -85,13 +85,14 @@ export function makeTorrent(n: number, members: Partial<Torrent>): Torrent {
  * ending in `.srt`. */
 export function makeFile(
   owner: number,
-  index: number,
+  indexOrId: number | string,
   name: string,
   size: number,
   episode: TorrentFile["episode"] = null,
 ): TorrentFile {
   const subtitles = name.endsWith(".srt");
-  const id = identifier("fil", owner * 1000 + index);
+  const id =
+    typeof indexOrId === "string" ? indexOrId : identifier("fil", owner * 1000 + indexOrId);
   const self = `${torrentLinks(torrentId(owner)).self}/files/${id}`;
   return {
     id,

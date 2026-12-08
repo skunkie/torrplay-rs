@@ -41,6 +41,7 @@ import {
   SAMPLE_SECONDS,
   settingsFixture,
 } from "./fixtures";
+import { metainfoName } from "./metainfo";
 
 /** How long a torrent takes to download from nothing. */
 const DOWNLOAD_MS = 10 * 60 * 1000;
@@ -176,23 +177,21 @@ function notFound(): ApiError {
   return refused(404, "not-found", "The demo has no such thing.");
 }
 
-/** FNV-1a over the uploaded bytes, independent of the filename. The demo
- * synthesizes files instead of parsing the uploaded metainfo. */
-async function fileIdentity(file: File): Promise<string> {
+async function readUpload(file: File): Promise<{ name: string; identity: string; fileId: string }> {
   if (file.size > METAINFO_MAX_BYTES) {
     throw refused(413, "content-too-large", "The torrent file is too large.");
   }
-  const reader = file.stream().getReader();
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  // FNV-1a preserves duplicate detection across renames and gives the
+  // simulated video the same ID in the preview and the created torrent.
   let hash = 0xcbf29ce484222325n;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return `file:${file.size}:${hash.toString(16)}`;
-      for (const byte of value) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
-    }
-  } finally {
-    reader.releaseLock();
-  }
+  for (const byte of bytes) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+  const id = `${file.size.toString(16).padStart(8, "0")}${hash.toString(16).padStart(16, "0")}`;
+  return {
+    name: metainfoName(bytes) ?? file.name.replace(/\.torrent$/i, ""),
+    identity: `file:${id}`,
+    fileId: `fil_up${id}`,
+  };
 }
 
 /** `bits` as a BEP 3 bitfield in lowercase hexadecimal. */
@@ -1034,11 +1033,14 @@ export function demoBackend(now: () => number = Date.now): Backend {
   function contentsOf(
     n: number,
     name: string,
+    fileIndexOrId: number | string = 0,
   ): { torrent: Partial<Torrent>; files: TorrentFile[] } {
     const size = 4 * 1024 ** 3;
+    const hasVideoExtension =
+      /\.(avi|flv|m2ts|m4v|mkv|mov|mp4|mpeg|mpg|ogv|ts|vob|webm|wmv)$/i.test(name);
     return {
       torrent: { name, kind: "movie", size_bytes: size, file_count: 1 },
-      files: [makeFile(n, 0, `${name}.mkv`, size)],
+      files: [makeFile(n, fileIndexOrId, hasVideoExtension ? name : `${name}.mkv`, size)],
     };
   }
 
@@ -1255,12 +1257,12 @@ export function demoBackend(now: () => number = Date.now): Backend {
 
     async createTorrent(source, keeping) {
       const magnet = "magnetUri" in source ? parseMagnet(source.magnetUri) : undefined;
-      const file = "file" in source ? source.file : undefined;
-      const identity = file ? await fileIdentity(file) : magnet?.infoHash;
+      const upload = "file" in source ? await readUpload(source.file) : undefined;
+      const identity = upload?.identity ?? magnet?.infoHash;
       if (identity === undefined) {
         throw refused(422, "unsupported-torrent", "This magnet link could not be read.");
       }
-      const name = file?.name.replace(/\.torrent$/i, "") ?? magnet?.name ?? "Unnamed.torrent";
+      const name = upload?.name ?? magnet?.name ?? "Unnamed.torrent";
       const items = all();
       const existing = items.find((item) => item.identity === identity);
       if (existing) {
@@ -1271,7 +1273,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
       if (keeping.retention === "temporary") makeRoomForTemporary(items);
       const n = nextId();
       const at = now();
-      const contents = contentsOf(n, name);
+      const contents = contentsOf(n, name, upload?.fileId);
       const torrent = makeTorrent(n, {
         info_hashes: [
           {
@@ -1282,13 +1284,13 @@ export function demoBackend(now: () => number = Date.now): Backend {
         retention: keeping.retention,
         storage_mode: keeping.retention === "persisted" ? keeping.storageMode : "memory",
         created_at: new Date(at).toISOString(),
-        ...(file
+        ...(upload
           ? contents.torrent
           : { name: magnet?.name ?? null, observed_state: "retrieving_metadata" as const }),
       });
       held.set(torrent.id, {
         torrent,
-        files: file ? contents.files : [],
+        files: upload ? contents.files : [],
         backgroundDownloadMs: 0,
         downloadSince: at,
         nextDownloadPiece: 0,
@@ -1297,8 +1299,8 @@ export function demoBackend(now: () => number = Date.now): Backend {
         verifiedPieces: new Map(),
         players: new Set(),
         idleSince: at,
-        metadataAt: file ? undefined : at + METADATA_MS,
-        pending: file ? undefined : contents,
+        metadataAt: upload ? undefined : at + METADATA_MS,
+        pending: upload ? undefined : contents,
         configuredKind: null,
         paused: false,
         identity,
@@ -1520,9 +1522,8 @@ export function demoBackend(now: () => number = Date.now): Backend {
     },
 
     async previewTorrent(file) {
-      const name = file.name.replace(/\.torrent$/i, "");
-      const contents = contentsOf(0, name);
-      const identity = await fileIdentity(file);
+      const { name, identity, fileId } = await readUpload(file);
+      const contents = contentsOf(0, name, fileId);
       const existing = all().find((item) => item.identity === identity);
       return {
         info_hashes: [],
