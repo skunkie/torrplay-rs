@@ -1381,12 +1381,13 @@ gh run download RUN_ID -n application-linux-x86_64
 chmod +x appimage/torrplay.AppImage
 ```
 
-Tauri builds the ad hoc signed universal application with its bundled CLI,
-TorrPlayer, and offline Help. `dmgbuild` adds the Applications shortcut,
-drag-to-install background, and MIT license prompt. Regular CI builds both
-TorrPlayer slices on their native macOS 15 runners and combines them with
-their private runtimes on macOS 26. It checks the Finder layout, resources,
-Help, icons, signatures, architectures, and deployment targets.
+Regular CI builds the universal Tauri app with its CLI and offline Help
+on macOS 26 while the two TorrPlayer slices build on native macOS 15
+runners. A separate macOS 26 job combines the player slices and private
+runtimes, adds TorrPlayer to the app, and signs the completed bundle.
+`dmgbuild` adds the Applications shortcut, drag-to-install background,
+and MIT license prompt. CI checks the Finder layout, resources, Help,
+icons, signatures, architectures, and deployment targets.
 
 Fresh Intel and Apple Silicon macOS 15 runners each copy the app from the
 same DMG, then check startup, the native chooser, and playback with
