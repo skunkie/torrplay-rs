@@ -195,7 +195,9 @@ password. Keep DLNA routes out of public reverse proxy configurations. See
    index from the tested manifests. Test it through the disposable
    registry on both native runners. Pull the index by digest with no
    platform override and verify that Docker selects the recorded
-   manifest for the runner's architecture.
+   manifest for the runner's architecture. The build-only workflow ends
+   with the verified OCI artifacts. Add publication rehearsals alongside
+   the GHCR workflow.
 3. In the successor repository, accept stable release tags of the form
    `vX.Y.Z` and check the version against `torrplay --version` from both
    images. Run the reusable CI workflow at the exact tagged commit.
@@ -224,10 +226,11 @@ password. Keep DLNA routes out of public reverse proxy configurations. See
    subject, signing workflow identity, and input digests. Verify that
    each retrieved SBOM names its tested platform digest. For provenance
    verification with GitHub CLI, use `gh attestation verify --bundle-from-oci`
-   so the check reads the registry attachment. In the build-only run,
-   exercise digest-preserving promotion, provenance record validation,
-   and attachment publication and retrieval via the OCI referrers tag
-   fallback in the disposable registry with the referrers API disabled.
+   so the check reads the registry attachment. When adding the GHCR
+   workflow, rehearse digest-preserving promotion, provenance record
+   validation, and attachment publication and retrieval. Exercise the OCI
+   referrers tag fallback in a disposable registry with the referrers API
+   disabled.
    See [GitHub artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations).
 5. Serialize publishing per version. Before assigning the version tag,
    save a release record with the index digest and the exact CI artifact
@@ -238,9 +241,9 @@ password. Keep DLNA routes out of public reverse proxy configurations. See
    Fail if the record or its artifacts are unavailable. If the version
    tag already points to the recorded index digest, resume the remaining
    publication steps. If it points to a different digest, fail
-   publication. Rehearse the retry in the build-only run by failing
-   after assigning the tag in the local registry and resuming from the
-   saved record.
+   publication. When adding the GHCR workflow, rehearse a retry by
+   failing after assigning the tag in a disposable registry and resuming
+   a pending publication step from the saved record.
    See [GitHub workflow reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
 6. Start with exact version tags only. Record the index SHA-256 digest
    and verification instructions in the release notes. For the first

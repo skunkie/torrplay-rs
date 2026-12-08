@@ -24,12 +24,12 @@ use torrplay_bench::{seed, summary, trace, tracker};
 
 const USAGE: &str = "\
 Usage:
-  torrplay-bench fixtures --dir <DIR> --tracker <URL>
-      Writes the benchmark content and torrents announcing to <URL>.
+  torrplay-bench fixtures --dir <DIR> --tracker <URL> [--fixture <NAME>]
+      Writes all benchmark fixtures or the selected fixture, announcing to <URL>.
   torrplay-bench tracker --listen <ADDRESS> --peer <ADDRESS>...
       Serves a tracker that answers every announce with the given seeders.
-  torrplay-bench seed --dir <DIR> --listen <ADDRESS>
-      Seeds every fixture from <DIR>'s content.
+  torrplay-bench seed --dir <DIR> --listen <ADDRESS> [--fixture <NAME>]
+      Seeds all benchmark fixtures or the selected fixture from <DIR>'s content.
   torrplay-bench run (--trace <FILE> | --scenario grace) --dir <DIR> --out <FILE>
                      (--torrplay <BINARY> | --go-torrplay <BINARY>) [--label <KEY=VALUE>]...
                      [--server-log-filter <TARGETS>]
@@ -222,8 +222,16 @@ fn summarize(args: Vec<String>) -> anyhow::Result<()> {
 }
 
 fn fixtures(options: &Options) -> anyhow::Result<()> {
-    options.only(&["dir", "tracker"])?;
-    FixtureDir::new(options.one("dir")?).write(&fixtures::all(), options.one("tracker")?)
+    options.only(&["dir", "tracker", "fixture"])?;
+    FixtureDir::new(options.one("dir")?)
+        .write(&selected_fixtures(options)?, options.one("tracker")?)
+}
+
+fn selected_fixtures(options: &Options) -> anyhow::Result<Vec<torrplay_fixtures::FixtureSpec>> {
+    match options.optional("fixture")? {
+        Some(name) => Ok(vec![fixtures::by_name(name)?]),
+        None => Ok(fixtures::all()),
+    }
 }
 
 async fn run_tracker(options: &Options) -> anyhow::Result<()> {
@@ -243,10 +251,10 @@ async fn run_tracker(options: &Options) -> anyhow::Result<()> {
 }
 
 async fn run_seed(options: &Options) -> anyhow::Result<()> {
-    options.only(&["dir", "listen"])?;
+    options.only(&["dir", "listen", "fixture"])?;
     let listen: SocketAddr = options.one("listen")?.parse()?;
     let dir = FixtureDir::new(options.one("dir")?);
-    let session = seed::start(&dir, &fixtures::all(), listen).await?;
+    let session = seed::start(&dir, &selected_fixtures(options)?, listen).await?;
     tokio::signal::ctrl_c().await?;
     session.stop().await;
     Ok(())

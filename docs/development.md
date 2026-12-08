@@ -19,7 +19,11 @@ Run from the repository root:
 ```sh
 reuse lint
 actionlint -color
-shellcheck scripts/*.sh packaging/linux/preinst
+for script in scripts/*.sh; do
+  bash -n "$script"
+done
+sh -n packaging/docker/torrplay-ready
+shellcheck scripts/*.sh packaging/linux/preinst packaging/docker/torrplay-ready
 scripts/check-vacuum-rules.sh vacuum
 scripts/check-linux-service.sh
 git diff --check
@@ -596,8 +600,10 @@ cargo run -p torrplay -- --help
 
 `torrplay` serves the API on `[::]:8642` by default, every interface,
 dual-stack; `--listen`, or `TORRPLAY_LISTEN` without it, names another
-address, such as `127.0.0.1:8642`. Until a password is set, only clients on
-local networks may use it. `/api/v1/reference` shows the API in a browser.
+address, such as `127.0.0.1:8642`. Without a password, TorrPlay determines
+local access from the socket peer address. See the guidance for
+[Docker forwarding and reverse proxies](#running-the-docker-image).
+`/api/v1/reference` shows the API in a browser.
 Use `--allowed-host torrplay --allowed-host '*.home.arpa'` to allow a bare
 name and names below a DNS suffix. Each option adds to the comma-separated
 `TORRPLAY_ALLOWED_HOSTS` list. Use wildcards for DNS zones you control.
@@ -2152,3 +2158,221 @@ runtime dependencies, exposed ports, health checks, data ownership,
 persistent volumes, and release checks. Add platform packaging as supported
 targets become testable. Deployment requires a concrete hosting target;
 this prototype does not yet define one.
+
+### Docker image builds
+
+The Docker jobs in **CI** package the Ubuntu 24.04 service executable
+already built on each native runner. Run **CI** manually to request a
+build-only run. The Docker index jobs select the tested
+`torrplay-docker-{amd64,arm64}-attempt-*` artifacts by upload ID. Choose an
+index artifact and use the `amd64.id` and `arm64.id` fields in its
+`platform-artifacts.json` to identify the exact platform uploads. The
+corresponding `attempt` fields match the platform artifact name suffixes
+and can differ from the index job's attempt after a partial rerun. After
+extracting each downloaded artifact, run `sha256sum --check SHA256SUMS`
+from its directory.
+
+- Each platform artifact contains the OCI image archive (`image.tar`),
+  the build and test records (`build.json`), the Ubuntu package source
+  inventory (`ubuntu-sources.tsv`), and `SHA256SUMS`.
+- Each `torrplay-docker-index-{amd64,arm64}-attempt-*` artifact contains
+  `index.json`, `index.digest`, `platform-artifacts.json`, and `SHA256SUMS`.
+
+Each index job pulls the assembled image through a disposable registry on
+its native architecture. These jobs use no publishing credentials.
+
+The build-only workflow ends with the verified OCI artifacts. The
+publication rehearsals will be added alongside the GHCR workflow as
+described in [ADR 18](adr/0018-docker-delivery.md#ci-and-publication).
+
+`ubuntu-sources.tsv` lists the installed binary packages, architectures,
+versions, and exact corresponding Ubuntu source packages and versions.
+The image includes the same inventory under `/usr/share/doc/torrplay/`.
+Before distributing a release, use each tested image's inventory to obtain
+the exact source versions, using the Ubuntu source archive or a matching
+snapshot. Make the corresponding source bundles available with the image
+or provide durable, version-matched download instructions. Verify source
+availability before assigning a public release tag.
+
+Build locally on Ubuntu 24.04 with the pinned Rust and Node toolchains,
+Corepack, `cargo-about`, and Docker Buildx. Use the same Dockerfile and
+inputs as CI:
+
+```bash
+(
+  cd client
+  corepack enable pnpm
+  pnpm install --frozen-lockfile
+  pnpm build
+)
+cargo build --release --locked -p torrplay
+cargo build --release --locked -p torrplay-bench
+python3 scripts/build-notices.py target/package-notices --package-variants
+bash scripts/stage-docker-image.sh target/release/torrplay \
+  target/package-notices/THIRD-PARTY-NOTICES.txt target/docker-context
+docker buildx build --load --tag torrplay-rs:local \
+  --build-arg "REVISION=$(git rev-parse HEAD)" \
+  --build-arg "VERSION=$(target/release/torrplay --version | cut -d ' ' -f 2)" \
+  target/docker-context
+```
+
+```bash
+(cd client && pnpm exec playwright install --with-deps --only-shell chromium)
+bash scripts/test-docker-image.sh torrplay-rs:local target/release/torrplay-bench
+```
+
+The test checks the embedded client, readiness on the default and custom
+ports, optional password setup through the browser and CLI, range playback
+from a local seeder, clean shutdown during playback, and a restart with the
+same disk data.
+It needs rootful Linux Docker Engine, curl, jq, and Python. CI also runs
+the bridge isolation test on a disposable runner and verifies the OCI
+index through a local registry on both native architectures.
+
+### Running the Docker image
+
+Start the local image with the [Compose example](../packaging/docker/compose.yml):
+
+```bash
+export TORRPLAY_IMAGE=torrplay-rs:local
+docker compose -f packaging/docker/compose.yml up -d
+```
+
+Keep `TORRPLAY_IMAGE` set for later Compose commands, including `stop`.
+The example uses the project name `torrplay`. For each additional instance,
+pick a distinct name such as `torrplay-lab` and pass the same
+`-p torrplay-lab` to every Compose command for that instance. Compose uses
+the project name to give each instance its own network and data volume.
+For an additional instance on the same host, make a copy of the Compose
+file and change its published host port, for example to
+`127.0.0.1:8643:8642/tcp`. Use the same `-f` file and `-p` name for all
+commands for that instance.
+
+For a single container without Compose:
+
+```bash
+docker network create torrplay
+docker run -d --name torrplay --network torrplay --stop-timeout 45 --log-driver local \
+  --publish 127.0.0.1:8642:8642/tcp \
+  --mount type=volume,src=torrplay-data,dst=/data torrplay-rs:local
+```
+
+Open `http://127.0.0.1:8642/`. The examples publish HTTP only on host
+loopback. For loopback isolation, use Docker Engine 28 or later, keep
+Docker's firewall management enabled, and disable direct routing at both
+levels.
+
+- At the daemon level, leave `allow-direct-routing` unset in
+  `/etc/docker/daemon.json` and omit `--allow-direct-routing` from the daemon
+  startup flags. Restart Docker after changing its daemon configuration.
+- At the bridge level, use a dedicated bridge with the default `nat`
+  gateway mode for IPv4 and for IPv6 if enabled. Leave
+  `com.docker.network.bridge.trusted_host_interfaces` unset and keep
+  unrelated containers off the bridge.
+
+See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#direct-routing).
+
+For a custom HTTP hostname such as `torrplay.home.arpa`, set
+`TORRPLAY_ALLOWED_HOSTS` in the container. In Compose, put
+`TORRPLAY_ALLOWED_HOSTS: torrplay.home.arpa` under `environment` for the
+`torrplay` service. With `docker run`, put
+`--env TORRPLAY_ALLOWED_HOSTS=torrplay.home.arpa` before the image name.
+For multiple names, pass a comma-separated list of hostnames without
+schemes or ports. See [Running TorrPlay](#running-torrplay).
+
+For inbound BitTorrent peer connections, optionally publish `4240/tcp`
+on the intended host address. A password is optional.
+If a proxy or Docker forwarding makes external requests appear local,
+limit passwordless access to the intended network with host or proxy
+access controls. See [ADR 18](adr/0018-docker-delivery.md#networking).
+
+The service runs as UID and GID `10001`. For a bind mount, make its
+directory writable by that identity before starting the service, using
+the host-mapped IDs when Docker remaps user namespaces. Use a local
+filesystem for `/data`. Each instance needs its own data volume and
+download directory. To use a separate download mount, set
+`TORRPLAY_DOWNLOAD_DIR` to its container path and make it writable by the
+service user.
+
+The entry point is `torrplay`. If you supply custom service arguments,
+include `--data-dir /data`. An optional password can be set in the web
+client or offline while the service container is stopped. Use the named
+volume mounted at `/data` for that instance. The Docker CLI example uses
+`torrplay-data`. The default Compose project uses `torrplay_data`, and a
+project started with `-p torrplay-lab` uses `torrplay-lab_data`.
+
+Use the stopped service's exact image. The password command can migrate
+the database, so read the image ID from the stopped container instead of
+resolving a tag again. The command below uses the Docker CLI example's
+container and volume names. For Compose, use the ID returned by
+`docker compose -f packaging/docker/compose.yml ps -a -q torrplay` as
+`service_container`, with the same `-f` and `-p` options used to start the
+service. Set `data_volume` to that instance's volume name.
+
+Supply the password on standard input from your secret store. Inspecting
+the volume first ensures it already exists.
+
+```bash
+data_volume=torrplay-data
+service_container=torrplay
+service_image=$(docker inspect --type container --format '{{.Image}}' "$service_container") &&
+  docker volume inspect "$data_volume" >/dev/null &&
+  docker run --rm -i --network none --pull never \
+    --mount "type=volume,src=$data_volume,dst=/data" \
+    "$service_image" password set --data-dir /data
+```
+
+The offline command makes existing disk torrents recheck their data on
+the next startup.
+
+The default health check targets `127.0.0.1` at the port in
+`TORRPLAY_LISTEN` or port `8642` when the variable is unset. Override the
+check if the listener does not accept connections at that address and
+port. This includes an IPv6-only loopback listener or a port set with
+`--listen` that differs from the probe port. In Compose, use
+`["CMD", "/usr/local/bin/torrplay-ready", "<address>:<port>"]` as
+`healthcheck.test`. With `docker run`, pass
+`--health-cmd '/usr/local/bin/torrplay-ready <address>:<port>'`.
+Use brackets around IPv6 literals, as in `[::1]:8642`.
+
+To upgrade, stop the container, retain the prior image digest and
+configuration, and back up both the data volume and any separate download
+volume. Recreate the container with the new image and the same volumes.
+For rollback, restore both volumes from the pre-upgrade copy before
+starting the old image. TorrPlay's
+[portable backup](lifecycle.md#backup-and-restore) exports library records
+and settings.
+
+### Validating Docker DLNA on a LAN
+
+Docker DLNA still needs validation from a second LAN device. For that check,
+use rootful Docker Engine on Linux with daemon-level user namespace
+remapping disabled. In host networking mode the container shares the host's
+network, so the service listens directly on the host and port mappings
+have no effect. [Docker host networking](https://docs.docker.com/engine/network/drivers/host/) ·
+[ADR 18](adr/0018-docker-delivery.md#networking)
+
+On the Docker host, replace the example IP with the private IPv4 address of
+the interface the second device can reach. Use a fresh named volume and
+allow SSDP multicast on UDP 1900 and HTTP on TCP 8642 within the test LAN.
+Keep DLNA routes off public proxies. Enabling DLNA grants local clients
+read-only library access even when TorrPlay has a password.
+
+```bash
+lan_ipv4=192.168.1.10
+docker run -d --name torrplay-dlna --network host --stop-timeout 45 \
+  --log-driver local --env "TORRPLAY_LISTEN=$lan_ipv4:8642" \
+  --health-cmd "/usr/local/bin/torrplay-ready $lan_ipv4:8642" \
+  --mount type=volume,src=torrplay-dlna-validation,dst=/data torrplay-rs:local
+```
+
+1. Open TorrPlay on the configured LAN address. Enable DLNA in Settings
+   and add a persisted torrent with a playable test clip from a local seeder.
+2. On a second LAN device, discover the server with a DLNA client. Read the
+   SSDP `LOCATION` from that device and make sure the advertised
+   `/dlna/description.xml` URL uses the selected LAN address and port.
+   Fetch the advertised URL from the same device and check the server name.
+3. Browse the library, play the clip, and seek from the second device. Use
+   the media URL returned by DLNA browsing to send an HTTP range request
+   from that device and confirm `206 Partial Content` with the requested
+   bytes. See [DLNA discovery and media behavior](dlna.md#discovery).

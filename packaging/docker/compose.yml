@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+name: torrplay
+
+services:
+  torrplay:
+    image: ${TORRPLAY_IMAGE:?Set TORRPLAY_IMAGE to a versioned or digest-pinned TorrPlay image}
+    ports:
+      - "127.0.0.1:8642:8642/tcp"
+    volumes:
+      - data:/data
+    stop_grace_period: 45s
+    logging:
+      driver: local
+
+volumes:
+  data:
