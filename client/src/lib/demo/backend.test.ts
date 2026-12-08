@@ -30,8 +30,7 @@ const MAGNET = `magnet:?xt=urn:btih:${"a".repeat(40)}&dn=Night.Ferry`;
 const BASE32_A = "magnet:?xt=urn:btih:ge4dcmrqge4dcmrqge4dcmrqge4dcmrq";
 const BASE32_B = "magnet:?xt=urn:btih:mfrggzdfmztwq2lknnwg23tpobyxe43u";
 
-/** jsdom's File has no stream. Node's File supplies one, with a different
- * TypeScript overload for byte readers the demo does not use. */
+/** Node's File supplies arrayBuffer(), which jsdom's File lacks. */
 function upload(content: string, name: string): File {
   return new ReadableFile([content], name) as unknown as File;
 }
@@ -500,11 +499,11 @@ describe("adding a magnet link", () => {
 });
 
 describe("a torrent file", () => {
-  it("rejects oversized metainfo before opening the file stream", async () => {
+  it("rejects oversized metainfo before reading the file", async () => {
     const { backend } = start();
     const file = upload("d", "Too-large.torrent");
     vi.spyOn(file, "size", "get").mockReturnValue(33 * 1024 * 1024 + 1);
-    const stream = vi.spyOn(file, "stream");
+    const read = vi.spyOn(file, "arrayBuffer");
 
     await expect(backend.previewTorrent(file)).rejects.toMatchObject({
       status: 413,
@@ -516,7 +515,86 @@ describe("a torrent file", () => {
         type: "content-too-large",
       },
     );
-    expect(stream).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("can play the previewed file as soon as the torrent is added", async () => {
+    const { backend } = start();
+    const file = upload("demo", "Harbor.torrent");
+    const preview = await backend.previewTorrent(file);
+    const created = await backend.createTorrent({ file }, { retention: "temporary" });
+    const [video] = preview.files;
+    if (!video) throw new Error("the preview has no video");
+
+    expect(await backend.getFile(created.id, video.id)).toMatchObject({ id: video.id });
+    const playback = backend.beginPlayback?.(created.id, video.id);
+    expect(playback).toBeDefined();
+    playback?.release();
+  });
+
+  it("uses the UTF-8 name from the info dictionary in the preview and the library", async () => {
+    const { backend } = start();
+    const name = "Тихая бухта";
+    const length = new TextEncoder().encode(name).length;
+    const file = upload(
+      `d7:comment11:4:name3:bad4:infod5:filesld6:lengthi1e4:pathl5:a.txteee4:name${length}:${name}12:piece lengthi16384e6:pieces20:01234567890123456789ee`,
+      "Renamed.torrent",
+    );
+
+    expect((await backend.previewTorrent(file)).name).toBe(name);
+    const created = await backend.createTorrent(
+      { file },
+      { retention: "persisted", storageMode: "memory" },
+    );
+    expect((await torrentOf(backend, created.id)).name).toBe(name);
+  });
+
+  it.each(["Harbor.MP4", "Harbor.flv", "Harbor.vob"])(
+    "preserves the embedded name %s",
+    async (name) => {
+      const { backend } = start();
+      const file = upload(
+        `d4:infod6:lengthi1e4:name${name.length}:${name}12:piece lengthi16384e6:pieces20:01234567890123456789ee`,
+        "Renamed.torrent",
+      );
+
+      expect((await backend.previewTorrent(file)).files).toMatchObject([{ path: [name] }]);
+      const created = await backend.createTorrent({ file }, { retention: "temporary" });
+      expect(await backend.listFiles(created.id)).toMatchObject([{ path: [name] }]);
+    },
+  );
+
+  it.each([
+    ["prefers the UTF-8 field", ["4:name6:Legacy10:name.utf-85:Title"], "Title"],
+    [
+      "uses the UTF-8 field when the standard name has a legacy encoding",
+      ["4:name1:", Uint8Array.of(0xcf), "10:name.utf-85:Title"],
+      "Title",
+    ],
+    [
+      "uses the standard name when the UTF-8 field is unreadable",
+      ["4:name5:Title10:name.utf-81:", Uint8Array.of(0xcf)],
+      "Title",
+    ],
+    [
+      "uses the standard name when the UTF-8 field is not a string",
+      ["4:name5:Title10:name.utf-8i1e"],
+      "Title",
+    ],
+  ] as const)("%s", async (_case, nameFields, name) => {
+    const { backend } = start();
+    const file = new ReadableFile(
+      [
+        "d4:infod6:lengthi1e",
+        ...nameFields,
+        "12:piece lengthi16384e6:pieces20:01234567890123456789ee",
+      ],
+      "Renamed.torrent",
+    ) as unknown as File;
+
+    expect((await backend.previewTorrent(file)).name).toBe(name);
+    const created = await backend.createTorrent({ file }, { retention: "temporary" });
+    expect(created.name).toBe(name);
   });
 
   it("shows what it holds and is added at once", async () => {

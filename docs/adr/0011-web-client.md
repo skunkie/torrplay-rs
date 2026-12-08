@@ -248,8 +248,9 @@ the tokens.
   from peers, and its rows appear when they arrive; Play meanwhile waits for them
   and opens the first video, and Add to library keeps that torrent. Going back
   or leaving without either deletes it, unless it was there already. If the
-  library has the torrent, the hero
-  opens its title instead of adding it again. Add to library chooses the
+  preview finds the torrent in the library, the hero opens its title.
+  For duplicate torrent file uploads, the demo reuses the existing torrent
+  when you choose Play or Add to library. Add to library chooses the
   storage mode, and keeps a torrent that is already there as a temporary one;
   Play uses a temporary torrent that can resume during grace, as
   [Retention](../lifecycle.md#retention) describes. The player's top bar
