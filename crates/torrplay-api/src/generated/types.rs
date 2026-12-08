@@ -1626,6 +1626,18 @@ pub struct Preload {
     ///The bytes of the ranges together.
     ///Constraint: minimum=1
     pub target_bytes: i64,
+    ///Current statistics for the entire torrent, including transfers for other files and readers. All preloads of the torrent share these measurements, including ended preloads that remain readable.
+    pub torrent_statistics: PreloadTorrentStatistics,
+}
+///Current statistics for the entire torrent, including transfers for other files and readers. All preloads of the torrent share these measurements, including ended preloads that remain readable.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PreloadTorrentStatistics {
+    ///The download rate, or 0 without a live torrent.
+    ///Constraint: minimum=0
+    pub download_rate_bytes_per_second: i64,
+    ///The number of connected peers, or 0 without a live torrent.
+    ///Constraint: minimum=0
+    pub peer_count: i64,
 }
 ///Where a preload is in its lifecycle. queued waits for room in the preloads' share of the readahead budget, downloading fetches its pieces, and ready holds them all; expired and failed preloads have ended and released their pins and piece priorities. A newer preload may reclaim an older one's room, failing it, as docs/lifecycle.md describes.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]

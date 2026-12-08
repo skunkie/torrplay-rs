@@ -87,6 +87,11 @@ async fn a_preload_pins_its_head_and_tail_until_canceled() -> anyhow::Result<()>
     let size = spec.files()[0].size_bytes;
     assert_eq!(spans(&created), [(0, 12 * MIB), (size - 4 * MIB, size)]);
     assert_eq!(created.target_bytes, 16 * MIB);
+    eventually("the preload reporting a connected peer", || {
+        let status = futures_now(engine.preload(&id(1), FileIndex(0), &preload_id(1)))?;
+        Ok((status.torrent_statistics.peer_count > 0).then_some(()))
+    })
+    .await?;
     let ready = reaches(engine, &id(1), 1, PreloadState::Ready).await?;
     assert_eq!(ready.completed_bytes, ready.target_bytes);
     assert!(pinned_bytes(engine)? >= 16 * MIB, "its pieces are pinned");

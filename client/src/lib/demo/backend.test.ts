@@ -912,6 +912,8 @@ describe("a preload", () => {
     const running = await backend.getPreload(LIGHTHOUSE, video.id, created.id);
     expect(running.state).toBe("downloading");
     expect(running.completed_bytes).toBeGreaterThan(0);
+    expect(running.torrent_statistics.peer_count).toBeGreaterThan(0);
+    expect(running.torrent_statistics.download_rate_bytes_per_second).toBeGreaterThan(0);
 
     advance(2000);
     const ready = await backend.getPreload(LIGHTHOUSE, video.id, created.id);

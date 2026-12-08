@@ -77,6 +77,12 @@ fn representation(torrent: &TorrentId, file_id: &str, status: &PreloadStatus) ->
             .collect(),
         target_bytes: count(status.target_bytes),
         completed_bytes: count(status.completed_bytes),
+        torrent_statistics: api::PreloadTorrentStatistics {
+            peer_count: count(status.torrent_statistics.peer_count),
+            download_rate_bytes_per_second: count(
+                status.torrent_statistics.download_rate_bytes_per_second,
+            ),
+        },
         created_at: status.created_at.into(),
         expires_at: status.expires_at.into(),
         ended_at: status.ended_at.map(Into::into),

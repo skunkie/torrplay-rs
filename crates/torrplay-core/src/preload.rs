@@ -90,6 +90,15 @@ pub struct PreloadRequest {
     pub expires_in: Duration,
 }
 
+/// Current transfer measurements for the whole torrent a preload belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TorrentTransferStatistics {
+    /// The number of connected peers.
+    pub peer_count: u64,
+    /// The current download rate.
+    pub download_rate_bytes_per_second: u64,
+}
+
 /// The engine's view of a preload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreloadStatus {
@@ -108,6 +117,8 @@ pub struct PreloadStatus {
     pub target_bytes: u64,
     /// The bytes of its ranges the torrent's storage holds now.
     pub completed_bytes: u64,
+    /// Current transfer measurements for its torrent.
+    pub torrent_statistics: TorrentTransferStatistics,
     /// When it was created.
     pub created_at: SystemTime,
     /// When it expires, or expired.

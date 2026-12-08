@@ -1445,6 +1445,9 @@ paths:
                           length_bytes: 4194304
                       target_bytes: 33554432
                       completed_bytes: 8388608
+                      torrent_statistics:
+                        peer_count: 12
+                        download_rate_bytes_per_second: 1048576
                       created_at: '2026-10-19T12:00:00Z'
                       expires_at: '2026-10-19T12:02:00Z'
                       ended_at: null
@@ -1509,7 +1512,7 @@ paths:
                 $ref: '#/components/schemas/Preload'
               examples:
                 created:
-                  summary: A preload of a file's head and tail
+                  summary: A queued preload while the torrent has another transfer
                   value:
                     id: prl_4qhvgmtq62qwv4xfuperelxpqa
                     state: queued
@@ -1521,6 +1524,9 @@ paths:
                         length_bytes: 4194304
                     target_bytes: 33554432
                     completed_bytes: 0
+                    torrent_statistics:
+                      peer_count: 12
+                      download_rate_bytes_per_second: 1048576
                     created_at: '2026-10-19T12:00:00Z'
                     expires_at: '2026-10-19T12:02:00Z'
                     ended_at: null
@@ -1543,6 +1549,9 @@ paths:
                         length_bytes: 4194304
                     target_bytes: 33554432
                     completed_bytes: 33554432
+                    torrent_statistics:
+                      peer_count: 0
+                      download_rate_bytes_per_second: 0
                     created_at: '2026-10-19T12:00:00Z'
                     expires_at: '2026-10-19T12:02:00Z'
                     ended_at: null
@@ -1608,6 +1617,9 @@ paths:
                         length_bytes: 4194304
                     target_bytes: 33554432
                     completed_bytes: 8388608
+                    torrent_statistics:
+                      peer_count: 12
+                      download_rate_bytes_per_second: 1048576
                     created_at: '2026-10-19T12:00:00Z'
                     expires_at: '2026-10-19T12:02:00Z'
                     ended_at: null
@@ -1630,6 +1642,9 @@ paths:
                         length_bytes: 4194304
                     target_bytes: 33554432
                     completed_bytes: 8388608
+                    torrent_statistics:
+                      peer_count: 0
+                      download_rate_bytes_per_second: 0
                     created_at: '2026-10-19T12:00:00Z'
                     expires_at: '2026-10-19T12:02:00Z'
                     ended_at: '2026-10-19T12:00:30Z'
@@ -6906,7 +6921,7 @@ components:
       description: >-
         A preload of part of a file, as docs/lifecycle.md describes. In
         memory storage its pieces are pinned while it downloads or is ready.
-      required: [id, state, offset_bytes, ranges, target_bytes, completed_bytes, created_at, expires_at, ended_at, failure, links]
+      required: [id, state, offset_bytes, ranges, target_bytes, completed_bytes, torrent_statistics, created_at, expires_at, ended_at, failure, links]
       properties:
         id:
           type: string
@@ -6949,6 +6964,26 @@ components:
             target_bytes, which it has reached when the preload is ready. It
             falls again if a piece fails its hash check.
           examples: [8388608]
+        torrent_statistics:
+          type: object
+          description: >-
+            Current statistics for the entire torrent, including transfers
+            for other files and readers. All preloads of the torrent share
+            these measurements, including ended preloads that remain readable.
+          required: [peer_count, download_rate_bytes_per_second]
+          properties:
+            peer_count:
+              type: integer
+              format: int64
+              minimum: 0
+              description: The number of connected peers, or 0 without a live torrent.
+              examples: [12]
+            download_rate_bytes_per_second:
+              type: integer
+              format: int64
+              minimum: 0
+              description: The download rate, or 0 without a live torrent.
+              examples: [1048576]
         created_at:
           type: string
           format: date-time

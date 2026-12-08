@@ -183,6 +183,7 @@ export function preload(state: Preload["state"], completed: number): Preload {
     ranges: [{ start_bytes: 0, length_bytes: 32 }],
     target_bytes: 32,
     completed_bytes: completed,
+    torrent_statistics: { peer_count: 0, download_rate_bytes_per_second: 0 },
     created_at: "2026-10-31T00:00:00Z",
     expires_at: "2026-10-31T00:02:00Z",
     ended_at: null,

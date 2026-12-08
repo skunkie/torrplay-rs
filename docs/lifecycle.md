@@ -259,6 +259,12 @@ only until the application restarts.
   immediately if all its pieces are already verified and, in memory storage,
   the preload holds pins on them. A paused or failed torrent is a
   `lifecycle-conflict`, as is a torrent without metadata.
+- Each preload representation includes a `torrent_statistics` snapshot
+  with the connected peer count and download rate from the torrent's
+  statistics. The rate covers transfers for the entire torrent, including
+  other files and readers. Clients can use these fields while polling for
+  progress. The torrent's `statistics` resource provides the full set of
+  measurements. Ended preloads that remain readable include current values.
 - Without `offset_bytes`, a preload covers the file's head and tail, where
   players read container headers and indexes: the last 4 MiB of the file,
   or its last piece if that is longer, and as much of its beginning as the
