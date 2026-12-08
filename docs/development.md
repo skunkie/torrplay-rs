@@ -1344,7 +1344,7 @@ After they expire, rerun the full workflow to regenerate the references for
 packaging jobs that need them.
 
 Each packaging job uploads its packages after its tests pass. GitHub Actions
-keeps these artifacts for seven days:
+keeps the installers for seven days.
 
 | Artifact | Packages |
 | --- | --- |
@@ -1352,7 +1352,9 @@ keeps these artifacts for seven days:
 | `service-linux-x86_64`, `service-linux-arm64` | Service and standalone client `.deb` files |
 | `application-windows-x64`, `application-windows-arm64` | Application NSIS installer |
 | `service-windows-x64`, `service-windows-arm64` | Service MSI |
-| `application-macos-universal` | `TorrPlay.dmg` with TorrPlayer for Intel and Apple Silicon on macOS 15+, plus both runtime source archives |
+| `application-macos-universal-attempt-{n}` | `TorrPlay.dmg` with TorrPlayer for Intel and Apple Silicon on macOS 15+ |
+| `application-macos-universal-arm64-runtime-source-attempt-{n}` | Sources and notices for the Apple Silicon runtime in the universal DMG |
+| `application-macos-universal-x86_64-runtime-source-attempt-{n}` | Sources and notices for the Intel runtime in the universal DMG |
 | `application-macos-arm64` | `TorrPlay-arm64.dmg` with TorrPlayer for Apple Silicon on macOS 26+ |
 | `application-macos-x86_64` | `TorrPlay-x86_64.dmg` with TorrPlayer for Intel on macOS 26+ |
 | `torrplayer-macos-arm64-runtime-source` | Sources and notices for the runtime in `TorrPlay-arm64.dmg` |
@@ -1375,10 +1377,13 @@ Help, icons, signatures, architectures, and deployment targets.
 Fresh Intel and Apple Silicon macOS 15 runners each copy the app from the
 same DMG, then check startup, the native chooser, and playback with
 Homebrew and the `/usr/local/lib` fallback hidden. CI provisions Python
-separately for the playback check and uploads the final artifact after
-both jobs pass. The standard runner images start with
-Homebrew installed. A physical Mac without developer tools can still
-exercise Finder and Gatekeeper prompts.
+separately for the playback check. After both jobs pass, CI publishes the
+two matching source archives before uploading the tested DMG. All three
+artifact names include the same run attempt number. The publication job
+summary links the exact set, and the source archives are kept for eight
+days so they remain available while the DMG can be downloaded. The
+standard runner images start with Homebrew installed. A physical Mac
+without developer tools can still exercise Finder and Gatekeeper prompts.
 
 To build the universal package locally, use both `universal-macos-player-*`
 artifacts from the same regular CI run for the commit checked out locally.
@@ -1737,11 +1742,15 @@ macOS 26 or later.
 
 ### macOS DMG validation
 
-The **macOS DMG validation** workflow runs on pull requests that change the
-desktop app, player, macOS packaging, or related checks. Pull requests use
-macOS 26 on both architectures. Manual dispatch offers **Validate on macOS
-15 runners** (off by default) and **Architectures to validate** (`both` by
-default, or `arm64` or `x86_64`).
+Regular CI builds each macOS 26 DMG once. It checks the mounted image and
+plays a local fixture from the app on the DMG. It then copies the app out,
+uses Xcode UI automation to launch TorrPlayer from the copied app's desktop
+chooser, and tests playback again from that copy. Both tested images are
+uploaded with their matching source archives.
+
+Run **macOS DMG validation** manually to test macOS packaging on its own.
+Manual dispatch offers **Validate on macOS 15 runners** (off by default)
+and **Architectures to validate** (`both` by default, or `arm64` or `x86_64`).
 
 One Linux job prepares the web bundle and macOS Help. The selected native
 jobs check each mounted DMG, launch TorrPlayer from the desktop chooser
@@ -1751,9 +1760,7 @@ minimum system version of 15.0 or earlier.
 
 Successful validation runs upload `validation-macos-{arch}-dmg` for macOS 26
 or `validation-macos-15-{arch}-dmg` for macOS 15. Each image has a matching
-`torrplayer-macos-{arch}-runtime-source` archive in the same run. Regular CI
-runs the standard package checks and uploads both macOS 26 images and their
-source archives.
+`torrplayer-macos-{arch}-runtime-source` archive in the same run.
 
 To build a universal validation DMG, start a manual run on `main`,
 enable **Validate on macOS 15 runners**, and set **Architectures to

@@ -548,6 +548,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       artifact-id: ${{ steps.candidate.outputs.artifact-id }}
+      sources-artifact-id: ${{ steps.sources.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -621,13 +622,23 @@ jobs:
             "$player/MacOS/torrplayer" "$renderer" "$player"/Frameworks/*.dylib
           hdiutil detach "$mount"
           trap - EXIT
-          cp target/universal-native/torrplayer-macos-*-runtime-source.tar.gz target/dmg/
-      - name: Upload the image and its matching source archives for testing
+      - name: Upload the disk image for testing
         id: candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-macos-universal-attempt-${{ github.run_attempt }}
-          path: target/dmg/
+          path: target/dmg/TorrPlay.dmg
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Upload the verified source archives for publication
+        id: sources
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-macos-universal-sources-attempt-${{ github.run_attempt }}
+          path: |
+            target/universal-native/torrplayer-macos-arm64-runtime-source.tar.gz
+            target/universal-native/torrplayer-macos-x86_64-runtime-source.tar.gz
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -679,15 +690,47 @@ jobs:
         with:
           artifact-ids: ${{ needs.macos-package.outputs.artifact-id }}
           path: target/dmg
-      - name: Upload the tested disk image
+      - name: Download the matching source archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.macos-package.outputs.sources-artifact-id }}
+          path: target/universal-sources
+      - name: Publish the Apple Silicon runtime sources
+        id: arm64-sources
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: application-macos-universal
-          path: target/dmg/
+          name: application-macos-universal-arm64-runtime-source-attempt-${{ github.run_attempt }}
+          path: target/universal-sources/torrplayer-macos-arm64-runtime-source.tar.gz
           if-no-files-found: error
-          overwrite: ${{ github.run_attempt > 1 }}
+          # Publish sources first and keep them available through the DMG's retention.
+          retention-days: 8
+          compression-level: 0
+      - name: Publish the Intel runtime sources
+        id: intel-sources
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: application-macos-universal-x86_64-runtime-source-attempt-${{ github.run_attempt }}
+          path: target/universal-sources/torrplayer-macos-x86_64-runtime-source.tar.gz
+          if-no-files-found: error
+          retention-days: 8
+          compression-level: 0
+      - name: Upload the tested disk image
+        id: universal-dmg
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: application-macos-universal-attempt-${{ github.run_attempt }}
+          path: target/dmg/TorrPlay.dmg
+          if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      - name: Link the installer and matching runtime sources
+        env:
+          DMG_URL: ${{ steps.universal-dmg.outputs.artifact-url }}
+          ARM64_SOURCE_URL: ${{ steps.arm64-sources.outputs.artifact-url }}
+          INTEL_SOURCE_URL: ${{ steps.intel-sources.outputs.artifact-url }}
+        run: |
+          printf '\n[Universal DMG](%s) · [Apple Silicon runtime sources](%s) · [Intel runtime sources](%s)\n' \
+            "$DMG_URL" "$ARM64_SOURCE_URL" "$INTEL_SOURCE_URL" >> "$GITHUB_STEP_SUMMARY"
 
   desktop-platforms:
     name: Desktop application (${{ matrix.os }})

@@ -4,18 +4,6 @@
 name: macOS DMG validation
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/macos-*.yml'
-      - 'desktop/**'
-      - 'packaging/macos/**'
-      - 'player/**'
-      - 'scripts/*macos*'
-      - 'scripts/build-notices.py'
-      - 'scripts/check-mpv-surface.py'
-      - 'scripts/check-torrplayer-playback.py'
-      - 'tests/check_macos_dmg_layout.py'
-      - 'tests/macos-chooser/**'
   workflow_dispatch:
     inputs:
       macos15:
