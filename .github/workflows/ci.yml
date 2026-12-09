@@ -127,6 +127,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           build-warnings: warn
       # Optimized and without the tests' features, as what ships is; without the
       # embedded web client, which needs the client's build and which the
@@ -438,6 +440,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           components: clippy, rustfmt
           build-warnings: warn
       - name: Check formatting
@@ -464,6 +468,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           components: clippy, rustfmt
           build-warnings: warn
           cache-workspaces: desktop
@@ -555,6 +561,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           build-warnings: warn
           cache-workspaces: .
       - name: Install the Rust targets
@@ -753,6 +761,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           build-warnings: warn
           cache-workspaces: desktop
       - name: Test
@@ -839,6 +849,8 @@ jobs:
           node-version-file: client/.node-version
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           build-warnings: warn
       - name: Install the web client's dependencies
         working-directory: client
@@ -907,6 +919,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           build-warnings: warn
       - name: Build default features
         run: cargo build --locked --workspace --all-targets
