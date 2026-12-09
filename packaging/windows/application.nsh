@@ -44,6 +44,44 @@ Var TorrPlayEnglishHelpShortcutState
 Var TorrPlayRussianHelpShortcutState
 Var TorrPlayHelpGate
 
+Var TorrPlayUninstallTraceHandle
+
+; The smoke test supplies only a numeric identifier. Choose a filename in
+; NSIS's own temporary directory and create it exclusively. Keep the same
+; handle for all phases until the process exits.
+!macro TorrPlayTraceUninstall phase
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $2 0
+  ${If} ${Errors}
+    StrCpy $2 1
+  ${EndIf}
+  ${If} $TorrPlayUninstallTraceHandle == ""
+    StrCpy $TorrPlayUninstallTraceHandle -1
+    ReadEnvStr $0 "TORRPLAY_NSIS_UNINSTALL_TRACE_ID"
+    IntOp $1 $0 + 0
+    ${If} $1 > 0
+    ${AndIf} $0 S== $1
+      ; GENERIC_WRITE, FILE_SHARE_READ, CREATE_NEW, FILE_ATTRIBUTE_NORMAL.
+      System::Call 'kernel32::CreateFileW(w "$TEMP\torrplay-uninstall-trace-$1.log", i 0x40000000, i 1, p 0, i 1, i 0x80, p 0) p .r0'
+      StrCpy $TorrPlayUninstallTraceHandle $0
+    ${EndIf}
+  ${EndIf}
+  ${If} $TorrPlayUninstallTraceHandle P<> -1
+    System::Call 'kernel32::GetCurrentProcessId() i .r0'
+    FileWrite $TorrPlayUninstallTraceHandle "pid=$0 ${phase}$\r$\n"
+  ${EndIf}
+  ; The trace must preserve the error flag of the setup operation.
+  ClearErrors
+  ${If} $2 == 1
+    SetErrors
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Pop $0
+!macroend
+
 ; Keep the delete-on-close update marker open in the installer process. Viewers
 ; watch it while holding a shared lock on their executable.
 !macro TorrPlayReleaseHelpGate
@@ -136,6 +174,7 @@ Var TorrPlayHelpGate
     ${EndIf}
     MessageBox MB_ICONSTOP|MB_OK "Close TorrPlay Help in the session where it is open and retry setup." /SD IDOK
     SetErrorLevel 1
+    !insertmacro TorrPlayTraceUninstall "help gate refused cleanup"
     Abort "Could not close TorrPlay Help."
   ${EndIf}
   Pop $3
@@ -181,6 +220,7 @@ Var TorrPlayHelpGate
         MessageBox MB_ICONSTOP|MB_OK "Close TorrPlayer and try again." /SD IDOK
       ${EndIf}
       SetErrorLevel 1
+      !insertmacro TorrPlayTraceUninstall "TorrPlayer files refused cleanup"
       Abort "TorrPlayer files are in use."
     ${EndIf}
     IntOp $0 $0 + 1
@@ -757,15 +797,19 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro TorrPlayTraceUninstall "entered pre-uninstall"
   ${If} ${FileExists} "$INSTDIR\*.*"
     !insertmacro TorrPlayBlockHelp
+    !insertmacro TorrPlayTraceUninstall "passed help gate"
     ${If} $UpdateMode <> 1
       !insertmacro TorrPlayWaitForPlayer
     ${EndIf}
   ${EndIf}
+  !insertmacro TorrPlayTraceUninstall "leaving pre-uninstall for Tauri cleanup"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
+  !insertmacro TorrPlayTraceUninstall "entered post-uninstall"
   ${If} $UpdateMode <> 1
     !insertmacro TorrPlayRemovePlayer
   ${EndIf}
@@ -798,4 +842,9 @@ FunctionEnd
   Pop $R0
   !insertmacro TorrPlayReleaseHelpGate
   RMDir "$INSTDIR"
+  !insertmacro TorrPlayTraceUninstall "leaving post-uninstall"
 !macroend
+
+Function un.onUninstFailed
+  !insertmacro TorrPlayTraceUninstall "NSIS reported uninstall failure"
+FunctionEnd

@@ -240,32 +240,249 @@ function Invoke-StagedUninstaller(
     }
 }
 
-function Invoke-Uninstaller([string] $Directory) {
-    $remove = Join-Path $Directory 'uninstall.exe'
-    # Wait for the copied uninstaller too. The returned code is the launcher's.
-    $job = Start-Job -ArgumentList $remove -ScriptBlock {
-        $ErrorActionPreference = 'Stop'
-        (Start-Process -FilePath $args[0] -ArgumentList '/S' -Wait -PassThru).ExitCode
+function Get-UninstallerProcessEvents([string[]] $Sources) {
+    if ($Sources) {
+        Get-Event | Where-Object { $_.SourceIdentifier -in $Sources } |
+            ForEach-Object { $_.SourceEventArgs.NewEvent }
+    }
+}
+
+function Get-UninstallerChildStart($Starts, [int] $LauncherId) {
+    if ($LauncherId) {
+        $Starts | Where-Object {
+            $_.ParentProcessId -eq $LauncherId -and $_.ProcessName -eq 'Un.exe'
+        } | Sort-Object TIME_CREATED | Select-Object -First 1
+    }
+}
+
+function Get-UninstallerChildState([int] $ChildId, [long] $ObservedBy) {
+    try {
+        $process = [Diagnostics.Process]::GetProcessById($ChildId)
+    } catch [ArgumentException] {
+        return 'exited'
     }
     try {
-        if (-not (Wait-Job -Job $job -Timeout 60)) { Fail "the uninstaller at $remove did not exit" }
-        $exitCode = Receive-Job -Job $job
-        if ($exitCode -ne 0) { Fail "the uninstaller launcher at $remove exited with $exitCode" }
+        # Hold a handle while checking creation time and liveness. A process
+        # created after our evidence belongs to a later use of the same PID.
+        $null = $process.SafeHandle
+        if ($process.HasExited -or $process.StartTime.ToUniversalTime().ToFileTimeUtc() -gt $ObservedBy) {
+            return 'exited'
+        }
+        'running'
+    } catch [ComponentModel.Win32Exception], [InvalidOperationException] {
+        'unknown'
     } finally {
-        Remove-Job -Job $job -Force
+        $process.Dispose()
     }
+}
+
+function Wait-UninstallerChild(
+    [string[]] $Sources,
+    [string] $TraceFile,
+    [int] $LauncherId,
+    [Diagnostics.Stopwatch] $Clock,
+    [int] $TimeoutMilliseconds
+) {
+    $childId = 0
+    $observedBy = 0L
+    do {
+        if (-not $childId) {
+            $starts = @(Get-UninstallerProcessEvents $Sources | Where-Object {
+                $_.CimClass.CimClassName -eq 'Win32_ProcessStartTrace'
+            })
+            $child = Get-UninstallerChildStart $starts $LauncherId
+            if ($child) {
+                $childId = $child.ProcessId
+                $observedBy = [long] $child.TIME_CREATED
+            } elseif (Test-Path -LiteralPath $TraceFile) {
+                # A hook record also identifies the child if WMI missed its start.
+                $firstPhase = Get-Content -LiteralPath $TraceFile -TotalCount 1 -ErrorAction SilentlyContinue
+                if ($firstPhase -match '^pid=([0-9]+) ') {
+                    $childId = [int] $Matches[1]
+                    $observedBy = (Get-Item -LiteralPath $TraceFile).CreationTimeUtc.ToFileTimeUtc()
+                }
+            }
+        }
+        $state = if ($childId) { Get-UninstallerChildState $childId $observedBy }
+        if ($state -eq 'exited') {
+            # Allow both indication queues to settle after the process exits.
+            # A stop can arrive before a start that identifies a reused PID.
+            Start-Sleep -Milliseconds 2000
+            return $false
+        }
+        $remaining = $TimeoutMilliseconds - $Clock.ElapsedMilliseconds
+        if ($remaining -le 0) { break }
+        Start-Sleep -Milliseconds ([Math]::Min(100, $remaining))
+    } while ($true)
+    Write-Host 'NSIS trace: the uninstall deadline elapsed before the child exit was confirmed'
+    return ($state -eq 'running')
+}
+
+function Write-UninstallerTrace([string[]] $Sources, [string] $TraceFile, [int] $LauncherId, [int] $WorkerId) {
+    $childStart = $null
+    $childExit = $null
+    if ($Sources -and ($LauncherId -or $WorkerId)) {
+        $events = @(Get-UninstallerProcessEvents $Sources)
+        $starts = @($events | Where-Object { $_.CimClass.CimClassName -eq 'Win32_ProcessStartTrace' })
+        if (-not $LauncherId) {
+            $launcherStart = $starts | Where-Object {
+                $_.ParentProcessId -eq $WorkerId -and $_.ProcessName -eq 'uninstall.exe'
+            } | Sort-Object TIME_CREATED | Select-Object -First 1
+            if ($launcherStart) {
+                $LauncherId = $launcherStart.ProcessId
+                Write-Host "NSIS trace: observed launcher pid=$LauncherId"
+            }
+        }
+        $childStart = Get-UninstallerChildStart $starts $LauncherId
+        if ($childStart) {
+            # StopTrace can omit the original parent. Match the lifetime of
+            # the child so a reused PID cannot supply its exit status.
+            $nextStart = $starts | Where-Object {
+                $_.ProcessId -eq $childStart.ProcessId -and
+                    [uint64] $_.TIME_CREATED -gt [uint64] $childStart.TIME_CREATED
+            } | Sort-Object TIME_CREATED | Select-Object -First 1
+            $childExit = $events | Where-Object {
+                $_.CimClass.CimClassName -eq 'Win32_ProcessStopTrace' -and
+                    $_.ProcessId -eq $childStart.ProcessId -and $_.ProcessName -eq $childStart.ProcessName -and
+                    [uint64] $_.TIME_CREATED -gt [uint64] $childStart.TIME_CREATED -and
+                    (-not $nextStart -or [uint64] $_.TIME_CREATED -lt [uint64] $nextStart.TIME_CREATED)
+            } | Sort-Object TIME_CREATED | Select-Object -First 1
+        }
+
+        if ($childStart) {
+            $eventTime = [DateTime]::FromFileTimeUtc([long] $childStart.TIME_CREATED).ToString('HH:mm:ss.fff')
+            $label = "$($childStart.ProcessName) pid=$($childStart.ProcessId) parent=$LauncherId"
+            Write-Host "NSIS trace: $eventTime UTC $label started"
+            if ($childExit) {
+                $eventTime = [DateTime]::FromFileTimeUtc([long] $childExit.TIME_CREATED).ToString('HH:mm:ss.fff')
+                Write-Host "NSIS trace: $eventTime UTC $label exited with $($childExit.ExitStatus)"
+            } else {
+                Write-Host 'NSIS trace: child exit event was not observed in the collection window'
+            }
+        } else {
+            Write-Host 'NSIS trace: no child process start observed in the collection window'
+        }
+    }
+    $phases = @()
+    if (Test-Path -LiteralPath $TraceFile) {
+        $phases = @(Get-Content -LiteralPath $TraceFile)
+        $phases | ForEach-Object { Write-Host "NSIS trace: $_" }
+    } else {
+        Write-Host 'NSIS trace: no uninstall hook record observed'
+    }
+    [pscustomobject]@{
+        LauncherId = $LauncherId
+        ChildStart = $childStart
+        ChildExit = $childExit
+        Phases = $phases
+    }
+}
+
+function Assert-UninstallerTrace($Trace) {
+    if (-not $Trace -or -not $Trace.LauncherId) { Fail 'the uninstall trace control did not capture the launcher' }
+    if (-not $Trace.ChildStart) { Fail 'the uninstall trace control did not capture the child start' }
+    if (-not $Trace.ChildExit) { Fail 'the uninstall trace control did not capture the matching child exit' }
+    if ($null -eq $Trace.ChildExit.ExitStatus -or $Trace.ChildExit.ExitStatus -ne 0) {
+        Fail "the uninstall trace control expected child exit code 0, got $($Trace.ChildExit.ExitStatus)"
+    }
+    $prefix = "pid=$($Trace.ChildStart.ProcessId) "
+    $expected = @(
+        'entered pre-uninstall'
+        'passed help gate'
+        'leaving pre-uninstall for Tauri cleanup'
+        'entered post-uninstall'
+        'leaving post-uninstall'
+    ) | ForEach-Object { "$prefix$_" }
+    $phases = @($Trace.Phases | Where-Object { $_.StartsWith($prefix) })
+    if (($phases -join "`n") -cne ($expected -join "`n")) {
+        Fail "the uninstall trace control did not capture the expected hook sequence for child $($Trace.ChildStart.ProcessId)"
+    }
+}
+
+function Invoke-Uninstaller([string] $Directory) {
+    $remove = Join-Path $Directory 'uninstall.exe'
+    $traceId = [Security.Cryptography.RandomNumberGenerator]::GetInt32(1, [int]::MaxValue)
+    $traceName = "torrplay-uninstall-trace-$traceId"
+    $traceFile = Join-Path ([IO.Path]::GetTempPath()) "$traceName.log"
+    if (Test-Path -LiteralPath $traceFile) { Fail "the uninstall trace file already exists at $traceFile" }
+    $sources = @()
+    $job = $null
+    $launcherId = 0
+    $workerId = 0
+    $trace = $null
+    $launcherSucceeded = $false
+    $childTimedOut = $false
+    $uninstallTimeoutSeconds = 60
+    try {
+        foreach ($kind in 'Start', 'Stop') {
+            $source = "$traceName-$kind"
+            try {
+                $query = "SELECT * FROM Win32_Process${kind}Trace"
+                # A PID can be reused in another session, and the stop
+                # provider can omit the original parent or session.
+                Register-CimIndicationEvent -Query $query -SourceIdentifier $source | Out-Null
+                $sources += $source
+            } catch {
+                Write-Warning "NSIS process $kind tracing unavailable: $_"
+            }
+        }
+
+        # The native launcher can exit before Start-Process attaches its job.
+        # Keep tracing independently of how long the launcher wait lasts.
+        $job = Start-Job -ArgumentList $remove, $traceId -ScriptBlock {
+            $ErrorActionPreference = 'Stop'
+            $env:TORRPLAY_NSIS_UNINSTALL_TRACE_ID = $args[1].ToString([Globalization.CultureInfo]::InvariantCulture)
+            $PID
+            $launcher = Start-Process -FilePath $args[0] -ArgumentList '/S' -Wait -PassThru
+            [pscustomobject]@{ Id = $launcher.Id; ExitCode = $launcher.ExitCode }
+        }
+        $uninstallClock = [Diagnostics.Stopwatch]::StartNew()
+        if (-not (Wait-Job -Job $job -Timeout $uninstallTimeoutSeconds)) { Fail "the uninstaller at $remove did not exit" }
+        $workerId, $launcher = Receive-Job -Job $job -Keep
+        $launcherId = $launcher.Id
+        Write-Host "NSIS trace: launcher pid=$launcherId exited with $($launcher.ExitCode), install=$Directory"
+        if ($launcher.ExitCode -ne 0) { Fail "the uninstaller launcher at $remove exited with $($launcher.ExitCode)" }
+        $launcherSucceeded = $true
+    } finally {
+        try {
+            if ($job -and -not $workerId) {
+                $workerId = Receive-Job -Job $job -Keep -ErrorAction SilentlyContinue | Select-Object -First 1
+            }
+            if ($launcherSucceeded) {
+                $childTimedOut = Wait-UninstallerChild $sources $traceFile $launcherId $uninstallClock ($uninstallTimeoutSeconds * 1000)
+            }
+        } catch {
+            Write-Warning "Could not wait for the NSIS uninstall child: $_"
+        }
+        try {
+            $trace = Write-UninstallerTrace $sources $traceFile $launcherId $workerId
+        } catch {
+            Write-Warning "Could not read NSIS uninstall trace: $_"
+        } finally {
+            if ($job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+            foreach ($source in $sources) {
+                Unregister-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
+                Remove-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath $traceFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($childTimedOut) { Fail "the uninstaller child for $Directory did not exit within $uninstallTimeoutSeconds seconds" }
+    $trace
 }
 
 function Uninstall-TestApplication(
     [string] $Directory = $installDirectory,
     [switch] $KeepHelpShortcuts,
-    [scriptblock] $AfterStart
+    [scriptblock] $AfterStart,
+    [switch] $CaptureTrace
 ) {
+    $trace = $null
     $executable = Join-Path $Directory 'torrplay-desktop.exe'
     if ($AfterStart) {
         Invoke-StagedUninstaller $Directory $AfterStart
     } else {
-        Invoke-Uninstaller $Directory
+        $trace = Invoke-Uninstaller $Directory
     }
     if (-not (Wait-Until { -not (Test-Path -Path $uninstallKey) -and -not (Test-Path -LiteralPath $executable) } 60)) {
         $registered = Test-Path -Path $uninstallKey
@@ -294,6 +511,7 @@ function Uninstall-TestApplication(
         Fail "the uninstaller left $Directory or a Help shortcut"
     }
     Assert-NotInstalled 'after the uninstall' -KeepHelpShortcuts:$KeepHelpShortcuts
+    if ($CaptureTrace) { $trace }
 }
 
 function Remove-TestShortcuts {
@@ -573,7 +791,7 @@ try {
     $running = $null
 
     Write-Host '== uninstall'
-    Uninstall-TestApplication
+    $uninstallTrace = Uninstall-TestApplication -CaptureTrace
 
     Write-Host '== offline help in a custom installation'
     $customDirectory = Join-Path $data 'TorrPlay Média 雪'
@@ -644,7 +862,7 @@ try {
     if ($code -ne 0) { Fail "the setup in the new directory exited with $code" }
     Assert-OfflineHelp $customDirectory $version $data
 
-    Invoke-Uninstaller $oldDirectory
+    $null = Invoke-Uninstaller $oldDirectory
     if (Test-Path -LiteralPath $oldDirectory) { Fail "the old uninstaller left $oldDirectory" }
     $oldDirectory = $null
     Assert-OfflineHelp $customDirectory $version $data
@@ -770,7 +988,7 @@ try {
     if ($code -ne 0) { Fail "the install for the locked shortcut test exited with $code" }
     $lockedLink = [IO.File]::Open($preferredLink, 'Open', 'Read', 'Read')
     try {
-        Invoke-Uninstaller $customDirectory
+        $null = Invoke-Uninstaller $customDirectory
         # The uninstaller removes its directory before writing the retired state.
         if (-not (Wait-Until {
             -not (Test-Path -LiteralPath $customDirectory) -and
@@ -836,7 +1054,7 @@ try {
         foreach ($directory in @($oldDirectory, $testInstallDirectory)) {
             if (-not $directory -or -not (Test-Path -LiteralPath (Join-Path $directory 'uninstall.exe'))) { continue }
             try {
-                Invoke-Uninstaller $directory
+                $null = Invoke-Uninstaller $directory
             } catch {
                 Write-Warning "Could not uninstall the test installation at ${directory}: $_"
             }
@@ -867,4 +1085,8 @@ try {
     }
 }
 if (Test-Path -LiteralPath $settings) { Fail 'desktop startup settings remained after the test' }
+# Check the known-success trace after all functional assertions so missing
+# telemetry cannot hide an uninstall or cleanup failure.
+Write-Host '== verify the normal NSIS uninstall trace'
+Assert-UninstallerTrace $uninstallTrace
 Write-Host 'all installer tests passed'
