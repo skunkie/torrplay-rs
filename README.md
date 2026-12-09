@@ -28,10 +28,16 @@ server, the [web client](docs/adr/0011-web-client.md), and its standalone demo.
 - Serves the library to televisions as a DLNA media server, to Stremio as an
   addon, and to assistants as an MCP server.
 - Protects the API with a password, scoped access tokens, and playback
-  tokens; until a password is set, it answers only local networks.
+  tokens. Without a password, TorrPlay determines local access from the
+  socket peer address. See the guidance for
+  [Docker forwarding and reverse proxies](docs/development.md#running-the-docker-image).
 - Reports statistics, Prometheus metrics, and log records.
 
 ## Running it
+
+Build the [web client](docs/development.md#web-client) first. The default
+release build embeds the generated `client/dist` bundle. Then run the
+server from the repository root.
 
 ```bash
 cargo run --release -p torrplay
@@ -42,9 +48,11 @@ The API listens on port 8642 on every interface, and
 lists the options; the [development guide](docs/development.md) describes
 them.
 
-With the [web client built](docs/development.md#web-client), open
-<http://localhost:8642/> for the client or <http://localhost:8642/demo> for
-the standalone demo.
+Open <http://localhost:8642/> for the web client or
+<http://localhost:8642/demo> for the standalone demo.
+
+For Docker, see how to [build the image](docs/development.md#docker-image-builds)
+and [run it with Compose or the Docker CLI](docs/development.md#running-the-docker-image).
 
 ## Documentation
 

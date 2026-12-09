@@ -48,15 +48,42 @@ jobs:
           name: web-client-dist
           path: client/dist
       - name: Build the service
-        run: cargo build --release --locked -p torrplay
+        env:
+          SERVICE_ARCH: ${{ inputs.arch }}
+        run: |
+          web=$(bash scripts/hash-docker-web-bundle.sh client/dist)
+          cargo build --release --locked -p torrplay
+          test "$web" = "$(bash scripts/hash-docker-web-bundle.sh client/dist)"
+          binary=$(sha256sum < target/release/torrplay | cut -d ' ' -f 1)
+          jq -n --arg arch "$SERVICE_ARCH" --arg revision "$(git rev-parse HEAD)" \
+            --arg binary "$binary" --arg web "$web" --arg caller "$GITHUB_WORKFLOW_REF" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" --arg job "$GITHUB_JOB" '
+              {architecture:$arch, revision:$revision, service_sha256:$binary, web_bundle_sha256:$web,
+               workflow:{path:".github/workflows/ubuntu-packages.yml", caller_ref:$caller,
+                         run_id:$run, attempt:$attempt, job:$job}}
+            ' > target/release/ubuntu-service-build.json
+      - name: Build the local Docker test seeder
+        run: cargo build --release --locked -p torrplay-bench
       - name: Upload the service executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: torrplay-ubuntu-24.04-${{ inputs.arch }}
-          path: target/release/torrplay
+          path: |
+            target/release/torrplay
+            target/release/ubuntu-service-build.json
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
+          overwrite: ${{ github.run_attempt > 1 }}
+      - name: Upload the local Docker test seeder
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: torrplay-docker-seeder-${{ inputs.arch }}
+          path: target/release/torrplay-bench
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          overwrite: ${{ github.run_attempt > 1 }}
 
   service-package:
     name: Build and test the service packages

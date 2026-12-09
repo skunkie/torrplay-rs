@@ -24,6 +24,7 @@ pub fn all() -> Vec<FixtureSpec> {
 pub fn by_name(name: &str) -> anyhow::Result<FixtureSpec> {
     all()
         .into_iter()
+        .chain([catalog::oversized_piece()])
         .find(|spec| spec.id == name)
         .with_context(|| format!("no benchmark fixture is named {name}"))
 }
@@ -128,6 +129,7 @@ mod tests {
     fn fixtures_are_found_by_name() {
         assert_eq!(by_name("bench-video").unwrap().files().len(), 1);
         assert_eq!(by_name("bench-episodes").unwrap().files().len(), 4);
+        assert_eq!(by_name("oversized-piece").unwrap().files().len(), 1);
         assert!(by_name("single-small").is_err());
     }
 

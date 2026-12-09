@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+set -eu
+listen=${TORRPLAY_LISTEN:-[::]:8642}
+address=${1:-127.0.0.1:${listen##*:}}
+exec curl --fail --silent --show-error --max-time 2 --noproxy '*' \
+    "http://$address/readyz" >/dev/null

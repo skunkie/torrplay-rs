@@ -101,7 +101,11 @@ jobs:
         run: |
           test "$(shellcheck --version | sed -n 's/^version: //p')" = "${SHELLCHECK_VERSION#v}"
           "${RUNNER_TEMP}/actionlint" -color
-          shellcheck scripts/*.sh packaging/linux/preinst
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+          sh -n packaging/docker/torrplay-ready
+          shellcheck scripts/*.sh packaging/linux/preinst packaging/docker/torrplay-ready
 
   service:
     name: Linux service files
@@ -291,6 +295,84 @@ jobs:
       runner: ${{ matrix.os }}
       pandoc-sha256: ${{ matrix.pandoc-sha256 }}
       references-ready: ${{ needs.package-references.result == 'success' }}
+
+  docker-amd64:
+    name: Docker image (amd64)
+    needs: ubuntu-packages
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      arch: amd64
+      service-arch: x86_64
+      runner: ubuntu-24.04
+
+  docker-arm64:
+    name: Docker image (arm64)
+    needs: ubuntu-packages
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      arch: arm64
+      service-arch: arm64
+      runner: ubuntu-24.04-arm
+
+  docker-index:
+    name: Docker index (${{ matrix.arch }})
+    needs: [docker-amd64, docker-arm64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            service-arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            service-arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.docker-amd64.outputs.artifact-id }}
+          path: target/docker-platforms/amd64
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.docker-arm64.outputs.artifact-id }}
+          path: target/docker-platforms/arm64
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-notices
+          path: target/package-notices
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: torrplay-ubuntu-24.04-${{ matrix.service-arch }}
+          path: target/release
+      - name: Install the pinned OCI copy tool
+        run: bash scripts/install-ci-skopeo.sh
+      - name: Verify the OCI index on the native architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+          AMD64_ARTIFACT_ID: ${{ needs.docker-amd64.outputs.artifact-id }}
+          AMD64_ATTEMPT: ${{ needs.docker-amd64.outputs.attempt }}
+          ARM64_ARTIFACT_ID: ${{ needs.docker-arm64.outputs.artifact-id }}
+          ARM64_ATTEMPT: ${{ needs.docker-arm64.outputs.attempt }}
+        run: |
+          bash scripts/test-docker-index.sh "$ARCH" target/docker-platforms/amd64 \
+            target/docker-platforms/arm64 target/docker-index
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: torrplay-docker-index-${{ matrix.arch }}-attempt-${{ github.run_attempt }}
+          path: target/docker-index
+          if-no-files-found: error
+          retention-days: 30
 
   fedora:
     name: Fedora (${{ matrix.arch }})
