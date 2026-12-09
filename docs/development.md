@@ -2152,7 +2152,8 @@ supported platforms and packaging are defined. Release delivery should:
 5. Publish through a dedicated job with narrowly scoped write permissions.
 6. Support a manual build-only dry run that does not publish.
 
-Container delivery can follow once the runtime dependencies, exposed ports,
-health checks, data ownership, and persistent volumes are specified. Add
-platform packaging as supported targets become testable. Deployment requires
-a concrete hosting target; this prototype does not yet define one.
+[ADR 18](adr/0018-docker-delivery.md) defines Docker delivery, including
+runtime dependencies, exposed ports, health checks, data ownership,
+persistent volumes, and release checks. Add platform packaging as supported
+targets become testable. Deployment requires a concrete hosting target;
+this prototype does not yet define one.
