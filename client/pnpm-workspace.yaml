@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+saveExact: true
+engineStrict: true
