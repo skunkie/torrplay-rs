@@ -3,35 +3,44 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Builds a disk image containing the macOS application and CLI.
-# Run from the repository root with Xcode 26, the Tauri CLI, cargo-about,
-# dmgbuild, the built web client, and staged offline help.
-# The universal build needs both Rust macOS targets. A native TorrPlayer
-# bundle selects the build host's architecture. A universal bundle keeps both. Set
-# TORRPLAY_NOTICES_FILE to package a prebuilt third-party notice.
+# Builds the macOS application and CLI.
+# Run from the repository root with Xcode 26, the Tauri CLI, the built
+# web client, and staged offline Help. Install dmgbuild for DMG output.
+# Install cargo-about to generate notices, or set TORRPLAY_NOTICES_FILE
+# to use a prebuilt notice. A universal TorrPlayer bundle requires
+# combined notices through TORRPLAY_NOTICES_FILE.
+# A universal build needs both Rust macOS targets. A native TorrPlayer
+# bundle selects the build host's architecture.
 #
 #   scripts/build-application-macos.sh target/dmg/TorrPlay.dmg
+#   scripts/build-application-macos.sh --app-only target/TorrPlay.zip
 
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 2 ]]; then
-  echo "usage: $0 DMG [TorrPlayer.app]" >&2
+if [[ $# -lt 1 || $# -gt 2 || ( $1 == --app-only && $# != 2 ) ]]; then
+  echo "usage: $0 DMG [TorrPlayer.app] | --app-only APP_ZIP" >&2
   exit 2
 fi
+app_only=false
 out=$1
 companion=${2:-}
+if [[ "$1" == --app-only ]]; then
+  app_only=true
+  out=$2
+  companion=
+fi
 [[ ! -d $out ]] || {
-  echo "the DMG output path is a directory: $out" >&2
+  echo "the output path is a directory: $out" >&2
   exit 2
 }
 [[ $(uname -s) == Darwin && -f client/dist/index.html ]] || {
   echo "run on macOS after building the web client" >&2
   exit 1
 }
-command -v dmgbuild >/dev/null || {
+if [[ "$app_only" == false ]] && ! command -v dmgbuild >/dev/null; then
   echo "install dmgbuild from packaging/macos/dmg-requirements.txt" >&2
   exit 1
-}
+fi
 python3 scripts/check-reference.py --macos-help target/reference/macos/help/index.html
 
 # Sharing the target directory lets Cargo reuse the engine and server built
@@ -124,16 +133,9 @@ app="target/$macos_target/release/bundle/macos/TorrPlay.app"
   echo "the bundler did not make $app" >&2
   exit 1
 }
-if [[ -n "$companion" ]]; then
-  helpers="$app/Contents/Helpers"
-  mkdir -p "$helpers"
-  ditto "$companion" "$helpers/TorrPlayer.app"
-  codesign --force --sign - --timestamp=none --preserve-metadata=identifier,entitlements,flags "$app"
-  codesign --verify --deep --strict "$app"
+if [[ "$app_only" == true ]]; then
+  mkdir -p "$(dirname "$out")"
+  ditto -c -k --keepParent "$app" "$out"
+else
+  bash scripts/package-application-macos.sh "$out" "$app" "$companion"
 fi
-mkdir -p "$(dirname "$out")"
-staging=$(mktemp -d "$(dirname "$out")/.torrplay-dmg.XXXXXX")
-trap 'rm -rf "$staging"' EXIT
-dmgbuild -s packaging/macos/dmg-settings.py -D app="$app" TorrPlay "$staging/TorrPlay.dmg"
-mv -f "$staging/TorrPlay.dmg" "$out"
-echo "$out"
