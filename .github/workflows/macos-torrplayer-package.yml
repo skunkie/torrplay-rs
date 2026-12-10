@@ -26,10 +26,19 @@ permissions:
 jobs:
   build:
     runs-on: ${{ inputs.macos15 && (inputs.intel && 'macos-15-intel' || 'macos-15') || (inputs.intel && 'macos-26-intel' || 'macos-26') }}
-    timeout-minutes: ${{ (inputs.intel || inputs.validation || inputs.macos15) && 90 || 60 }}
+    # A cold Intel build can spend most of 90 minutes on TorrPlayer alone,
+    # before compiling the desktop app and testing the disk image.
+    timeout-minutes: ${{ (inputs.intel && !inputs.companion_only) && 180 || (inputs.intel || inputs.validation || inputs.macos15) && 90 || 60 }}
     env:
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       RUSTUP_AUTO_INSTALL: "0"
+      CARGO_BUILD_WARNINGS: warn
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+      CARGO_TERM_COLOR: always
+      CARGO_UNSTABLE_SPARSE_REGISTRY: "true"
+      RUST_BACKTRACE: short
       HOMEBREW_NO_AUTO_UPDATE: "1"
       PLAYER_ARCH: ${{ inputs.intel && 'x86_64' || 'arm64' }}
       PLAYER_TARGET: ${{ inputs.intel && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
@@ -54,19 +63,19 @@ jobs:
           printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install --no-self-update
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      # Rustup already installed the toolchain. Restore the cache directly to
+      # avoid compiling Bash from source on Intel runners without bottles.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: false
-          build-warnings: warn
           # Cargo can reuse compiled dependencies across deployment targets.
-          cache-key: ${{ inputs.macos15 && 'macos-15' || '' }}
+          key: ${{ inputs.macos15 && 'macos-15' || '' }}
           # Standalone validation restores the caches written by regular CI on main.
-          cache-save-if: ${{ github.ref == 'refs/heads/main' && !inputs.validation }}
-          cache-workspaces: |
+          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.validation }}
+          workspaces: |
             . -> target
             player -> ../target/gpui-player
       - name: Prepare the native toolchain
-        # Rust setup installs Bash before this step and can use the Homebrew API.
         shell: bash
         env:
           HOMEBREW_NO_INSTALL_FROM_API: "1"

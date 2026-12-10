@@ -10,6 +10,12 @@ use std::path::Path;
 const BUNDLE: &str = "../../client/dist";
 
 fn main() {
+    if let (true, Ok(target)) = (
+        std::env::var_os("CARGO_FEATURE_HEAP_PROFILING").is_some(),
+        std::env::var("TARGET"),
+    ) {
+        println!("cargo::rustc-env=TORRPLAY_PROFILER_TARGET={target}");
+    }
     println!("cargo::rerun-if-changed={BUNDLE}");
     // Debug builds read the bundle at run time, so it may be missing.
     let embeds = std::env::var_os("CARGO_FEATURE_CLIENT").is_some()

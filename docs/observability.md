@@ -129,9 +129,9 @@ The files are JSON lines in the data directory's `logs/` folder:
 `torrplay.jsonl`, renamed to `torrplay.1.jsonl` when the next record would
 take it past 8 MiB, each older file moving up one number, with at most 4
 files kept, so they hold at most 32 MiB. They survive restarts, so the
-records before a crash or a failed start are still there, and they are what
-a desktop or Android build, whose standard error nobody sees, can attach to
-a bug report. The text format on standard error does not change them.
+records before a crash or a failed start are still available for bug
+reports, including for desktop launches without a terminal. The text
+format on standard error does not change the files.
 
 - **Never blocking.** A background thread writes the files, through a queue
   of 1024 records. When the queue is full or the disk fails, records are
@@ -212,6 +212,7 @@ of series stays bounded.
 | `torrplay_streamed_bytes_total` | counter | | File content sent in streams. |
 | `torrplay_cache_capacity_bytes` | gauge | | The cache capacity in effect. |
 | `torrplay_cache_usage_bytes` | gauge | | Bytes counted against the capacity. |
+| `torrplay_cache_resident_bytes` | gauge | | Bytes in resident piece buffers, excluding reservations, reusable buffers, and buffers awaiting teardown. |
 | `torrplay_cache_pinned_bytes` | gauge | | Resident pieces covered by a pinned range. |
 | `torrplay_cache_evictions_total` | counter | | Pieces evicted. |
 | `torrplay_piece_wait_seconds` | histogram | `outcome`: `ready`, `timed_out`, `canceled` | How long a reader waited for a missing piece, observed when the wait ends. |
@@ -237,6 +238,103 @@ of series stays bounded.
   `/api/v1/torrents/{torrent_id}`, including the DLNA and Stremio routes, or
   `unmatched`. `method` is the request method for the methods any route
   serves, `SUBSCRIBE` and `UNSUBSCRIBE` included, and `other` for the rest.
+
+## Heap profiling
+
+Build the standalone server with the `heap-profiling` Cargo feature, or
+add the same feature to the embedded desktop build. Create a separate
+profiler token before startup. On Unix, create its file with owner-only
+permissions. On Windows, restrict the file ACL to the operator and
+the account that runs TorrPlay. The token file contains 64 lowercase hex
+digits with an optional line ending. In a Unix terminal, run this Bash
+example to create a fresh private directory and start TorrPlay in the
+foreground. Copy the printed directory path for the second terminal.
+
+```bash
+(
+  set -e
+  umask 077
+  profile_dir=$(mktemp -d "$HOME/torrplay-profiler.XXXXXXXX")
+  openssl rand -hex 32 > "$profile_dir/token"
+  printf 'Profiler directory: %s\n' "$profile_dir"
+  CARGO_PROFILE_RELEASE_DEBUG=1 \
+  TORRPLAY_PROFILER_TOKEN_FILE="$profile_dir/token" \
+    cargo run --release -p torrplay --no-default-features --features heap-profiling
+)
+```
+
+Set `TORRPLAY_PROFILER_TOKEN_FILE` in the service startup environment
+when running as a service. On Windows, set the token path and optional
+port in `%ProgramData%\TorrPlay\torrplay.env`, which takes precedence
+over the service process environment. Without a token path, sampling and
+the listener stay off. The listener binds only to IPv4 loopback and
+uses port 8643 by default.
+`TORRPLAY_PROFILER_PORT` changes the port and requires a token file.
+Setting a port alone fails startup in a profiling-enabled build. Port
+zero asks the OS to assign a port, which TorrPlay logs at startup.
+
+To rotate the token, replace the private file and restart TorrPlay.
+To disable profiling, remove both profiler settings and restart. Keep
+reports private. Module paths, addresses and process identifiers can
+reveal details of the host. Remove reports after diagnosis.
+
+Request `GET /debug/pprof/heap` on that listener with the profiler token
+in the Bearer authorization header. The profiler serves a gzip-compressed
+pprof file independently of the application password. Once TorrPlay is
+listening, run the following in a second Bash terminal as the same user.
+Paste the directory path at the prompt. Each run creates a private capture
+directory and passes the header through standard input so the token stays
+out of curl's command-line arguments.
+
+```bash
+(
+  set -eo pipefail
+  umask 077
+  IFS= read -r -p 'Profiler directory: ' profile_dir
+  token=$(cat "${profile_dir:?}/token")
+  capture_dir=$(mktemp -d "$profile_dir/capture.XXXXXXXX")
+  printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    curl --config - --noproxy 127.0.0.1 --fail --output "$capture_dir/heap.pb.gz" \
+      http://127.0.0.1:8643/debug/pprof/heap
+  pprof -top "$capture_dir/heap.pb.gz"
+)
+```
+
+After stopping this example server, delete the private directory, including
+its token and captures.
+
+The profile reports unscaled bytes from sampled live Rust allocations.
+Each thread samples when it crosses 64 KiB of allocations. Large allocations
+are more likely to be sampled. The pprof comment and the bundle's
+`sampling` object distinguish cumulative drops from full stacks.
+`dropped_since_startup` counts samples rejected by a full bucket.
+`possibly_truncated_live_stacks` counts live stacks reaching `max_frames`
+(16). Even with zero drops, an older caller may be missing.
+
+The profile records module load addresses and available identifiers for
+offline symbolization. The example build retains limited debug information
+for source locations. Keep the unstripped binary and any separate debug
+symbols, such as the matching PDB on Windows or dSYM on macOS.
+
+For the accompanying diagnostics, request `GET /debug/pprof/bundle` with
+the same authorization header. Save the response as `profile.zip`. It
+contains `heap.pb.gz` and `metadata.json` and is capped at 393 KiB. The
+metadata includes the process and run IDs, version, loaded build ID, build
+target, capture time, sampling period, cache charges, and platform memory
+measurements. An unavailable OS measurement is JSON null. A bundle
+request returns HTTP 503 when the cache is starting or busy. Cache totals
+are capacity charges. They include reservations and heap buffers, with
+retained and teardown charges shown separately as subsets. The heap-backed
+piece cache reports zero mapped cache bytes.
+
+One request owns the capture slot through delivery. Another
+capture returns HTTP 503. The capture deadline is one second and the
+delivery deadline is 30 seconds, measured before sending response headers.
+An interrupted delivery releases the report and the slot when the
+connection closes. Shutdown cancels delivery and waits up to two seconds
+for report tasks. Native observations hold no report resources after a
+capture times out. If an OS call is still running, new capture requests
+receive HTTP 503 until it returns.
 
 ## MCP
 

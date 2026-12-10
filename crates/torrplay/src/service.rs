@@ -74,6 +74,10 @@ mod windows {
     /// the executable's name.
     pub fn main(arguments: Vec<String>) -> ExitCode {
         let prepared = prepare(arguments);
+        #[cfg(feature = "heap-profiling")]
+        if let Ok((config, _)) = &prepared {
+            config.profiler.enable_startup_sampling();
+        }
         match PREPARED.lock() {
             Ok(mut slot) => *slot = Some(prepared),
             Err(poisoned) => *poisoned.into_inner() = Some(prepared),
@@ -141,6 +145,10 @@ mod windows {
         if config.data_dir.is_none() {
             config.data_dir = Some(directory);
         }
+        #[cfg(feature = "heap-profiling")]
+        {
+            config.profiler = profiler_settings(&settings, |name| std::env::var_os(name));
+        }
         // The service has no terminal, so JSON unless the settings say otherwise.
         let format = torrplay::log_format(
             config.log_format,
@@ -149,6 +157,38 @@ mod windows {
         )
         .map_err(|error| error.to_string())?;
         Ok((config, format))
+    }
+
+    #[cfg(feature = "heap-profiling")]
+    fn profiler_settings(
+        settings: &SettingsFile,
+        mut environment: impl FnMut(&str) -> Option<OsString>,
+    ) -> torrplay::ProfilerSettings {
+        torrplay::ProfilerSettings::from_lookup(|name| {
+            settings
+                .get(name)
+                .map(OsString::from)
+                .or_else(|| environment(name))
+        })
+    }
+
+    #[cfg(all(test, feature = "heap-profiling"))]
+    #[test]
+    fn service_profiler_settings_prefer_the_file_and_fall_back_to_environment() {
+        const TOKEN: &str = "TORRPLAY_PROFILER_TOKEN_FILE";
+        const PORT: &str = "TORRPLAY_PROFILER_PORT";
+        let environment = |name: &str| match name {
+            TOKEN => Some("environment.token".into()),
+            PORT => Some("8643".into()),
+            _ => None,
+        };
+        let file = SettingsFile::parse("TORRPLAY_PROFILER_TOKEN_FILE=service.token\n");
+        let expected = torrplay::ProfilerSettings::from_lookup(|name| match name {
+            TOKEN => Some("service.token".into()),
+            PORT => Some("8643".into()),
+            _ => None,
+        });
+        assert_eq!(profiler_settings(&file, environment), expected);
     }
 
     fn service_main(arguments: Vec<OsString>) {

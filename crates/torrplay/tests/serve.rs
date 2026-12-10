@@ -452,6 +452,13 @@ async fn an_engine_that_cannot_start_stops_the_application() -> anyhow::Result<(
     let config = EngineConfig::new(folder.path().to_path_buf(), network);
     let (store, contents) = torrplay_store::Store::open(&folder.path().join("data"))?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
+    #[cfg(feature = "heap-profiling")]
+    let profiler_stop = tokio_util::sync::CancellationToken::new();
+    let options = torrplay::ServeOptions {
+        #[cfg(feature = "heap-profiling")]
+        profiler_stop: Some(profiler_stop.clone()),
+        ..torrplay::ServeOptions::default()
+    };
     let result = bounded(
         "the failed start",
         torrplay::serve(
@@ -459,12 +466,17 @@ async fn an_engine_that_cannot_start_stops_the_application() -> anyhow::Result<(
             LibrqbitEngine::new(config),
             store,
             contents,
-            torrplay::ServeOptions::default(),
+            options,
             ShutdownTimings::default(),
             torrplay::StopRequests::new(std::future::pending()),
         ),
     )
     .await?;
+    #[cfg(feature = "heap-profiling")]
+    assert!(
+        profiler_stop.is_cancelled(),
+        "engine failure cancels the profiler"
+    );
     let error = result.expect_err("the peer port is taken");
     assert!(
         format!("{error:#}").contains("the engine did not start"),

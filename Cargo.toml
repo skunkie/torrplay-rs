@@ -17,6 +17,7 @@ members = [
     "crates/torrplay-mcp",
     "crates/torrplay-media",
     "crates/torrplay-msi",
+    "crates/torrplay-profiler",
     "crates/torrplay-stremio",
     "crates/torrplay-server",
     "crates/torrplay-settings-file",
