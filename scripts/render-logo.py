@@ -324,20 +324,15 @@ def player_glyph(palette):
     )
 
 
-def icon_composer(layer_name, *, dark_background):
+def icon_composer(layer_name):
     """The icon.json, in the form Icon Composer writes: a system-colored tile
     and one glass layer whose image follows the appearance, opaque, so the
     pale empty pieces stay visible on the light tile."""
-    background = {"fill": "system-light"}
-    if dark_background:
-        background = {
-            "fill-specializations": [
-                {"value": "system-light"},
-                {"appearance": "dark", "value": "system-dark"},
-            ],
-        }
     return {
-        **background,
+        "fill-specializations": [
+            {"value": "system-light"},
+            {"appearance": "dark", "value": "system-dark"},
+        ],
         "groups": [
             {
                 "layers": [
@@ -359,13 +354,13 @@ def icon_composer(layer_name, *, dark_background):
     }
 
 
-def write_icon_composer(bundle, artwork, layer_name, *, dark_background=False):
+def write_icon_composer(bundle, artwork, layer_name):
     assets = bundle / "Assets"
     assets.mkdir(parents=True, exist_ok=True)
     (assets / "light.svg").write_text(artwork(LIGHT), encoding="utf-8")
     (assets / "dark.svg").write_text(artwork(DARK), encoding="utf-8")
     (bundle / "icon.json").write_text(
-        json.dumps(icon_composer(layer_name, dark_background=dark_background), indent=2) + "\n", encoding="utf-8"
+        json.dumps(icon_composer(layer_name), indent=2) + "\n", encoding="utf-8"
     )
 
 
@@ -399,9 +394,7 @@ def main():
     frames[-1].save(DESKTOP / "help.ico", sizes=[(size, size) for size in sizes],
                     append_images=frames[:-1])
     write_icon_composer(DESKTOP / "icon.icon", glyph, "pieces")
-    write_icon_composer(
-        DESKTOP / "torrplayer.icon", player_glyph, "grid and play", dark_background=True
-    )
+    write_icon_composer(DESKTOP / "torrplayer.icon", player_glyph, "grid and play")
 
 
 if __name__ == "__main__":
