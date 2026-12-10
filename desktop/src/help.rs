@@ -10,21 +10,39 @@ use std::path::{Path, PathBuf};
 use tauri::AppHandle;
 
 #[cfg(any(target_os = "macos", test))]
-fn bundle_help_candidate(executable: &Path) -> Option<PathBuf> {
+const MACOS_HELP_BUNDLE: &str = "TorrPlay Help.app";
+
+#[cfg(any(target_os = "macos", test))]
+fn application_contents(executable: &Path) -> Option<&Path> {
     let binary_dir = executable.parent()?;
     let contents = binary_dir.parent()?;
     if binary_dir.file_name()? != "MacOS" || contents.file_name()? != "Contents" {
         return None;
     }
-    Some(contents.join("Resources/help/index.html"))
+    Some(contents)
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn bundle_help_candidate(executable: &Path) -> Option<PathBuf> {
+    Some(application_contents(executable)?.join("Resources/help/index.html"))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_help_bundle() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
+    Some(
+        application_contents(&executable)?
+            .join("Helpers")
+            .join(MACOS_HELP_BUNDLE),
+    )
+}
+
+#[cfg(any(all(target_os = "macos", feature = "engine"), test))]
 fn bundle_help_path(executable: &Path) -> Option<PathBuf> {
     bundle_help_candidate(executable).filter(|path| path.is_file())
 }
 
-#[cfg(all(target_os = "macos", feature = "engine"))]
+#[cfg(all(target_os = "macos", any(feature = "engine", feature = "macos-help")))]
 pub(crate) fn macos_help_candidate() -> Option<PathBuf> {
     bundle_help_candidate(&std::env::current_exe().ok()?.canonicalize().ok()?)
 }
@@ -107,6 +125,19 @@ pub(crate) fn open_help(_app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_macos_help_guide_in_the_viewers_own_bundle() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let help = directory.path().join(MACOS_HELP_BUNDLE).join("Contents");
+        let executable = help.join("MacOS/torrplay-help");
+        let english = help.join("Resources/help/index.html");
+        std::fs::create_dir_all(help.join("MacOS"))?;
+        std::fs::create_dir_all(help.join("Resources/help"))?;
+        std::fs::write(&english, "English Help")?;
+        assert_eq!(bundle_help_path(&executable), Some(english));
+        Ok(())
+    }
 
     #[test]
     fn help_is_found_in_a_moved_bundle_with_resources() -> anyhow::Result<()> {

@@ -133,6 +133,56 @@ app="target/$macos_target/release/bundle/macos/TorrPlay.app"
   echo "the bundler did not make $app" >&2
   exit 1
 }
+# Build the same viewer without the server and give it its own Dock identity.
+# Build in a separate target directory so this binary can never replace the
+# default application binary in the Tauri bundle.
+help_app="$app/Contents/Helpers/TorrPlay Help.app"
+help_contents="$help_app/Contents"
+help_target_dir="$CARGO_TARGET_DIR/macos-help"
+mkdir -p "$help_contents/MacOS" "$help_contents/Resources/help/ru"
+help_binaries=()
+for target in "${build_targets[@]}"; do
+  cargo build --release --locked --manifest-path desktop/Cargo.toml \
+    --target-dir "$help_target_dir" --target "$target" --no-default-features --features macos-help
+  help_binaries+=("$help_target_dir/$target/release/torrplay-desktop")
+done
+help_binary="$help_contents/MacOS/torrplay-help"
+if [[ "${#help_binaries[@]}" == 2 ]]; then
+  lipo -create "${help_binaries[@]}" -output "$help_binary"
+else
+  cp "${help_binaries[0]}" "$help_binary"
+fi
+chmod 755 "$help_binary"
+cp desktop/icons/help.icns "$help_contents/Resources/Help.icns"
+# Launch Services may translocate the Help app independently of TorrPlay.
+# Seal a copy of both guides inside Help and keep the outer recovery copies.
+for guide in index.html ru/index.html; do
+  cp "$app/Contents/Resources/help/$guide" "$help_contents/Resources/help/$guide"
+done
+python3 - "$app/Contents/Info.plist" "$help_contents/Info.plist" <<'PLIST'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as source:
+    app = plistlib.load(source)
+help = {
+    "CFBundleIdentifier": "org.torrplay.desktop.help",
+    "CFBundleName": "TorrPlay Help",
+    "CFBundleDisplayName": "TorrPlay Help",
+    "CFBundleExecutable": "torrplay-help",
+    "CFBundleIconFile": "Help.icns",
+    "CFBundlePackageType": "APPL",
+    "NSHighResolutionCapable": True,
+}
+for key in ("CFBundleVersion", "CFBundleShortVersionString", "LSMinimumSystemVersion"):
+    help[key] = app[key]
+with open(sys.argv[2], "wb") as output:
+    plistlib.dump(help, output)
+PLIST
+codesign --force --sign - --timestamp=none "$help_app"
+codesign --force --sign - --timestamp=none --preserve-metadata=identifier,entitlements,flags "$app"
+bash scripts/check-macos-help-bundle.sh "$app"
+
 if [[ "$app_only" == true ]]; then
   mkdir -p "$(dirname "$out")"
   ditto -c -k --keepParent "$app" "$out"

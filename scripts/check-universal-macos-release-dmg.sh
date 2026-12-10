@@ -75,7 +75,7 @@ if command -v brew; then
   exit 1
 fi
 "$python" -c 'import sys; sys.version_info >= (3, 11) or sys.exit("The playback check needs Python 3.11 or later.")'
-codesign --verify --deep --strict "$app"
+bash scripts/check-macos-help-bundle.sh "$app"
 player="$app/Contents/Helpers/TorrPlayer.app/Contents"
 "$player/MacOS/torrplayer" --surface-version
 bash scripts/check-macos-application-startup.sh "$app"

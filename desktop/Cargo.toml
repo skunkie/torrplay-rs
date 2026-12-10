@@ -24,6 +24,8 @@ unwrap_used = "warn"
 
 [features]
 default = ["engine"]
+# The nested macOS app runs the same Help viewer without the torrent engine.
+macos-help = ["tauri/custom-protocol"]
 # The application: the server and its engine in this process. The build takes one of
 # this and `client`.
 engine = [
@@ -96,8 +98,8 @@ webkit2gtk = { version = "2", features = ["v2_40"], optional = true }
 rustix = { version = "1", features = ["process"] }
 block2 = { version = "0.6", optional = true }
 objc2 = { version = "0.6", optional = true }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSResponder", "NSRunningApplication", "NSWorkspace", "block2", "std"], optional = true }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSData", "NSError", "NSFileManager", "NSString", "NSURL", "std"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "NSWorkspace", "block2", "std"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSError", "NSFileManager", "NSString", "NSURL", "std"], optional = true }
 plist = { version = "1", optional = true }
 
 [dev-dependencies]

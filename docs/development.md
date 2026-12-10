@@ -108,8 +108,8 @@ packaging job runs `scripts/check-macos-icon.sh` on the bundled app to
 verify its fallback icon and the foreground layers in both compiled
 appearances.
 The same generator draws the open-book Help icon. The standalone HTML favicon
-and the Help viewer use `desktop/icons/help.png`. Windows Help shortcuts use
-`desktop/icons/help.ico`, and the Debian and Fedora Help launchers use the PNG.
+and Linux Help launchers use `desktop/icons/help.png`. Windows Help shortcuts
+use `desktop/icons/help.ico`. The macOS Help bundle uses `desktop/icons/help.icns`.
 Never edit those files by hand. After changing the script, run it from the
 repository root with Pillow 11.3.0 and commit what it writes. It writes the
 same bytes on every run.
@@ -1445,16 +1445,26 @@ Open the resulting image in Finder with the path bar and status bar visible.
 Check that both icons and labels fit without scrolling, then drag TorrPlay
 onto Applications. Confirm that Finder copies the app.
 
-Use **Help → TorrPlay Help** to open the dedicated viewer. To open just
-Help from Terminal, run the bundle executable with `--offline-help`. For
-HTML recovery, select **Show Package Contents** on `TorrPlay.app` in
-Finder and open `Contents/Resources/help/index.html`. The
-path is also printed in startup diagnostics for the bundled application.
+Use **Help → TorrPlay Help** to open the dedicated viewer. The viewer is a
+signed app at `Contents/Helpers/TorrPlay Help.app` inside `TorrPlay.app`.
+It contains both guides and can open from Finder or Terminal even if the
+main app cannot start.
+From Terminal, run the main bundle executable with `--offline-help` or
+open the nested Help app. For HTML recovery, select **Show Package Contents**
+on `TorrPlay.app` in Finder and open `Contents/Resources/help/index.html`.
+The path is also printed in startup diagnostics for the bundled application.
+
+In the packaged app, verify that the Help tile shows the open-book icon
+from launch. Keep it in the Dock, quit Help and TorrPlay, and click the
+pinned Help tile. Verify that it opens Help under the same tile and leaves
+TorrPlay closed. Repeat after moving the outer app bundle.
 
 For manual acceptance, disconnect the network and open help from the menu
-after copying the app. Use the Finder route from the mounted disk image and
-again after moving the copy. Verify in a disposable setup that the page still
-opens when invalid settings or an occupied listen port prevent startup.
+after copying the app. On a clean Mac, open the nested Help app from Finder
+on a newly downloaded, mounted disk image and follow the standard macOS
+approval prompts if offered. Verify both languages open. Repeat after
+moving the installed copy. Verify in a disposable setup that the page
+still opens when invalid settings or an occupied listen port prevent startup.
 
 ### Windows 11 manual install
 
@@ -1771,20 +1781,21 @@ macOS 26 or later.
 ### macOS DMG validation
 
 Regular CI builds each macOS 26 DMG once. It checks the mounted image and
-plays a local fixture from the app on the DMG. It then copies the app out,
-uses Xcode UI automation to launch TorrPlayer from the copied app's desktop
-chooser, and tests playback again from that copy. Both tested images are
-uploaded with their matching source archives.
+plays a local fixture from the app on the DMG. It then copies the app out
+and uses Xcode UI automation to open Help through `--offline-help`, relaunch
+the bundled Help app, and launch TorrPlayer from the desktop chooser. It
+tests playback again from the copy. Both tested images are uploaded with
+their matching source archives.
 
 Run **macOS DMG validation** manually to test macOS packaging on its own.
 Manual dispatch offers **Validate on macOS 15 runners** (off by default)
 and **Architectures to validate** (`both` by default, or `arm64` or `x86_64`).
 
 One Linux job prepares the web bundle and macOS Help. The selected native
-jobs check each mounted DMG, launch TorrPlayer from the desktop chooser
-through Xcode UI automation, and play a local fixture. The macOS 15 jobs
-also verify that each executable and bundled library slice declares a
-minimum system version of 15.0 or earlier.
+jobs check each mounted DMG, run the same Xcode Help and TorrPlayer UI
+checks on a copy of the app, and play a local fixture from that copy.
+The macOS 15 jobs also verify that each executable and bundled library slice
+declares a minimum system version of 15.0 or earlier.
 
 Successful validation runs upload `validation-macos-{arch}-dmg` for macOS 26
 or `validation-macos-15-{arch}-dmg` for macOS 15. Each image has a matching

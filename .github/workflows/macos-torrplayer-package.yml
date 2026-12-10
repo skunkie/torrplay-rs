@@ -250,7 +250,7 @@ jobs:
           trap 'rm -rf -- "$notices_dir"; hdiutil detach "$mount"' EXIT
           python3 tests/check_macos_dmg_layout.py "$mount"
           app="$mount/TorrPlay.app"
-          codesign --verify --deep --strict "$app"
+          bash scripts/check-macos-help-bundle.sh "$app"
           test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = "$TORRPLAY_MACOS_MINIMUM"
           cmp LICENSES/MIT.txt "$app/Contents/Resources/LICENSE.txt"
           cmp target/notices/THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"

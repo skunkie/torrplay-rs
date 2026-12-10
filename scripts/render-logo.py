@@ -28,7 +28,7 @@ also draws the installation artwork:
 - desktop/icons/torrplayer.icns, the light grid and play mark sized to
   the same macOS icon grid;
 - desktop/icons/torrplayer.ico, the same artwork at Windows icon sizes;
-- desktop/icons/help.png and desktop/icons/help.ico, the open guide over
+- desktop/icons/help.png, help.ico, and help.icns, the open guide over
   the same grid, for the Help viewer, shortcuts, and embedded favicon;
 - desktop/icons/icon.icon and desktop/icons/torrplayer.icon, layered
   light and dark icons for macOS 26 and later. Xcode's actool compiles
@@ -388,6 +388,7 @@ def main():
     mac_icon(player).save(DESKTOP / "torrplayer.icns")
     windows_sizes = (16, 24, 32, 48, 64, 128, 256)
     player.save(DESKTOP / "torrplayer.ico", sizes=[(size, size) for size in windows_sizes])
+    mac_icon(help_tile(MAC_TILE)).save(DESKTOP / "help.icns")
     help_tile(128).save(DESKTOP / "help.png", optimize=True)
     sizes = (16, 24, 32, 48, 64)
     frames = [help_tile(size) for size in sizes]

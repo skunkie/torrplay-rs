@@ -39,7 +39,7 @@ mounts+=("$intel_mount")
 arm="$arm_mount/TorrPlay.app"
 intel="$intel_mount/TorrPlay.app"
 for app in "$arm" "$intel"; do
-  codesign --verify --deep --strict "$app"
+  bash scripts/check-macos-help-bundle.sh "$app"
   for bundle in "$app" "$app/Contents/Helpers/TorrPlayer.app"; do
     [[ $(plutil -extract LSMinimumSystemVersion raw "$bundle/Contents/Info.plist") == 15.0 ]]
   done
@@ -53,8 +53,10 @@ app="$stage/TorrPlay.app"
 ditto "$arm" "$app"
 player=Contents/Helpers/TorrPlayer.app
 renderer="$player/Contents/Helpers/TorrPlayerRenderer.app"
+help="Contents/Helpers/TorrPlay Help.app"
 frameworks="$player/Contents/Frameworks"
 for binary in Contents/MacOS/torrplay-desktop Contents/MacOS/torrplay \
+    "$help/Contents/MacOS/torrplay-help" \
     "$player/Contents/MacOS/torrplayer" "$renderer/Contents/MacOS/torrplay-mpv-surface"; do
   [[ $(lipo -archs "$arm/$binary") == arm64 ]]
   [[ $(lipo -archs "$intel/$binary") == x86_64 ]]
@@ -99,10 +101,10 @@ printf '%s\n' 'See the architecture-specific notices and runtime-notices directo
 printf '%s\n' 'See THIRD-PARTY-NOTICES-arm64.txt and THIRD-PARTY-NOTICES-x86_64.txt.' \
   > "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
 
-for image in "$app/$frameworks/"*.dylib "$app/$renderer" "$app/$player" "$app/Contents/MacOS/torrplay" "$app"; do
+for image in "$app/$frameworks/"*.dylib "$app/$renderer" "$app/$player" "$app/$help" "$app/Contents/MacOS/torrplay" "$app"; do
   codesign --force --sign - --timestamp=none --preserve-metadata=identifier,entitlements,flags "$image"
 done
-codesign --verify --deep --strict "$app"
+bash scripts/check-macos-help-bundle.sh "$app"
 dmgbuild -s packaging/macos/dmg-settings.py -D app="$app" TorrPlay "$stage/TorrPlay.dmg"
 mv -f "$stage/TorrPlay.dmg" "$out"
 printf '%s\n' "$out"
