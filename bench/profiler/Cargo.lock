@@ -630,6 +630,7 @@ name = "torrplay-profiler-spike"
 version = "0.0.0"
 dependencies = [
  "backtrace",
+ "flate2",
  "heapscope",
  "memmap2",
  "pprof-alloc",

@@ -12,11 +12,13 @@ publish = false
 
 [features]
 bounded = ["dep:backtrace"]
+bounded-pprof = ["bounded", "dep:flate2"]
 heapscope = ["dep:heapscope"]
 pprof = ["dep:pprof-alloc"]
 
 [dependencies]
 backtrace = { version = "=0.3.77", optional = true }
+flate2 = { version = "=1.1.11", optional = true }
 heapscope = { version = "=0.3.0", optional = true }
 memmap2 = "=0.9.11"
 pprof-alloc = { version = "=0.6.0", default-features = false, optional = true }

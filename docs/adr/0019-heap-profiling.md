@@ -55,11 +55,16 @@ waiting for the delivery deadline. Any in-flight capture must finish or
 cancel within a documented shutdown bound. Keep ordinary builds free of
 profiling dependencies.
 
+Export live allocation stacks as a [pprof heap profile][pprof], using
+the standard gzip-compressed protobuf format. Include module identifiers
+and load mappings needed for offline symbolization. Identify whether
+the byte counts represent observed samples or estimates of live heap
+size. Apply the capture and report limits during pprof encoding.
+
 Each bundle identifies the process, build, target, capture time, and
-sampling configuration. Include module identifiers and load mappings where
-needed for offline symbolization. Include live allocation stacks and the cache
-charges for reservations, heap buffers, and mapped buffers, including
-buffers retained for reuse or awaiting teardown. Pair those with the OS
+sampling configuration. Include cache charges for reservations, heap
+buffers, and mapped buffers, including buffers retained for reuse or
+awaiting teardown. Pair those with the OS
 measurements available on the target. Use RSS and mapping residency on
 Linux, resident size and physical footprint on macOS, working set and
 private commit on Windows, and RSS and PSS on Android. Keep the OS values
@@ -101,7 +106,9 @@ capture time, tracking overhead, and output size. Capture from the
 release-style standalone service and embedded desktop builds on their
 supported architectures, including both slices of the universal macOS
 app. Verify offline symbolization with the matching release debug
-artifacts.
+artifacts. Open the exported profile with the standard `pprof` tool and
+verify that it shows the expected change in live bytes on the same Rust
+stack across the two captures.
 
 Exercise sustained torrent and allocation churn with many distinct stacks
 and live allocations. Drive the collector beyond each configured limit.
@@ -143,3 +150,5 @@ accounting, and process memory measurements for the profiled process.
 The synthetic mapping probe verifies that the bundle's heap and OS
 measurements reflect their respective sources. Select the dependency
 after reviewing native results and capture overhead.
+
+[pprof]: https://github.com/google/pprof/blob/main/proto/profile.proto

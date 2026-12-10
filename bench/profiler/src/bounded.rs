@@ -10,9 +10,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const BUCKETS: usize = 64;
-const BUCKET_SIZE: usize = 16;
-const STACK_DEPTH: usize = 16;
+pub(super) const BUCKETS: usize = 64;
+pub(super) const BUCKET_SIZE: usize = 16;
+pub(super) const STACK_DEPTH: usize = 16;
 const REPORT_BYTES: usize = 384 * 1024;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -20,14 +20,14 @@ static TRACKED: Mutex<Tracker> = Mutex::new(Tracker::new());
 
 thread_local! {
     static BYTES_UNTIL_SAMPLE: Cell<usize> = const { Cell::new(super::SAMPLE_BYTES) };
-    static UNWINDING: Cell<bool> = const { Cell::new(false) };
+    static SUPPRESS_SAMPLES: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, Copy)]
-struct Sample {
+pub(super) struct Sample {
     address: usize,
-    bytes: usize,
-    frames: [usize; STACK_DEPTH],
+    pub(super) bytes: usize,
+    pub(super) frames: [usize; STACK_DEPTH],
 }
 
 impl Sample {
@@ -39,13 +39,13 @@ impl Sample {
 }
 
 #[derive(Clone, Copy)]
-struct Tracker {
+pub(super) struct Tracker {
     samples: [[Sample; BUCKET_SIZE]; BUCKETS],
     dropped: u64,
 }
 
 impl Tracker {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             samples: [[Sample::EMPTY; BUCKET_SIZE]; BUCKETS],
             dropped: 0,
@@ -77,6 +77,17 @@ impl Tracker {
         Some(std::mem::replace(slot, Sample::EMPTY))
     }
 
+    pub(super) fn live_samples(&self) -> impl Iterator<Item = &Sample> {
+        self.samples
+            .iter()
+            .flatten()
+            .filter(|sample| sample.address != 0)
+    }
+
+    pub(super) fn dropped_samples(&self) -> u64 {
+        self.dropped
+    }
+
     fn write(
         &self,
         mut output: impl Write,
@@ -84,13 +95,8 @@ impl Tracker {
         deadline: Instant,
     ) -> io::Result<()> {
         check_capture(cancelled, deadline)?;
-        writeln!(output, "dropped_samples={}", self.dropped)?;
-        for sample in self
-            .samples
-            .iter()
-            .flatten()
-            .filter(|sample| sample.address != 0)
-        {
+        writeln!(output, "dropped_samples={}", self.dropped_samples())?;
+        for sample in self.live_samples() {
             check_capture(cancelled, deadline)?;
             write!(output, "{}", sample.bytes)?;
             for frame in sample.frames.into_iter().take_while(|frame| *frame != 0) {
@@ -169,8 +175,8 @@ fn record(pointer: *mut u8, bytes: usize) {
     if !enabled() || pointer.is_null() {
         return;
     }
-    let _ = UNWINDING.try_with(|unwinding| {
-        if unwinding.get() {
+    let _ = SUPPRESS_SAMPLES.try_with(|suppressed| {
+        if suppressed.get() {
             return;
         }
         let sampled = BYTES_UNTIL_SAMPLE.try_with(|remaining| {
@@ -184,7 +190,7 @@ fn record(pointer: *mut u8, bytes: usize) {
         if sampled != Ok(true) {
             return;
         }
-        unwinding.set(true);
+        suppressed.set(true);
         let mut frames = [0; STACK_DEPTH];
         let mut depth = 0;
         backtrace::trace(|frame| {
@@ -195,7 +201,7 @@ fn record(pointer: *mut u8, bytes: usize) {
             depth += 1;
             depth < STACK_DEPTH
         });
-        unwinding.set(false);
+        suppressed.set(false);
         tracker().insert(Sample {
             address: pointer as usize,
             bytes,
@@ -205,26 +211,50 @@ fn record(pointer: *mut u8, bytes: usize) {
 }
 
 pub(super) fn save(path: &Path) -> io::Result<()> {
-    // File writes are outside the cancellable, memory-only capture step.
-    let mut bytes = [0; REPORT_BYTES];
-    let length = capture(
-        &mut bytes,
-        &AtomicBool::new(false),
-        Instant::now() + Duration::from_secs(1),
-    )?;
-    std::fs::write(path, &bytes[..length])
+    without_sampling(|| {
+        // File writes are outside the cancellable, memory-only capture step.
+        let mut bytes = [0; REPORT_BYTES];
+        let length = capture(
+            &mut bytes,
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(1),
+        )?;
+        std::fs::write(path, &bytes[..length])
+    })
+}
+
+pub(super) fn without_sampling<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a Cell<bool>, bool);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    SUPPRESS_SAMPLES.with(|suppressed| {
+        let _restore = Restore(suppressed, suppressed.replace(true));
+        operation()
+    })
 }
 
 fn capture(bytes: &mut [u8], cancelled: &AtomicBool, deadline: Instant) -> io::Result<usize> {
     check_capture(cancelled, deadline)?;
     // A busy allocator must not hold up the capture worker at shutdown.
-    let snapshot = *TRACKED.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+    let snapshot = snapshot()?;
     let mut output = Cursor::new(bytes);
     snapshot.write(&mut output, cancelled, deadline)?;
     Ok(output.position() as usize)
 }
 
-fn check_capture(cancelled: &AtomicBool, deadline: Instant) -> io::Result<()> {
+pub(super) fn snapshot() -> io::Result<Tracker> {
+    TRACKED
+        .try_lock()
+        .map(|tracker| *tracker)
+        .map_err(|_| io::ErrorKind::WouldBlock.into())
+}
+
+pub(super) fn check_capture(cancelled: &AtomicBool, deadline: Instant) -> io::Result<()> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -251,16 +281,21 @@ pub(super) fn save_module_base(path: &Path) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn save_modules(path: &Path) -> io::Result<()> {
+    let mut bytes = [0; 128 * 1024 + 1];
+    let length = read_modules(&mut bytes)?;
+    std::fs::write(path, &bytes[..length])
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn read_modules(bytes: &mut [u8]) -> io::Result<usize> {
     use std::io::Read;
 
-    const MAP_BYTES: usize = 128 * 1024;
-    let mut bytes = [0; MAP_BYTES + 1];
     let mut input = std::fs::File::open("/proc/self/maps")?;
     let mut length = 0;
     while length < bytes.len() {
         let read = input.read(&mut bytes[length..])?;
         if read == 0 {
-            return std::fs::write(path, &bytes[..length]);
+            return Ok(length);
         }
         length += read;
     }

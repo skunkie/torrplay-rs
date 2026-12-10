@@ -151,12 +151,11 @@ slot reuse, and report-buffer overflow. Cross-compilation checks passed
 on Linux x64, macOS Intel and Apple Silicon, Windows MSVC x64 and ARM64,
 and Android ARM64.
 
-Native stack capture and offline symbolization on Windows and Android
-remain to be verified. The fixed budgets cover this prototype's tracking
-and encoding storage. Platform unwinder overhead and deadline enforcement
-for capture, file writes, and shutdown need validation before selection.
-The prototype uses a standalone workload. Application overhead still
-requires a release-style TorrPlay playback benchmark.
+Native stack capture and offline symbolization passed on Windows ARM64
+and on the Android x64 emulator. Android ARM64 still needs a runtime
+check. The fixed budgets cover this prototype's tracking and encoding
+storage. Platform unwinder overhead and deadline enforcement for file
+writes and HTTP delivery still need validation before selection.
 
 The dedicated [profiler validation workflow](../../.github/workflows/profiler-validation.yml)
 runs on the validation branch. It checks a Windows ARM64 capture, an
@@ -165,6 +164,30 @@ cancellation and release playback. The Linux test checks cancellation
 while encoding in memory. It does not exercise shutdown during HTTP
 delivery. The playback job compares the same small local-seeder trace
 with and without the disabled collector linked into the headless server.
+
+## Standard pprof export
+
+Build the fixed-storage probe with `--features bounded-pprof` to write
+gzip-compressed pprof profiles alongside the text reports. The sample
+types represent observed live objects and bytes. They do not estimate
+unsampled allocations. A profile comment shows the cumulative number of
+dropped samples. Linux and Android profiles include executable load
+mappings. The other targets keep raw addresses in the pprof profile.
+
+The encoder bounds the protobuf buffer at 768 KiB and the compressed
+buffer at 384 KiB. It stores at most 16,384 frame addresses and 128
+executable mappings. It checks cancellation and the capture deadline
+during encoding and compression. A skipped or failed encoding produces
+no pprof file. The compressor uses its own scratch storage separately
+from those buffers.
+
+```bash
+TORRPLAY_SPIKE_BOUNDED_STRESS=1 cargo run --locked --release \
+  --manifest-path bench/profiler/Cargo.toml --target-dir target/profiler \
+  --features bounded-pprof -- /tmp/torrplay-bounded-pprof
+python3 bench/profiler/verify_pprof.py /tmp/torrplay-bounded-pprof \
+  target/profiler/release/torrplay-profiler-spike "$(command -v pprof)"
+```
 
 ## Replay on Armbian
 

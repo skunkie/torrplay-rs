@@ -122,6 +122,15 @@ jobs:
       - name: Check bounded encoding and cancellation
         run: |
           timeout 120 cargo test --locked --release --manifest-path bench/profiler/Cargo.toml --features bounded
+      - name: Validate bounded export with pprof
+        env:
+          GOBIN: ${{ runner.temp }}/profiler-tools
+          TORRPLAY_SPIKE_BOUNDED_STRESS: '1'
+        run: |
+          go install github.com/google/pprof@v0.0.0-20260802141513-ef3492d7dac3
+          cargo test --locked --release --manifest-path bench/profiler/Cargo.toml --features bounded-pprof
+          cargo run --locked --release --manifest-path bench/profiler/Cargo.toml --features bounded-pprof -- "$RUNNER_TEMP/pprof-capture"
+          python3 bench/profiler/verify_pprof.py "$RUNNER_TEMP/pprof-capture" bench/profiler/target/release/torrplay-profiler-spike "$GOBIN/pprof"
       - name: Replay playback with the collector disabled
         run: python3 bench/profiler/playback.py "$RUNNER_TEMP/profiler-playback"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -131,3 +140,4 @@ jobs:
           path: |
             ${{ runner.temp }}/profiler-playback/*.json
             ${{ runner.temp }}/profiler-playback/*.jsonl
+            ${{ runner.temp }}/pprof-capture/*.pb.gz

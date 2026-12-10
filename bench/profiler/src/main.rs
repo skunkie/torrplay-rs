@@ -15,6 +15,8 @@ compile_error!("enable one profiler feature per build");
 
 #[cfg(feature = "bounded")]
 mod bounded;
+#[cfg(feature = "bounded-pprof")]
+mod profile;
 
 #[cfg(feature = "bounded")]
 #[global_allocator]
@@ -77,6 +79,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         #[cfg(feature = "bounded")]
         if bounded::enabled() {
             bounded::save(&_path.with_extension("heap.txt"))?;
+            #[cfg(feature = "bounded-pprof")]
+            profile::save(&_path.with_extension("pb.gz"))?;
         }
         #[cfg(feature = "heapscope")]
         if let Some(profiler) = &profiler {
