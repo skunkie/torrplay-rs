@@ -465,9 +465,9 @@ These scenarios accept [the MCP contract](mcp.md) (M7).
 
 | ID | Scenario | Expected |
 |---|---|---|
-| OBS-01 | Read the system resource | The version, platform, a `run_` ID, and, on Linux, resident memory |
+| OBS-01 | Read the system resource | The version, platform, a `run_` ID, and resident memory on Linux, Android, macOS, and Windows |
 | OBS-02 | Stream a file, with one torrent downloading and one paused, then read the statistics | Counts by every observed state that add up; `streamed_bytes` is the file's length; the engine's reader and byte counts |
-| OBS-03 | Read `/metrics` | `text/plain; version=0.0.4`; each family typed once before its samples; build info, torrents by state, readers, connections, and responses by route template; no torrent ID in a label |
+| OBS-03 | Read `/metrics` | `text/plain; version=0.0.4`; each family typed once before its samples; build info, resident memory, CPU time across all process threads, torrents by state, readers, connections, and responses by route template; no torrent ID in a label |
 | OBS-04 | Send a usable `X-Request-Id`, an unusable one, and none to a missing torrent | The first is kept; the second is replaced by a `req_` ID; the problem's `request_id` equals the header, and the response's log record names it |
 | OBS-05 | Read the statistics and metrics while the engine is unavailable, then while it fails | `503`, and metrics with the process but no engine families; `500 internal-error` for both |
 | OBS-06 | Run `torrplay --log-format json` and read the system resource | Every line of standard error is a JSON record of the system resource's run, with sequences from 1; the response's record names its request ID |

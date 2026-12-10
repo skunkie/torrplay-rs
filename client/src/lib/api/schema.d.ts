@@ -3209,7 +3209,7 @@ export interface components {
             uptime_seconds: number;
             /**
              * Format: int64
-             * @description The process's resident memory, or null where the platform does not report it. It includes the piece cache's usage and every other allocation, so it may exceed the cache capacity.
+             * @description The process's resident set size on Linux, Android, and macOS, or working set size on Windows. It includes resident cache pages and can exceed the cache capacity. Null if the measurement is unavailable.
              * @example 402653184
              */
             resident_memory_bytes: number | null;

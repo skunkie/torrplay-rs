@@ -1066,7 +1066,7 @@ pub struct System {
     pub links: SystemLinks,
     ///The operating system the build targets, as Rust names it, such as linux, macos, windows, or android.
     pub os: String,
-    ///The process's resident memory, or null where the platform does not report it. It includes the piece cache's usage and every other allocation, so it may exceed the cache capacity.
+    ///The process's resident set size on Linux, Android, and macOS, or working set size on Windows. It includes resident cache pages and can exceed the cache capacity. Null if the measurement is unavailable.
     ///Constraint: minimum=0
     pub resident_memory_bytes: Option<i64>,
     pub run_id: RunId,
