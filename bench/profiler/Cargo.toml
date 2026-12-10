@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+[workspace]
+
+[package]
+name = "torrplay-profiler-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+bounded = ["dep:backtrace"]
+heapscope = ["dep:heapscope"]
+pprof = ["dep:pprof-alloc"]
+
+[dependencies]
+backtrace = { version = "=0.3.77", optional = true }
+heapscope = { version = "=0.3.0", optional = true }
+memmap2 = "=0.9.11"
+pprof-alloc = { version = "=0.6.0", default-features = false, optional = true }
+
+[profile.release]
+debug = 2

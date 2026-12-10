@@ -1,0 +1,180 @@
+<!--
+SPDX-FileCopyrightText: 2026 TorrPlay
+
+SPDX-License-Identifier: MIT
+-->
+
+# Heap profiler spikes
+
+This standalone workspace tests the candidates in
+[ADR 19](../../docs/adr/0019-heap-profiling.md). It uses the repository's
+Rust toolchain and leaves the application and desktop dependencies out
+of the experiment.
+
+## Run the probes
+
+From the repository root, run each variant with a fresh output directory.
+On Windows use a fresh Windows path for each output directory.
+
+```text
+cargo run --locked --release --manifest-path bench/profiler/Cargo.toml --target-dir target/profiler -- /tmp/torrplay-stock
+cargo run --locked --release --manifest-path bench/profiler/Cargo.toml --target-dir target/profiler --features pprof -- /tmp/torrplay-pprof
+cargo run --locked --release --manifest-path bench/profiler/Cargo.toml --target-dir target/profiler --features heapscope -- /tmp/torrplay-heapscope
+```
+
+Keep the matching executable and debug symbols before building another
+variant. On MSVC keep its matching PDB. Use the same release profile for
+each variant. Compare several runs on an idle host and alternate which
+variant goes first. Both collectors wrap the system allocator and use a
+64 KiB sampling interval. The timer at the end measures wall time for
+200,000 short-lived allocations across four threads.
+
+To measure the overhead of shipping a collector with recording disabled,
+run the same profiler executable again in a fresh process. Set
+`PPROF_ALLOC_SAMPLE_RATE=0` for pprof-alloc or
+`TORRPLAY_SPIKE_HEAPSCOPE_DISABLED=1` for heapscope. Both disabled modes
+still use the allocator wrapper compiled into that executable. Compare
+against the stock variant and the same executable with recording enabled.
+Check that disabled and stock runs produce no heap report. On Linux,
+measure initial RSS from `baseline.smaps-rollup` and compare executable
+sizes after stripping debug symbols from copies of each binary.
+
+The probe takes five captures in one process:
+
+| Capture | Anonymous mapping | Rust heap allocation |
+| --- | --- | --- |
+| `baseline` | Absent | Absent |
+| `mapped` | 64 MiB, touched | Absent |
+| `live` | Held | 64 MiB, touched |
+| `freed` | Held | Freed |
+| `unmapped` | Released | Freed |
+
+On Linux each capture also saves `smaps_rollup` before generating the
+heap profile. Compare its `Rss` field across phases. The mapping should
+raise RSS without introducing the known heap allocation. Use a native
+process memory tool alongside the harness on macOS, Windows, and Android
+when measuring the footprint of the TorrPlay workload.
+
+## Check the allocation stacks
+
+For pprof, inspect `inuse_space`, which measures estimated live bytes.
+The known stack should account for about 64 MiB in `live` and zero in
+`freed`. Provide the matching binary when pprof needs local symbols.
+
+```text
+pprof -top -sample_index=inuse_space -focus=known_allocation -unit=bytes /tmp/torrplay-pprof/live.pb.gz
+pprof -top -sample_index=inuse_space -focus=known_allocation -unit=bytes /tmp/torrplay-pprof/freed.pb.gz
+```
+
+For heapscope, `eb` in the DHAT JSON is the number of bytes live when the
+snapshot was taken. The program point for the known allocation should
+show 67,108,864 bytes in `live.json` and zero in `freed.json`. Resolve
+frame IDs in `pps[].fs` through `ftbl`. If the Linux output contains
+unresolved frames, use the executable-relative offset printed in the
+frame, subtract one for the return address, and resolve the resulting
+address with `addr2line -i -C -f -e <matching-executable> <address>`.
+Confirm the stack includes `known_allocation` in `src/main.rs`.
+
+## Initial results
+
+Three optimized runs of each variant on Linux ARM64 (Debian, Rust 1.99.1)
+showed 64 MiB on the known Rust stack while the allocation was held and
+zero after it was freed. This includes offline symbol resolution for
+heapscope. The anonymous mapping raised RSS by about 64 MiB without
+appearing as that heap allocation.
+
+| Variant | Live snapshot time | Allocation workload | RSS above baseline after both releases |
+| --- | --- | --- | --- |
+| Stock allocator | — | 6.7–8.8 ms | 72 KiB |
+| pprof-alloc 0.6.0 | 57–149 ms | 16.8–30.3 ms | About 48 MiB |
+| heapscope 0.3.0 | 95–215 µs | 15.3–22.1 ms | 336–340 KiB |
+
+These short runs measure the probe, including profile generation where
+enabled. The pprof-alloc build's extra residency and capture time warrant
+investigation before using it to explain a production RSS discrepancy.
+
+Both collectors passed `cargo check` for Linux x64, Intel and Apple Silicon
+macOS, and Windows MSVC x64 and ARM64. On Android ARM64, pprof-alloc passed
+and heapscope stopped at its unsupported-platform check. Native capture
+and symbol resolution were exercised only on Linux ARM64.
+
+## Cost with recording disabled
+
+A follow-up on Linux ARM64 used 16 fresh processes per mode in shuffled
+order, with the same optimized build options for all variants. The table
+reports medians for the four-thread allocation workload and baseline RSS.
+Size deltas are from stripped copies of the standalone probe executables.
+Active and disabled runs use the same executable for each collector.
+
+| Mode | Allocation workload | Baseline RSS | Stripped size increase |
+| --- | ---: | ---: | ---: |
+| Stock | 1.280 ms | 1,680 KiB | — |
+| pprof-alloc disabled | 1.255 ms | 1,960 KiB | 451 KiB |
+| heapscope disabled | 1.315 ms | 2,072 KiB | 636 KiB |
+| pprof-alloc active | 4.995 ms | 2,284 KiB | 451 KiB |
+| heapscope active | 22.850 ms | 2,384 KiB | 636 KiB |
+
+The disabled allocation times were close to stock in this short probe.
+They do not measure application-level performance or establish a bound
+across platforms. The executable size deltas also describe this probe,
+since the application may already link some of the same dependencies.
+
+## Fixed-storage collector prototype
+
+The published pprof-alloc wrapper does not expose bounds for both live
+allocation tracking and report generation. This spike adds a separate
+system-allocator wrapper to test fixed budgets before selecting a
+production collector. Build it with `--features bounded`. Set
+`TORRPLAY_SPIKE_BOUNDED_DISABLED=1` to run the same executable without
+tracking, or `TORRPLAY_SPIKE_BOUNDED_STRESS=1` to hold 2,048 sampled
+allocations across four threads and take an over-limit snapshot.
+
+The prototype allocates 1,024 fixed tracking slots across 64 buckets.
+Each slot records up to 16 instruction addresses. A full bucket drops
+new samples and increments the count reported in subsequent snapshots.
+The count is cumulative. Each thread samples at a byte interval, so
+the report contains bytes of the observed live samples. It does not
+estimate the full heap.
+
+Capture copies the fixed table and encodes it into a 384 KiB buffer.
+Overflow returns an error before the report is written. On a 64-bit
+target the table and its snapshot copy each use about 144 KiB.
+Linux captures include process mappings in a separate file capped at
+128 KiB. Profiles are plain text with raw instruction addresses, which
+can be resolved offline using the mapping and the matching binary.
+
+On Linux ARM64 the known 64 MiB allocation resolved to its Rust stack and
+disappeared after free. The four-thread stress run produced 1,024 live
+samples, reported 1,024 drops, and produced a 99,349-byte report. The next
+snapshot had no live samples. Unit tests passed for tracking overflow,
+slot reuse, and report-buffer overflow. Cross-compilation checks passed
+on Linux x64, macOS Intel and Apple Silicon, Windows MSVC x64 and ARM64,
+and Android ARM64.
+
+Native stack capture and offline symbolization on Windows and Android
+remain to be verified. The fixed budgets cover this prototype's tracking
+and encoding storage. Platform unwinder overhead and deadline enforcement
+for capture, file writes, and shutdown need validation before selection.
+The prototype uses a standalone workload. Application overhead still
+requires a release-style TorrPlay playback benchmark.
+
+The dedicated [profiler validation workflow](../../.github/workflows/profiler-validation.yml)
+runs on the validation branch. It checks a Windows ARM64 capture, an
+Android x64 emulator capture and ARM64 build, and Linux ARM64 capture
+cancellation and release playback. The Linux test checks cancellation
+while encoding in memory. It does not exercise shutdown during HTTP
+delivery. The playback job compares the same small local-seeder trace
+with and without the disabled collector linked into the headless server.
+
+## Replay on Armbian
+
+The synthetic mapping probe checks attribution. To investigate the
+running service, collect the cache statistics and `/proc/<pid>/smaps`
+while it is idle, if host access is available. Then use the existing
+[controlled streaming benchmark](../../docs/development.md#benchmarks)
+with local seeders and a disposable data directory. Replay the same
+trace on the stock binary and on an instrumented spike build of the
+server. Capture at startup, with the cache full, and after playback goes
+idle. Keep the raw snapshot, matching binary, cache statistics, and
+stream timing for each phase. Compare the profiler's RSS overhead with
+the stock run before attributing the remaining resident bytes.

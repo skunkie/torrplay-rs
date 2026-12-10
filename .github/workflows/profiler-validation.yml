@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+name: Profiler validation
+
+on:
+  push:
+    branches:
+      - feat/profiler-validation
+    paths:
+      - .github/workflows/profiler-validation.yml
+      - bench/profiler/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: profiler-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows ARM64 capture
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve a live allocation on Windows
+        shell: pwsh
+        run: |
+          $env:TORRPLAY_SPIKE_VERIFY_SYMBOL = '1'
+          cargo run --locked --release --manifest-path bench/profiler/Cargo.toml --features bounded -- capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python bench/profiler/verify_capture.py capture
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: profiler-windows-arm64
+          path: capture/
+
+  android:
+    name: Android x64 capture and ARM64 compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Android probes
+        env:
+          NDK_VERSION: '28.2.13676358'
+        run: |
+          sdkmanager "ndk;$NDK_VERSION" "system-images;android-35;google_apis;x86_64"
+          toolchain="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$toolchain/x86_64-linux-android35-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android35-clang"
+          rustup target add x86_64-linux-android aarch64-linux-android
+          for target in x86_64-linux-android aarch64-linux-android; do
+            cargo build --locked --release --manifest-path bench/profiler/Cargo.toml --features bounded --target "$target"
+          done
+      - name: Resolve a live allocation in Android
+        run: |
+          sudo chmod a+rw /dev/kvm
+          printf 'no\n' | avdmanager create avd --force --name profiler --package 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd profiler -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          cleanup() { adb emu kill || kill "$emulator_pid" || true; }
+          trap cleanup EXIT
+          boot_device() {
+            adb wait-for-device
+            until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done
+          }
+          export -f boot_device
+          timeout 240 bash -c boot_device
+          adb push bench/profiler/target/x86_64-linux-android/release/torrplay-profiler-spike /data/local/tmp/profiler
+          adb shell chmod 755 /data/local/tmp/profiler
+          timeout 60 adb shell 'TORRPLAY_SPIKE_VERIFY_SYMBOL=1 /data/local/tmp/profiler /data/local/tmp/profiler-capture'
+          adb pull /data/local/tmp/profiler-capture capture
+          python3 bench/profiler/verify_capture.py capture
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: profiler-android
+          path: |
+            capture/
+            ${{ runner.temp }}/emulator.log
+
+  linux:
+    name: Linux ARM64 shutdown and playback
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check bounded encoding and cancellation
+        run: |
+          timeout 120 cargo test --locked --release --manifest-path bench/profiler/Cargo.toml --features bounded
+      - name: Replay playback with the collector disabled
+        run: python3 bench/profiler/playback.py "$RUNNER_TEMP/profiler-playback"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: profiler-playback
+          path: |
+            ${{ runner.temp }}/profiler-playback/*.json
+            ${{ runner.temp }}/profiler-playback/*.jsonl
