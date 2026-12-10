@@ -67,13 +67,25 @@ piece's length, and is the storage that librqbit reads and writes through
 from the same piece buffers, so a piece is held in memory once however many
 readers need it.
 
-On Linux, piece buffers of 1 MiB or larger can use anonymous mappings.
-Releasing a mapping returns its pages directly to the kernel. TorrPlay
-allows up to 4,096 piece mappings per process, including mappings in the
-reusable pool. Larger buffers use the heap once that budget is full or if
-Linux refuses a mapping. Smaller buffers always use the heap. The cache
-releases detached reusable buffers outside its lock and counts their bytes
-until teardown completes.
+Piece buffers use the system heap. A background worker samples process
+memory and cache usage every 100 ms on Linux with glibc, macOS, and
+Windows. The baseline is the largest observed excess of process memory
+over cache usage before the first completed buffer release. After a
+buffer is freed, including when a torrent is removed, it asks the system
+allocator to return free pages when the excess stays above that baseline
+by at least 32 MiB or one eighth of the configured cache capacity,
+whichever is greater, for two samples in a row. Each trim requires a
+new buffer release and waits at least 500 ms after the previous attempt.
+The worker runs outside the cache lock and retries failed memory samples
+after one second. A failed trim call on Windows still requires another
+buffer release before the next attempt.
+
+Linux uses anonymous RSS and glibc heap trimming. macOS uses physical
+footprint and malloc zone pressure relief. Windows uses private committed
+bytes and asks the default process heap to optimize its caches and
+decommit free memory where possible. Debug logging records the observed
+before-and-after memory when the sampled value falls after a trim.
+Trimming is best effort and does not set a process memory limit.
 
 ### Cache usage
 

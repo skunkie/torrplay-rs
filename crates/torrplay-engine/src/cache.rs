@@ -33,11 +33,10 @@
 //!
 //! [`Evictor`]: crate::evictor::Evictor
 
+use std::alloc::{Layout, alloc_zeroed};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::ops::{Deref, DerefMut};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicUsize;
+use std::ptr::{NonNull, slice_from_raw_parts_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
@@ -52,14 +51,6 @@ pub const RETAINED_BUFFER_LIMIT: usize = 4;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(1);
 // A detached piece may still be in use by an in-flight copy.
 const TEARDOWN_RETRY: Duration = Duration::from_millis(10);
-
-/// Small buffers stay on the heap to avoid a mapping per small piece.
-#[cfg(target_os = "linux")]
-const MAPPED_PIECE_MIN_BYTES: usize = 1 << 20;
-
-/// Leaves room for the rest of the process below Linux's default VMA limit.
-#[cfg(target_os = "linux")]
-static AVAILABLE_PIECE_MAPPINGS: AtomicUsize = AtomicUsize::new(4096);
 
 /// Identifies one torrent's pieces in the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -119,8 +110,7 @@ pub enum CacheError {
         /// The length the write assumed.
         requested: usize,
     },
-    /// Linux could not allocate the piece buffer.
-    #[cfg(target_os = "linux")]
+    /// The piece buffer could not be allocated.
     #[error("allocating a {length}-byte piece buffer failed: {kind}")]
     AllocationFailed {
         /// The piece buffer's length.
@@ -287,102 +277,24 @@ impl Drop for ShutdownCharge {
     }
 }
 
-enum PieceBytes {
-    Heap(Box<[u8]>),
-    #[cfg(target_os = "linux")]
-    Mapped(MappedPiece),
-}
+type PieceBytes = Box<[u8]>;
 
-#[cfg(target_os = "linux")]
-struct MappedPiece {
-    bytes: memmap2::MmapMut,
-    // Drop the mapping before returning its budget slot.
-    _permit: MappingPermit,
-}
-
-#[cfg(target_os = "linux")]
-struct MappingPermit(&'static AtomicUsize);
-
-#[cfg(target_os = "linux")]
-impl MappingPermit {
-    fn acquire(available: &'static AtomicUsize) -> Option<Self> {
-        available
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                count.checked_sub(1)
-            })
-            .ok()?;
-        Some(Self(available))
+#[allow(unsafe_code)]
+fn allocate_piece(length: usize) -> Result<PieceBytes, CacheError> {
+    if length == 0 {
+        return Ok(Box::default());
     }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for MappingPermit {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-impl PieceBytes {
-    fn allocate(length: usize) -> Result<Self, CacheError> {
-        #[cfg(target_os = "linux")]
-        if length >= MAPPED_PIECE_MIN_BYTES {
-            return Self::allocate_large(
-                length,
-                &AVAILABLE_PIECE_MAPPINGS,
-                memmap2::MmapMut::map_anon,
-            );
-        }
-        Ok(Self::Heap(vec![0; length].into_boxed_slice()))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn allocate_large(
-        length: usize,
-        available: &'static AtomicUsize,
-        map: impl FnOnce(usize) -> std::io::Result<memmap2::MmapMut>,
-    ) -> Result<Self, CacheError> {
-        if let Some(permit) = MappingPermit::acquire(available) {
-            // The general-purpose heap can keep freed piece buffers resident.
-            if let Ok(bytes) = map(length) {
-                return Ok(Self::Mapped(MappedPiece {
-                    bytes,
-                    _permit: permit,
-                }));
-            }
-            // The kernel's mapping limit also includes other allocations.
-        }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| CacheError::AllocationFailed {
-                length,
-                kind: std::io::ErrorKind::OutOfMemory,
-            })?;
-        bytes.resize(length, 0);
-        Ok(Self::Heap(bytes.into_boxed_slice()))
-    }
-}
-
-impl Deref for PieceBytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Heap(bytes) => bytes,
-            #[cfg(target_os = "linux")]
-            Self::Mapped(piece) => &piece.bytes,
-        }
-    }
-}
-
-impl DerefMut for PieceBytes {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        match self {
-            Self::Heap(bytes) => bytes,
-            #[cfg(target_os = "linux")]
-            Self::Mapped(piece) => &mut piece.bytes,
-        }
-    }
+    let allocation_failed = || CacheError::AllocationFailed {
+        length,
+        kind: std::io::ErrorKind::OutOfMemory,
+    };
+    let layout = Layout::array::<u8>(length).map_err(|_| allocation_failed())?;
+    // SAFETY: the nonempty layout is valid for a slice of length bytes.
+    let raw = unsafe { alloc_zeroed(layout) };
+    let bytes = NonNull::new(raw).ok_or_else(allocation_failed)?;
+    // SAFETY: alloc_zeroed used the global allocator, initialized every
+    // byte, and gave us ownership of a buffer with this exact slice layout.
+    Ok(unsafe { Box::from_raw(slice_from_raw_parts_mut(bytes.as_ptr(), length)) })
 }
 
 struct Slot {
@@ -434,6 +346,12 @@ struct State {
     // capacity: an accounting bug, which the audit reports.
     exceeded: Option<(u64, u64)>,
     eviction_count: u64,
+    #[cfg(any(
+        all(target_os = "linux", target_env = "gnu"),
+        target_os = "macos",
+        target_os = "windows"
+    ))]
+    buffer_release_generation: u64,
     next_key: u64,
     clock: u64,
     torrents: HashMap<TorrentKey, TorrentEntry>,
@@ -647,6 +565,12 @@ impl PieceCache {
                 peak_usage_bytes: 0,
                 exceeded: None,
                 eviction_count: 0,
+                #[cfg(any(
+                    all(target_os = "linux", target_env = "gnu"),
+                    target_os = "macos",
+                    target_os = "windows"
+                ))]
+                buffer_release_generation: 0,
                 next_key: 0,
                 clock: 0,
                 torrents: HashMap::new(),
@@ -716,7 +640,7 @@ impl PieceCache {
     fn finish_retained_release(&self, bytes: u64) -> Result<MutexGuard<'_, State>, CacheError> {
         let mut state = self.lock()?;
         state.releasing_retained_bytes -= bytes;
-        state.usage_bytes -= bytes;
+        Self::finish_buffer_release(&mut state, bytes);
         self.retained_released.notify_all();
         self.room_may_have_changed(&state);
         Ok(state)
@@ -859,8 +783,22 @@ impl PieceCache {
     fn finish_teardown(&self, state: &mut State, released: u64) {
         if released > 0 {
             state.teardown_bytes -= released;
-            state.usage_bytes -= released;
+            Self::finish_buffer_release(state, released);
             self.seed_room_changed.notify_waiters();
+        }
+    }
+
+    fn finish_buffer_release(state: &mut State, bytes: u64) {
+        state.usage_bytes -= bytes;
+        // The trim trigger tracks completed buffer drops. Cancelling a
+        // reservation or moving a buffer to the reusable pool leaves it unchanged.
+        #[cfg(any(
+            all(target_os = "linux", target_env = "gnu"),
+            target_os = "macos",
+            target_os = "windows"
+        ))]
+        if bytes > 0 {
+            state.buffer_release_generation = state.buffer_release_generation.saturating_add(1);
         }
     }
 
@@ -912,6 +850,20 @@ impl PieceCache {
         self.room_wanted.notify_one();
         self.seed_room_changed.notify_waiters();
         Ok(())
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", target_env = "gnu"),
+        target_os = "macos",
+        target_os = "windows"
+    ))]
+    pub(crate) fn heap_trim_counters(&self) -> Result<(u64, u64, u64), CacheError> {
+        let state = self.lock()?;
+        Ok((
+            state.capacity_bytes,
+            state.usage_bytes,
+            state.buffer_release_generation,
+        ))
     }
 
     /// Returns a snapshot of the accounting.
@@ -1558,7 +1510,7 @@ impl PieceCache {
             {
                 break buffer;
             }
-            provided = Some(PieceBytes::allocate(piece_length)?);
+            provided = Some(allocate_piece(piece_length)?);
         };
         // A buffer allocated for a slot that got one meanwhile is dropped
         // here, outside the cache lock.
@@ -1876,10 +1828,9 @@ mod tests {
         assert!(cache.has_verified_pins(torrent, &[0, 1]));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn large_piece_uses_a_zero_initialized_mapping() {
-        let length = MAPPED_PIECE_MIN_BYTES;
+    fn partial_write_leaves_unwritten_piece_bytes_zeroed() {
+        let length = 1 << 20;
         let cache = PieceCache::new(length as u64);
         let torrent = cache.register_torrent(length as u32).unwrap();
         cache.write(torrent, 0, length, length - 2, &[7]).unwrap();
@@ -1889,65 +1840,11 @@ mod tests {
             .read(torrent, 0, length - tail.len(), &mut tail)
             .unwrap();
         assert_eq!(tail, [0, 0, 7, 0]);
-        let piece = cache.lock().unwrap().slots[&(torrent, 0)]
-            .bytes
-            .clone()
-            .unwrap();
-        assert!(matches!(
-            *piece.bytes.lock().unwrap(),
-            PieceBytes::Mapped(_)
-        ));
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn large_pieces_fall_back_to_the_heap_until_a_mapping_is_released() {
-        static AVAILABLE: AtomicUsize = AtomicUsize::new(1);
-        let length = MAPPED_PIECE_MIN_BYTES;
-        let mapped =
-            PieceBytes::allocate_large(length, &AVAILABLE, memmap2::MmapMut::map_anon).unwrap();
-        assert!(matches!(mapped, PieceBytes::Mapped(_)));
-
-        let mut heap = PieceBytes::allocate_large(length, &AVAILABLE, |_| {
-            panic!("the exhausted budget should skip mmap")
-        })
-        .unwrap();
-        assert!(matches!(heap, PieceBytes::Heap(_)));
-        assert_eq!(heap[length - 1], 0);
-        heap[length - 1] = 7;
-
-        drop(mapped);
-        let oversized = isize::MAX as usize + 1;
-        assert!(matches!(
-            PieceBytes::allocate_large(oversized, &AVAILABLE, memmap2::MmapMut::map_anon),
-            Err(CacheError::AllocationFailed { .. })
-        ));
-        let mapped =
-            PieceBytes::allocate_large(length, &AVAILABLE, memmap2::MmapMut::map_anon).unwrap();
-        assert!(matches!(mapped, PieceBytes::Mapped(_)));
-        assert_eq!(heap[length - 1], 7);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn refused_mapping_uses_a_zeroed_heap_buffer_and_returns_its_permit() {
-        static AVAILABLE: AtomicUsize = AtomicUsize::new(1);
-        let length = MAPPED_PIECE_MIN_BYTES;
-        let heap = PieceBytes::allocate_large(length, &AVAILABLE, |_| {
-            Err(std::io::ErrorKind::OutOfMemory.into())
-        })
-        .unwrap();
-        assert!(matches!(heap, PieceBytes::Heap(_)));
-        assert_eq!(heap[length - 1], 0);
-        let mapped =
-            PieceBytes::allocate_large(length, &AVAILABLE, memmap2::MmapMut::map_anon).unwrap();
-        assert!(matches!(mapped, PieceBytes::Mapped(_)));
-    }
-
-    #[cfg(target_os = "linux")]
     #[test]
     fn failed_piece_allocation_leaves_only_a_releasable_reservation() {
-        // The mapping library rejects lengths that cannot be Rust slices.
+        // A heap allocation cannot hold a slice larger than isize::MAX.
         let length = isize::MAX as usize + 1;
         let cache = PieceCache::new(length as u64);
         let torrent = cache.register_torrent(1).unwrap();
@@ -2210,6 +2107,31 @@ mod tests {
         cache.drain_teardown().unwrap();
         assert_eq!(cache.audit().unwrap().usage_bytes, 20);
         assert_eq!(cache.take_admissible().unwrap().len(), 1);
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", target_env = "gnu"),
+        target_os = "macos",
+        target_os = "windows"
+    ))]
+    #[test]
+    fn a_detached_buffer_only_rearms_trim_after_its_last_copy() {
+        let cache = PieceCache::new(100);
+        let torrent = evictable(&cache);
+        verified(&cache, torrent, 0, 50);
+        reserved(&cache, torrent, 1, 30);
+        let copy = cache.lock().unwrap().slots[&(torrent, 0)]
+            .bytes
+            .clone()
+            .unwrap();
+
+        cache.release_torrent(torrent).unwrap();
+        cache.drain_teardown().unwrap();
+        assert_eq!(cache.heap_trim_counters().unwrap(), (100, 50, 0));
+
+        drop(copy);
+        cache.drain_teardown().unwrap();
+        assert_eq!(cache.heap_trim_counters().unwrap(), (100, 0, 1));
     }
 
     #[tokio::test]

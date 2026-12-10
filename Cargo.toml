@@ -85,6 +85,8 @@ icu_normalizer = { version = "2.3", default-features = false, features = ["compi
 icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
 # Without default features it never fetches remote references.
 jsonschema = { version = "0.59", default-features = false }
+# Process memory and heap pressure relief on glibc Linux and macOS.
+libc = "0.2"
 # librqbit from the torrplay/patches branch of the skunkie/rqbit fork: the
 # unreleased upstream revision 57e95d16 plus TorrPlay's patches, one commit
 # each. docs/adr/0002-engine-selection.md records why, and
@@ -93,8 +95,6 @@ jsonschema = { version = "0.59", default-features = false }
 librqbit = { git = "https://github.com/skunkie/rqbit", rev = "64fb1c38a4bb6740120d6cb6e33d7fa5c2f71e00", default-features = false, features = ["rust-tls"] }
 librqbit-core = { git = "https://github.com/skunkie/rqbit", rev = "64fb1c38a4bb6740120d6cb6e33d7fa5c2f71e00", default-features = false }
 memchr = "2"
-# Anonymous Linux piece buffers, already in the tree through librqbit.
-memmap2 = "0.9.11"
 # Listing the addresses the application may be reached at; librqbit already uses it.
 network-interface = "2"
 # Reading the DLNA media server's SOAP requests; librqbit already depends on

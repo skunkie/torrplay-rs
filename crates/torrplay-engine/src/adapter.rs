@@ -634,6 +634,10 @@ impl LibrqbitEngine {
             Phase::Ready(running) => running,
             Phase::Starting | Phase::Stopped => return Ok(()),
         };
+        // Own the evictor here so cancellation also stops its workers when
+        // other references to the running engine outlive this future.
+        let evictor = take(&running.evictor);
+        let mut scheduler_error = None;
         let torrents: Vec<_> = self.lock_torrents().values().cloned().collect();
         for torrent in torrents {
             let (retrieval, scheduler) = {
@@ -643,8 +647,10 @@ impl LibrqbitEngine {
                     state.live.as_ref().map(|live| live.scheduler.clone()),
                 )
             };
-            if let Some(scheduler) = scheduler {
-                scheduler.close()?;
+            if let Some(scheduler) = scheduler
+                && let Err(error) = scheduler.close()
+            {
+                scheduler_error.get_or_insert(error);
             }
             if let Some(retrieval) = retrieval {
                 retrieval.abort();
@@ -668,18 +674,26 @@ impl LibrqbitEngine {
         tracing::info!("stopping the BitTorrent session");
         running.session.stop().await;
         tracing::info!("stopping the engine's tasks");
-        let reaper = take(&running.reaper).map(Reaper::shutdown);
-        let evictor = take(&running.evictor).map(Evictor::shutdown);
-        let preload_timer = take(&running.preload_timer).map(PreloadTimer::shutdown);
-        if let Some(reaper) = reaper {
-            reaper.await?;
+        let reaper = take(&running.reaper);
+        let preload_timer = take(&running.preload_timer);
+        let reaped = match reaper {
+            Some(reaper) => reaper.shutdown().await,
+            None => Ok(()),
+        };
+        let preloads_stopped = match preload_timer {
+            Some(timer) => timer.shutdown().await,
+            None => Ok(()),
+        };
+        let evicted = match evictor {
+            Some(evictor) => evictor.shutdown().await,
+            None => Ok(()),
+        };
+        if let Some(error) = scheduler_error {
+            return Err(error);
         }
-        if let Some(preload_timer) = preload_timer {
-            preload_timer.await?;
-        }
-        if let Some(evictor) = evictor {
-            evictor.await?;
-        }
+        reaped?;
+        preloads_stopped?;
+        evicted?;
         flushed?;
         disk_failures_stopped?;
         Ok(())
