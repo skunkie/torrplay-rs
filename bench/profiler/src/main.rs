@@ -53,6 +53,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     if bounded::enabled() {
         bounded::save_modules(&output.join("modules.maps"))?;
     }
+    #[cfg(all(feature = "bounded", windows))]
+    if bounded::enabled() {
+        bounded::save_module_base(&output.join("module-base.txt"))?;
+    }
 
     #[cfg(feature = "heapscope")]
     let profiler = if std::env::var_os("TORRPLAY_SPIKE_HEAPSCOPE_DISABLED").is_some() {
@@ -108,13 +112,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let heap = known_allocation();
     snapshot("live")?;
-    #[cfg(feature = "bounded")]
-    if bounded::enabled() && std::env::var_os("TORRPLAY_SPIKE_VERIFY_SYMBOL").is_some() {
-        if !bounded::has_known_frame(ALLOCATION_BYTES) {
-            return Err("live sample did not resolve to known_allocation".into());
-        }
-        println!("resolved known_allocation in the live snapshot");
-    }
     black_box(&heap);
     drop(heap);
     snapshot("freed")?;

@@ -234,25 +234,19 @@ fn check_capture(cancelled: &AtomicBool, deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn has_known_frame(bytes: usize) -> bool {
-    let snapshot = *tracker();
-    snapshot
-        .samples
-        .iter()
-        .flatten()
-        .filter(|sample| sample.address != 0 && sample.bytes == bytes)
-        .flat_map(|sample| sample.frames)
-        .filter(|frame| *frame != 0)
-        .any(|frame| {
-            let mut found = false;
-            backtrace::resolve(frame.saturating_sub(1) as *mut std::ffi::c_void, |symbol| {
-                found |= symbol.name().is_some_and(|name| {
-                    name.to_string()
-                        .contains("torrplay_profiler_spike::known_allocation")
-                });
-            });
-            found
-        })
+#[cfg(windows)]
+pub(super) fn save_module_base(path: &Path) -> io::Result<()> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+
+    // SAFETY: a null name asks Windows for the base of this executable.
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if base.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    std::fs::write(path, format!("{:x}\n", base as usize))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

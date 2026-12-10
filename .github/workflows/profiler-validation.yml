@@ -32,12 +32,20 @@ jobs:
       - name: Resolve a live allocation on Windows
         shell: pwsh
         run: |
-          $env:TORRPLAY_SPIKE_VERIFY_SYMBOL = '1'
           rustup target add aarch64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --locked --release --manifest-path bench/profiler/Cargo.toml --target aarch64-pc-windows-msvc --features bounded -- capture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python bench/profiler/verify_capture.py capture
+          $binary = 'bench/profiler/target/aarch64-pc-windows-msvc/release/torrplay-profiler-spike.exe'
+          $symbolizer = Get-Command llvm-symbolizer.exe -ErrorAction SilentlyContinue
+          if ($symbolizer) {
+            $llvm = $symbolizer.Source
+          } else {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $llvm = & $vswhere -latest -products '*' -find 'VC\Tools\Llvm\**\llvm-symbolizer.exe' | Select-Object -First 1
+          }
+          if (-not $llvm) { throw 'llvm-symbolizer.exe was not found on the runner' }
+          python bench/profiler/verify_capture.py capture $binary $llvm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -48,13 +56,13 @@ jobs:
     name: Android x64 capture and ARM64 compile
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      NDK_VERSION: '28.2.13676358'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build the Android probes
-        env:
-          NDK_VERSION: '28.2.13676358'
         run: |
           sdkmanager "ndk;$NDK_VERSION" "system-images;android-35;google_apis;x86_64"
           toolchain="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -78,11 +86,13 @@ jobs:
           }
           export -f boot_device
           timeout 240 bash -c boot_device
-          adb push bench/profiler/target/x86_64-linux-android/release/torrplay-profiler-spike /data/local/tmp/profiler
+          binary=bench/profiler/target/x86_64-linux-android/release/torrplay-profiler-spike
+          adb push "$binary" /data/local/tmp/profiler
           adb shell chmod 755 /data/local/tmp/profiler
-          timeout 60 adb shell 'TORRPLAY_SPIKE_VERIFY_SYMBOL=1 /data/local/tmp/profiler /data/local/tmp/profiler-capture'
+          timeout 60 adb shell /data/local/tmp/profiler /data/local/tmp/profiler-capture
           adb pull /data/local/tmp/profiler-capture capture
-          python3 bench/profiler/verify_capture.py capture
+          symbolizer="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-addr2line"
+          python3 bench/profiler/verify_capture.py capture "$binary" "$symbolizer" profiler
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
