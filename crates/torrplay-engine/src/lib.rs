@@ -18,6 +18,12 @@ mod adapter;
 pub mod cache;
 pub mod disk;
 pub mod evictor;
+#[cfg(any(
+    all(target_os = "linux", target_env = "gnu"),
+    target_os = "macos",
+    target_os = "windows"
+))]
+mod heap_trim;
 mod inspect;
 pub mod playback;
 pub mod preload;

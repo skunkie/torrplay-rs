@@ -83,6 +83,15 @@ clients poll and fetch media ranges continually and
 `503` reports the lifecycle, as `/readyz` does while the engine starts, and
 stays a `debug` record.
 
+Use `--log-filter torrplay_engine::heap_trim=debug` to see heap trimming
+diagnostics. When the measured memory falls after a trim, the
+`trimmed the process heap` record includes the metric, its before and
+after values, the observed drop, cache usage, and the trim duration.
+The worker samples anonymous RSS on glibc Linux, physical footprint on
+macOS, and private commit on Windows. These values differ from the
+whole-process resident memory metric. A failed trim call emits a
+`heap trim failed` debug record.
+
 ### Standard error
 
 `--log-format text|json`, or the `TORRPLAY_LOG_FORMAT` environment variable,

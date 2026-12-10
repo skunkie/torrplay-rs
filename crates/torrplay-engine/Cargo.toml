@@ -12,8 +12,12 @@ publish.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+expect_used = "warn"
+unwrap_used = "warn"
 
 [dependencies]
 anyhow.workspace = true
@@ -31,8 +35,11 @@ torrplay-core.workspace = true
 torrplay-fixtures = { workspace = true, optional = true }
 tracing.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-memmap2.workspace = true
+[target.'cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [features]
 # Lets tests make a torrent's storage fail, as LIF-06 needs.

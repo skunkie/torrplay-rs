@@ -20,15 +20,21 @@ use std::sync::Arc;
 use anyhow::Context;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::cache::{CacheError, PieceCache};
 use crate::playback::Playback;
 
 /// A running evictor for one [`PieceCache`].
 pub struct Evictor {
-    stop: CancellationToken,
+    stop: DropGuard,
     task: JoinHandle<anyhow::Result<()>>,
+    #[cfg(any(
+        all(target_os = "linux", target_env = "gnu"),
+        target_os = "macos",
+        target_os = "windows"
+    ))]
+    trim_task: JoinHandle<()>,
 }
 
 impl Evictor {
@@ -45,15 +51,39 @@ impl Evictor {
 
     fn start(cache: Arc<PieceCache>, playback: Option<Arc<Playback>>) -> Self {
         let stop = CancellationToken::new();
+        #[cfg(any(
+            all(target_os = "linux", target_env = "gnu"),
+            target_os = "macos",
+            target_os = "windows"
+        ))]
+        let trim_task = tokio::spawn(crate::heap_trim::run(cache.clone(), stop.clone()));
         let task = tokio::spawn(run(cache, playback, stop.clone()));
-        Self { stop, task }
+        Self {
+            stop: stop.drop_guard(),
+            task,
+            #[cfg(any(
+                all(target_os = "linux", target_env = "gnu"),
+                target_os = "macos",
+                target_os = "windows"
+            ))]
+            trim_task,
+        }
     }
 
     /// Stops the evictor and returns its failure, if it failed. Detached
     /// buffers still held by in-flight copies are freed by their last holder.
     pub async fn shutdown(self) -> anyhow::Result<()> {
-        self.stop.cancel();
-        self.task.await.context("the evictor task panicked")?
+        drop(self.stop);
+        let eviction = self.task.await.context("the evictor task panicked");
+        #[cfg(any(
+            all(target_os = "linux", target_env = "gnu"),
+            target_os = "macos",
+            target_os = "windows"
+        ))]
+        self.trim_task
+            .await
+            .context("the heap trim task panicked")?;
+        eviction?
     }
 }
 
@@ -65,7 +95,7 @@ async fn run(
     while !stop.is_cancelled() {
         let worker_cache = cache.clone();
         let worker_playback = playback.clone();
-        // Reclamation can unmap many resident pages. Await the blocking
+        // Reclamation can release many resident pages. Await the blocking
         // pass so shutdown drains it and passes for this cache stay ordered.
         let retry = tokio::task::spawn_blocking(move || {
             reconcile(&worker_cache, worker_playback.as_deref())
@@ -164,6 +194,22 @@ mod tests {
         }
 
         fn reselect(&self) {}
+    }
+
+    #[tokio::test]
+    async fn abandoning_shutdown_releases_the_cache_and_stops_its_workers() {
+        let cache = PieceCache::new(16);
+        let weak_cache = Arc::downgrade(&cache);
+        let evictor = Evictor::spawn(cache);
+        drop(evictor.shutdown());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while weak_cache.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the abandoned shutdown must cancel the cache workers");
     }
 
     #[tokio::test(flavor = "current_thread")]
