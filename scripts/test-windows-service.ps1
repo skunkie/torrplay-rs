@@ -31,12 +31,25 @@ Add -TestHelpWindow to exercise the service-only viewer and Ctrl+F on a
 signed-in desktop.
 With -WithTorrPlayer, pass -PackageWithoutTorrPlayer to also test upgrading
 from an MSI built without the player feature.
+
+To test the profiler, use a binary built with the heap-profiling feature
+and release debug symbols. Pass its Rust target triple as -ProfilerTarget,
+the pprof executable as -ProfilerPprof, and llvm-symbolizer as
+-ProfilerSymbolizer. This mode also requires Python 3.11 or later and a
+free port 18643. It checks opt-in, capture, and shutdown through the
+Windows Service Control Manager.
 #>
 
 [CmdletBinding(DefaultParameterSetName = 'Binary')]
 param(
     [Parameter(Mandatory, Position = 0, ParameterSetName = 'Binary')]
     [string] $Binary,
+    [Parameter(ParameterSetName = 'Binary')]
+    [string] $ProfilerTarget,
+    [Parameter(ParameterSetName = 'Binary')]
+    [string] $ProfilerPprof,
+    [Parameter(ParameterSetName = 'Binary')]
+    [string] $ProfilerSymbolizer,
     [Parameter(Mandatory, ParameterSetName = 'Package')]
     [string] $Package,
     [Parameter(Mandatory, ParameterSetName = 'Package')]
@@ -283,6 +296,56 @@ function Get-Listeners([int] $Port) {
 
 function Set-Listen([string] $Address) {
     Set-Content -Path $settings -Value "TORRPLAY_LISTEN=$Address" -Encoding utf8NoBOM
+}
+
+function Test-Profiler([string] $Target) {
+    $profilerPort = 18643
+    $defaultProfilerPort = 8643
+    $unconfiguredPid = (Get-TorrPlay).ProcessId
+    if ($unconfiguredPid -in @(Get-Listeners $defaultProfilerPort)) {
+        Fail "the service opened the default profiler port $defaultProfilerPort without configuration"
+    }
+    if (@(Get-Listeners $profilerPort).Count -ne 0) { Fail "the test profiler port $profilerPort is already in use" }
+    $tokenFile = Join-Path $dataDirectory 'profiler-token'
+    $previous = [IO.File]::ReadAllBytes($settings)
+    try {
+        $token = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+        [IO.File]::WriteAllText($tokenFile, $token)
+        # The service directory grants read access to ordinary users. The
+        # test token is private to the service and administrators.
+        & icacls.exe $tokenFile /inheritance:r /grant:r "NT SERVICE\${name}:(R)" '*S-1-5-32-544:(F)' '*S-1-5-18:(F)' | Out-Null
+        if ($LASTEXITCODE -ne 0) { Fail 'could not protect the profiler token file' }
+        Add-Content -LiteralPath $settings -Value @(
+            "TORRPLAY_PROFILER_TOKEN_FILE=`"$tokenFile`"",
+            "TORRPLAY_PROFILER_PORT=$profilerPort"
+        ) -Encoding utf8NoBOM
+        Restart-Service -Name $name
+        if ((Get-FileHash -LiteralPath $executable).Hash -ne (Get-FileHash -LiteralPath $Binary).Hash) {
+            Fail 'the installed binary does not match the profiler debug artifacts'
+        }
+        $pidFromBundle = & python (Join-Path $PSScriptRoot '../bench/profiler/check_listener.py') `
+            --target $Target --memory working_set_bytes --pprof $ProfilerPprof --symbolizer $ProfilerSymbolizer `
+            verify 8642 $profilerPort $tokenFile $Binary
+        if ($LASTEXITCODE -ne 0) { Fail 'the profiler listener check failed' }
+        $servicePid = (Get-TorrPlay).ProcessId
+        if ([int]$pidFromBundle -ne $servicePid) { Fail 'the profiler belongs to another process' }
+        $listeners = @(Get-NetTCPConnection -LocalPort $profilerPort -State Listen)
+        if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or
+            $listeners[0].OwningProcess -ne $servicePid) {
+            Fail 'the service profiler did not bind exclusively to IPv4 loopback'
+        }
+        $began = Get-Date
+        Stop-Service -Name $name
+        if (((Get-Date) - $began).TotalSeconds -ge 15) { Fail 'the service profiler took too long to stop' }
+        $stopped = Get-TorrPlay
+        if ($stopped.ExitCode -ne 0 -or $stopped.ServiceSpecificExitCode -ne 0 -or
+            @(Get-Listeners $profilerPort).Count -ne 0) {
+            Fail 'the service profiler did not stop cleanly'
+        }
+    } finally {
+        [IO.File]::WriteAllBytes($settings, $previous)
+        Remove-Item -LiteralPath $tokenFile -ErrorAction SilentlyContinue
+    }
 }
 
 function Get-SettingsHash {
@@ -738,6 +801,15 @@ try {
     Install-TorrPlay ($packaged ? $Package : $Binary)
     if (-not (Wait-Until { Test-Ready 8642 } 60)) { Fail 'the service did not become ready' }
     Assert-SilentSettings ($Wizard ? $wizardSettingsHash : $previousSettingsHash)
+    if ($ProfilerTarget) {
+        try {
+            Test-Profiler $ProfilerTarget
+            Write-Host 'verified the Windows service profiler'
+        } finally {
+            & $install remove
+        }
+        return
+    }
     if ($packaged) {
         if (-not (Test-Path -Path $client)) { Fail 'the MSI installed no client by default' }
         $playerDirectory = Join-Path $programDirectory 'TorrPlayer'

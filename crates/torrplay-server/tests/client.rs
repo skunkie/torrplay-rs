@@ -110,6 +110,7 @@ async fn page_paths_get_the_client_and_others_are_not_found() {
         "/library",
         "/titles/trr_7ndq4m2kzb6hxw3rjpt5yc4ula",
         "/settings/",
+        "/debug/pprof-example",
     ] {
         let page = get(&server, path).await;
         assert_eq!(page.status, StatusCode::OK, "{path}");
@@ -149,6 +150,24 @@ async fn page_paths_get_the_client_and_others_are_not_found() {
     }
     let posted = send(&server, Method::POST, "/library", None).await;
     assert_eq!(posted.status, StatusCode::NOT_FOUND);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn profiler_paths_are_missing_on_the_application_listener_with_a_client_bundle() {
+    let server = TestServer::start_with_client(bundle()).await;
+    for path in ["/debug/pprof", "/debug/pprof/heap", "/debug/pprof/bundle"] {
+        let response = server
+            .send_raw(
+                request(Method::GET, path)
+                    .header(header::AUTHORIZATION, "Bearer profiler-test-credential")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(response.problem(), "not-found", "{path}");
+    }
     server.stop().await;
 }
 

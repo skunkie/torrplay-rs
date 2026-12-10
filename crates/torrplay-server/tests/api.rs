@@ -2119,6 +2119,7 @@ mod scenario {
         server.engine.set_cache_statistics(CacheStatistics {
             capacity_bytes: 1 << 28,
             usage_bytes: 1 << 20,
+            resident_bytes: 1 << 19,
             pinned_bytes: 1 << 16,
             eviction_count: 2,
         });
@@ -2160,6 +2161,11 @@ mod scenario {
         };
         totals.piece_waits.waiting_reader_count = 1;
         server.engine.set_engine_statistics(totals);
+        server.engine.set_cache_statistics(CacheStatistics {
+            usage_bytes: 1 << 20,
+            resident_bytes: 1 << 19,
+            ..CacheStatistics::default()
+        });
 
         // OBS-01: the system resource describes the run.
         let system = server.get("/api/v1/system").await;
@@ -2231,6 +2237,7 @@ mod scenario {
             "torrplay_peer_connections_total{transport=\"tcp\",outcome=\"failed\"} 3".to_owned(),
             "torrplay_downloaded_bytes_total 1073741824".to_owned(),
             "torrplay_piece_wait_seconds_count{outcome=\"ready\"} 0".to_owned(),
+            "torrplay_cache_resident_bytes 524288".to_owned(),
             "torrplay_http_requests_total{method=\"GET\",route=\"/api/v1/system\",status=\"200\"} 1"
                 .to_owned(),
             "torrplay_http_response_head_seconds_count{method=\"GET\",route=\"/api/v1/statistics\"} 1"

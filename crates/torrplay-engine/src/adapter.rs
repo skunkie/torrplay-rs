@@ -827,6 +827,14 @@ impl LibrqbitEngine {
         }
     }
 
+    /// The cache for a diagnostic snapshot, without waiting for engine startup.
+    pub fn diagnostic_cache(&self) -> Option<Arc<PieceCache>> {
+        match &*self.phase.try_lock().ok()? {
+            Phase::Ready(running) => Some(running.cache.clone()),
+            Phase::Starting | Phase::Stopped => None,
+        }
+    }
+
     fn tunables(&self) -> Tunables {
         *self.tunables.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -2405,6 +2413,7 @@ impl Engine for LibrqbitEngine {
         Ok(CacheStatistics {
             capacity_bytes: stats.capacity_bytes,
             usage_bytes: stats.usage_bytes,
+            resident_bytes: stats.resident_bytes,
             pinned_bytes: stats.pinned_bytes,
             eviction_count: stats.eviction_count,
         })

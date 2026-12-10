@@ -175,6 +175,8 @@ pub struct CacheStats {
     /// piece buffers, retained reusable buffers, and buffers being freed.
     /// Only a capacity that shrank leaves it above capacity.
     pub usage_bytes: u64,
+    /// Bytes in resident piece buffers.
+    pub resident_bytes: u64,
     /// The highest cache usage since the cache was created.
     pub peak_usage_bytes: u64,
     /// Pieces with a buffer in the cache.
@@ -191,6 +193,22 @@ pub struct CacheStats {
     pub eviction_count: u64,
     /// Reservations waiting for room.
     pub waiting_pieces: u64,
+}
+
+/// Cache charges sampled by the diagnostic profiler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheMemoryCharges {
+    pub capacity_bytes: u64,
+    pub usage_bytes: u64,
+    pub retained_bytes: u64,
+    /// Bytes charged to pieces reserved before their first write.
+    pub reservation_bytes: u64,
+    /// Bytes charged to heap buffers, including retained and detached buffers.
+    pub heap_bytes: u64,
+    /// Bytes charged to mapped buffers. The heap-backed cache reports zero.
+    pub mapped_bytes: u64,
+    /// Bytes still charged while detached piece and retained buffers are released.
+    pub teardown_bytes: u64,
 }
 
 /// The outcome of reserving room for a piece before requesting it.
@@ -357,6 +375,9 @@ struct State {
     torrents: HashMap<TorrentKey, TorrentEntry>,
     pending_layouts: HashMap<TorrentKey, u64>,
     slots: HashMap<(TorrentKey, u32), Slot>,
+    // Keep diagnostic snapshots independent of the slot count and of the
+    // table's allocation after evictions.
+    reservation_bytes: u64,
     // Reservations that found no room.
     waiting: HashMap<(TorrentKey, u32), Waiting>,
     // Readmitted pieces keep their original wait time until claimed.
@@ -450,12 +471,14 @@ impl State {
             .is_some_and(|retry| retry.deadline.is_some())
             && let Some(slot) = self.slots.remove(&key)
         {
+            self.reservation_bytes -= slot.length as u64;
             self.usage_bytes -= slot.length as u64;
         }
     }
 
     fn add_pending(&mut self, key: (TorrentKey, u32), length: usize) {
         self.add(length);
+        self.reservation_bytes += length as u64;
         self.slots.insert(
             key,
             Slot {
@@ -509,6 +532,7 @@ impl State {
     fn remove_slot(&mut self, key: (TorrentKey, u32)) -> Option<DetachedPiece> {
         let Slot { length, bytes, .. } = self.slots.remove(&key)?;
         let Some(buffer) = bytes else {
+            self.reservation_bytes -= length as u64;
             self.usage_bytes -= length as u64;
             return None;
         };
@@ -576,6 +600,7 @@ impl PieceCache {
                 torrents: HashMap::new(),
                 pending_layouts: HashMap::new(),
                 slots: HashMap::new(),
+                reservation_bytes: 0,
                 waiting: HashMap::new(),
                 retry: HashMap::new(),
                 retained: Vec::new(),
@@ -711,6 +736,7 @@ impl PieceCache {
             if retry.deadline.is_some_and(|deadline| deadline <= now) {
                 retry.deadline = None;
                 if let Some(slot) = state.slots.remove(key) {
+                    state.reservation_bytes -= slot.length as u64;
                     state.usage_bytes -= slot.length as u64;
                 }
             }
@@ -872,11 +898,30 @@ impl PieceCache {
         Ok(self.snapshot(&state))
     }
 
+    /// Returns profiler charges when the cache is immediately available.
+    pub fn memory_charges(&self) -> Option<CacheMemoryCharges> {
+        let state = self.state.try_lock().ok()?;
+        Some(CacheMemoryCharges {
+            capacity_bytes: state.capacity_bytes,
+            usage_bytes: state.usage_bytes,
+            retained_bytes: state.retained_bytes(),
+            reservation_bytes: state.reservation_bytes,
+            heap_bytes: state.usage_bytes - state.reservation_bytes,
+            mapped_bytes: 0,
+            teardown_bytes: state.teardown_bytes + state.releasing_retained_bytes,
+        })
+    }
+
     fn snapshot(&self, state: &State) -> CacheStats {
         let resident = || state.slots.values().filter(|slot| slot.bytes.is_some());
+        let retained_bytes = state.retained_bytes();
         CacheStats {
             capacity_bytes: state.capacity_bytes,
             usage_bytes: state.usage_bytes,
+            resident_bytes: state.usage_bytes
+                - state.reservation_bytes
+                - retained_bytes
+                - state.teardown_bytes,
             peak_usage_bytes: state.peak_usage_bytes,
             resident_pieces: resident().count() as u64,
             pending_pieces: state
@@ -893,7 +938,7 @@ impl PieceCache {
                 })
                 .map(|(_, slot)| slot.length as u64)
                 .sum(),
-            retained_bytes: state.retained_bytes(),
+            retained_bytes,
             eviction_count: state.eviction_count,
             waiting_pieces: state.waiting.len() as u64,
         }
@@ -1421,6 +1466,7 @@ impl PieceCache {
             });
         }
         state.retry.remove(&key);
+        let state = &mut *state;
         let slot = state
             .slots
             .get_mut(&key)
@@ -1433,6 +1479,7 @@ impl PieceCache {
                 sealed: AtomicBool::new(false),
                 shutdown_charge: OnceLock::new(),
             }));
+            state.reservation_bytes -= piece_length as u64;
         }
         Ok(slot.bytes.clone())
     }
@@ -1835,6 +1882,7 @@ mod tests {
         let torrent = cache.register_torrent(length as u32).unwrap();
         cache.write(torrent, 0, length, length - 2, &[7]).unwrap();
 
+        assert_eq!(cache.memory_charges().unwrap().heap_bytes, length as u64);
         let mut tail = [255; 4];
         cache
             .read(torrent, 0, length - tail.len(), &mut tail)
@@ -1855,10 +1903,11 @@ mod tests {
         ));
         let stats = cache.audit().unwrap();
         assert_eq!((stats.pending_pieces, stats.resident_pieces), (1, 0));
+        assert_eq!(stats.resident_bytes, 0);
         cache.release_unverified(torrent, 0).unwrap();
         assert_eq!(cache.audit().unwrap().usage_bytes, 0);
         cache.seed(torrent, 0, &[7]).unwrap();
-        assert_eq!(cache.audit().unwrap().usage_bytes, 1);
+        assert_eq!(cache.audit().unwrap().resident_bytes, 1);
     }
 
     #[test]
@@ -1871,6 +1920,11 @@ mod tests {
 
         let stats = cache.audit().unwrap();
         assert_eq!((stats.usage_bytes, stats.retained_bytes), (80, 80));
+        assert_eq!(stats.resident_bytes, 0);
+        let charges = cache.memory_charges().unwrap();
+        assert_eq!(charges.heap_bytes, 80);
+        assert_eq!(charges.teardown_bytes, 80);
+        assert_eq!(charges.reservation_bytes, 0);
         assert_eq!(cache.reserve(torrent, 1, 80).unwrap(), Reservation::Waiting);
         assert!(cache.take_admissible().unwrap().is_empty());
         assert_eq!(cache.audit().unwrap().waiting_pieces, 1);
@@ -1883,6 +1937,48 @@ mod tests {
         assert_eq!(
             cache.reserve(torrent, 1, 80).unwrap(),
             Reservation::Reserved
+        );
+    }
+
+    #[test]
+    fn diagnostic_heap_charges_follow_reuse_and_late_teardown() {
+        let cache = PieceCache::new(160);
+        let torrent = cache.register_torrent(80).unwrap();
+        cache.seed(torrent, 0, &[7; 80]).unwrap();
+        cache.evict(torrent, 0).unwrap();
+        assert_eq!(
+            cache.reserve(torrent, 1, 80).unwrap(),
+            Reservation::Reserved
+        );
+        let charges = cache.memory_charges().unwrap();
+        assert_eq!(
+            (charges.retained_bytes, charges.reservation_bytes),
+            (80, 80)
+        );
+        assert_eq!((charges.heap_bytes, charges.mapped_bytes), (80, 0));
+
+        cache.write(torrent, 1, 80, 0, &[8]).unwrap();
+        let charges = cache.memory_charges().unwrap();
+        assert_eq!((charges.retained_bytes, charges.reservation_bytes), (0, 0));
+        assert_eq!(charges.heap_bytes, 80);
+        let copy = cache.lock().unwrap().slots[&(torrent, 1)]
+            .bytes
+            .clone()
+            .unwrap();
+        cache.release_unverified(torrent, 1).unwrap();
+        cache.stop_teardown_worker().unwrap();
+        let charges = cache.memory_charges().unwrap();
+        assert_eq!((charges.heap_bytes, charges.teardown_bytes), (80, 80));
+
+        drop(copy);
+        let charges = cache.memory_charges().unwrap();
+        assert_eq!(
+            (
+                charges.usage_bytes,
+                charges.heap_bytes,
+                charges.teardown_bytes
+            ),
+            (0, 0, 0)
         );
     }
 
@@ -2767,13 +2863,17 @@ mod tests {
         }
         cache.release_unverified(filler, 0).unwrap();
         assert_eq!(cache.take_admissible().unwrap().len(), 1);
+        assert_eq!(cache.memory_charges().unwrap().reservation_bytes, 20);
         cache.set_plan(torrent, HashSet::new(), &[1]).unwrap();
         assert_eq!(cache.audit().unwrap().usage_bytes, 0);
+        assert_eq!(cache.memory_charges().unwrap().reservation_bytes, 0);
         assert_eq!(cache.take_admissible().unwrap().len(), 1);
+        assert_eq!(cache.memory_charges().unwrap().reservation_bytes, 20);
         cache
             .expire_reservations(cache.maintenance_deadline().unwrap().unwrap())
             .unwrap();
         assert_eq!(cache.audit().unwrap().usage_bytes, 0);
+        assert_eq!(cache.memory_charges().unwrap().reservation_bytes, 0);
         assert!(cache.take_admissible().unwrap().is_empty());
     }
 

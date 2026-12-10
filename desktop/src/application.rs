@@ -33,6 +33,8 @@ fn serve(
 ) -> anyhow::Result<()> {
     let startup = torrplay::start_logging(config, format);
     let log = startup.log.clone();
+    #[cfg(feature = "heap-profiling")]
+    let profiler_stop = startup.profiler_stop();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -101,6 +103,8 @@ fn serve(
             torrplay::StopRequests {
                 shutdown: async {
                     shutdown.await;
+                    #[cfg(feature = "heap-profiling")]
+                    profiler_stop.cancel();
                     stopping.state::<Shell>().advance(Stage::Stopping);
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if let Some(players) =
@@ -398,6 +402,12 @@ fn with_startup_settings(
 
 /// The application's entry point.
 pub fn main() -> ExitCode {
+    #[cfg(feature = "heap-profiling")]
+    let profiler = {
+        let settings = torrplay::ProfilerSettings::from_environment();
+        settings.enable_startup_sampling();
+        settings
+    };
     let listen_variable = std::env::var_os(torrplay::LISTEN_VARIABLE)
         .map(|value| value.to_string_lossy().into_owned());
     let directory = std::env::current_dir().unwrap_or_default();
@@ -433,6 +443,10 @@ pub fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    #[cfg(feature = "heap-profiling")]
+    {
+        config.profiler = profiler;
+    }
     if let Some(value) = std::env::var_os(torrplay::ALLOWED_HOSTS_VARIABLE)
         && let Err(error) = config.add_allowed_hosts(&value.to_string_lossy())
     {

@@ -26,6 +26,7 @@ unwrap_used = "warn"
 default = ["engine"]
 # The nested macOS app runs the same Help viewer without the torrent engine.
 macos-help = ["tauri/custom-protocol"]
+heap-profiling = ["engine", "torrplay/heap-profiling"]
 # The application: the server and its engine in this process. The build takes one of
 # this and `client`.
 engine = [
