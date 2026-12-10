@@ -77,17 +77,25 @@ jobs:
       - name: Resolve a live allocation in Android
         run: |
           sudo chmod a+rw /dev/kvm
-          printf 'no\n' | avdmanager create avd --force --name profiler --package 'system-images;android-35;google_apis;x86_64'
-          "$ANDROID_HOME/emulator/emulator" -avd profiler -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          export ANDROID_SDK_HOME="$RUNNER_TEMP/profiler-home"
+          export ANDROID_USER_HOME="$ANDROID_SDK_HOME/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | avdmanager create avd --force --name profiler --path "$ANDROID_AVD_HOME/profiler.avd" --package 'system-images;android-35;google_apis;x86_64'
+          emulator="$ANDROID_HOME/emulator/emulator"
+          "$emulator" -list-avds | grep -Fx profiler
+          "$emulator" -avd profiler -no-window -no-audio -no-boot-anim -no-snapshot -gpu software > "$RUNNER_TEMP/emulator.log" 2>&1 &
           emulator_pid=$!
           cleanup() { adb emu kill || kill "$emulator_pid" || true; }
           trap cleanup EXIT
-          boot_device() {
-            adb wait-for-device
-            until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done
-          }
-          export -f boot_device
-          timeout 240 bash -c boot_device
+          deadline=$((SECONDS + 240))
+          until [[ $(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r") == 1 ]]; do
+            if ! kill -0 "$emulator_pid" || (( SECONDS >= deadline )); then
+              cat "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            sleep 2
+          done
           binary=bench/profiler/target/x86_64-linux-android/release/torrplay-profiler-spike
           adb push "$binary" /data/local/tmp/profiler
           adb shell chmod 755 /data/local/tmp/profiler
