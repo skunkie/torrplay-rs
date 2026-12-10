@@ -75,7 +75,7 @@ document that schedules it.
 | DLNA resume positions | Not present | Verified | `upnp:lastPlaybackPosition` and Samsung's `sec:dcmInfo` bookmark on files in progress; DLNA-20; which televisions read them is untested |
 | Up next: resume and next episode | Not present | Verified | UPN-01 to UPN-05 |
 | Progress estimates for players without progress reports | Not present | Verified | Application viewings; the launching application saves the progress; VWG-01 to VWG-09 |
-| Progress by TMDB or IMDb title, for catalog cards | Not present | Verified | Title progress, kept when torrents are deleted; PRG-08 to PRG-11 |
+| Progress by TMDB or IMDb title, for catalog cards | Not present | Verified | Title progress survives torrent removal, and estimates are guarded by title and file progress; PRG-08 to PRG-14 |
 | Playlists for external players | `GET /api/v1/playlist` | Deferred | No consumer: Stremio, DLNA, and the client's up next play episodes in order |
 
 ## Settings and operations

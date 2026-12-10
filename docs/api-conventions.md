@@ -180,18 +180,20 @@ URLs.
   examples show real ones. Each `If-Match` parameter shows its own
   resource's tag; the parameters declare no pattern, since any stale value
   is a `412`.
-- A writable resource has a strong ETag that changes only when its writable
-  members change. PATCH must carry `If-Match`: a request without it receives
+- PATCH must carry `If-Match`. A request without it receives
   `428 Precondition Required`
   ([RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html)), and a stale
   value receives `412 Precondition Failed`.
-- Observed state lives in resources that are not patched, so changing state
-  never invalidates a client's `If-Match` value.
-- State-bearing responses send `Cache-Control: no-cache`, so caches
-  revalidate with the ETag before reuse. Every JSON response does, as do
-  the OpenAPI document, posters, and avatars. Health checks send
-  `no-store`, since a stale answer would hide an outage. File content
-  sends none and relies on its strong ETag, which identifies its bytes.
+- A torrent's configuration ETag is independent of its observed engine
+  state. A title estimate's ETag covers both title and selected file
+  progress. A change to file progress can invalidate it even when the
+  title's progress is unchanged.
+- State-bearing responses normally send `Cache-Control: no-cache`, so
+  caches revalidate before reuse. The OpenAPI document, posters, and avatars
+  also send it. Health checks, responses that hold a secret, and
+  title-estimate responses with status `200`, `201`, or `304` use
+  `no-store`. File content sends no cache directive and relies on its
+  strong ETag, which identifies its bytes.
 
 ## Content resources
 
@@ -275,7 +277,7 @@ The initial problem types, by name, each appended to the base above:
 | `too-many-profiles` | 409 | Creating a profile would exceed the limit of profiles. |
 | `too-many-access-tokens` | 409 | Creating an access token would exceed the limit of access tokens. |
 | `too-many-temporary-torrents` | 409 | Adding a temporary torrent would exceed `temporary_torrent_limit`, and too few existing torrents are eligible for eviction. |
-| `precondition-failed` | 412 | `If-Match` does not match the current ETag. |
+| `precondition-failed` | 412 | A request precondition failed, such as a nonmatching `If-Match` or a matching `If-None-Match` on a write. |
 | `content-too-large` | 413 | The request body exceeds its documented limit. |
 | `unsupported-media-type` | 415 | The request's `Content-Type` is not accepted by the operation. |
 | `range-not-satisfiable` | 416 | No requested range overlaps the content. |

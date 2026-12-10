@@ -516,15 +516,25 @@ impl Viewing {
         })
     }
 
-    /// Forgets the progress of temporary torrents' files last saved before
-    /// `cutoff`.
-    pub fn expire_temporary_progress(&self, cutoff: SystemTime) {
-        for torrents in self.lock().temporary.values_mut() {
-            torrents.retain(|_, files| {
-                files.retain(|_, progress| progress.updated_at >= cutoff);
+    /// Forgets expired temporary file progress and returns the removed keys.
+    pub fn expire_temporary_progress(
+        &self,
+        cutoff: SystemTime,
+    ) -> Vec<(ProfileId, InfoHashV1, FileId)> {
+        let mut expired = Vec::new();
+        for (profile, torrents) in &mut self.lock().temporary {
+            torrents.retain(|hash, files| {
+                files.retain(|file, progress| {
+                    let keep = progress.updated_at >= cutoff;
+                    if !keep {
+                        expired.push((profile.clone(), *hash, file.clone()));
+                    }
+                    keep
+                });
                 !files.is_empty()
             });
         }
+        expired
     }
 
     /// Returns a profile's progress of every title.

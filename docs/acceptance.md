@@ -374,6 +374,9 @@ These scenarios accept the lifecycle's
 | PRG-09 | Save, read, and clear title progress with keys outside the pattern, such as `tmdb-tv-1399`, `tmdb-movie-0603`, and `imdb-603` | `400 malformed-request` |
 | PRG-10 | Save title progress in the device profile, then clear it | `409 lifecycle-conflict`; `404`, nothing saved |
 | PRG-11 | Save title progress with the file that played, delete the torrent, restart, and save with an unknown file | It keeps its IDs without file and content links, survives the restart, and the unknown file is `422` |
+| PRG-12 | Read an estimate for a title with no progress, submit it with `If-Match`, then save another estimate using the returned ETag | `201` with the title-progress `Location`, then `200`; both return the new estimate ETag |
+| PRG-13 | Read an estimate, change the selected file's progress, and submit with the old ETag. Repeat after changing the title's progress | `412 precondition-failed` in both cases; the estimate does not overwrite the newer progress |
+| PRG-14 | Save file progress for a persisted torrent, read an estimate for a title with no saved progress, remove the torrent, and submit with the observed ETag | `201` creates title progress without a file reference even though removal deleted the file progress |
 
 ### Authentication
 

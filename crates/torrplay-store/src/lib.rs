@@ -232,6 +232,9 @@ pub enum StoreError {
 
 type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
 
+#[cfg(feature = "test-support")]
+type WritePause = oneshot::Sender<oneshot::Sender<()>>;
+
 /// A mutation the worker applies in one transaction.
 enum Command {
     Insert(StoredTorrent, Reply<()>),
@@ -286,6 +289,8 @@ pub struct Store {
     failing: Arc<AtomicBool>,
     #[cfg(feature = "test-support")]
     failing_reads: Arc<AtomicBool>,
+    #[cfg(feature = "test-support")]
+    write_pause: Arc<Mutex<Option<WritePause>>>,
 }
 
 impl Store {
@@ -332,12 +337,16 @@ impl Store {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
+        #[cfg(feature = "test-support")]
+        let write_pause = Arc::new(Mutex::new(None));
         let worker = worker::Worker {
             connection,
             #[cfg(feature = "test-support")]
             failing: Arc::clone(&failing),
             #[cfg(feature = "test-support")]
             failing_reads: Arc::clone(&failing_reads),
+            #[cfg(feature = "test-support")]
+            write_pause: Arc::clone(&write_pause),
         };
         let worker = std::thread::Builder::new()
             .name("torrplay-store".into())
@@ -354,6 +363,8 @@ impl Store {
             failing,
             #[cfg(feature = "test-support")]
             failing_reads,
+            #[cfg(feature = "test-support")]
+            write_pause,
         };
         Ok((
             store,
@@ -753,6 +764,19 @@ impl Store {
     pub fn fail_reads(&self, failing: bool) {
         self.failing_reads
             .store(failing, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Pauses the next write after the worker accepts it. Await the returned
+    /// receiver to get the resume sender. Send on it or drop it to allow the
+    /// write to proceed.
+    #[cfg(feature = "test-support")]
+    pub fn pause_next_write(&self) -> oneshot::Receiver<oneshot::Sender<()>> {
+        let (entered, paused) = oneshot::channel();
+        *self
+            .write_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(entered);
+        paused
     }
 
     async fn send<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, StoreError> {

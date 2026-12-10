@@ -295,6 +295,16 @@ impl Registry {
             .map(|entry| entry.record.clone())
     }
 
+    /// Returns the current registration for this info hash.
+    pub fn get_by_info_hash(&self, hash: &InfoHashV1) -> Option<TorrentRecord> {
+        let state = self.lock();
+        state
+            .by_info_hash
+            .get(hash)
+            .and_then(|id| state.torrents.get(id))
+            .map(|entry| entry.record.clone())
+    }
+
     /// Returns every registered torrent in creation order.
     pub fn list(&self) -> Vec<TorrentRecord> {
         let state = self.lock();

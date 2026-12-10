@@ -109,6 +109,7 @@ pub struct App<E> {
     limiter: Mutex<AttemptLimiter>,
     allowed_hosts: AllowedHosts,
     clock: Clock,
+    pub(crate) estimate_revisions: Mutex<crate::titles::EstimateRevisions>,
     media_server: Option<crate::dlna::MediaServer>,
     /// The address the API's listener is bound to, when the caller told it.
     listen_address: Option<std::net::SocketAddr>,
@@ -229,6 +230,7 @@ impl<E: Engine> App<E> {
             limiter: Mutex::new(AttemptLimiter::default()),
             allowed_hosts: AllowedHosts::default(),
             clock: Arc::new(SystemTime::now),
+            estimate_revisions: Mutex::default(),
             media_server: None,
             listen_address: None,
             media_server_setting: watch::Sender::new(MediaServerSetting {
@@ -721,7 +723,11 @@ impl<E: Engine> App<E> {
         // The store goes first, so a failed write leaves both as they were,
         // to try again on the next sweep.
         match self.store.expire_temporary_progress(cutoff).await {
-            Ok(()) => self.viewing.expire_temporary_progress(cutoff),
+            Ok(()) => {
+                for (profile, hash, file) in self.viewing.expire_temporary_progress(cutoff) {
+                    crate::titles::file_progress_changed(self, &profile, hash, &file);
+                }
+            }
             Err(error) => {
                 tracing::warn!(%error, "expired temporary progress could not be deleted");
             }
@@ -1739,4 +1745,107 @@ impl<E: Engine> Drop for Playback<E> {
 pub(crate) fn store_failed(error: StoreError) -> Problem {
     tracing::error!(%error, "a change could not be stored");
     Problem::internal()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Waker};
+
+    use axum::body::Body;
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, HeaderValue, Method, header};
+    use torrplay_core::fake::FakeEngine;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn canceled_queued_title_writes_release_the_restore_claim() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, contents) = Store::open(directory.path()).unwrap();
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::with_catalog()), store).with_viewing(
+                contents.profiles,
+                contents.progress,
+                contents.titles,
+                contents.temporary_progress,
+                contents.dismissals,
+            ),
+        );
+        app.restore(contents.torrents).await.unwrap();
+        let profile = app
+            .viewing()
+            .unwrap()
+            .profiles()
+            .into_iter()
+            .find(|profile| profile.kind == ProfileKind::Person)
+            .unwrap()
+            .id;
+        let key = "tmdb-movie-603";
+        let ids = || {
+            (
+                profile.to_string(),
+                key.to_owned(),
+                "a".repeat(40),
+                "fil_aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            )
+        };
+        let observed =
+            crate::titles::get_estimate(State(Arc::clone(&app)), Path(ids()), HeaderMap::new())
+                .await
+                .unwrap();
+
+        for method in [Method::PUT, Method::POST] {
+            let lane = app.write_lane().await;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            let body =
+                Body::from(r#"{"position_seconds":20,"duration_seconds":100,"viewed":false}"#);
+            let mut request = Box::pin(async {
+                if method == Method::PUT {
+                    crate::titles::set(
+                        State(Arc::clone(&app)),
+                        Path((profile.to_string(), key.to_owned())),
+                        headers,
+                        body,
+                    )
+                    .await
+                } else {
+                    headers.insert(header::IF_MATCH, observed.headers()[header::ETAG].clone());
+                    crate::titles::save_estimate(
+                        State(Arc::clone(&app)),
+                        Path(ids()),
+                        headers,
+                        body,
+                    )
+                    .await
+                }
+            });
+
+            assert!(
+                request
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "{method}"
+            );
+            assert!(
+                app.restore_gate.try_write().is_err(),
+                "{method} reached write admission"
+            );
+            drop(request);
+
+            // A canceled request waiting for admission has no work left that
+            // must finish before a backup restore.
+            assert!(
+                app.restore_gate.try_write().is_ok(),
+                "{method} retained its restore claim after cancellation"
+            );
+            drop(lane);
+            assert!(app.viewing().unwrap().title(&profile, key).is_none());
+        }
+        app.close_store().await.unwrap();
+    }
 }

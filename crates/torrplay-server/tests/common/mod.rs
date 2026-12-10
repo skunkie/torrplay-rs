@@ -111,15 +111,20 @@ impl TestServer {
     }
 
     pub async fn start() -> Self {
-        Self::start_with(None).await
+        Self::start_with(None, None).await
     }
 
     /// Starts a server whose request bodies must arrive within `timeout`.
     pub async fn start_with_body_timeout(timeout: Duration) -> Self {
-        Self::start_with(Some(timeout)).await
+        Self::start_with(Some(timeout), None).await
     }
 
-    async fn start_with(body_timeout: Option<Duration>) -> Self {
+    /// Starts a server whose clock stays at the current instant.
+    pub async fn start_with_fixed_clock() -> Self {
+        Self::start_with(None, Some(SystemTime::now())).await
+    }
+
+    async fn start_with(body_timeout: Option<Duration>, fixed_clock: Option<SystemTime>) -> Self {
         let data = Arc::new(TempDir::new().expect("a data directory"));
         let engine = FakeEngine::with_catalog();
         Self::start_over(
@@ -129,7 +134,10 @@ impl TestServer {
             true,
             AllowedHosts::default(),
             Overrides::default(),
-            Options::default(),
+            Options {
+                fixed_clock,
+                ..Options::default()
+            },
         )
         .await
     }
