@@ -54,11 +54,12 @@ fn main() -> ExitCode {
     catalog = source / "crates/torrplay-fixtures/src/catalog.rs"
     replace_once(catalog, "101, 2 * MIB, 2 * GIB", "101, 2 * MIB, 128 * MIB")
     replace_once(catalog, '(format!("episode-{n}.mkv"), 512 * MIB)', '(format!("episode-{n}.mkv"), 8 * MIB)')
-    flags = ("cargo", "build", "--release", "--no-default-features", "-p", "torrplay")
+    flags = ("cargo", "build", "--release", "--no-default-features",
+             "-p", "torrplay", "-p", "torrplay-bench")
     release = source / "target/release"
-    run(*flags, "-p", "torrplay-bench", cwd=source)
+    run(*flags, cwd=source)
     shutil.copy2(release / "torrplay", release / "torrplay-stock")
-    run(*flags, "--locked", "--features", "profiler-probe", cwd=source)
+    run(*flags, "--locked", "--features", "torrplay/profiler-probe", cwd=source)
     shutil.copy2(release / "torrplay", release / "torrplay-profiler")
 
 
