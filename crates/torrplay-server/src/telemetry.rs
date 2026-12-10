@@ -313,17 +313,38 @@ pub(crate) struct Process {
 }
 
 impl Process {
-    /// Reads the process's resources. It reads files, so callers run it on a
-    /// blocking thread.
+    /// Reads the process's resources. Callers run it on a blocking thread.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
     pub(crate) fn read() -> Self {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            linux::read()
+        let process = linux::read();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let process = Self {
+            resident_memory_bytes: memory_stats::memory_stats()
+                .map(|memory| memory.physical_mem as u64),
+            ..Self::default()
+        };
+        Self {
+            cpu_seconds: cpu_time::ProcessTime::try_now()
+                .ok()
+                .map(|time| time.as_duration().as_secs_f64()),
+            ..process
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            Self::default()
-        }
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
+    pub(crate) fn read() -> Self {
+        Self::default()
     }
 }
 
@@ -336,17 +357,16 @@ mod linux {
 
     pub(super) fn read() -> Process {
         let status = std::fs::read_to_string("/proc/self/status").ok();
-        let schedstat = std::fs::read_to_string("/proc/self/schedstat").ok();
         let limits = std::fs::read_to_string("/proc/self/limits").ok();
         Process {
             resident_memory_bytes: status.as_deref().and_then(resident_memory_bytes),
-            cpu_seconds: schedstat.as_deref().and_then(cpu_seconds),
             // Reading the directory opens one descriptor more, which is
             // counted as the Prometheus client libraries count it.
             open_fds: std::fs::read_dir("/proc/self/fd")
                 .ok()
                 .map(|entries| entries.count() as u64),
             max_fds: limits.as_deref().and_then(max_fds),
+            ..Process::default()
         }
     }
 
@@ -355,13 +375,6 @@ mod linux {
         let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
         let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
         kib.checked_mul(1024)
-    }
-
-    /// The time on the CPU from `/proc/self/schedstat`, whose first field
-    /// is in nanoseconds, so no clock tick rate is needed.
-    pub(super) fn cpu_seconds(schedstat: &str) -> Option<f64> {
-        let nanoseconds: u64 = schedstat.split_whitespace().next()?.parse().ok()?;
-        Some(nanoseconds as f64 / 1e9)
     }
 
     /// The soft limit on open files from `/proc/self/limits`.
@@ -435,10 +448,33 @@ mod tests {
     fn proc_files_give_the_process_resources() {
         let status = "Name:\ttorrplay\nVmRSS:\t   402432 kB\nThreads:\t9\n";
         assert_eq!(linux::resident_memory_bytes(status), Some(402_432 * 1024));
-        assert_eq!(linux::cpu_seconds("1500000000 20000 7\n"), Some(1.5));
         let limits = "Limit                     Soft Limit           Hard Limit           Units\n\
                       Max open files            1024                 524288               files\n";
         assert_eq!(linux::max_fds(limits), Some(1024));
         assert_eq!(linux::resident_memory_bytes("Name:\tx\n"), None);
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
+    #[test]
+    fn process_cpu_time_includes_worker_threads() {
+        let before = Process::read().cpu_seconds.unwrap();
+        std::thread::spawn(|| {
+            let started = cpu_time::ThreadTime::now();
+            while started.elapsed() < Duration::from_millis(40) {
+                std::hint::spin_loop();
+            }
+        })
+        .join()
+        .unwrap();
+        let after = Process::read().cpu_seconds.unwrap();
+        assert!(
+            after - before >= 0.03,
+            "CPU seconds before and after: {before}, {after}"
+        );
     }
 }

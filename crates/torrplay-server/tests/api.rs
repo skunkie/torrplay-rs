@@ -2173,7 +2173,12 @@ mod scenario {
             assert_eq!(date.len(), "2026-11-07".len(), "a date, not a time");
         }
         assert!(body["run_id"].as_str().unwrap().starts_with("run_"));
-        if cfg!(target_os = "linux") {
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows"
+        )) {
             assert!(body["resident_memory_bytes"].as_u64().unwrap() > 0);
         }
         assert_eq!(body["links"]["metrics"], "/metrics");
@@ -2234,6 +2239,15 @@ mod scenario {
             assert!(text.lines().any(|candidate| candidate == line), "{line} in\n{text}");
         }
         assert!(text.contains("\nprocess_start_time_seconds "), "{text}");
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows"
+        )) {
+            assert!(text.contains("\nprocess_resident_memory_bytes "), "{text}");
+            assert!(text.contains("\nprocess_cpu_seconds_total "), "{text}");
+        }
         assert!(!text.contains("trr_"), "no torrent IDs as labels");
 
         // OBS-04: a usable request ID is kept, another replaced, and a

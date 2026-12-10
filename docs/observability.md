@@ -45,9 +45,11 @@ need no credential, and they are refused beyond the local networks.
   started, which the system resource gives as `started_at`, so a reader can
   tell a restart from a drop. `uptime_seconds` comes from a monotonic clock,
   which is right even when the system clock or the client's is wrong.
-- **Memory beside the cache.** `resident_memory_bytes` is the whole process.
-  The piece cache's usage is part of it and is reported separately by
-  `/api/v1/cache/statistics`; the cache capacity does not bound the process.
+- **Memory beside the cache.** `resident_memory_bytes` measures resident
+  pages across the process, including resident piece buffers.
+  `/api/v1/cache/statistics` reports bytes charged against cache capacity,
+  including reservations that may have no resident pages yet. The cache
+  capacity limits those charges only.
 - **Counts by observed state.** Torrents are counted by the observed states
   every other operation uses, rather than "active" or "loaded", which the
   engine does not define.
@@ -186,7 +188,7 @@ of series stays bounded.
 | --- | --- | --- | --- |
 | `torrplay_build_info` | gauge | `version` | Always 1; the label carries the version. |
 | `process_start_time_seconds` | gauge | | When the process started, in Unix seconds. |
-| `process_resident_memory_bytes` | gauge | | The process's resident memory. |
+| `process_resident_memory_bytes` | gauge | | The process's resident set size on Linux, Android, and macOS, and working set size on Windows. |
 | `process_cpu_seconds_total` | counter | | User and system CPU time the process has used. |
 | `process_open_fds` | gauge | | Open file descriptors. |
 | `process_max_fds` | gauge | | The limit on open file descriptors. |
@@ -210,9 +212,10 @@ of series stays bounded.
 | `torrplay_log_records_dropped_total` | counter | | Records the log files did not receive; absent without log files. |
 
 - **Process metrics.** They follow the Prometheus client libraries' standard
-  names, so existing dashboards read them. The process metrics other than
-  the start time are omitted where the platform does not report them; on
-  Linux and Android they come from `/proc`.
+  names, so existing dashboards read them. Linux, Android, macOS, and Windows
+  report resident memory and the total CPU time across all process threads.
+  Linux and Android also report open file descriptors and their soft limit
+  from `/proc`. Unavailable measurements are omitted.
 - **Piece waits.** Reads of pieces already held are not observed, so the
   histogram's count is the number of waits. A `timed_out` wait reached the
   piece wait bound and canceled its stream. The buckets are 0.01, 0.05,
