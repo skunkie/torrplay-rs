@@ -5,6 +5,7 @@
 import { untrack } from "svelte";
 
 import { add, onAddPage } from "./addition.svelte";
+import type { Locale } from "./i18n/index.svelte";
 import { parseMagnet } from "./magnet";
 
 /** A file supplied through the native picker, a drop, or application launch, or a
@@ -26,6 +27,7 @@ declare global {
     /** What the desktop application has handed over and the page has not opened, which
      * waits there until the page has loaded and is signed in. */
     torrplayInbox?: DesktopItem[];
+    __TORRPLAY_SET_LANGUAGE__?: (locale: Locale) => void;
     __TORRPLAY_PICK_TORRENT__?: (
       filterName: string,
     ) => Promise<Extract<DesktopItem, { kind: "file" }> | null>;

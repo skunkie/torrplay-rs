@@ -8275,11 +8275,7 @@ mod scenario {
             50.0,
             "kept until the retention passes"
         );
-        let issued = server
-            .send(empty(Method::POST, &format!("{item}/write-permit")))
-            .await;
-        assert_eq!(issued.status, StatusCode::OK);
-        let issued = issued.json();
+        let issued = server.get(&format!("{item}/snapshot")).await.json();
         assert_eq!(issued["progress"]["position_seconds"], 50.0);
         assert_eq!(
             server.send(empty(Method::DELETE, &path)).await.status,
@@ -8289,21 +8285,12 @@ mod scenario {
         server.app.expire_temporaries().await;
         let (path, _, item) = add_temporary(&server, &spec, &profile).await;
         assert_problem(&server.get(&item).await, StatusCode::NOT_FOUND, "not-found");
-        let mut late = put_progress(&item, 90.0, 100.0, false);
-        late.headers_mut().insert(
-            "progress-write-permit",
-            issued["permit"].as_str().unwrap().parse().unwrap(),
-        );
         assert_problem(
-            &server.send(late).await,
-            StatusCode::PRECONDITION_FAILED,
-            "precondition-failed",
+            &server.send(checkpoint_save(&item, &issued, 1, 90.0)).await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
         );
-        let recovered = server
-            .send(empty(Method::POST, &format!("{item}/write-permit")))
-            .await;
-        assert_eq!(recovered.status, StatusCode::OK);
-        let recovered = recovered.json();
+        let recovered = server.get(&format!("{item}/snapshot")).await.json();
         assert_ne!(recovered["revision"], issued["revision"]);
         assert!(recovered["progress"].is_null());
         assert_eq!(
@@ -8316,136 +8303,617 @@ mod scenario {
         server.stop().await;
     }
 
-    pub async fn progress_write_recovery() {
+    fn checkpoint_save(
+        item: &str,
+        snapshot: &Value,
+        id: u8,
+        position: f64,
+    ) -> http::Request<Vec<u8>> {
+        json_request(
+            Method::PUT,
+            item,
+            &json!({
+                "expected_revision": snapshot["revision"],
+                "checkpoint_id": format!("{id:032x}"),
+                "progress": {"position_seconds": position, "duration_seconds": 100.0, "viewed": false},
+            }),
+        )
+    }
+
+    pub async fn stale_temporary_progress_cannot_write_to_a_fresh_persisted_registration() {
         let server = TestServer::start().await;
         let profile = default_profile(&server).await;
-        let media = catalog::media_names();
-        let (path, _, item) = add_temporary(&server, &media, &profile).await;
-        let before_removal = server
-            .send(empty(Method::POST, &format!("{item}/write-permit")))
-            .await
-            .json();
+        let spec = catalog::media_names();
+        let (temporary, _, progress) = add_temporary(&server, &spec, &profile).await;
+        let old = server.get(&format!("{progress}/snapshot")).await.json();
         assert_eq!(
-            server.send(empty(Method::DELETE, &path)).await.status,
+            server
+                .send(checkpoint_save(&progress, &old, 1, 40.0))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            server.send(empty(Method::DELETE, &temporary)).await.status,
             StatusCode::NO_CONTENT
         );
-        let (path, _, item) = add_temporary(&server, &media, &profile).await;
-        let endpoint = format!("{item}/write-permit");
-        let issue = || empty(Method::POST, &endpoint);
-        let save = |permit: &Value, position| {
-            let mut request = put_progress(&item, position, 100.0, false);
-            request.headers_mut().insert(
-                "progress-write-permit",
-                permit.as_str().unwrap().parse().unwrap(),
-            );
-            request
-        };
 
-        let initial = server.send(issue()).await;
-        assert_eq!(initial.status, StatusCode::OK);
-        assert_eq!(initial.header(header::CACHE_CONTROL), Some("no-store"));
-        let initial = initial.json();
+        let created = server.create_magnet(&magnet(&spec)).await;
+        let persisted = created.header(header::LOCATION).unwrap();
+        let torrent = server.id_of(&created);
+        let video = file_ids(&server, persisted).await["video.mkv"].clone();
+        let item = format!("{profile}/torrents/{torrent}/progress/{video}");
+        let snapshot = format!("{item}/snapshot");
+        let baseline = server.get(&snapshot).await.json();
+        assert!(baseline["progress"].is_null());
+        assert_problem(
+            &server.send(checkpoint_save(&item, &old, 1, 40.0)).await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
+        );
+        server.advance_clock(Duration::from_secs(2_592_001));
+        server.app.expire_temporaries().await;
+        assert_eq!(server.get(&snapshot).await.json(), baseline);
+        assert_eq!(
+            server
+                .send(checkpoint_save(&item, &baseline, 2, 60.0))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+        server.stop().await;
+    }
+
+    pub async fn the_first_completion_can_be_recovered_after_temporary_readdition() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let spec = catalog::media_names();
+        let (torrent, id, item) = add_temporary(&server, &spec, &profile).await;
+        let initial = server.get(&format!("{item}/snapshot")).await.json();
         assert!(initial["progress"].is_null());
-        assert_eq!(initial["revision"], before_removal["revision"]);
-        let configuration = format!("{path}/configuration");
-        let tag = server
-            .get(&configuration)
-            .await
-            .header(header::ETAG)
-            .unwrap()
-            .to_owned();
+
+        // The first completion's save never reaches the service.
+        // Only the read-only snapshot exists before removal and restart.
+        assert_eq!(
+            server.send(empty(Method::DELETE, &torrent)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let server = server.restart().await;
+        // The test registry restarts its deterministic ID generator.
+        let unrelated = server.create_magnet(&unknown_magnet(0xff)).await;
+        assert_eq!(unrelated.status, StatusCode::CREATED);
+        let (registration, readded, item) = add_temporary(&server, &spec, &profile).await;
+        assert_ne!(id, readded, "this must be a new public torrent ID");
+        let readded_snapshot = server.get(&format!("{item}/snapshot")).await.json();
+        assert_eq!(readded_snapshot["revision"], initial["revision"]);
+        assert!(readded_snapshot["progress"].is_null());
+        assert_eq!(
+            server
+                .send(checkpoint_save(&item, &initial, 1, 100.0))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+        let completed = server.get(&format!("{item}/snapshot")).await.json();
+        assert_eq!(completed["progress"]["viewed"], true);
+        assert_eq!(completed["progress"]["position_seconds"], 0.0);
+        assert_eq!(
+            server
+                .send(empty(Method::DELETE, &registration))
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+        let (_, latest, item) = add_temporary(&server, &spec, &profile).await;
+        assert_ne!(latest, readded);
+        let snapshot = server.get(&format!("{item}/snapshot")).await.json();
+        assert_eq!(snapshot["revision"], completed["revision"]);
+        assert_eq!(snapshot["progress"]["links"]["self"], item);
+        assert_eq!(snapshot["progress"]["viewed"], true);
+        server.stop().await;
+    }
+
+    pub async fn an_untracked_temporary_revision_survives_promotion_and_expires_after_absence() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let spec = catalog::media_names();
+        let (temporary, _, item) = add_temporary(&server, &spec, &profile).await;
+        let initial = server.get(&format!("{item}/snapshot")).await.json();
+        assert_eq!(
+            server
+                .send(put_progress(&item, 40.0, 100.0, false))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            server.send(empty(Method::DELETE, &item)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let cleared = server.get(&format!("{item}/snapshot")).await.json();
+        assert_ne!(cleared["revision"], initial["revision"]);
+        assert_eq!(
+            server.send(empty(Method::DELETE, &temporary)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        server.app.expire_temporaries().await;
+        server.advance_clock(Duration::from_secs(2_592_001));
+        server.app.expire_temporaries().await;
+
+        let (temporary, _, item) = add_temporary(&server, &spec, &profile).await;
+        let snapshot = format!("{item}/snapshot");
+        let after_expiry = server.get(&snapshot).await.json();
+        assert_ne!(after_expiry["revision"], initial["revision"]);
+        assert_ne!(after_expiry["revision"], cleared["revision"]);
+        let configuration = format!("{temporary}/configuration");
+        let current = server.get(&configuration).await;
         assert_eq!(
             server
                 .send(merge_patch(
                     &configuration,
-                    &tag,
-                    &json!({ "retention": "persisted" })
+                    current.header(header::ETAG).unwrap(),
+                    &json!({ "retention": "persisted" }),
                 ))
                 .await
                 .status,
             StatusCode::OK
         );
-        assert_eq!(
-            server.send(save(&initial["permit"], 92.0)).await.status,
-            StatusCode::CREATED
-        );
-        let server = server.restart().await;
+        assert_eq!(server.get(&snapshot).await.json(), after_expiry);
+        server.stop().await;
+    }
 
-        let recovered = server.send(issue()).await.json();
-        assert_eq!(recovered["revision"], initial["permit"]);
-        assert_eq!(recovered["progress"]["position_seconds"], 0.0);
-        assert_eq!(recovered["progress"]["viewed"], true);
-        assert_problem(
-            &server.send(save(&initial["permit"], 50.0)).await,
-            StatusCode::PRECONDITION_FAILED,
-            "precondition-failed",
-        );
+    async fn persisted_progress_path(server: &TestServer) -> String {
+        let profile = default_profile(server).await;
+        let spec = catalog::media_names();
+        let uploaded = server.upload(&spec.metainfo().bytes, None).await;
+        let torrent = server.id_of(&uploaded);
+        let file =
+            file_ids(server, uploaded.header(header::LOCATION).unwrap()).await["video.mkv"].clone();
+        format!("{profile}/torrents/{torrent}/progress/{file}")
+    }
 
-        let fenced = server.send(issue()).await.json();
-        assert_eq!(fenced["revision"], recovered["revision"]);
-        assert_problem(
-            &server.send(save(&recovered["permit"], 20.0)).await,
-            StatusCode::PRECONDITION_FAILED,
-            "precondition-failed",
-        );
-        assert_eq!(
-            server.send(save(&fenced["permit"], 42.0)).await.status,
-            StatusCode::OK
-        );
-        assert_problem(
-            &server.send_unchecked(save(&json!("invalid"), 20.0)).await,
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-        );
+    fn local_api_request(
+        mut request: http::Request<axum::body::Body>,
+    ) -> http::Request<axum::body::Body> {
+        request
+            .headers_mut()
+            .insert(header::HOST, "localhost".parse().unwrap());
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        request
+    }
 
-        let pending = server.send(issue()).await.json();
-        assert_eq!(
-            server
-                .send(put_progress(&item, 10.0, 100.0, false))
+    async fn race_progress_writes(
+        server: &TestServer,
+        first: http::Request<Vec<u8>>,
+        second: http::Request<Vec<u8>>,
+    ) -> (Exchange, Exchange) {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+
+        let paused = server.app.store().pause_next_write();
+        let competing = async {
+            let resume = tokio::time::timeout(Duration::from_secs(5), paused)
                 .await
-                .status,
-            StatusCode::OK
-        );
+                .expect("the first write reaches the store")
+                .unwrap();
+            // A duplicate applied twice would now have a different updated_at.
+            server.advance_clock(Duration::from_secs(1));
+            // Hold the first write until the second PUT handler consumes its
+            // body. Starting two HTTP requests alone permits serial execution.
+            let (read, consumed) = tokio::sync::oneshot::channel();
+            let request = second.clone().map(|bytes| {
+                Body::from_stream(futures_util::stream::once(async move {
+                    read.send(()).unwrap();
+                    Ok::<_, std::convert::Infallible>(bytes)
+                }))
+            });
+            let router = torrplay_server::router(server.app.clone());
+            let response = router.oneshot(local_api_request(request));
+            tokio::pin!(response);
+            tokio::select! {
+                _ = &mut response => panic!("second PUT finished while the first was paused"),
+                result = tokio::time::timeout(Duration::from_secs(5), consumed) => {
+                    result.expect("second PUT reaches the handler").unwrap();
+                }
+            }
+            resume.send(()).unwrap();
+            let (parts, body) = response.await.unwrap().into_parts();
+            let body = to_bytes(body, 16_384).await.unwrap().to_vec();
+            let response = http::Response::from_parts(parts, body);
+            torrplay_contract::contract()
+                .unwrap()
+                .check(&second, &response)
+                .unwrap();
+            let (parts, body) = response.into_parts();
+            Exchange {
+                status: parts.status,
+                headers: parts.headers,
+                body,
+            }
+        };
+        tokio::join!(server.send(first), competing)
+    }
+
+    pub async fn concurrent_progress_checkpoints_accept_only_one_distinct_sample() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let initial = server.get(&snapshot).await.json();
+        let (a, b) = race_progress_writes(
+            &server,
+            checkpoint_save(&item, &initial, 1, 20.0),
+            checkpoint_save(&item, &initial, 2, 60.0),
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::CREATED);
+        assert_problem(&b, StatusCode::CONFLICT, "stale-progress-save");
+        let current = server.get(&snapshot).await.json();
+        assert_eq!(current["revision"], a.json()["revision"]);
+        assert_eq!(current["progress"]["position_seconds"], 20.0);
+        server.stop().await;
+    }
+
+    pub async fn concurrent_identical_checkpoints_commit_once() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let initial = server.get(&snapshot).await.json();
+        let save = checkpoint_save(&item, &initial, 1, 20.0);
+        let (a, b) = race_progress_writes(&server, save.clone(), save).await;
+        assert_eq!(a.status, StatusCode::CREATED);
+        assert_eq!(b.status, StatusCode::OK);
+        assert_eq!(a.json(), b.json());
+        let current = server.get(&snapshot).await.json();
+        assert_eq!(current["revision"], a.json()["revision"]);
+        assert_eq!(current["progress"]["updated_at"], a.json()["updated_at"]);
+        server.stop().await;
+    }
+
+    pub async fn an_ordinary_progress_write_invalidates_a_concurrent_checkpoint() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let initial = server.get(&snapshot).await.json();
+        let save = checkpoint_save(&item, &initial, 1, 20.0);
+        let (ordinary, guarded) = race_progress_writes(
+            &server,
+            put_progress(&item, 60.0, 100.0, false),
+            save.clone(),
+        )
+        .await;
+        assert_eq!(ordinary.status, StatusCode::CREATED);
+        assert_problem(&guarded, StatusCode::CONFLICT, "stale-progress-save");
         assert_problem(
-            &server.send(save(&pending["permit"], 20.0)).await,
+            &server.send(save).await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
+        );
+        let current = server.get(&snapshot).await.json();
+        assert_eq!(current["progress"]["position_seconds"], 60.0);
+        assert_ne!(current["revision"], initial["revision"]);
+        server.stop().await;
+    }
+
+    pub async fn an_unanswered_checkpoint_is_recognized_after_restart() {
+        use tower::ServiceExt;
+
+        let server = TestServer::start().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let initial = server.get(&snapshot).await.json();
+        let save = checkpoint_save(&item, &initial, 1, 20.0);
+        let request = local_api_request(save.clone().map(axum::body::Body::from));
+        let paused = server.app.store().pause_next_write();
+        let handler = tokio::spawn(torrplay_server::router(server.app.clone()).oneshot(request));
+        let resume = tokio::time::timeout(Duration::from_secs(5), paused)
+            .await
+            .expect("the checkpoint reaches the store")
+            .unwrap();
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+
+        // Reading the snapshot waits for the admitted write to finish.
+        let committed = server.get(&snapshot).await.json();
+        assert_eq!(committed["progress"]["position_seconds"], 20.0);
+        let server = server.restart().await;
+        server.advance_clock(Duration::from_secs(60));
+        let retry = server.send(save).await;
+        assert_eq!(retry.status, StatusCode::OK);
+        assert_eq!(retry.json()["revision"], committed["revision"]);
+        assert_eq!(
+            retry.json()["updated_at"],
+            committed["progress"]["updated_at"]
+        );
+        assert_eq!(server.get(&snapshot).await.json(), committed);
+        server.stop().await;
+    }
+
+    pub async fn progress_checkpoints_use_the_confirmed_revision_and_reject_stale_writes() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let sample = |id: u8, position| {
+            json!({
+                "checkpoint_id": format!("{id:032x}"),
+                "progress": {
+                    "position_seconds": position,
+                    "duration_seconds": 100.0,
+                    "viewed": false,
+                }
+            })
+        };
+        let checkpoint = |revision: &Value, mut sample: Value, after: Option<Value>| {
+            sample["expected_revision"] = revision.clone();
+            if let Some(after) = after {
+                sample["after"] = after;
+            }
+            json_request(Method::PUT, &item, &sample)
+        };
+
+        let initial = server.get(&snapshot).await.json();
+        assert!(initial["progress"].is_null());
+        let first_sample = sample(1, 20.0);
+        let mut wrong_viewed = first_sample.clone();
+        wrong_viewed["progress"]["viewed"] = json!("false");
+        let mut wrong_body = first_sample.clone();
+        wrong_body["progress"] = json!(0);
+        for (body, after, pointer) in [
+            (first_sample.clone(), Some(Value::Null), "/after"),
+            (
+                first_sample.clone(),
+                Some(json!({"checkpoint_id":"bad"})),
+                "/after/checkpoint_id",
+            ),
+            (json!({"checkpoint_id":"bad"}), None, "/checkpoint_id"),
+            (
+                json!({"checkpoint_id":first_sample["checkpoint_id"],"progress":first_sample["progress"],"x/y":true}),
+                None,
+                "/x~1y",
+            ),
+            (wrong_viewed.clone(), None, "/progress/viewed"),
+            (
+                first_sample.clone(),
+                Some(wrong_viewed),
+                "/after/progress/viewed",
+            ),
+            (wrong_body.clone(), None, "/progress"),
+            (first_sample.clone(), Some(wrong_body), "/after/progress"),
+        ] {
+            let invalid = server
+                .send_unchecked(checkpoint(&initial["revision"], body, after))
+                .await;
+            assert_problem(
+                &invalid,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation-failed",
+            );
+            let errors = invalid.json();
+            assert_eq!(errors["errors"][0]["pointer"], pointer);
+        }
+        assert_eq!(server.get(&snapshot).await.json(), initial);
+        let create_only = || {
+            let mut request = checkpoint(&initial["revision"], first_sample.clone(), None);
+            request
+                .headers_mut()
+                .insert(header::IF_NONE_MATCH, "*".parse().unwrap());
+            request
+        };
+        let first = server.send(create_only()).await;
+        assert_eq!(first.status, StatusCode::CREATED);
+        assert_eq!(first.header(header::LOCATION), Some(item.as_str()));
+        let first = first.json();
+        assert_ne!(first["revision"], initial["revision"]);
+        assert_problem(
+            &server.send(create_only()).await,
             StatusCode::PRECONDITION_FAILED,
             "precondition-failed",
         );
-        let pending = server.send(issue()).await.json();
-        assert_eq!(
-            server.send(empty(Method::DELETE, &item)).await.status,
-            StatusCode::NO_CONTENT
-        );
-        let replaced = server.send(issue()).await.json();
-        assert_ne!(replaced["revision"], pending["revision"]);
-        assert_ne!(replaced["revision"], pending["permit"]);
-        assert!(replaced["progress"].is_null());
+        let replay = server
+            .send(checkpoint(&initial["revision"], first_sample.clone(), None))
+            .await;
+        assert_eq!(replay.status, StatusCode::OK);
+        assert_eq!(replay.json(), first);
 
-        let unknown = format!("{profile}/torrents/unknown/progress/unknown/write-permit");
+        // Reusing the predecessor ID with a different position cannot
+        // authorize the close against a checkpoint this client never sent.
+        let altered = sample(1, 21.0);
         assert_problem(
-            &server.send(empty(Method::POST, &unknown)).await,
-            StatusCode::NOT_FOUND,
-            "not-found",
+            &server
+                .send(checkpoint(
+                    &initial["revision"],
+                    sample(7, 40.0),
+                    Some(altered),
+                ))
+                .await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
         );
-        let device = device_profile(&server).await;
-        let device_endpoint = endpoint.replacen(&profile, &device, 1);
+        assert_eq!(
+            server.get(&snapshot).await.json()["revision"],
+            first["revision"]
+        );
+
+        // A close save can follow this window's in-flight checkpoint without
+        // first learning that it was accepted.
+        let final_sample = sample(2, 40.0);
+        let second = server
+            .send(checkpoint(
+                &initial["revision"],
+                final_sample.clone(),
+                Some(first_sample),
+            ))
+            .await;
+        assert_eq!(second.status, StatusCode::OK);
+        let second = second.json();
+        assert_ne!(second["revision"], first["revision"]);
+        assert_eq!(second["position_seconds"], 40.0);
+        assert_eq!(
+            second["revision"],
+            server.get(&snapshot).await.json()["revision"]
+        );
+
+        let next_sample = sample(3, 50.0);
+        let third = server
+            .send(checkpoint(&second["revision"], next_sample.clone(), None))
+            .await;
+        assert_eq!(third.status, StatusCode::OK);
+        let third = third.json();
+
+        // Even an identical sample at the same server time invalidates the
+        // pending checkpoint, so a later close cannot use it as a predecessor.
+        let competing = server.send(put_progress(&item, 50.0, 100.0, false)).await;
+        assert_eq!(competing.status, StatusCode::OK);
+        assert_eq!(competing.json()["updated_at"], third["updated_at"]);
         assert_problem(
-            &server.send(empty(Method::POST, &device_endpoint)).await,
+            &server
+                .send(checkpoint(
+                    &second["revision"],
+                    sample(4, 12.0),
+                    Some(next_sample),
+                ))
+                .await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
+        );
+        let latest = server.get(&snapshot).await.json();
+        assert_ne!(latest["revision"], third["revision"]);
+        assert_eq!(latest["progress"]["position_seconds"], 50.0);
+
+        // A close can arrive before its predecessor. The delayed sample
+        // must not move the position back after the close commits.
+        let delayed = sample(5, 55.0);
+        let close = checkpoint(&latest["revision"], sample(6, 65.0), Some(delayed.clone()));
+        let saved = server.send(close).await;
+        assert_eq!(saved.status, StatusCode::OK);
+        assert_problem(
+            &server
+                .send(checkpoint(&latest["revision"], delayed, None))
+                .await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
+        );
+        let current = server.get(&snapshot).await.json();
+        assert_eq!(current["revision"], saved.json()["revision"]);
+        assert_eq!(current["progress"]["position_seconds"], 65.0);
+        server.stop().await;
+    }
+
+    pub async fn progress_snapshot_is_discoverable_before_the_first_save() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let spec = catalog::media_names();
+        let uploaded = server.upload(&spec.metainfo().bytes, None).await;
+        let torrent = server.id_of(&uploaded);
+        let path = uploaded.header(header::LOCATION).unwrap();
+        let file = file_ids(&server, path).await["video.mkv"].clone();
+        let item = format!("{profile}/torrents/{torrent}/progress/{file}");
+        let absent = server.get(&item).await;
+        assert_eq!(absent.status, StatusCode::NOT_FOUND);
+        let (target, relation) = absent
+            .header(header::LINK)
+            .unwrap()
+            .split_once(">; ")
+            .unwrap();
+        assert_eq!(
+            relation,
+            "rel=\"tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot\""
+        );
+        let snapshot_uri = target.strip_prefix('<').unwrap();
+        let before = server.get(snapshot_uri).await.json();
+        assert!(before["progress"].is_null());
+        assert_eq!(before["links"]["self"], snapshot_uri);
+        assert_eq!(before["links"]["progress"], item);
+        let device = device_profile(&server).await;
+        let device_snapshot = snapshot_uri.replacen(&profile, &device, 1);
+        assert_problem(
+            &server.get(&device_snapshot).await,
             StatusCode::CONFLICT,
             "lifecycle-conflict",
         );
+        let missing = torrplay_core::id::FileId::derive(&["absent-video.mkv"]);
+        let missing_snapshot = snapshot_uri.replace(&file, &missing.to_string());
+        assert_problem(
+            &server.get(&missing_snapshot).await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
+        server.app.store().fail_reads(true);
+        assert_eq!(
+            server.get(snapshot_uri).await.status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        server.app.store().fail_reads(false);
         server.app.store().fail_writes(true);
         assert_eq!(
-            server.send(issue()).await.status,
+            server
+                .send(checkpoint_save(&item, &before, 1, 20.0))
+                .await
+                .status,
             StatusCode::INTERNAL_SERVER_ERROR
         );
         server.app.store().fail_writes(false);
-        server.app.begin_shutdown();
-        assert_problem(
-            &server.send(issue()).await,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "engine-unavailable",
-        );
+        assert_eq!(server.get(snapshot_uri).await.json(), before);
+        let saved = server.send(checkpoint_save(&item, &before, 1, 20.0)).await;
+        assert_eq!(saved.status, StatusCode::CREATED);
+        let current = server.get(snapshot_uri).await.json();
+        assert_eq!(current["revision"], saved.json()["revision"]);
+        assert_eq!(current["progress"]["position_seconds"], 20.0);
+        server.stop().await;
+    }
+
+    pub async fn progress_snapshot_waiting_on_a_profile_deletion_returns_not_found() {
+        use axum::{body::Body, extract::ConnectInfo};
+        use std::future::{Future, poll_fn};
+        use std::net::SocketAddr;
+        use std::pin::pin;
+        use std::task::Poll;
+        use tower::ServiceExt;
+
+        let server = TestServer::start().await;
+        let profile = server
+            .send(json_request(
+                Method::POST,
+                "/api/v1/profiles",
+                &json!({"name": "Sam"}),
+            ))
+            .await;
+        let profile_path = profile.header(header::LOCATION).unwrap();
+        let (_, _, item) = add_temporary(&server, &catalog::media_names(), profile_path).await;
+        let paused = server.app.store().pause_next_write();
+        let deletion = server.send(empty(Method::DELETE, profile_path));
+        let queued = async {
+            let resume = tokio::time::timeout(Duration::from_secs(5), paused)
+                .await
+                .unwrap()
+                .unwrap();
+            let router = torrplay_server::router(server.app.clone());
+            let local = |method, path: &str| {
+                request(method, path)
+                    .header(header::HOST, "localhost")
+                    .extension(ConnectInfo(
+                        "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+                    ))
+            };
+            let mut snapshot = pin!(
+                router.oneshot(
+                    local(Method::GET, &format!("{item}/snapshot"))
+                        .body(Body::empty())
+                        .unwrap()
+                )
+            );
+            poll_fn(|context| {
+                assert!(snapshot.as_mut().poll(context).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            resume.send(()).unwrap();
+            assert_eq!(snapshot.await.unwrap().status(), StatusCode::NOT_FOUND);
+        };
+        let (deleted, ()) = tokio::join!(deletion, queued);
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT);
         server.stop().await;
     }
 
@@ -8530,8 +8998,708 @@ mod scenario {
         server.stop().await;
     }
 
-    /// AUT-01: without a password requests need no token, and nothing
-    /// issues one; invalid bodies are refused first.
+    const GRANTS: &str = "/api/v1/native-playback-grants";
+    const SESSIONS: &str = "/api/v1/native-playback-sessions";
+    const CURRENT: &str = "/api/v1/native-playback-sessions/current";
+
+    async fn native_video_target(server: &TestServer, profile: &str) -> Value {
+        let profile = profile.rsplit('/').next().unwrap();
+        let uploaded = server
+            .upload(&catalog::media_names().metainfo().bytes, None)
+            .await;
+        assert_eq!(uploaded.status, StatusCode::CREATED, "{uploaded:?}");
+        let torrent = uploaded.json();
+        let files = file_ids(server, torrent["links"]["self"].as_str().unwrap()).await;
+        json!({ "torrent_id": torrent["id"], "file_id": files["video.mkv"], "profile_id": profile })
+    }
+
+    pub async fn native_playback_grants_are_single_use_and_scope_progress_to_the_selected_profile()
+    {
+        for password_protected in [false, true] {
+            let server = TestServer::start().await;
+            let person = default_profile(&server).await;
+            let device = device_profile(&server).await;
+            let target = native_video_target(&server, &person).await;
+            let torrent = target["torrent_id"].as_str().unwrap();
+            let file = target["file_id"].as_str().unwrap();
+            let issuer = if password_protected {
+                set_first_password(&server).await;
+                Some(sign_in(&server, "Desktop handoff", "api").await)
+            } else {
+                None
+            };
+            let entry = server.get("/api/v1").await;
+            assert_eq!(entry.status, StatusCode::OK);
+            let discovery: torrplay_api::EntryPoint = serde_json::from_value(entry.json()).unwrap();
+            assert_eq!(discovery.links.native_playback_grants, GRANTS);
+            assert_eq!(discovery.links.native_playback_sessions, SESSIONS);
+            let request = if let Some((_, secret)) = &issuer {
+                bearer_json(
+                    Method::POST,
+                    &discovery.links.native_playback_grants,
+                    secret,
+                    &target,
+                )
+            } else {
+                json_request(
+                    Method::POST,
+                    &discovery.links.native_playback_grants,
+                    &target,
+                )
+            };
+            let grant = server.send(request).await;
+            assert_eq!(grant.status, StatusCode::OK, "{grant:?}");
+            let exchange = json!({ "grant": grant.json()["grant"] });
+            let session = server
+                .send(json_request(
+                    Method::POST,
+                    &discovery.links.native_playback_sessions,
+                    &exchange,
+                ))
+                .await;
+            assert_eq!(session.status, StatusCode::CREATED, "{session:?}");
+            let body = session.json();
+            assert_eq!(
+                body.get("issuer_access_token_id"),
+                Some(&json!(issuer.as_ref().map(|(id, _)| id)))
+            );
+            let token = body["token"].as_str().unwrap();
+            let torrent_path = format!("/api/v1/torrents/{torrent}");
+            let files = server
+                .send(bearer_empty(
+                    Method::GET,
+                    &format!("{torrent_path}/files"),
+                    token,
+                ))
+                .await;
+            assert_eq!(files.status, StatusCode::OK);
+            let path_for = |name: &str| {
+                let files = files.json();
+                let file = files["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|file| {
+                        file["path"]
+                            .as_array()
+                            .unwrap()
+                            .last()
+                            .and_then(Value::as_str)
+                            == Some(name)
+                    })
+                    .unwrap();
+                format!(
+                    "{torrent_path}/files/{}/content",
+                    file["id"].as_str().unwrap()
+                )
+            };
+            for method in [Method::GET, Method::DELETE] {
+                assert_unauthenticated(&server.send(empty(method.clone(), CURRENT)).await, None);
+                assert_unauthenticated(
+                    &server.send(bearer_empty(method, CURRENT, "invalid")).await,
+                    Some("invalid_token"),
+                );
+            }
+            let spaced = with_header(
+                Method::GET,
+                CURRENT,
+                header::AUTHORIZATION,
+                &format!("Bearer  {token}"),
+            );
+            assert_eq!(server.send(spaced).await.status, StatusCode::NO_CONTENT);
+            let non_video = path_for("audio.mp3");
+            let mut range = bearer_empty(Method::GET, &non_video, token);
+            range
+                .headers_mut()
+                .insert(header::RANGE, "bytes=0-1".parse().unwrap());
+            for request in [
+                bearer_empty(Method::GET, &non_video, token),
+                bearer_empty(Method::HEAD, &non_video, token),
+                range,
+            ] {
+                let refused = server.send(request).await;
+                assert_eq!(refused.status, StatusCode::FORBIDDEN);
+                assert_eq!(
+                    refused.header(header::WWW_AUTHENTICATE),
+                    Some(r#"Bearer realm="TorrPlay", error="insufficient_scope""#)
+                );
+            }
+            let another_video = path_for("video.mp4");
+            assert_eq!(
+                server
+                    .send(bearer_empty(Method::HEAD, &another_video, token))
+                    .await
+                    .status,
+                StatusCode::OK
+            );
+            let replay = server
+                .send(json_request(Method::POST, SESSIONS, &exchange))
+                .await;
+            assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+            let snapshot =
+                |profile| format!("{profile}/torrents/{torrent}/progress/{file}/snapshot");
+            let own = server
+                .send(bearer_empty(Method::GET, &snapshot(&person), token))
+                .await;
+            assert_eq!(own.status, StatusCode::OK, "{own:?}");
+            let other = server
+                .send(bearer_empty(Method::GET, &snapshot(&device), token))
+                .await;
+            assert_eq!(other.status, StatusCode::FORBIDDEN);
+            let progress = |profile| format!("{profile}/torrents/{torrent}/progress/{file}");
+            let sample = json!({
+                "position_seconds": 20.0, "duration_seconds": 100.0, "viewed": false,
+            });
+            let unguarded = server
+                .send(bearer_json(Method::PUT, &progress(&person), token, &sample))
+                .await;
+            assert_problem(&unguarded, StatusCode::FORBIDDEN, "insufficient-scope");
+            let checkpoint = json!({
+                "expected_revision": own.json()["revision"],
+                "checkpoint_id": format!("{:032x}", 1),
+                "progress": sample,
+            });
+            let denied = server
+                .send(bearer_json(
+                    Method::PUT,
+                    &progress(&device),
+                    token,
+                    &checkpoint,
+                ))
+                .await;
+            assert_eq!(denied.status, StatusCode::FORBIDDEN);
+            let saved = server
+                .send(bearer_json(
+                    Method::PUT,
+                    &progress(&person),
+                    token,
+                    &checkpoint,
+                ))
+                .await;
+            assert_eq!(saved.status, StatusCode::CREATED, "{saved:?}");
+            let current = server
+                .send(bearer_empty(Method::GET, &snapshot(&person), token))
+                .await;
+            assert_eq!(current.json()["revision"], saved.json()["revision"]);
+            assert_eq!(current.json()["progress"]["position_seconds"], 20.0);
+            let settings = server
+                .send_unchecked(bearer_empty(Method::GET, "/api/v1/settings", token))
+                .await;
+            assert_eq!(settings.status, StatusCode::FORBIDDEN);
+            let valid = server.send(bearer_empty(Method::GET, CURRENT, token)).await;
+            assert_eq!(valid.status, StatusCode::NO_CONTENT);
+            if let Some((id, secret)) = issuer {
+                let path = format!("/api/v1/access-tokens/{id}");
+                assert_eq!(
+                    server
+                        .send(bearer_empty(Method::DELETE, &path, &secret))
+                        .await
+                        .status,
+                    StatusCode::NO_CONTENT
+                );
+            } else {
+                assert_eq!(
+                    server
+                        .send(bearer_empty(Method::DELETE, CURRENT, token))
+                        .await
+                        .status,
+                    StatusCode::NO_CONTENT
+                );
+            }
+            assert_eq!(
+                server
+                    .send(bearer_empty(Method::GET, CURRENT, token))
+                    .await
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+            server.stop().await;
+        }
+    }
+
+    pub async fn native_playback_credentials_expire_with_their_issuer_or_password() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let target = native_video_target(&server, &default_profile(&server).await).await;
+        let grant = server
+            .send(json_request(Method::POST, GRANTS, &target))
+            .await
+            .json();
+        server.advance_clock(Duration::from_secs(30));
+        assert_unauthenticated(
+            &server
+                .send(json_request(Method::POST, SESSIONS, &grant))
+                .await,
+            Some("invalid_token"),
+        );
+
+        for (protected, lifetime) in [(false, 43200), (true, 3600), (true, 0)] {
+            let secret = if protected {
+                if lifetime != 0 {
+                    set_first_password(&server).await;
+                }
+                let token = server.send(json_request(Method::POST, "/api/v1/access-tokens", &json!({
+                    "password": PASSWORD, "name": "Desktop", "scope": "api", "expires_in_seconds": 3600
+                }))).await;
+                Some(token.json()["secret"].as_str().unwrap().to_owned())
+            } else {
+                None
+            };
+            let request = match &secret {
+                Some(secret) => bearer_json(Method::POST, GRANTS, secret, &target),
+                None => json_request(Method::POST, GRANTS, &target),
+            };
+            let grant = server.send(request).await.json();
+            let session = server
+                .send(json_request(Method::POST, SESSIONS, &grant))
+                .await
+                .json();
+            let check = || bearer_empty(Method::GET, CURRENT, session["token"].as_str().unwrap());
+            if lifetime == 0 {
+                let changed = server
+                    .send(bearer_json(
+                        Method::PUT,
+                        "/api/v1/password",
+                        secret.as_ref().unwrap(),
+                        &json!({
+                            "current_password": PASSWORD, "password": "another synthetic password"
+                        }),
+                    ))
+                    .await;
+                assert_eq!(changed.status, StatusCode::OK);
+            } else {
+                server.advance_clock(Duration::from_secs(lifetime - 1));
+                assert_eq!(server.send(check()).await.status, StatusCode::NO_CONTENT);
+                server.advance_clock(Duration::from_secs(1));
+            }
+            assert_unauthenticated(&server.send(check()).await, Some("invalid_token"));
+            if !protected {
+                server.rewind_clock(Duration::from_secs(1));
+                assert_eq!(server.send(check()).await.status, StatusCode::UNAUTHORIZED);
+            }
+        }
+        server.stop().await;
+    }
+
+    pub async fn canceled_revocation_still_invalidates_native_playback() {
+        use tower::ServiceExt;
+
+        let server = TestServer::start().await;
+        let target = native_video_target(&server, &default_profile(&server).await).await;
+        set_first_password(&server).await;
+        let (id, secret) = sign_in(&server, "Desktop", "api").await;
+        let grant = server
+            .send(bearer_json(Method::POST, GRANTS, &secret, &target))
+            .await
+            .json();
+        let session = server
+            .send(json_request(Method::POST, SESSIONS, &grant))
+            .await
+            .json();
+        let token = session["token"].as_str().unwrap();
+        assert_eq!(
+            server
+                .send(bearer_empty(Method::GET, CURRENT, token))
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+        let delete = bearer_empty(
+            Method::DELETE,
+            &format!("/api/v1/access-tokens/{id}"),
+            &secret,
+        );
+        let request = local_api_request(delete.map(axum::body::Body::from));
+        let paused = server.app.store().pause_next_token_deletion();
+        let handler = tokio::spawn(torrplay_server::router(server.app.clone()).oneshot(request));
+        let resume = tokio::time::timeout(Duration::from_secs(5), paused)
+            .await
+            .unwrap()
+            .unwrap();
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+
+        // The next sign-in waits for the credential lane, including publication.
+        sign_in(&server, "Second device", "api").await;
+        assert_unauthenticated(
+            &server.send(bearer_empty(Method::GET, CURRENT, token)).await,
+            Some("invalid_token"),
+        );
+        assert_unauthenticated(
+            &server
+                .send(bearer_empty(Method::GET, "/api/v1/settings", &secret))
+                .await,
+            Some("invalid_token"),
+        );
+        server.stop().await;
+    }
+
+    pub async fn shutdown_preserves_snapshots_but_refuses_new_native_playback() {
+        let server = TestServer::start().await;
+        let person = default_profile(&server).await;
+        let target = native_video_target(&server, &person).await;
+        let torrent = target["torrent_id"].as_str().unwrap();
+        let file = target["file_id"].as_str().unwrap();
+        let snapshot = format!("{person}/torrents/{torrent}/progress/{file}/snapshot");
+        let before = server.get(&snapshot).await;
+        assert_eq!(before.status, StatusCode::OK);
+        let grant = server
+            .send(json_request(Method::POST, GRANTS, &target))
+            .await;
+        assert_eq!(grant.status, StatusCode::OK);
+        let session = server
+            .send(json_request(Method::POST, SESSIONS, &grant.json()))
+            .await
+            .json();
+        let token = session["token"].as_str().unwrap();
+        let exchange = server
+            .send(json_request(Method::POST, GRANTS, &target))
+            .await
+            .json();
+        server.app.begin_shutdown();
+        assert_eq!(
+            server
+                .send(bearer_empty(Method::DELETE, CURRENT, token))
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+        assert_unauthenticated(
+            &server.send(bearer_empty(Method::GET, CURRENT, token)).await,
+            Some("invalid_token"),
+        );
+        for (path, body) in [(GRANTS, target), (SESSIONS, exchange)] {
+            assert_problem(
+                &server.send(json_request(Method::POST, path, &body)).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine-unavailable",
+            );
+        }
+        assert_eq!(server.get(&snapshot).await.json(), before.json());
+        server.stop().await;
+    }
+
+    pub async fn native_playback_grants_reject_unavailable_targets() {
+        use axum::body::{Body, to_bytes};
+        use axum::extract::ConnectInfo;
+        use tower::ServiceExt;
+
+        let server = TestServer::start().await;
+        let person = default_profile(&server).await;
+        let target = native_video_target(&server, &person).await;
+
+        server.engine.inject_fault(Some("the engine failed"));
+        assert_problem(
+            &server
+                .send(json_request(Method::POST, GRANTS, &target))
+                .await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal-error",
+        );
+        server.engine.inject_fault(None);
+        let mut missing_file = target.clone();
+        missing_file["file_id"] = json!("fil_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_problem(
+            &server
+                .send(json_request(Method::POST, GRANTS, &missing_file))
+                .await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
+        let mut device_target = target.clone();
+        let device = device_profile(&server).await;
+        device_target["profile_id"] = json!(device.rsplit('/').next().unwrap());
+        assert_problem(
+            &server
+                .send(json_request(Method::POST, GRANTS, &device_target))
+                .await,
+            StatusCode::CONFLICT,
+            "lifecycle-conflict",
+        );
+        for path in [GRANTS, SESSIONS] {
+            let wrong_type = server
+                .send_unchecked(with_header(
+                    Method::POST,
+                    path,
+                    header::CONTENT_TYPE,
+                    "text/plain",
+                ))
+                .await;
+            assert_problem(
+                &wrong_type,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported-media-type",
+            );
+        }
+        for (path, body, pointer) in [
+            (GRANTS, json!({}), "/torrent_id"),
+            (SESSIONS, json!({}), "/grant"),
+            (SESSIONS, json!({"grant":false}), "/grant"),
+        ] {
+            let invalid = server
+                .send_unchecked(json_request(Method::POST, path, &body))
+                .await;
+            assert_problem(
+                &invalid,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation-failed",
+            );
+            assert_eq!(invalid.json()["errors"][0]["pointer"], pointer);
+        }
+
+        let grant = server
+            .send(json_request(Method::POST, GRANTS, &target))
+            .await;
+        assert_eq!(grant.status, StatusCode::OK);
+        let exchange = json!({ "grant": grant.json()["grant"] });
+        let remote = torrplay_server::router(server.app.clone());
+        for (path, body) in [(GRANTS, &target), (SESSIONS, &exchange)] {
+            let mut extra = body.clone();
+            extra["typo"] = json!(true);
+            let invalid = server
+                .send_unchecked(json_request(Method::POST, path, &extra))
+                .await;
+            assert_problem(
+                &invalid,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation-failed",
+            );
+            assert_eq!(invalid.json()["errors"][0]["pointer"], "/typo");
+            let mut request = json_request(Method::POST, path, body);
+            request.extensions_mut().insert(ConnectInfo(
+                "203.0.113.7:50000".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let reply = remote
+                .clone()
+                .oneshot(request.clone().map(Body::from))
+                .await
+                .unwrap();
+            let (parts, body) = reply.into_parts();
+            let reply = http::Response::from_parts(parts, to_bytes(body, 16384).await.unwrap());
+            torrplay_contract::contract()
+                .unwrap()
+                .check(&request, &reply)
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        assert_eq!(
+            server
+                .send(json_request(Method::POST, SESSIONS, &exchange))
+                .await
+                .status,
+            StatusCode::CREATED,
+            "a denied remote request did not consume the grant"
+        );
+
+        let stale = server
+            .send(json_request(Method::POST, GRANTS, &target))
+            .await
+            .json();
+        let path = format!(
+            "/api/v1/torrents/{}",
+            target["torrent_id"].as_str().unwrap()
+        );
+        assert!(
+            server
+                .send(empty(Method::DELETE, &path))
+                .await
+                .status
+                .is_success()
+        );
+        assert_problem(
+            &server
+                .send(json_request(Method::POST, SESSIONS, &stale))
+                .await,
+            StatusCode::UNAUTHORIZED,
+            "authentication-required",
+        );
+        set_first_password(&server).await;
+        assert_eq!(
+            server
+                .send(json_request(Method::POST, GRANTS, &target))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        server.stop().await;
+    }
+
+    pub async fn native_playback_registries_bound_issuance_and_exchange() {
+        const LIMIT: usize = 512;
+        let server = TestServer::start_with_fixed_clock().await;
+        let target = native_video_target(&server, &default_profile(&server).await).await;
+        set_first_password(&server).await;
+        let short = server.send(json_request(Method::POST, "/api/v1/access-tokens", &json!({
+            "password": PASSWORD, "name": "Expiring player", "scope": "api", "expires_in_seconds": 3600
+        }))).await;
+        assert_eq!(short.status, StatusCode::CREATED);
+        server.advance_clock(Duration::from_secs(3599));
+        let expiring = server
+            .send(bearer_json(
+                Method::POST,
+                GRANTS,
+                short.json()["secret"].as_str().unwrap(),
+                &target,
+            ))
+            .await;
+        assert_eq!(expiring.status, StatusCode::OK);
+        server.advance_clock(Duration::from_secs(1));
+        // The expired issuer's unused grant must leave all LIMIT slots available.
+        let (issuer_id, issuer) = sign_in(&server, "Original player", "api").await;
+        for method in [Method::GET, Method::DELETE] {
+            let response = server.send(bearer_empty(method, CURRENT, &issuer)).await;
+            assert_problem(&response, StatusCode::FORBIDDEN, "insufficient-scope");
+        }
+        let issue = || server.send(bearer_json(Method::POST, GRANTS, &issuer, &target));
+        let exchange =
+            |request_body| server.send(json_request(Method::POST, SESSIONS, &request_body));
+
+        let mut grants = Vec::with_capacity(LIMIT);
+        for _ in 0..LIMIT {
+            let response = issue().await;
+            assert_eq!(response.status, StatusCode::OK);
+            grants.push(response.json());
+        }
+        assert_problem(
+            &issue().await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine-unavailable",
+        );
+        let mut first_session = None;
+        for grant in grants {
+            let response = exchange(grant).await;
+            assert_eq!(response.status, StatusCode::CREATED);
+            first_session.get_or_insert_with(|| response.json());
+        }
+
+        let next = issue().await;
+        assert_eq!(
+            next.status,
+            StatusCode::OK,
+            "consumed grants free their slots"
+        );
+        let grant = next.json();
+        assert_problem(
+            &exchange(grant.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine-unavailable",
+        );
+        let session = first_session.unwrap();
+        let token = session["token"].as_str().unwrap();
+        assert_eq!(
+            server
+                .send(bearer_empty(Method::DELETE, CURRENT, token))
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            exchange(grant).await.status,
+            StatusCode::CREATED,
+            "a full session registry did not consume the grant"
+        );
+        let (_, successor) = sign_in(&server, "Next player", "api").await;
+        let issue_successor =
+            || server.send(bearer_json(Method::POST, GRANTS, &successor, &target));
+        let surviving_grant = issue_successor().await;
+        assert_eq!(surviving_grant.status, StatusCode::OK);
+        for _ in 1..LIMIT {
+            assert_eq!(issue().await.status, StatusCode::OK);
+        }
+        assert_problem(
+            &issue_successor().await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine-unavailable",
+        );
+        assert_eq!(
+            server
+                .send(bearer_empty(
+                    Method::DELETE,
+                    &format!("/api/v1/access-tokens/{issuer_id}"),
+                    &successor
+                ))
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+        let grant = issue_successor().await;
+        assert_eq!(
+            grant.status,
+            StatusCode::OK,
+            "issuer revocation frees pending grant slots before expiry"
+        );
+        assert_eq!(
+            exchange(surviving_grant.json()).await.status,
+            StatusCode::CREATED,
+            "issuing-token revocation frees session slots and preserves other issuers' grants"
+        );
+        server.stop().await;
+    }
+
+    pub async fn native_playback_restore_reclaims_both_registries() {
+        const LIMIT: usize = 512;
+        const BACKUP: &str = "/api/v1/backup";
+        let server = TestServer::start_with_fixed_clock().await;
+        let target = native_video_target(&server, &default_profile(&server).await).await;
+        let backup = server.get(BACKUP).await;
+        assert_eq!(backup.status, StatusCode::OK, "{backup:?}");
+        let issue = || server.send(json_request(Method::POST, GRANTS, &target));
+        let exchange = |grant| server.send(json_request(Method::POST, SESSIONS, &grant));
+
+        let mut old_session = None;
+        for _ in 0..LIMIT {
+            let grant = issue().await;
+            assert_eq!(grant.status, StatusCode::OK);
+            let session = exchange(grant.json()).await;
+            assert_eq!(session.status, StatusCode::CREATED);
+            old_session.get_or_insert_with(|| session.json());
+        }
+        let mut old_grant = None;
+        for _ in 0..LIMIT {
+            let grant = issue().await;
+            assert_eq!(grant.status, StatusCode::OK);
+            old_grant.get_or_insert_with(|| grant.json());
+        }
+
+        let restore = server
+            .send(
+                request(Method::PUT, BACKUP)
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .body(backup.body)
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(restore.status, StatusCode::NO_CONTENT, "{restore:?}");
+        for _ in 0..200 {
+            if server.get("/readyz").await.status == StatusCode::OK {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(server.get("/readyz").await.status, StatusCode::OK);
+
+        let old_session = old_session.unwrap();
+        let token = old_session["token"].as_str().unwrap();
+        assert_eq!(
+            server
+                .send(bearer_empty(Method::GET, CURRENT, token))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        let grant = issue().await;
+        assert_eq!(grant.status, StatusCode::OK, "{grant:?}");
+        let session = exchange(grant.json()).await;
+        assert_eq!(session.status, StatusCode::CREATED, "{session:?}");
+        assert_eq!(
+            exchange(old_grant.unwrap()).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+        server.stop().await;
+    }
+
+    /// AUT-01: without a password ordinary API requests need no access
+    /// token and sign-in cannot issue one. Invalid bodies are refused first.
     pub async fn authentication_off() {
         let server = TestServer::start().await;
         assert_problem(
@@ -8542,7 +9710,11 @@ mod scenario {
         let listed = server
             .send(bearer_empty(Method::GET, "/api/v1/torrents", "tpa_unknown"))
             .await;
-        assert_eq!(listed.status, StatusCode::OK, "credentials are ignored");
+        assert_eq!(
+            listed.status,
+            StatusCode::OK,
+            "ordinary reads ignore an unknown access token without a password"
+        );
         let sign_in = json!({ "password": PASSWORD, "name": "Laptop" });
         assert_problem(
             &server
@@ -9372,6 +10544,8 @@ mod scenario {
             (Method::PUT, "/api/v1/password"),
             (Method::POST, "/api/v1/access-tokens"),
             (Method::POST, "/api/v1/playback-tokens"),
+            (Method::POST, GRANTS),
+            (Method::POST, SESSIONS),
         ] {
             let headers = [
                 ("Content-Type", "application/json"),
@@ -9768,6 +10942,10 @@ mod scenario {
 
 /// Responses no test can produce with the fake engine, with reasons.
 const EXEMPT: &[(&str, u16)] = &[
+    // Entropy failure and poisoned native session locks cannot be injected.
+    ("exchangeNativePlaybackGrant", 500),
+    ("checkNativePlaybackSession", 500),
+    ("endNativePlaybackSession", 500),
     // These answer from constants and the registry without the engine;
     // only a failure to serialize their bodies could make them 500.
     ("getEntryPoint", 500),
@@ -9910,11 +11088,27 @@ scenarios!(
     facets,
     profiles,
     progress,
-    progress_write_recovery,
+    stale_temporary_progress_cannot_write_to_a_fresh_persisted_registration,
+    the_first_completion_can_be_recovered_after_temporary_readdition,
+    an_untracked_temporary_revision_survives_promotion_and_expires_after_absence,
+    concurrent_progress_checkpoints_accept_only_one_distinct_sample,
+    concurrent_identical_checkpoints_commit_once,
+    an_ordinary_progress_write_invalidates_a_concurrent_checkpoint,
+    an_unanswered_checkpoint_is_recognized_after_restart,
+    progress_checkpoints_use_the_confirmed_revision_and_reject_stale_writes,
+    progress_snapshot_is_discoverable_before_the_first_save,
+    progress_snapshot_waiting_on_a_profile_deletion_returns_not_found,
     up_next,
     device_profile_name_taken,
     profiles_restart,
     profiles_store_failures,
+    native_playback_grants_are_single_use_and_scope_progress_to_the_selected_profile,
+    native_playback_credentials_expire_with_their_issuer_or_password,
+    canceled_revocation_still_invalidates_native_playback,
+    shutdown_preserves_snapshots_but_refuses_new_native_playback,
+    native_playback_grants_reject_unavailable_targets,
+    native_playback_registries_bound_issuance_and_exchange,
+    native_playback_restore_reclaims_both_registries,
     authentication_off,
     authentication_on,
     sign_in_limits,

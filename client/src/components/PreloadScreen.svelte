@@ -4,10 +4,10 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
-  import type { Preload } from "../lib/backend";
   import { heroTitleClasses } from "../lib/describe";
   import { formatBytes } from "../lib/format";
   import { t } from "../lib/i18n/index.svelte";
+  import type { PreloadProgress } from "../lib/player/preload.svelte";
   import Dotted from "./Dotted.svelte";
   import Hero from "./Hero.svelte";
   import Icon from "./Icon.svelte";
@@ -16,7 +16,7 @@ SPDX-License-Identifier: MIT
     title: string;
     subtitle?: string | undefined;
     poster?: string | undefined;
-    preload: Preload | undefined;
+    preload: PreloadProgress | undefined;
     onskip: () => void;
     backHref?: string;
     onback?: () => void;

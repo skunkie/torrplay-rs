@@ -25,6 +25,8 @@ export function resumeOffset(seconds: number, duration: number, size: number): n
   return Math.min(Math.floor((seconds / duration) * size), size - 1);
 }
 
+export type PreloadProgress = Pick<Preload, "state" | "completed_bytes" | "target_bytes">;
+
 /** The preload that plays a file: it runs until the preload is ready or can
  * no longer help, and playback then starts either way, since a player can
  * still read the file without it. */

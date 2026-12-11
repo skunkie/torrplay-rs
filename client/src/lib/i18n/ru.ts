@@ -10,6 +10,7 @@ import { plural } from "./plural";
  * skill in `.agents/skills/russian-technical-translation`. */
 export const ru: Messages = {
   common: {
+    dismiss: "Понятно",
     nameRequired: "Введите имя.",
     play: "Смотреть",
     rate: (size: string) => `${size}/с`,
@@ -61,6 +62,8 @@ export const ru: Messages = {
     choose: "Выбрать плеер",
     chooseApplication: "Выбрать приложение",
     removeApplication: "Убрать из настроек",
+    settingsVersion: (version: number) =>
+      `Для player.json нужна версия формата ${version}. Чтобы сбросить настройки плеера, закройте TorrPlay и переименуйте или удалите файл.`,
     settingsFailed: "Не удалось обновить настройки плеера.",
     launchFailed: "Не удалось открыть выбранный плеер.",
     launching: "Открываем плеер…",
@@ -179,7 +182,6 @@ export const ru: Messages = {
     tryPlay: "Нажмите «Продолжить», чтобы проверить плеер со звуковыми дорожками и субтитрами.",
     tryLibrary: "Откройте торрент в библиотеке и посмотрите, как он загружается по частям.",
     tryAdd: "Добавьте торрент по готовой magnet-ссылке.",
-    dismiss: "Понятно",
   },
   kinds: { movie: "Фильм", series: "Сериал", other: "Другое" },
   states: {
@@ -558,6 +560,10 @@ export const ru: Messages = {
     submit: "Войти",
     busy: "Вход…",
     tokenName: "Веб-браузер",
+    revocationUnconfirmed:
+      "Не удалось подтвердить, что сервер отозвал токен доступа этого устройства.",
+    playbackUnconfirmed:
+      "Не удалось подтвердить остановку TorrPlayer. Чтобы остановить воспроизведение, закройте это окно.",
   },
   notFound: {
     title: "Страница не найдена",

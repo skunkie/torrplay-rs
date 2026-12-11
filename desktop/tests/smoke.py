@@ -93,6 +93,32 @@ class XWindowAttributes(ctypes.Structure):
     ]
 
 
+def check_dock_icon(environment, window, desktop_id, artwork):
+    import gi
+
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+
+    # Request the raw ARGB values instead of xprop's text rendering of the icon.
+    properties = subprocess.check_output(
+        ["xprop", "-id", str(window), "-len", "262144", "WM_CLASS", "32x", "_NET_WM_ICON"],
+        env={**environment.variables, "LC_ALL": "C"}, text=True, timeout=5,
+    )
+    if f'WM_CLASS(STRING) = "{desktop_id}", "{desktop_id}"' not in properties:
+        raise AssertionError(f"Wrong dock identity for {desktop_id}: {properties[:150]}")
+    icon = GdkPixbuf.Pixbuf.new_from_file(str(Path(__file__).resolve().parents[1] / "icons" / artwork))
+    if icon.get_width() > 128:
+        icon = icon.scale_simple(128, 128, GdkPixbuf.InterpType.BILINEAR)
+    expected = [128, 128]
+    expected.extend(
+        (a << 24) | (r << 16) | (g << 8) | b
+        for r, g, b, a in struct.iter_unpack("4B", icon.get_pixels())
+    )
+    raw = properties.partition("_NET_WM_ICON(CARDINAL) = ")[2]
+    if not raw or [int(value, 16) for value in raw.split(",")] != expected:
+        raise AssertionError(f"{desktop_id} does not display the 128×128 {artwork} icon")
+
+
 class Windows:
     """The top-level windows on the virtual display, through libX11."""
 
@@ -127,6 +153,12 @@ class Windows:
             ctypes.c_void_p,
             ctypes.c_ulong,
             ctypes.POINTER(XWindowAttributes),
+        ]
+        x11.XGetInputFocus.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+        ]
+        x11.XResizeWindow.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint, ctypes.c_uint,
         ]
         x11.XSendEvent.argtypes = [
             ctypes.c_void_p,
@@ -172,6 +204,22 @@ class Windows:
             found.extend(self._children(children[index]))
         return found
 
+    def has_focus(self, window):
+        focused = ctypes.c_ulong()
+        revert = ctypes.c_int()
+        self.x11.XGetInputFocus(self.display, ctypes.byref(focused), ctypes.byref(revert))
+        return focused.value == window or focused.value in self._children(window)
+
+    def resize(self, window, width, height):
+        self.x11.XResizeWindow(self.display, window, width, height)
+        self.x11.XSync(self.display, 0)
+
+    def width(self, window):
+        attributes = XWindowAttributes()
+        if self.x11.XGetWindowAttributes(self.display, window, ctypes.byref(attributes)):
+            return attributes.width
+        return None
+
     def closable(self):
         """The visible windows that take the close message."""
         self.x11.XSync(self.display, 0)
@@ -210,6 +258,23 @@ class Windows:
             raise AssertionError("could not open the virtual display to read the window PID")
         try:
             return library.xdo_get_pid_window(xdo, window)
+        finally:
+            library.xdo_free(xdo)
+
+    def press_key(self, key):
+        library = ctypes.CDLL("libxdo.so.3")
+        library.xdo_new.argtypes = [ctypes.c_char_p]
+        library.xdo_new.restype = ctypes.c_void_p
+        library.xdo_send_keysequence_window.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p, ctypes.c_ulong,
+        ]
+        library.xdo_free.argtypes = [ctypes.c_void_p]
+        xdo = library.xdo_new(DISPLAY.encode())
+        if not xdo:
+            raise AssertionError("could not open the virtual display to send a key")
+        try:
+            if library.xdo_send_keysequence_window(xdo, 0, key.encode(), 0):
+                raise AssertionError(f"could not send {key} to the focused window")
         finally:
             library.xdo_free(xdo)
 
@@ -283,9 +348,13 @@ for _ in range(30):
                 if len(sys.argv) == 2:
                     if find(window, lambda item: (item.get_name() or "").startswith(sys.argv[1]), 6):
                         raise SystemExit(0)
-                elif not sys.argv[1] or window.get_name() == sys.argv[1]:
-                    button = find(window, lambda item: item.get_role() == Atspi.Role.PUSH_BUTTON
-                                  and item.get_name() in sys.argv[2:], 6)
+                elif (not sys.argv[1] or window.get_name() == sys.argv[1]
+                      or (sys.argv[1].startswith(("http://", "https://"))
+                          and (window.get_name() or "").startswith(sys.argv[1] + " ("))):
+                    button = find(window, lambda item: item.get_role() in (
+                                      Atspi.Role.PUSH_BUTTON, Atspi.Role.TOGGLE_BUTTON)
+                                  and item.get_name() in sys.argv[2:]
+                                  and item.get_state_set().contains(Atspi.StateType.SHOWING), 9)
                     if button is not None and button.get_action_iface().do_action(0):
                         raise SystemExit(0)
         except GLib.Error:
@@ -482,6 +551,8 @@ class Environment:
             **os.environ,
             "DISPLAY": DISPLAY,
             "GDK_BACKEND": "x11",
+            # WebKit GPU workers can still write to the temporary home after exit.
+            "MESA_SHADER_CACHE_DISABLE": "true",
             "HOME": self.home,
             "XDG_CONFIG_HOME": os.path.join(self.home, ".config"),
             "XDG_DATA_HOME": os.path.join(self.home, ".local", "share"),
@@ -1571,7 +1642,7 @@ event('completed', 2, 100)
                 )
             if change == "rotate":
                 rotated = "a replacement test password"
-                old_id = driver.script("return localStorage.getItem('torrplay.access-token-id')")
+                old_id = driver.script("return JSON.parse(localStorage.getItem('torrplay.access-token'))?.id")
                 driver.go("/settings/security")
                 driver.click("//button[normalize-space()='Change password']")
                 driver.script(
@@ -1587,7 +1658,7 @@ event('completed', 2, 100)
                 driver.click("//button[@type='submit' and normalize-space()='Change password']")
                 wait_until(
                     lambda: driver.script(
-                        "const current = localStorage.getItem('torrplay.access-token-id');"
+                        "const current = JSON.parse(localStorage.getItem('torrplay.access-token'))?.id;"
                         "return current && current !== arguments[0]",
                         old_id,
                     ),
@@ -1754,12 +1825,24 @@ event('completed', 2, 100)
             os.kill(desktop_pid, signal.SIGTERM)
             wait_until(lambda: not listening(), STOP_SECONDS, "the server to stop")
             self.assertFalse(os.path.exists(f"/proc/{player_pid}"), "shutdown reaped the companion")
+            # Let SIGTERM finish releasing the instance and database locks before WebDriver cleanup.
+            wait_until(
+                lambda: not os.path.exists(f"/proc/{desktop_pid}/exe"),
+                STOP_SECONDS,
+                "the desktop to exit after SIGTERM",
+            )
         finally:
             driver.stop()
 
         next_run = self.environment.start()
         try:
-            wait_until(listening, READY_SECONDS, "the restarted server to listen")
+            def restarted():
+                status = next_run.poll()
+                if status is not None:
+                    self.fail(f"restarted desktop exited before listening (status {status})")
+                return listening()
+
+            wait_until(restarted, READY_SECONDS, "the restarted server to listen")
             url = f"{ORIGIN}/api/v1/profiles/{profile['id']}/torrents/{torrent['id']}/progress"
 
             def saved_position():
@@ -1814,7 +1897,7 @@ event('completed', 2, 100)
             settings = config / "org.torrplay.desktop" / "player.json"
             settings.parent.mkdir(parents=True)
             settings.write_text(
-                json.dumps({"player": "built_in", "application_id": application_id}),
+                json.dumps({"format_version": 1, "player": "built_in", "application_id": application_id}),
                 encoding="utf-8",
             )
 
@@ -2136,6 +2219,14 @@ class PackagedPlayerTests(unittest.TestCase):
             libraries = wait_until(
                 lambda: self.libmpv_mappings(renderer), 10, "the renderer to load libmpv",
             )
+            windows = Windows()
+            cleanup.callback(windows.close_display)
+            player_window = wait_until(
+                lambda: next((window for window in windows.closable()
+                              if windows.process_id(window) == player), None),
+                10, "the packaged TorrPlayer window",
+            )
+            check_dock_icon(environment, player_window, "org.torrplay.desktop.player", "torrplayer.png")
             self.assertEqual(len(libraries), 1)
             library = libraries.pop()
             if appdir:

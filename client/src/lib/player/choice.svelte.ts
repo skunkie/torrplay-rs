@@ -2,16 +2,20 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { createHttp, unwrap } from "../api/http";
+import { untrack } from "svelte";
+import { SvelteMap, SvelteSet } from "svelte/reactivity";
+
+import { ApiError, createHttp, type Http, type Schemas, unwrap } from "../api/http";
 import { httpBackend } from "../backend";
 import { requestConfirmation } from "../confirmation.svelte";
 import { t } from "../i18n/index.svelte";
-import { location, navigate, navigatePlayback } from "../navigation.svelte";
+import { addressSignal, location, navigate, navigatePlayback } from "../navigation.svelte";
 import { profiles } from "../profile.svelte";
 import { demo, match, pagePath } from "../routes";
 import { session } from "../session.svelte";
-import { PlaybackPreload, resumeOffset } from "./preload.svelte";
-import type { Sample } from "./progress";
+import { unauthorized } from "../unauthorized";
+import { PlaybackPreload, type PreloadProgress, resumeOffset } from "./preload.svelte";
+import { type Sample, validSample } from "./progress";
 
 export type Player = "built_in" | "torrplay" | "installed";
 
@@ -31,17 +35,23 @@ interface Options {
   launch_pending: boolean;
   torrplay_starting: boolean;
   installed_starting: boolean;
+  recovery_pending: boolean;
+  required_player_settings_version?: number;
+  required_progress_version?: number;
   unconfirmed: boolean;
 }
 
 type Choice =
-  | { action: "options" | "pick_application" | "clear_application" | "invalidate" }
+  | { action: "options" | "pick_application" | "clear_application" }
+  | { action: "invalidate"; sign_out?: boolean }
   | { action: "set"; player: Player }
   | { action: "set_torrplayer_buffer"; preset: TorrPlayerBuffer }
   | { action: "stop"; stopped_installed: boolean }
   | { action: "recover"; profile_id: string; credential: string | undefined }
   | {
       action: "save_built_in";
+      visit: number;
+      expected_revision: string;
       target: PlayTarget;
       terminal: boolean;
       sample: { position_seconds: number; duration_seconds: number; viewed: boolean };
@@ -64,6 +74,7 @@ interface PlayTarget {
 interface LaunchPreparation {
   begin: () => Promise<void>;
   finish: () => Promise<void>;
+  desktop?: { current: PreloadProgress | undefined; skip: () => void; cancel: () => void };
 }
 
 export type PlaybackHandoff = (
@@ -77,7 +88,10 @@ export interface OutgoingPlayback {
   offset?: number | undefined;
   onCancel?: () => void;
 }
-type InvokeChoice = (choice: Choice, before?: PlaybackHandoff) => Promise<Options | null>;
+type InvokeChoice = (
+  choice: Choice,
+  before?: PlaybackHandoff,
+) => Promise<Options | { suspended_writer: number } | null>;
 
 declare global {
   interface Window {
@@ -90,17 +104,244 @@ declare global {
 export interface ExternalPreparation {
   torrentId: string;
   fileId: string;
-  preload: PlaybackPreload;
+  preload: { current: PreloadProgress | undefined; skip: () => void };
   cancel: () => void;
 }
 
+function playbackHttp(credential: string | undefined) {
+  return createHttp({
+    baseUrl: window.location.origin,
+    token: () => credential,
+    unauthorized: () => {
+      if (session.token === credential) unauthorized();
+    },
+  });
+}
+
+class RemoteNavigation extends Error {}
+
+const REMOTE_COMMAND_TIMEOUT_MS = 12_000;
+
+// Ready playback can survive a same-window reload. Remember only whether
+// a stop may be needed, never a credential or a media identifier.
+const NATIVE_ACTIVE = "torrplay.native-active";
+function rememberNativePlayback(active: boolean) {
+  try {
+    if (active) sessionStorage.setItem(NATIVE_ACTIVE, "1");
+    else sessionStorage.removeItem(NATIVE_ACTIVE);
+  } catch {
+    // The current document still has its last acknowledged options.
+  }
+}
+
+function mayHaveNativePlayback(): boolean {
+  try {
+    return sessionStorage.getItem(NATIVE_ACTIVE) !== null;
+  } catch {
+    return true;
+  }
+}
+
+function remoteChoice() {
+  let available = false;
+  const found = () => (available = true);
+  window.addEventListener("torrplay-remote-player-ready", found, { once: true });
+  window.dispatchEvent(new Event("torrplay-remote-player-discover"));
+  window.removeEventListener("torrplay-remote-player-ready", found);
+  if (!available) return;
+
+  // Preserve a distinct request namespace even on an approved HTTP origin.
+  const documentId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (part) =>
+    part.toString(16).padStart(8, "0"),
+  ).join("");
+  let request = 0;
+  const send = <T>(command: Record<string, unknown>): Promise<T> => {
+    const id = `${documentId}:${++request}`;
+    return new Promise((resolve, reject) => {
+      // The shell discards replies addressed to the previous URL.
+      const signal = addressSignal();
+      const stop = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", canceled);
+        window.removeEventListener("torrplay-remote-player-response", receive);
+      };
+      const canceled = () => {
+        stop();
+        reject(new RemoteNavigation());
+      };
+      signal.addEventListener("abort", canceled);
+      const timer = setTimeout(
+        () => {
+          stop();
+          reject(new Error("Remote player request timed out"));
+        },
+        command.action === "stop" || command.action === "prepare"
+          ? 23_000
+          : REMOTE_COMMAND_TIMEOUT_MS,
+      );
+      const receive = (event: Event) => {
+        const reply = JSON.parse((event as CustomEvent<string>).detail) as {
+          id: string;
+          ok: boolean;
+          value: T;
+          error?: { required_player_settings_version: number } | null;
+        };
+        if (reply.id !== id) return;
+        stop();
+        if (reply.ok) resolve(reply.value);
+        else
+          reject(
+            Object.assign(new Error("Remote player request was rejected"), {
+              required_player_settings_version: reply.error?.required_player_settings_version,
+            }),
+          );
+      };
+      window.addEventListener("torrplay-remote-player-response", receive);
+      window.dispatchEvent(
+        new CustomEvent("torrplay-remote-player-request", {
+          detail: JSON.stringify({ id, ...command }),
+        }),
+      );
+    });
+  };
+  const invoke: InvokeChoice = async (choice, before) => {
+    if (choice.action === "options" || choice.action === "set") {
+      return send<Options>(choice);
+    }
+    if (choice.action === "stop") return send<Options>({ action: "stop" });
+    if (choice.action === "invalidate") {
+      return send<Options>({ action: "invalidate", sign_out: choice.sign_out ?? false });
+    }
+    if (choice.action !== "launch") return send<Options>({ action: "options" });
+    if (choice.player === "built_in") {
+      await before?.();
+      return send<Options>({ action: "stop" });
+    }
+    const { credential, ...target } = choice.target;
+    const address = addressSignal();
+    const visit = location.visit;
+    const checkCurrent = () => {
+      if (
+        address.aborted ||
+        location.visit !== visit ||
+        playerChoice.changingIdentity ||
+        profiles.current?.id !== target.profile_id ||
+        session.token !== credential
+      )
+        throw new Error("Playback request changed");
+    };
+    const expires = performance.now() + HANDOFF_TIMEOUT_MS;
+    const { generation } = await send<Pick<Options, "generation">>({ action: "options" });
+    checkCurrent();
+    const http = playbackHttp(credential);
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), expires - performance.now());
+    let grant: string;
+    try {
+      const reply = await http.POST("/api/v1/native-playback-grants", {
+        body: target,
+        signal: AbortSignal.any([address, abort.signal]),
+      });
+      if (abort.signal.aborted || performance.now() >= expires)
+        throw new Error("Playback handoff timed out");
+      grant = unwrap(reply).grant;
+    } finally {
+      clearTimeout(timer);
+    }
+    checkCurrent();
+    const reserved = await send<{ focused: true } | { reservation: number }>({
+      action: "reserve",
+      deadline_unix_ms:
+        Date.now() + Math.min(REMOTE_COMMAND_TIMEOUT_MS, Math.floor(expires - performance.now())),
+      grant,
+      generation,
+    });
+    if ("focused" in reserved) {
+      await before?.(true);
+      return send<Options>({ action: "options" });
+    }
+    const { reservation } = reserved;
+    const operation = (action: string) => ({ action, reservation });
+    let preload = $state<PreloadProgress>();
+    let canceled = false;
+    const cancel = () => {
+      if (canceled) return;
+      canceled = true;
+      void send(operation("cancel")).catch(() => {});
+    };
+    const preparation: LaunchPreparation = {
+      begin: async () => {
+        await send(operation("prepare"));
+      },
+      finish: async () => {
+        // Metadata and recovery, the native 120-second preload, then
+        // final validation and startup each get a separate time budget.
+        let deadline = performance.now() + 120_000;
+        let sawPreload = false;
+        while (!canceled && performance.now() < deadline) {
+          const status = await send<{
+            active: boolean;
+            ready: boolean;
+            preload?: PreloadProgress | null;
+          }>(operation("status"));
+          if (canceled) throw new Error("Playback canceled");
+          if (status.ready) return;
+          if (!status.active) throw new Error("Remote playback stopped before launch");
+          if (!sawPreload && status.preload) {
+            sawPreload = true;
+            deadline = performance.now() + 130_000;
+          } else if (preload && !status.preload) {
+            deadline = performance.now() + 60_000;
+          }
+          preload = status.preload ?? undefined;
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        throw new Error("Remote playback did not start");
+      },
+      desktop: {
+        get current() {
+          return preload;
+        },
+        skip: () => {
+          void send(operation("skip")).catch(() => {});
+        },
+        cancel,
+      },
+    };
+    try {
+      // A reload must be able to distinguish a lost bridge from a first launch.
+      sessionStorage.setItem(NATIVE_ACTIVE, "1");
+      if (sessionStorage.getItem(NATIVE_ACTIVE) !== "1")
+        throw new Error("Playback marker unavailable");
+      if (before) await before(false, preparation);
+      else {
+        await preparation.begin();
+        await preparation.finish();
+      }
+      if (canceled) throw new Error("Playback canceled");
+      return await send<Options>(operation("accept"));
+    } catch (error) {
+      cancel();
+      throw error;
+    }
+  };
+  return Object.assign(invoke, { playbackAction: () => invoke });
+}
+
+const remotePlayback = !demo && !window.__TORRPLAY_PLAYER_CHOICE__ ? remoteChoice() : undefined;
+if (remotePlayback) window.__TORRPLAY_PLAYER_CHOICE__ = remotePlayback;
+
 export const playerChoice = $state({
   supported: !demo && typeof window.__TORRPLAY_PLAYER_CHOICE__ === "function",
+  remote: remotePlayback !== undefined,
   options: undefined as Options | undefined,
+  optionsFailed: false,
   pending: false,
   preparing: undefined as ExternalPreparation | undefined,
   reservingVisit: undefined as number | undefined,
   changingIdentity: false,
+  explicitInvalidations: 0,
+  explicitSignOuts: 0,
   failed: false,
   holdAfterFailure: false,
   unconfirmed: false,
@@ -132,11 +373,44 @@ export async function updateChoice(
 ): Promise<void> {
   if (playerChoice.supported) {
     const request = ++choiceRequest;
-    const next = await invoke?.(choice, before);
+    const identity = identityChanges;
+    let next;
+    try {
+      next = await invoke?.(choice, before);
+    } catch (error) {
+      // The next poll will rediscover options for the new URL.
+      if (choice.action === "options" && error instanceof RemoteNavigation) return;
+      // Discovery only proves that the adapter script loaded. Once the
+      // bridge has answered, native playback may need an explicit stop.
+      if (playerChoice.remote && choice.action === "options" && !playerChoice.options) {
+        if (!mayHaveNativePlayback()) {
+          playerChoice.supported = false;
+          playerChoice.remote = false;
+          return;
+        }
+        playerChoice.optionsFailed = true;
+      }
+      throw error;
+    }
+    if (!playerChoice.supported) return;
     // An unrelated launch can be declined while another player is pending.
     if (next === null) return;
+    if (next && "suspended_writer" in next) {
+      if (choice.action === "recover") {
+        if (
+          identity !== identityChanges ||
+          profiles.current?.id !== choice.profile_id ||
+          session.token !== choice.credential
+        )
+          return;
+      }
+      if (latestBuiltInWatch?.writer === next.suspended_writer) latestBuiltInWatch.readOnly = true;
+      return;
+    }
     const current = playerChoice.options;
+    if (next) playerChoice.optionsFailed = false;
     if (!next || !current) {
+      if (remotePlayback && next && !playerChoice.pending) rememberNativePlayback(next.external);
       playerChoice.options = next;
       appliedChoiceRequest = request;
       return;
@@ -153,7 +427,10 @@ export async function updateChoice(
         : next.preferences_revision > current.preferences_revision
           ? next
           : current;
-    if (freshStatus) appliedChoiceRequest = request;
+    if (freshStatus) {
+      appliedChoiceRequest = request;
+      if (remotePlayback && !playerChoice.pending) rememberNativePlayback(next.external);
+    }
     if (status !== preferences) {
       playerChoice.options = {
         ...status,
@@ -184,8 +461,35 @@ export function preservingOutgoingPlayback(visit = location.visit): boolean {
 }
 
 let builtInSaves = Promise.resolve();
+const finalRemoteSaves = new SvelteSet<string>();
+type SaveOutcome = true | { expectedRevision: string | undefined; expiresAt: number };
+const pendingBuiltInSaves = new SvelteMap<
+  string,
+  { credential: string | undefined; settled: Promise<SaveOutcome> }
+>();
+type Checkpoint = Pick<Schemas["ProgressCheckpointRequest"], "checkpoint_id" | "progress">;
+interface BuiltInWatch {
+  routeVisit: number;
+  writer: number;
+  retired: boolean;
+  readOnly: boolean;
+}
+export interface WatchProgress {
+  viewed: boolean;
+  checkpoint?: PlayTarget & {
+    identity: Promise<void>;
+    revision: string;
+    watch: BuiltInWatch;
+    pending?: Checkpoint;
+    confirmed?: Checkpoint;
+  };
+}
+let builtInWriter = 0;
+let latestBuiltInWatch: BuiltInWatch | undefined;
 let identityChanges = Promise.resolve();
 const HANDOFF_TIMEOUT_MS = 15_000;
+const BUILT_IN_PROGRESS_TIMEOUT_MS = 5_000;
+const BUILT_IN_UNCERTAIN_SAVE_WINDOW_MS = 30_000;
 // The shell gives the same reservation 20 seconds to dispatch after preparation.
 const DISPATCH_MS = 20_000;
 
@@ -248,45 +552,281 @@ async function checkPlayable(
   }
 }
 
+export function hasUnconfirmedBuiltInCheckpoint(progress: WatchProgress): boolean {
+  const state = progress.checkpoint;
+  return state?.pending !== undefined && state.identity === identityChanges;
+}
+
+export function builtInSavingSuspended(progress: WatchProgress): boolean {
+  const state = progress.checkpoint;
+  return (
+    state?.watch.readOnly === true &&
+    state.identity === identityChanges &&
+    state.credential === session.token &&
+    state.profile_id === profiles.current?.id
+  );
+}
+
+function hasUnconfirmedBuiltInCompletion(progress: WatchProgress): boolean {
+  const state = progress.checkpoint;
+  if (!state?.pending || state.identity !== identityChanges) return false;
+  const { position_seconds, duration_seconds } = state.pending.progress;
+  return Math.round(position_seconds * 1000) * 10 >= Math.round(duration_seconds * 1000) * 9;
+}
+
+async function builtInProgressSnapshot(http: Http, target: Omit<PlayTarget, "credential">) {
+  return unwrap(
+    await http.GET(
+      "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/snapshot",
+      {
+        params: { path: target },
+        signal: AbortSignal.timeout(BUILT_IN_PROGRESS_TIMEOUT_MS),
+      },
+    ),
+  );
+}
+
+export async function readBuiltInProgress(
+  profile_id: string,
+  torrent_id: string,
+  file_id: string,
+  progress: WatchProgress,
+  routeVisit = location.visit,
+) {
+  const watch = $state({ routeVisit, writer: ++builtInWriter, retired: false, readOnly: false });
+  if (!remotePlayback && latestBuiltInWatch?.routeVisit === routeVisit)
+    latestBuiltInWatch.retired = true;
+  latestBuiltInWatch = watch;
+  const credential = session.token;
+  const identity = identityChanges;
+  const target = { profile_id, torrent_id, file_id };
+  const key = JSON.stringify(target);
+  const predecessor = untrack(() => pendingBuiltInSaves.get(key));
+  let predecessorOutcome: SaveOutcome | undefined = true;
+  if (predecessor && predecessor.credential === credential) {
+    let timer: number | undefined;
+    try {
+      const deadline = new Promise<undefined>((resolve) => {
+        timer = window.setTimeout(resolve, BUILT_IN_PROGRESS_TIMEOUT_MS);
+      });
+      predecessorOutcome = await Promise.race([predecessor.settled, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (identityChanges !== identity || session.token !== credential || watch.retired)
+      throw new Error("Playback request changed");
+  }
+  const http = playbackHttp(credential);
+  let snapshot;
+  try {
+    snapshot = await builtInProgressSnapshot(http, target);
+  } catch (error) {
+    if (error instanceof ApiError && error.status < 500) throw error;
+    snapshot = await builtInProgressSnapshot(http, target);
+  }
+  if (predecessorOutcome === undefined) {
+    watch.readOnly = true;
+  } else if (predecessorOutcome !== true) {
+    const { expectedRevision, expiresAt } = predecessorOutcome;
+    // A delayed checkpoint cannot commit after its expected revision changes.
+    watch.readOnly =
+      performance.now() < expiresAt &&
+      (expectedRevision === undefined || snapshot.revision === expectedRevision);
+    if (!watch.readOnly && pendingBuiltInSaves.get(key) === predecessor)
+      pendingBuiltInSaves.delete(key);
+  }
+  progress.checkpoint = {
+    ...target,
+    credential,
+    identity,
+    revision: snapshot.revision,
+    watch,
+  };
+  if (identityChanges === identity && session.token === credential && latestBuiltInWatch === watch)
+    playerChoice.unconfirmed = false;
+  return snapshot.progress ?? undefined;
+}
+
 export function saveBuiltIn(
   torrent_id: string,
   file_id: string,
   sample: Sample,
   visit: number,
-): void {
+  progress?: WatchProgress,
+  keepalive = false,
+  pagehide = false,
+): Promise<void> | undefined {
   const profile_id = profiles.current?.id;
   const credential = session.token;
   const outgoing = preservingOutgoingPlayback(visit);
   if (
+    !validSample(sample) ||
     !profile_id ||
     playerChoice.changingIdentity ||
     (playerChoice.pending && !outgoing) ||
     (playerChoice.options?.external && !outgoing)
   )
     return;
-  builtInSaves = builtInSaves.then(async () => {
-    if (
-      playerChoice.changingIdentity ||
-      profiles.current?.id !== profile_id ||
-      session.token !== credential
-    )
-      return;
+  const identity = identityChanges;
+  const target = { profile_id, torrent_id, file_id };
+  const key = JSON.stringify(target);
+  const baseline = progress?.checkpoint;
+  if (baseline?.watch.readOnly) return;
+  const predecessor = untrack(() => pendingBuiltInSaves.get(key));
+  const final = !!remotePlayback && pagehide;
+  if (remotePlayback && finalRemoteSaves.has(key)) return;
+  if (final) finalRemoteSaves.add(key);
+  const current = () =>
+    !playerChoice.changingIdentity &&
+    identityChanges === identity &&
+    profiles.current?.id === profile_id &&
+    session.token === credential &&
+    (!remotePlayback || final || !finalRemoteSaves.has(key)) &&
+    (keepalive || baseline?.watch.retired !== true);
+
+  const active = () => current() && baseline?.watch === latestBuiltInWatch;
+  const save = async (): Promise<SaveOutcome | undefined> => {
+    if (!current() || baseline?.watch.readOnly) return undefined;
+    let submitted = false;
+    let expectedRevision: string | undefined;
     try {
-      await window.__TORRPLAY_PLAYER_CHOICE__?.({
-        action: "save_built_in",
-        target: { profile_id, torrent_id, file_id, credential },
-        terminal: sample.position >= sample.duration,
-        sample: {
-          position_seconds: sample.position,
-          duration_seconds: sample.duration,
-          viewed: false,
-        },
-      });
-      playerChoice.unconfirmed = false;
-    } catch {
-      playerChoice.unconfirmed = true;
+      if (
+        !progress ||
+        !baseline ||
+        baseline.identity !== identity ||
+        baseline.credential !== credential ||
+        baseline.profile_id !== profile_id ||
+        baseline.torrent_id !== torrent_id ||
+        baseline.file_id !== file_id
+      ) {
+        throw new Error("No progress revision for this playback session");
+      }
+      // Preserve the replay position if completion already committed.
+      // The server resets the position when this save first marks the file viewed.
+      const completing = hasUnconfirmedBuiltInCompletion(progress);
+      const update = {
+        position_seconds: sample.position,
+        duration_seconds: sample.duration,
+        viewed: progress.viewed || completing,
+      };
+      if (remotePlayback) {
+        const http = playbackHttp(credential);
+
+        const matchesSample = (checkpoint?: Checkpoint) =>
+          checkpoint?.progress.position_seconds === sample.position &&
+          checkpoint.progress.duration_seconds === sample.duration;
+        // The prior save may have succeeded while this flush waited in the queue.
+        if (!baseline.pending && matchesSample(baseline.confirmed)) return true;
+        const previous = baseline.pending;
+        const sameSample = matchesSample(previous);
+        const writeCheckpoint = async (checkpoint: Checkpoint, after?: Checkpoint) => {
+          const expected_revision = baseline.revision;
+          submitted = true;
+          expectedRevision = after ? undefined : expected_revision;
+          const reply = await http.PUT(
+            "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}",
+            {
+              params: { path: target },
+              body: { expected_revision, ...checkpoint, ...(after && { after }) },
+              keepalive: keepalive || final,
+              ...(!final && { signal: AbortSignal.timeout(BUILT_IN_PROGRESS_TIMEOUT_MS) }),
+            },
+          );
+          let saved;
+          try {
+            saved = unwrap(reply);
+          } catch (error) {
+            if (error instanceof ApiError && error.type === "stale-progress-save") {
+              baseline.watch.readOnly = true;
+              delete baseline.pending;
+            }
+            if (error instanceof ApiError && [400, 422].includes(error.status)) {
+              // Invalid input cannot commit. Leave later samples free to use the same revision.
+              delete baseline.pending;
+              if (checkpoint === previous && !sameSample) return;
+              submitted = false;
+            }
+            throw error;
+          }
+          if (!saved.revision) throw new Error("Missing committed progress revision");
+          if (!current()) return;
+          baseline.revision = saved.revision;
+          baseline.confirmed = checkpoint;
+          delete baseline.pending;
+          progress.viewed = saved.viewed;
+        };
+        if (!final && previous) {
+          await writeCheckpoint(previous);
+          if (sameSample) {
+            if (active()) playerChoice.unconfirmed = false;
+            return true;
+          }
+          if (!current()) return true;
+          update.viewed = progress.viewed;
+        }
+        const checkpoint_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join("");
+        const checkpoint = { checkpoint_id, progress: update };
+        if (final) {
+          await writeCheckpoint(checkpoint, previous);
+        } else {
+          baseline.pending = checkpoint;
+          await writeCheckpoint(checkpoint);
+        }
+      } else {
+        submitted = true;
+        const result = await window.__TORRPLAY_PLAYER_CHOICE__?.({
+          action: "save_built_in",
+          visit: baseline.watch.writer,
+          expected_revision: baseline.revision,
+          target: { ...target, credential },
+          terminal: sample.position >= sample.duration,
+          sample: update,
+        });
+        if (
+          result &&
+          "suspended_writer" in result &&
+          result.suspended_writer === baseline.watch.writer
+        ) {
+          // An empty journal does not make this watch's revision safe again.
+          baseline.watch.readOnly = true;
+          return true;
+        }
+      }
+      if (active()) playerChoice.unconfirmed = false;
+      return true;
+    } catch (error) {
+      if (active()) playerChoice.unconfirmed = true;
+      // The local bridge times out before dispatch if the page isn't bound.
+      // Preserve any predecessor, but this sample cannot commit later.
+      if (
+        !submitted ||
+        (!remotePlayback && error instanceof DOMException && error.name === "TimeoutError")
+      )
+        return undefined;
+      if (error instanceof ApiError && error.type === "stale-progress-save") return true;
+      return { expectedRevision, expiresAt: performance.now() + BUILT_IN_UNCERTAIN_SAVE_WINDOW_MS };
     }
+  };
+  const attempt = final ? save() : builtInSaves.then(save);
+  const saved = attempt.then(() => {});
+  const settled = attempt.then(
+    (outcome) =>
+      outcome ??
+      (predecessor && predecessor.credential === credential ? predecessor.settled : true),
+  );
+  const pending = { credential, settled };
+  pendingBuiltInSaves.set(key, pending);
+  void settled.then((outcome) => {
+    const forget = () => {
+      if (pendingBuiltInSaves.get(key) === pending) pendingBuiltInSaves.delete(key);
+    };
+    if (outcome === true) forget();
+    else window.setTimeout(forget, Math.max(0, outcome.expiresAt - performance.now()));
   });
+  builtInSaves = final ? Promise.all([builtInSaves, saved]).then(() => {}) : saved;
+  return saved;
 }
 
 export function availablePlayers(): Player[] {
@@ -351,7 +891,9 @@ export function explicitPlayback(
   const credential = session.token;
   const playTarget = { profile_id, torrent_id, file_id, credential };
   const visit = location.visit;
+  const address = remotePlayback && addressSignal();
   const sameAction = () =>
+    !address?.aborted &&
     location.visit === visit &&
     !playerChoice.changingIdentity &&
     profiles.current?.id === profile_id &&
@@ -369,7 +911,8 @@ export function explicitPlayback(
       .finally(() => (playerChoice.pending = false))
       .then(() => {
         if (!sameAction()) return;
-        if (!playerChoice.options) throw new Error("Player options are unavailable");
+        if (playerChoice.supported && !playerChoice.options)
+          throw new Error("Player options are unavailable");
         if (!explicitPlayback(path, player, handoff, authorized, onAccepted, onLaunched)) {
           navigatePlayback(path);
         }
@@ -452,15 +995,39 @@ export function explicitPlayback(
     preparation: LaunchPreparation,
     outgoing: OutgoingPlayback | undefined,
   ): Promise<void> {
+    if (preparation.desktop) {
+      const desktop = preparation.desktop;
+      const cancel = () => {
+        dismissed = true;
+        desktop.cancel();
+      };
+      cancelStalePreparation = () => {
+        if (!sameAction()) cancel();
+      };
+      window.addEventListener("pagehide", cancel);
+      try {
+        await preparation.begin();
+        if (!sameAction()) throw new Error("Playback request changed");
+        playerChoice.preparing = {
+          torrentId: playTarget.torrent_id,
+          fileId: playTarget.file_id,
+          preload: desktop,
+          cancel,
+        };
+        await preparation.finish();
+        preparedForDispatch = true;
+      } finally {
+        window.removeEventListener("pagehide", cancel);
+        cancelStalePreparation = undefined;
+        playerChoice.preparing = undefined;
+      }
+      return;
+    }
     await preparation.begin();
     if (!sameAction()) throw new Error("Playback request changed");
     // Capture the original credential so even late cancellation goes to the same server and identity.
     const { torrent_id, file_id } = playTarget;
-    const http = createHttp({
-      baseUrl: window.location.origin,
-      token: () => credential,
-      unauthorized: () => {},
-    });
+    const http = playbackHttp(credential);
     const abort = new AbortController();
     const cancel = () => {
       if (preparedForDispatch) return;
@@ -544,13 +1111,21 @@ export function explicitPlayback(
   return true;
 }
 
-/** Stop playback under the old identity before mutating credentials. */
-export async function changePlaybackIdentity<T>(change: () => Promise<T>): Promise<T> {
+/** Invalidate pending launches. Ready remote playback may survive a profile switch. */
+export async function changePlaybackIdentity<T>(
+  change: () => Promise<T>,
+  signOut = false,
+): Promise<T> {
   if (!playerChoice.supported) return change();
   selection = undefined;
   playerChoice.changingIdentity = true;
+  // An admitted write still owns its place when the same profile reopens.
+  if (signOut) pendingBuiltInSaves.clear();
+  if (remotePlayback) builtInSaves = Promise.resolve();
   const next = identityChanges.then(async () => {
-    await updateChoice({ action: "invalidate" });
+    await updateChoice({ action: "invalidate", sign_out: signOut });
+    playerChoice.explicitInvalidations++;
+    if (signOut) playerChoice.explicitSignOuts++;
     return change();
   });
   const settled = next.then(

@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+[[permission]]
+identifier = "allow-set-client-language"
+description = "Match the desktop shell language to the local client."
+commands.allow = ["set_client_language"]

@@ -10,15 +10,24 @@ import App from "../App.svelte";
 import type { Backend, Profile, Progress, Torrent, TorrentFile } from "../lib/backend";
 import { demoBackend } from "../lib/demo/backend";
 import { torrentId } from "../lib/demo/fixtures";
+import { en } from "../lib/i18n/en";
 import { location, navigate, navigatePlayback } from "../lib/navigation.svelte";
 import type * as Audio from "../lib/player/audio";
 import type { AudioTrack } from "../lib/player/audio";
-import { playerChoice } from "../lib/player/choice.svelte";
+import { playerChoice, readBuiltInProgress, saveBuiltIn } from "../lib/player/choice.svelte";
 import type * as Media from "../lib/player/media";
 import { PlaybackPreload } from "../lib/player/preload.svelte";
 import { loadProfiles, resetProfiles } from "../lib/profile.svelte";
 import { watchPath } from "../lib/routes";
-import { fakeBackend, file, preload, profile, progress, torrent } from "../testing";
+import {
+  fakeBackend,
+  file,
+  preload,
+  profile,
+  progress,
+  progressSnapshot,
+  torrent,
+} from "../testing";
 
 const probed = vi.hoisted(() => ({ tracks: [] as AudioTrack[] }));
 const decoding = vi.hoisted(() => ({ tracks: [] as number[], works: true }));
@@ -151,6 +160,202 @@ it("plays the file with a playback token and resumes where the profile stopped",
   expect(screen.getByText("Season 1, Episode 1")).toBeInTheDocument();
   await fireEvent(media, new Event("loadedmetadata"));
   expect(media.currentTime).toBe(900);
+});
+
+const builtInOptions: NonNullable<typeof playerChoice.options> = {
+  player: "built_in",
+  torrplay: false,
+  recovery_pending: false,
+  preferences_revision: 0,
+  torrplayer_buffer: "standard",
+  installed: null,
+  installed_configured: false,
+  generation: 0,
+  installed_active: false,
+  launch_pending: false,
+  torrplay_starting: false,
+  installed_starting: false,
+  external: false,
+  unconfirmed: false,
+};
+
+it.each(["reload", "late profile"])(
+  "resumes guarded built-in playback after %s",
+  async (scenario) => {
+    const reload = scenario === "reload";
+    const fake = backend(show, [e1, e2], []);
+    const people = fake.listProfiles;
+    if (reload) {
+      sessionStorage.setItem("torrplay.native-active", "1");
+      await loadProfiles(fake);
+    } else {
+      fake.listProfiles = vi.fn(async () => {
+        throw new TypeError("offline");
+      });
+    }
+    let stopped = false;
+    const invoke = vi.fn(async (choice: { action: string }) => {
+      if (choice.action === "stop") stopped = true;
+      if (reload && !stopped && choice.action === "options") throw new Error("options unavailable");
+      return builtInOptions;
+    });
+    window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+    playerChoice.supported = true;
+    playerChoice.remote = reload;
+    playerChoice.options = reload ? undefined : builtInOptions;
+    vi.stubGlobal("fetch", async (request: Request) => progressSnapshot(request, "a".repeat(32)));
+    navigate(watchPath(show.id, e1.id));
+    const app = render(App, { backend: fake });
+    try {
+      if (reload) {
+        const stop = await screen.findByRole("button", { name: en.playerChoice.builtIn });
+        expect(fake.createPreload).not.toHaveBeenCalled();
+        await fireEvent.click(stop);
+        await video();
+        expect(stopped).toBe(true);
+      } else {
+        const original = await video();
+        fake.listProfiles = people;
+        await loadProfiles(fake);
+        await waitFor(() => expect(original.isConnected).toBe(false));
+        const media = await video();
+        media.currentTime = 120;
+        await fireEvent.pause(media);
+        await waitFor(() =>
+          expect(invoke).toHaveBeenCalledWith(
+            expect.objectContaining({ action: "save_built_in", expected_revision: "a".repeat(32) }),
+          ),
+        );
+      }
+    } finally {
+      app.unmount();
+      sessionStorage.removeItem("torrplay.native-active");
+      delete window.__TORRPLAY_PLAYER_CHOICE__;
+      playerChoice.supported = false;
+      playerChoice.remote = false;
+      playerChoice.optionsFailed = false;
+      playerChoice.options = undefined;
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it("lets the viewer retry a failed snapshot without leaving a persisted file", async () => {
+  const fake = backend(show, [e1, e2]);
+  await loadProfiles(fake);
+  playerChoice.supported = true;
+  playerChoice.options = builtInOptions;
+  let release = () => {};
+  const metadata = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const read = fake.getTorrent;
+  fake.getTorrent = vi.fn(async (...args: Parameters<Backend["getTorrent"]>) => {
+    await metadata;
+    return read(...args);
+  });
+  let attempts = 0;
+  vi.stubGlobal("fetch", async (request: Request) => {
+    if (!request.url?.endsWith("/snapshot")) return new Response(null, { status: 404 });
+    return ++attempts <= 2
+      ? new Response(null, { status: 503 })
+      : progressSnapshot(request, "a".repeat(32));
+  });
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(async () => playerChoice.options ?? null, {
+    playbackAction: () => undefined,
+  });
+  try {
+    navigate(watchPath(show.id, e1.id));
+    render(App, { backend: fake });
+    await screen.findByText(en.player.loadFailed);
+    await tick();
+    expect(fake.getTorrent).toHaveBeenCalledOnce();
+    release();
+    const retry = await screen.findByRole("button", { name: en.common.retry });
+    expect(attempts).toBe(2);
+    expect(document.querySelector("video")).toBeNull();
+    await fireEvent.click(retry);
+    await video();
+    expect(attempts).toBe(3);
+    expect(location.path).toBe(watchPath(show.id, e1.id));
+  } finally {
+    release();
+    delete window.__TORRPLAY_PLAYER_CHOICE__;
+    playerChoice.supported = false;
+    playerChoice.options = undefined;
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps the read-only notice visible when local background recovery finishes", async () => {
+  vi.useFakeTimers();
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let options: NonNullable<typeof playerChoice.options> = {
+    player: "built_in",
+    torrplay: true,
+    recovery_pending: false,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard",
+    installed: null,
+    installed_configured: false,
+    generation: 0,
+    installed_active: false,
+    launch_pending: false,
+    torrplay_starting: false,
+    installed_starting: false,
+    external: false,
+    unconfirmed: false,
+  };
+  const invoke = vi.fn(async (choice: { action: string }) => {
+    if (choice.action === "save_built_in") await pending;
+    if (choice.action === "recover") {
+      options = { ...options, recovery_pending: false, unconfirmed: false };
+      return null;
+    }
+    return options;
+  });
+  const fake = backend(show, [e1, e2]);
+  await loadProfiles(fake);
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  playerChoice.options = options;
+  vi.stubGlobal("fetch", async (request: Request) => progressSnapshot(request, "a".repeat(32)));
+  const previous = { viewed: false };
+  await readBuiltInProgress(ana.id, show.id, e1.id, previous);
+  const outgoing = saveBuiltIn(
+    show.id,
+    e1.id,
+    { position: 31, duration: 100 },
+    location.visit,
+    previous,
+    true,
+  );
+  navigate(watchPath(show.id, e1.id));
+  const app = render(App, { backend: fake });
+  try {
+    await vi.waitFor(() => expect(fake.getTorrent).toHaveBeenCalled());
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(screen.queryAllByText(en.playerChoice.progressUnconfirmed).length).toBeGreaterThan(0);
+    invoke.mockClear();
+    options = { ...options, recovery_pending: true, unconfirmed: true };
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(invoke.mock.calls.some(([choice]) => choice.action === "recover")).toBe(true);
+    expect(playerChoice.options?.unconfirmed).toBe(false);
+    expect(screen.queryAllByText(en.playerChoice.progressUnconfirmed).length).toBeGreaterThan(0);
+  } finally {
+    app.unmount();
+    release();
+    await outgoing;
+    delete window.__TORRPLAY_PLAYER_CHOICE__;
+    playerChoice.supported = false;
+    playerChoice.options = undefined;
+    playerChoice.unconfirmed = false;
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });
 
 it("waits for the profiles, so a reload starts one preload, where it resumes", async () => {

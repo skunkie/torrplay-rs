@@ -378,7 +378,17 @@ async fn a_password_needs_a_playback_token() {
         refused.header(header::ACCESS_CONTROL_ALLOW_ORIGIN),
         Some("*")
     );
+    let bearer = request(Method::GET, "/stremio/manifest.json")
+        .header(header::AUTHORIZATION, format!("Bearer {playback}"))
+        .body(Vec::new())
+        .unwrap();
+    assert_eq!(server.send_raw(bearer).await.status, StatusCode::OK);
     document(&server, &format!("/stremio/{playback}/manifest.json")).await;
+    let mixed = request(Method::GET, &format!("/stremio/{playback}/manifest.json"))
+        .header(header::AUTHORIZATION, "Bearer tpn_expired")
+        .body(Vec::new())
+        .unwrap();
+    assert_eq!(server.send_raw(mixed).await.status, StatusCode::OK);
     document(&server, &format!("/stremio/manifest.json?token={playback}")).await;
     let movies = document(
         &server,

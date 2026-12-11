@@ -210,6 +210,9 @@ export const PRELOAD_SECONDS = 120;
 /** What a backup is called if the server gives it no name. */
 const BACKUP_NAME = "torrplay-backup.zip";
 
+// These writes can hold the playback identity queue ahead of menu sign-out.
+const CREDENTIAL_WRITE_TIMEOUT_MS = 12_000;
+
 /** How long a playback token the client asks for lasts. */
 const GRANT_SECONDS = 24 * 60 * 60;
 
@@ -656,11 +659,20 @@ export function httpBackend(http: Http): Backend {
     },
 
     async setPassword(change) {
-      unwrap(await http.PUT("/api/v1/password", { body: change }));
+      unwrap(
+        await http.PUT("/api/v1/password", {
+          body: change,
+          signal: AbortSignal.timeout(CREDENTIAL_WRITE_TIMEOUT_MS),
+        }),
+      );
     },
 
     async deletePassword() {
-      succeeded(await http.DELETE("/api/v1/password"));
+      succeeded(
+        await http.DELETE("/api/v1/password", {
+          signal: AbortSignal.timeout(CREDENTIAL_WRITE_TIMEOUT_MS),
+        }),
+      );
     },
 
     async listAccessTokens() {
@@ -676,6 +688,7 @@ export function httpBackend(http: Http): Backend {
     async deleteAccessToken(accessTokenId) {
       succeeded(
         await http.DELETE("/api/v1/access-tokens/{access_token_id}", {
+          signal: AbortSignal.timeout(CREDENTIAL_WRITE_TIMEOUT_MS),
           params: { path: { access_token_id: accessTokenId } },
         }),
       );

@@ -9,6 +9,7 @@ import { plural } from "./plural";
  * type is the shape every other language's messages must have. */
 export const en = {
   common: {
+    dismiss: "Got it",
     nameRequired: "Enter a name.",
     play: "Play",
     rate: (size: string) => `${size}/s`,
@@ -60,6 +61,8 @@ export const en = {
     choose: "Choose player",
     chooseApplication: "Choose application",
     removeApplication: "Remove from settings",
+    settingsVersion: (version: number) =>
+      `TorrPlay requires format version ${version} for player.json. Quit TorrPlay and rename or delete the file to reset your player settings.`,
     settingsFailed: "Could not update player settings.",
     launchFailed: "The selected player could not start.",
     launching: "Opening player…",
@@ -178,7 +181,6 @@ export const en = {
     tryPlay: "Press Resume to try the player, with its audio tracks and subtitles.",
     tryLibrary: "Open a title in the library to watch its download, part by part.",
     tryAdd: "Add a torrent from a sample magnet link.",
-    dismiss: "Got it",
   },
   kinds: { movie: "Movie", series: "Series", other: "Other" },
   states: {
@@ -548,6 +550,10 @@ export const en = {
     submit: "Sign in",
     busy: "Signing in…",
     tokenName: "Web browser",
+    revocationUnconfirmed:
+      "TorrPlay could not confirm that the server revoked this device’s access token.",
+    playbackUnconfirmed:
+      "TorrPlay could not confirm that TorrPlayer stopped. Close this window to stop playback.",
   },
   notFound: {
     title: "Page not found",

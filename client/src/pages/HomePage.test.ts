@@ -226,7 +226,14 @@ it("chooses again when the chosen profile was deleted elsewhere", async () => {
   expect(fake.listUpNext).toHaveBeenLastCalledWith(ana.id, expect.anything());
 });
 
-it("switches to Russian from the header and remembers it", async () => {
+it("synchronizes the desktop language on startup and when switching to Russian", async ({
+  onTestFinished,
+}) => {
+  const setLanguage = vi.fn();
+  window.__TORRPLAY_SET_LANGUAGE__ = setLanguage;
+  onTestFinished(() => {
+    delete window.__TORRPLAY_SET_LANGUAGE__;
+  });
   const fake = backend([ana], () => [
     upNext(torrent(1, { kind: "series" }), null, { season: 1, number: 2 }),
     upNext(torrent(2), 0.5),
@@ -239,6 +246,7 @@ it("switches to Russian from the header and remembers it", async () => {
   expect(screen.getByText("Следующая серия")).toBeInTheDocument();
   expect(document.documentElement.lang).toBe("ru");
   expect(localStorage.getItem("torrplay.locale")).toBe("ru");
+  expect(setLanguage.mock.calls).toEqual([["en-US"], ["ru"]]);
 });
 
 it("does not start polling over when the profiles are read again", async () => {

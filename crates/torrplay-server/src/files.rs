@@ -137,6 +137,7 @@ pub(crate) async fn get<E: Engine>(
 pub(crate) async fn get_content<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path((id, file_id)): Path<(String, String)>,
+    session: Option<axum::Extension<crate::native_playback::Session>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
@@ -146,7 +147,16 @@ pub(crate) async fn get_content<E: Engine>(
     let watcher = query
         .first("viewing_id")
         .map_or(Watcher::Nobody, Watcher::App);
-    content(&app, &id, &file_id, &headers, true, watcher).await
+    content_with_scope(
+        &app,
+        &id,
+        &file_id,
+        &headers,
+        true,
+        watcher,
+        session.is_some(),
+    )
+    .await
 }
 
 /// HEAD answers as GET would, from the application's records, without
@@ -154,9 +164,19 @@ pub(crate) async fn get_content<E: Engine>(
 pub(crate) async fn head_content<E: Engine>(
     State(app): State<Arc<App<E>>>,
     Path((id, file_id)): Path<(String, String)>,
+    session: Option<axum::Extension<crate::native_playback::Session>>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    content(&app, &id, &file_id, &headers, false, Watcher::Nobody).await
+    content_with_scope(
+        &app,
+        &id,
+        &file_id,
+        &headers,
+        false,
+        Watcher::Nobody,
+        session.is_some(),
+    )
+    .await
 }
 
 /// A file's content, streamed when `stream`, feeding `watcher`'s viewing.
@@ -169,9 +189,28 @@ pub(crate) async fn content<E: Engine>(
     stream: bool,
     watcher: Watcher<'_>,
 ) -> Result<Response, Problem> {
+    content_with_scope(app, id, file_id, headers, stream, watcher, false).await
+}
+
+async fn content_with_scope<E: Engine>(
+    app: &Arc<App<E>>,
+    id: &str,
+    file_id: &str,
+    headers: &HeaderMap,
+    stream: bool,
+    watcher: Watcher<'_>,
+    video_only: bool,
+) -> Result<Response, Problem> {
     let gate = stream.then(|| app.lifecycle()).transpose()?;
     let (view, metadata) = with_metadata(app, id).await?;
     let (position, file) = metadata.file(file_id).ok_or_else(unknown_file)?;
+    let name = representation::file_name(file);
+    let (media_type, inline) = media_type(&name);
+    if video_only && !media_type.starts_with("video/") {
+        return Err(crate::authentication::insufficient_scope(
+            "The native playback credential only allows video content.",
+        ));
+    }
     let key = (view.record.id.clone(), file.id().clone());
     let watcher = if stream { watcher } else { Watcher::Nobody };
     let owner = match watcher {
@@ -194,8 +233,6 @@ pub(crate) async fn content<E: Engine>(
             "The torrent is not started; start it to stream its files.",
         ));
     }
-    let name = representation::file_name(file);
-    let (media_type, inline) = media_type(&name);
     negotiate(headers, media_type)?;
     if stream {
         app.require_engine()?;

@@ -27,7 +27,7 @@ fn bundle_help_candidate(executable: &Path) -> Option<PathBuf> {
     Some(application_contents(executable)?.join("Resources/help/index.html"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(feature = "engine", feature = "macos-help")))]
 pub(crate) fn macos_help_bundle() -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
     Some(

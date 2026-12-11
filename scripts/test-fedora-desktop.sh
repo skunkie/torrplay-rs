@@ -69,7 +69,9 @@ check_references() {
     ln -sf "/usr/share/man/man${page##*.}/$page.gz" "$work/references/man/$page.gz"
   done
   python3 "$scripts/check-reference.py" --fedora-references "$work/references" --version "$version"
-  desktop-file-validate /usr/share/applications/org.torrplay.client{,.help}.desktop
+  desktop-file-validate /usr/share/applications/org.torrplay.client{,.help,.player}.desktop
+  cmp -s "$scripts/../desktop/icons/torrplayer.png" /usr/share/icons/hicolor/128x128/apps/org.torrplay.client.player.png ||
+    fail "the installed player does not use the TorrPlayer icon"
   if ! grep -Fxq 'Icon=org.torrplay.client.help' /usr/share/applications/org.torrplay.client.help.desktop ||
     ! cmp -s "$scripts/../desktop/icons/help.png" /usr/share/icons/hicolor/128x128/apps/org.torrplay.client.help.png; then
     fail "the installed help launcher does not use the open-book icon"

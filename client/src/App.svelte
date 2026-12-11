@@ -28,7 +28,7 @@ SPDX-License-Identifier: MIT
   import { i18n, t } from "./lib/i18n/index.svelte";
   import { formatQuery } from "./lib/library-query";
   import { librarySearch } from "./lib/library-search.svelte";
-  import { here, listPath, location, navigate, startNavigation } from "./lib/navigation.svelte";
+  import { listPath, location, navigate, startNavigation } from "./lib/navigation.svelte";
   import { pageTitle } from "./lib/page-title.svelte";
   import {
     checkLaunchPreparation,
@@ -38,11 +38,12 @@ SPDX-License-Identifier: MIT
     updateChoice,
   } from "./lib/player/choice.svelte";
   import { poll } from "./lib/poll";
-  import { loadProfiles, profiles, resetProfiles } from "./lib/profile.svelte";
-  import { addPath, demo, homePath, libraryPath, match, pagePath, signInPath } from "./lib/routes";
-  import { session, signOut } from "./lib/session.svelte";
+  import { loadProfiles, profiles } from "./lib/profile.svelte";
+  import { addPath, demo, homePath, libraryPath, match, pagePath } from "./lib/routes";
+  import { session } from "./lib/session.svelte";
   import { isSettingSection, type SettingSection } from "./lib/settings";
   import { followSystem } from "./lib/theme.svelte";
+  import { unauthorized } from "./lib/unauthorized";
   import AddPage from "./pages/AddPage.svelte";
   import BackupPage from "./pages/BackupPage.svelte";
   import EditPage from "./pages/EditPage.svelte";
@@ -79,15 +80,6 @@ SPDX-License-Identifier: MIT
     return () => finishConfirmation(false);
   });
 
-  /** Signs out and asks for the password, coming back here after. */
-  function unauthorized(): void {
-    signOut();
-    resetProfiles();
-    if (match(pagePath(location.path))?.name !== "signIn") {
-      navigate(`${signInPath}?${new URLSearchParams({ next: here() })}`);
-    }
-  }
-
   let { backend = httpBackend(createHttp({ token: () => session.token, unauthorized })) }: Props =
     $props();
 
@@ -107,7 +99,7 @@ SPDX-License-Identifier: MIT
   });
 
   $effect(() => {
-    if (!playerChoice.supported) return;
+    if (!playerChoice.supported || playerChoice.remote) return;
     return untrack(() =>
       poll(async () => {
         const profile_id = profiles.current?.id;
@@ -116,27 +108,55 @@ SPDX-License-Identifier: MIT
           !playerChoice.changingIdentity &&
           !playerChoice.pending &&
           !playerChoice.options?.external &&
-          (playerChoice.unconfirmed || playerChoice.options?.unconfirmed)
+          playerChoice.options?.recovery_pending
         ) {
+          const credential = session.token;
+          const current = () =>
+            profiles.current?.id === profile_id &&
+            session.token === credential &&
+            !playerChoice.changingIdentity;
           try {
-            await updateChoice({ action: "recover", profile_id, credential: session.token });
-            playerChoice.unconfirmed = false;
+            await updateChoice({ action: "recover", profile_id, credential });
+            if (current()) playerChoice.unconfirmed = false;
           } catch {
-            playerChoice.unconfirmed = true;
+            if (current()) playerChoice.unconfirmed = true;
           }
         }
       }, 5000),
     );
   });
 
-  let lastPlaybackIdentity: string | undefined;
+  let progressDismissed = $state(false);
+  // Incompatible files already have a native dialog with reset instructions.
+  const progressUnconfirmed = $derived(
+    playerChoice.options?.required_progress_version === undefined &&
+      (playerChoice.unconfirmed || playerChoice.options?.unconfirmed),
+  );
+
+  let invalidations = playerChoice.explicitInvalidations;
+  let signOuts = playerChoice.explicitSignOuts;
+  let lastPlaybackIdentity:
+    { profile?: string | undefined; credential?: string | undefined } | undefined;
   $effect(() => {
     if (!playerChoice.supported || playerChoice.changingIdentity) return;
     const profile_id = profiles.current?.id;
     const credential = session.token;
-    const identity = profile_id && `${profile_id}:${credential ?? ""}`;
-    const changed = lastPlaybackIdentity !== undefined && identity !== lastPlaybackIdentity;
-    lastPlaybackIdentity = identity;
+    const credentialChanged =
+      lastPlaybackIdentity !== undefined && lastPlaybackIdentity.credential !== credential;
+    const changed =
+      credentialChanged ||
+      (lastPlaybackIdentity?.profile !== undefined && lastPlaybackIdentity.profile !== profile_id);
+    lastPlaybackIdentity = { profile: profile_id, credential };
+    // A profile switch leaves ready playback running. Credential loss must still stop it.
+    const alreadyInvalidated = credentialChanged
+      ? signOuts !== playerChoice.explicitSignOuts
+      : invalidations !== playerChoice.explicitInvalidations;
+    signOuts = playerChoice.explicitSignOuts;
+    invalidations = playerChoice.explicitInvalidations;
+    if (changed) {
+      progressDismissed = false;
+      if (playerChoice.remote) playerChoice.unconfirmed = false;
+    }
     let live = true;
     const isCurrent = () =>
       live &&
@@ -144,12 +164,21 @@ SPDX-License-Identifier: MIT
       profiles.current?.id === profile_id &&
       session.token === credential;
     void (async () => {
-      if (changed) await updateChoice({ action: "invalidate" });
+      if (changed && !alreadyInvalidated)
+        await updateChoice(
+          credentialChanged ? { action: "invalidate", sign_out: true } : { action: "invalidate" },
+        );
       if (!isCurrent()) return;
+      if (playerChoice.remote) return;
       if (profile_id) await updateChoice({ action: "recover", profile_id, credential });
       if (isCurrent()) playerChoice.unconfirmed = false;
     })().catch(() => {
-      if (isCurrent()) playerChoice.unconfirmed = true;
+      if (playerChoice.remote && credentialChanged && !credential && !session.token) {
+        session.signOutWarnings = {
+          revocationUnconfirmed: session.signOutWarnings?.revocationUnconfirmed ?? false,
+          playbackUnconfirmed: true,
+        };
+      } else if (isCurrent()) playerChoice.unconfirmed = true;
     });
     return () => {
       live = false;
@@ -183,6 +212,13 @@ SPDX-License-Identifier: MIT
   });
 
   const page = $derived(match(pagePath(location.path)));
+
+  // Acknowledging the notice never changes recovery or the in-player warning.
+  $effect(() => {
+    if (!progressUnconfirmed || page?.name === "watch" || launchPending())
+      progressDismissed = false;
+  });
+
   /** What the document's title names, or `undefined` for the application alone. */
   const documentSubject = $derived.by(() => {
     switch (page?.name) {
@@ -310,6 +346,7 @@ SPDX-License-Identifier: MIT
   $effect(() => {
     // Screen readers pronounce the page in the language it names.
     document.documentElement.lang = i18n.locale;
+    window.__TORRPLAY_SET_LANGUAGE__?.(i18n.locale);
   });
 
   /** The running build, which the page's last line names. */
@@ -486,7 +523,9 @@ SPDX-License-Identifier: MIT
       </div>
     {/await}
   {:else if page?.name === "signIn"}
-    <SignInPage />
+    {#key location.visit + location.search}
+      <SignInPage />
+    {/key}
   {:else}
     <NotFound path={location.path} />
   {/if}
@@ -509,13 +548,21 @@ SPDX-License-Identifier: MIT
 
 {#if page?.name !== "watch"}
   <EngineBanner />
-  {#if !playerChoice.preparing && (launchPending() || playerChoice.unconfirmed || playerChoice.options?.unconfirmed)}
-    <p
-      role="status"
-      class="fixed right-4 bottom-24 z-20 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4"
+  {#if !playerChoice.preparing && (launchPending() || (progressUnconfirmed && !progressDismissed))}
+    <div
+      class="fixed right-4 bottom-24 z-20 flex max-w-[min(32rem,calc(100%-2rem))] items-center gap-3 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4"
     >
-      {launchPending() ? t().playerChoice.launching : t().playerChoice.progressUnconfirmed}
-    </p>
+      <p role="status" class="min-w-0 wrap-anywhere">
+        {launchPending() ? t().playerChoice.launching : t().playerChoice.progressUnconfirmed}
+      </p>
+      {#if !launchPending()}
+        <button
+          type="button"
+          class="min-h-8 font-semibold whitespace-nowrap text-accent-text underline"
+          onclick={() => (progressDismissed = true)}>{t().common.dismiss}</button
+        >
+      {/if}
+    </div>
   {/if}
 {/if}
 

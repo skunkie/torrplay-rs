@@ -253,7 +253,7 @@ jobs:
           # Packaging does not use translated package descriptions.
           sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev \
-            desktop-file-utils webkit2gtk-driver xvfb dbus-daemon python3-gi \
+            desktop-file-utils webkit2gtk-driver xvfb x11-utils dbus-daemon python3-gi \
             gir1.2-gtk-3.0 at-spi2-core gir1.2-atspi-2.0 \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
             gstreamer1.0-libav patchelf gir1.2-gstreamer-1.0 ffmpeg mpv libmpv-dev \

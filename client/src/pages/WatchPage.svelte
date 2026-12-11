@@ -25,15 +25,19 @@ SPDX-License-Identifier: MIT
   import { trackLabel } from "../lib/player/audio";
   import { AudioTracks } from "../lib/player/audio-tracks.svelte";
   import {
+    builtInSavingSuspended,
     confirmInstalledStop,
     explicitPlayback,
+    hasUnconfirmedBuiltInCheckpoint,
     launchPending,
     playerChoice,
     preservingOutgoingPlayback,
+    readBuiltInProgress,
     saveBuiltIn,
     selectedPlaybackPlayer,
     selectPlaybackPlayer,
     updateChoice,
+    type WatchProgress,
   } from "../lib/player/choice.svelte";
   import { feedOf, sampleOf, subtitleHost, trackPlayback } from "../lib/player/media";
   import { PlaybackPreload, resumeOffset } from "../lib/player/preload.svelte";
@@ -64,12 +68,14 @@ SPDX-License-Identifier: MIT
    * load the file playing again. */
   let grant = $state.raw<PlaybackGrant | undefined | null>(null);
   let error = $state<string>();
+  let progressFailed = $state(false);
   let missingTorrent = $state(false);
   let adding = $state(false);
   let added = $state(false);
   let libraryError = $state<string>();
-  /** Whether the file is viewed, which every save keeps. */
-  let viewed = false;
+  /** Each visit owns its viewed flag and checkpoint state. */
+  let watchProgress = $state.raw<WatchProgress>({ viewed: false });
+  let loadSequence = 0;
   let saver: ProgressSaver | undefined;
 
   let preload = $state<PlaybackPreload>();
@@ -91,7 +97,7 @@ SPDX-License-Identifier: MIT
   let held = $state(false);
   let playbackRequested = $state(hasPlaybackIntent(watchVisit));
   const waitingForPlay = $derived(torrent?.retention === "temporary" && !playbackRequested);
-  const waiting = $derived(held || waitingForPlay);
+  const waiting = $derived((playerChoice.supported && held) || waitingForPlay);
   const choiceKey = $derived(`watch:${watchPath(torrentId, fileId)}`);
   const selected = $derived(selectedPlaybackPlayer(choiceKey));
 
@@ -133,7 +139,7 @@ SPDX-License-Identifier: MIT
 
   function handoff(resumeCurrentFile: boolean) {
     const sample = media && sampleOf(media);
-    if (sample) saver?.flush(sample, false);
+    if (sample) saver?.flush(sample, false, false, hasUnconfirmedBuiltInCheckpoint(watchProgress));
     const outgoing = preload;
     const exit = exitPlaybackFullscreen(media);
     held = true;
@@ -173,29 +179,54 @@ SPDX-License-Identifier: MIT
   }
 
   async function load(): Promise<void> {
+    const loading = ++loadSequence;
+    const resumeState = { viewed: false };
+    if (untrack(() => progressFailed)) progress = null;
+    progressFailed = false;
     error = undefined;
     missingTorrent = false;
     try {
+      const id = profileId;
+      const readProgress = async (): Promise<Progress | undefined> => {
+        if (!id) return undefined;
+        if (playerChoice.supported) {
+          try {
+            return await readBuiltInProgress(id, torrentId, fileId, resumeState, watchVisit);
+          } catch {
+            if (loading === loadSequence) {
+              progressFailed = true;
+              error = t().player.loadFailed;
+            }
+            return undefined;
+          }
+        }
+        return (await backend.listProgress(id, torrentId)).find(
+          (entry) => entry.file_id === fileId,
+        );
+      };
       const [read, listed, held, current] = await Promise.all([
         backend.getTorrent(torrentId).catch((failure: unknown) => {
-          missingTorrent = failure instanceof ApiError && failure.status === 404;
+          if (loading === loadSequence) {
+            missingTorrent = failure instanceof ApiError && failure.status === 404;
+          }
           throw failure;
         }),
         backend.listFiles(torrentId),
-        profileId ? backend.listProgress(profileId, torrentId) : [],
+        readProgress(),
         grants.current(),
       ]);
-      if (read.unchanged) return;
+      if (loading !== loadSequence || read.unchanged) return;
       torrent = read.data;
       files = listed;
       grant = current;
-      progress = held.find((entry) => entry.file_id === fileId);
-      viewed = progress?.viewed ?? false;
+      progress = held;
+      resumeState.viewed = held?.viewed ?? false;
+      watchProgress = resumeState;
       if (!listed.some((candidate) => candidate.id === fileId)) {
         error = t().player.fileNotFound;
       }
     } catch (failure) {
-      error = failureMessage(failure);
+      if (loading === loadSequence) error = failureMessage(failure);
     }
   }
 
@@ -212,26 +243,36 @@ SPDX-License-Identifier: MIT
 
   /** Saves `sample` as the profile's progress; without a profile, as before
    * one is chosen, nothing is saved. */
-  function save(sample: Sample, keepalive: boolean): void {
+  function save(
+    sample: Sample,
+    keepalive: boolean,
+    pagehide: boolean | undefined,
+    owner: WatchProgress,
+  ): Promise<void> | undefined {
     const id = profileId;
     if (!id || error) return;
     if (playerChoice.supported) {
-      if (!held) saveBuiltIn(torrentId, fileId, sample, watchVisit);
-      return;
+      if (held) return;
+      return saveBuiltIn(torrentId, fileId, sample, watchVisit, owner, keepalive, pagehide);
     }
     backend
       .setProgress(
         id,
         torrentId,
         fileId,
-        { position_seconds: sample.position, duration_seconds: sample.duration, viewed },
+        {
+          position_seconds: sample.position,
+          duration_seconds: sample.duration,
+          viewed: owner.viewed,
+        },
         { keepalive },
       )
       .then(
-        (saved) => (viewed = saved.viewed),
+        (saved) => (owner.viewed = saved.viewed),
         // A failed save is retried by the next one.
         () => {},
       );
+    return undefined;
   }
 
   /** Keeps the temporary torrent playing. Nothing is read again, which would
@@ -263,7 +304,11 @@ SPDX-License-Identifier: MIT
 
   $effect(() => {
     if (progress === null) return;
-    saver = new ProgressSaver(save, startAt);
+    const owner = watchProgress;
+    saver = new ProgressSaver(
+      (sample, keepalive, pagehide) => save(sample, keepalive, pagehide, owner),
+      startAt,
+    );
   });
 
   $effect(() => {
@@ -394,7 +439,16 @@ SPDX-License-Identifier: MIT
         onselect={(player) =>
           selectPlaybackPlayer(choiceKey, !waiting && player === "built_in" ? undefined : player)}
       />
-      {#if selected && (selected !== "built_in" || waiting || blocked)}
+      {#if playerChoice.optionsFailed && !playerChoice.options}
+        <button
+          type="button"
+          class="btn btn-glass"
+          disabled={playerChoice.pending || playerChoice.changingIdentity}
+          onclick={playBuiltIn}
+        >
+          {t().playerChoice.builtIn}
+        </button>
+      {:else if selected && (selected !== "built_in" || waiting || blocked)}
         <button
           type="button"
           class="btn btn-glass"
@@ -403,6 +457,9 @@ SPDX-License-Identifier: MIT
         >
           {selected !== "installed" && (media || startAt) ? t().progress.resume : t().common.play}
         </button>
+      {:else if progressFailed && !blocked}
+        <button type="button" class="btn btn-glass" onclick={playBuiltIn}>{t().common.retry}</button
+        >
       {:else if waitingForPlay && !blocked}
         <button type="button" class="btn btn-glass" onclick={playBuiltIn}>
           {startAt ? t().progress.resume : t().common.play}
@@ -411,7 +468,7 @@ SPDX-License-Identifier: MIT
       {#if launchPending() && !playerChoice.preparing}
         <p role="status" class="text-meta text-hero-muted">{t().playerChoice.launching}</p>
       {/if}
-      {#if playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
+      {#if builtInSavingSuspended(watchProgress) || playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
         <p role="status" class="alert text-text-muted">{t().playerChoice.progressUnconfirmed}</p>
       {/if}
     </div>
@@ -447,7 +504,13 @@ SPDX-License-Identifier: MIT
   {libraryError}
   onaddtolibrary={addToLibrary}
   onplayed={(sample) => saver?.played(sample)}
-  onflush={(sample, closing) => saver?.flush(sample, closing)}
+  onflush={(sample, closing, pagehide) =>
+    saver?.flush(
+      sample,
+      closing,
+      pagehide && playerChoice.remote,
+      closing && hasUnconfirmedBuiltInCheckpoint(watchProgress),
+    )}
   tracks={audio?.tracks.map(trackLabel) ?? []}
   track={audio?.selected ?? 0}
   trackFailed={audio?.failed ?? false}

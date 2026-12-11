@@ -23,7 +23,9 @@ SPDX-License-Identifier: MIT
   <div class="flex flex-col items-start gap-3">
     <h2 id="demo-intro" class="text-display-small font-bold">{t().demo.heading}</h2>
     <p class="max-w-prose text-text-muted">{t().demo.body}</p>
-    <button type="button" class="btn btn-primary" onclick={dismissIntro}>{t().demo.dismiss}</button>
+    <button type="button" class="btn btn-primary" onclick={dismissIntro}
+      >{t().common.dismiss}</button
+    >
   </div>
   <div class="flex flex-col gap-2">
     <h3 class="font-semibold">{t().demo.tryHeading}</h3>

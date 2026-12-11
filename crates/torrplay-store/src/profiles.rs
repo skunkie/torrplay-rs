@@ -362,15 +362,18 @@ pub(crate) fn delete_temporary_progress(
 pub(crate) fn expire_temporary_progress(
     connection: &Connection,
     cutoff: std::time::SystemTime,
+    now: std::time::SystemTime,
 ) -> Result<(), StoreError> {
     let cutoff = to_ns(cutoff)?;
     connection.execute(
-        "UPDATE progress_write_permits
-         SET revision = lower(hex(randomblob(16))), permit = NULL
-         WHERE (profile_id, info_hash, file_id) IN (
-             SELECT profile_id, info_hash, file_id FROM temporary_progress WHERE updated_at_ns < ?1
-         )",
-        [cutoff],
+        "INSERT INTO progress_revisions
+             (profile_id, info_hash, file_id, revision, touched_at_ns, temporary)
+         SELECT profile_id, info_hash, file_id, lower(hex(randomblob(16))), ?2, 1
+         FROM temporary_progress AS saved WHERE updated_at_ns < ?1
+           AND NOT EXISTS (SELECT 1 FROM torrents WHERE info_hash = saved.info_hash)
+         ON CONFLICT (profile_id, info_hash, file_id) DO UPDATE SET
+             revision = excluded.revision, touched_at_ns = excluded.touched_at_ns",
+        params![cutoff, to_ns(now)?],
     )?;
     connection.execute(
         "DELETE FROM temporary_progress WHERE updated_at_ns < ?1",
