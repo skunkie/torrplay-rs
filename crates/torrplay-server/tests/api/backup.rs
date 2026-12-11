@@ -78,6 +78,28 @@ async fn download(server: &TestServer) -> BTreeMap<String, Vec<u8>> {
     entries(&backup.body)
 }
 
+/// Loads title progress in one restore so a full profile can be set up
+/// without issuing a request for each title.
+pub(super) async fn restore_title_progress(
+    server: &TestServer,
+    profile_id: &str,
+    titles: &[torrplay_api::BackupTitleProgress],
+) {
+    let backup = download(server).await;
+    let changed = with_document(&backup, |doc| {
+        let profile = doc["profiles"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|profile| profile["id"] == profile_id)
+            .unwrap();
+        profile["title_progress"] = serde_json::to_value(titles).unwrap();
+    });
+    let done = server.send(put_backup(archive_of(&changed, false))).await;
+    assert_eq!(done.status, StatusCode::NO_CONTENT, "{done:?}");
+    restored(server).await;
+}
+
 /// Waits until the torrents a restore adds are back.
 async fn restored(server: &TestServer) {
     for _ in 0..200 {

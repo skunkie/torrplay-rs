@@ -717,12 +717,13 @@ Title progress is a profile's progress of a title or episode in an
 external catalog, named by its title key, for clients that show progress
 on catalog cards, such as a TMDB-keyed media catalog:
 
-- Saving and reading it follow a file's progress rules: the last write
-  wins, 1% puts a title in progress, and 90% or the viewed mark marks it
-  viewed and resets the position. The device profile's title progress
-  cannot be saved, only cleared.
-- It names no file. A save may record the file that played, which must
-  exist then; the progress keeps that reference when the torrent is
+- An ordinary `PUT` replaces title progress. The last write wins. The
+  same thresholds apply as for file progress. A title is in progress
+  from 1%. Reaching 90% or marking a previously unviewed title viewed
+  resets its position. The device profile's title progress may only be
+  cleared.
+- A `PUT` may name the file that played, which must exist at the time
+  of the save. The progress keeps that reference when the torrent is
   deleted, and links to the file and its content only while it exists.
   Deleting a torrent changes no title progress.
 - Keys of different catalogs are different titles: a client uses one
@@ -730,6 +731,29 @@ on catalog cards, such as a TMDB-keyed media catalog:
   `tmdb-tv-1399-`, which the listing filters by.
 - A profile keeps at most 10,000 titles' progress. Saving a new one past
   that removes the one saved longest ago.
+
+To save a person profile's estimated position without overwriting newer
+progress, GET
+`/api/v1/profiles/{profile_id}/title-progress/{title_key}/estimates/{info_hash}/{file_id}`
+before playback and before reading any separate progress used to choose
+the starting position. Its ETag covers title and selected file progress,
+including when either is absent. POST the estimate to the same URI with
+that ETag in `If-Match`. The server checks the guard with the write,
+which changes only title progress. Creation returns `201` with the
+title-progress URI in `Location`, and updating returns `200`. Both
+return a new estimate ETag for the next save.
+
+Writing either progress record or clearing it through its progress
+endpoint invalidates the ETag. Temporary file-progress expiration and
+title-progress eviction also invalidate it, as do a restart, a backup
+restore, or the server discarding the observation. A stale ETag gets
+`412 precondition-failed`. On that failure, discard the estimate and
+reread progress before estimating again.
+
+Removing the torrent leaves the ETag valid, including when removal
+deletes the persisted torrent's file progress. If the torrent or
+selected file is unavailable when the estimate is saved, the title is
+saved without a file reference.
 
 Up next lists what a profile can resume or watch next, by video files,
 those served with a `video/` media type:

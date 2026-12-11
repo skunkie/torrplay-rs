@@ -816,6 +816,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/profiles/{profile_id}/title-progress/{title_key}/estimates/{info_hash}/{file_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description The profile's ID.
+                 * @example prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                 */
+                profile_id: components["parameters"]["ProfileId"];
+                /**
+                 * @description A title or episode in an external catalog: tmdb-movie-{id}, tmdb-tv-{id}-s{season}e{episode}, imdb-{IMDb ID}, or imdb-{IMDb ID}-s{season}e{episode}, with decimal numbers without leading zeros and seasons and episodes up to 9999. Keys of different catalogs are different titles.
+                 * @example tmdb-tv-1399-s1e2
+                 */
+                title_key: components["parameters"]["TitleKey"];
+                /**
+                 * @description The v1 info hash of the torrent played.
+                 * @example 1234567890123456789012345678901234567890
+                 */
+                info_hash: string;
+                /**
+                 * @description The file's ID within its torrent.
+                 * @example fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                file_id: components["parameters"]["FileId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read the state used to guard a title estimate
+         * @description For a person profile, use this operation before reading any separate progress used to choose the starting position. The strong ETag covers the title and selected file, even when neither record has progress. The device profile receives lifecycle-conflict. Torrent removal alone does not invalidate the ETag. A server restart, restore, or discarded observation can invalidate it. A nonmatching If-Match returns 412. A matching If-None-Match returns 304 after any If-Match condition passes.
+         */
+        get: operations["getTitleEstimateState"];
+        put?: never;
+        /**
+         * Save a guarded estimate as title progress
+         * @description For a person profile, compare the supplied ETag with the current title and file progress revisions in the same operation that saves the title estimate. The device profile receives lifecycle-conflict. Only title progress changes. If the torrent or file is gone, save the title without a file link. A stale If-Match or matching If-None-Match returns 412. Creating the title's progress returns 201 with its location. Both success responses include the current estimate ETag.
+         */
+        post: operations["saveTitleEstimate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/profiles/{profile_id}/up-next": {
         parameters: {
             query?: never;
@@ -3588,7 +3633,7 @@ export interface components {
             /** @example null */
             progress: components["schemas"]["Progress"] | null;
         };
-        /** @description A file's progress as a player saves it, replacing the saved progress. The position must not exceed the duration. */
+        /** @description Playback progress values to save for a file or title. The position must not exceed the duration. */
         ProgressUpdate: {
             /**
              * Format: double
@@ -3598,12 +3643,12 @@ export interface components {
             position_seconds: number;
             /**
              * Format: double
-             * @description The file's playback duration, rounded to the millisecond.
+             * @description The playback duration, rounded to the millisecond.
              * @example 5400
              */
             duration_seconds: number;
             /**
-             * @description Whether the file is viewed. Marking a file viewed that was not resets its position to 0, as reaching 90% does; a viewed file keeps the positions saved for it, so it can be watched again. False clears the mark.
+             * @description Whether playback is marked as viewed. Reaching 90% or marking previously unviewed progress as viewed resets the position to 0. Below 90%, already viewed progress keeps the supplied position, and false clears the mark.
              * @example false
              */
             viewed: boolean;
@@ -3710,6 +3755,54 @@ export interface components {
                  */
                 content?: string;
             };
+        };
+        /** @description The title progress of the selected estimate resource. */
+        TitleEstimateState: {
+            /**
+             * @description The title progress, or null when none has been saved.
+             * @example null
+             */
+            progress: components["schemas"]["TitleEstimateProgress"] | null;
+        };
+        /**
+         * @description The title progress after an estimate is saved.
+         * @example {
+         *       "progress": {
+         *         "completion_ratio": 0.35,
+         *         "duration_seconds": 400,
+         *         "position_seconds": 140,
+         *         "updated_at": "2026-10-19T21:05:00Z",
+         *         "viewed": false
+         *       }
+         *     }
+         */
+        SavedTitleEstimateState: {
+            progress: components["schemas"]["TitleEstimateProgress"];
+        };
+        /** @description The saved title position and completion state. */
+        TitleEstimateProgress: {
+            /**
+             * Format: double
+             * @description The fraction of the title completed.
+             */
+            completion_ratio: number;
+            /**
+             * Format: double
+             * @description The title's playback duration.
+             */
+            duration_seconds: number;
+            /**
+             * Format: double
+             * @description The title's saved playback position.
+             */
+            position_seconds: number;
+            /**
+             * Format: date-time
+             * @description When the title progress was saved.
+             */
+            updated_at: string;
+            /** @description Whether the title was marked viewed. */
+            viewed: boolean;
         };
         /** @description A title's progress as a player saves it, replacing the saved progress. The position must not exceed the duration. torrent_id and file_id come together and must name an existing file. */
         TitleProgressUpdate: {
@@ -4121,6 +4214,27 @@ export interface components {
                 "application/problem+json": components["schemas"]["ProfileConflictProblem"];
             };
         };
+        /** @description The estimate state does not satisfy an entity-tag condition. */
+        TitleEstimatePreconditionFailed: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description Title progress and its combined title and file ETag. */
+        TitleEstimateState: {
+            headers: {
+                ETag: components["headers"]["TitleEstimateETag"];
+                "Cache-Control": components["headers"]["NoStore"];
+                "Content-Location": components["headers"]["EstimateContentLocation"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["TitleEstimateState"];
+            };
+        };
         /** @description The progress does not satisfy the write precondition. */
         ProgressPreconditionFailed: {
             headers: {
@@ -4474,6 +4588,11 @@ export interface components {
          */
         ProgressIfNoneMatch: string;
         /**
+         * @description An ETag, a list of ETags, or * to match any current estimate state. If both conditional headers are present, If-Match is evaluated first.
+         * @example "estimate-4de72988e5704ad45c3176f2"
+         */
+        TitleEstimateIfNoneMatch: string;
+        /**
          * @description An ETag the client holds; a match receives 304.
          * @example "st-5f1c0a9e2b7d4c3a8e6f1b2d"
          */
@@ -4496,6 +4615,11 @@ export interface components {
          * @example /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
          */
         Location: string;
+        /**
+         * @description The created title-progress resource's URI.
+         * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/title-progress/tmdb-movie-603
+         */
+        TitleProgressLocation: string;
         /**
          * @description A strong validator that changes whenever the torrent's representation changes.
          * @example "st-5f1c0a9e2b7d4c3a8e6f1b2d"
@@ -4562,7 +4686,17 @@ export interface components {
          */
         CacheControl: "no-cache";
         /**
-         * @description Forbids caches from storing the response, which holds a secret or reports health that must never be stale.
+         * @description A strong validator for the observed title and file progress.
+         * @example "estimate-4de72988e5704ad45c3176f2"
+         */
+        TitleEstimateETag: string;
+        /**
+         * @description The canonical URI of the estimate state.
+         * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/title-progress/tmdb-movie-603/estimates/1234567890123456789012345678901234567890/fil_xfuperelxpqq4qhvgmtq62qwv4
+         */
+        EstimateContentLocation: string;
+        /**
+         * @description Forbids caches from storing the response.
          * @example no-store
          */
         NoStore: "no-store";
@@ -6626,7 +6760,7 @@ export interface operations {
             /** @description The title had no progress, and this was stored. */
             201: {
                 headers: {
-                    Location: components["headers"]["Location"];
+                    Location: components["headers"]["TitleProgressLocation"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -6673,6 +6807,149 @@ export interface operations {
             };
             400: components["responses"]["MalformedRequest"];
             404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    getTitleEstimateState: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description A strong estimate ETag, a list of ETags, or * to require an existing estimate resource.
+                 * @example "estimate-4de72988e5704ad45c3176f2"
+                 */
+                "If-Match"?: string;
+                /**
+                 * @description An ETag, a list of ETags, or * to match any current estimate state. If both conditional headers are present, If-Match is evaluated first.
+                 * @example "estimate-4de72988e5704ad45c3176f2"
+                 */
+                "If-None-Match"?: components["parameters"]["TitleEstimateIfNoneMatch"];
+            };
+            path: {
+                /**
+                 * @description The profile's ID.
+                 * @example prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                 */
+                profile_id: components["parameters"]["ProfileId"];
+                /**
+                 * @description A title or episode in an external catalog: tmdb-movie-{id}, tmdb-tv-{id}-s{season}e{episode}, imdb-{IMDb ID}, or imdb-{IMDb ID}-s{season}e{episode}, with decimal numbers without leading zeros and seasons and episodes up to 9999. Keys of different catalogs are different titles.
+                 * @example tmdb-tv-1399-s1e2
+                 */
+                title_key: components["parameters"]["TitleKey"];
+                /**
+                 * @description The v1 info hash of the torrent played.
+                 * @example 1234567890123456789012345678901234567890
+                 */
+                info_hash: string;
+                /**
+                 * @description The file's ID within its torrent.
+                 * @example fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                file_id: components["parameters"]["FileId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["TitleEstimateState"];
+            /** @description The estimate ETag matches If-None-Match. */
+            304: {
+                headers: {
+                    ETag: components["headers"]["TitleEstimateETag"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    "Content-Location": components["headers"]["EstimateContentLocation"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["MalformedRequest"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["LifecycleConflict"];
+            412: components["responses"]["TitleEstimatePreconditionFailed"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    saveTitleEstimate: {
+        parameters: {
+            query?: never;
+            header: {
+                /**
+                 * @description An estimate ETag or a list of ETags. At least one strong tag must match the current estimate ETag. An empty list, including a comma-only value, receives 412. Omitting the header or sending * receives 400.
+                 * @example "estimate-4de72988e5704ad45c3176f2"
+                 */
+                "If-Match": string;
+                /**
+                 * @description An ETag, a list of ETags, or * to match any current estimate state. If both conditional headers are present, If-Match is evaluated first.
+                 * @example "estimate-4de72988e5704ad45c3176f2"
+                 */
+                "If-None-Match"?: components["parameters"]["TitleEstimateIfNoneMatch"];
+            };
+            path: {
+                /**
+                 * @description The profile's ID.
+                 * @example prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                 */
+                profile_id: components["parameters"]["ProfileId"];
+                /**
+                 * @description A title or episode in an external catalog: tmdb-movie-{id}, tmdb-tv-{id}-s{season}e{episode}, imdb-{IMDb ID}, or imdb-{IMDb ID}-s{season}e{episode}, with decimal numbers without leading zeros and seasons and episodes up to 9999. Keys of different catalogs are different titles.
+                 * @example tmdb-tv-1399-s1e2
+                 */
+                title_key: components["parameters"]["TitleKey"];
+                /**
+                 * @description The v1 info hash of the torrent played.
+                 * @example 1234567890123456789012345678901234567890
+                 */
+                info_hash: string;
+                /**
+                 * @description The file's ID within its torrent.
+                 * @example fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                file_id: components["parameters"]["FileId"];
+            };
+            cookie?: never;
+        };
+        /** @description The estimated position, duration, and viewed mark in a JSON body of at most 16384 bytes. Larger bodies are content-too-large. */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProgressUpdate"];
+            };
+        };
+        responses: {
+            /** @description The title's progress was updated. */
+            200: {
+                headers: {
+                    ETag: components["headers"]["TitleEstimateETag"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    "Content-Location": components["headers"]["EstimateContentLocation"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedTitleEstimateState"];
+                };
+            };
+            /** @description The title's progress was created. */
+            201: {
+                headers: {
+                    Location: components["headers"]["TitleProgressLocation"];
+                    ETag: components["headers"]["TitleEstimateETag"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    "Content-Location": components["headers"]["EstimateContentLocation"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedTitleEstimateState"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["RequestTimeout"];
+            409: components["responses"]["LifecycleConflict"];
+            412: components["responses"]["TitleEstimatePreconditionFailed"];
+            413: components["responses"]["ContentTooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
+            422: components["responses"]["ValidationFailed"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
         };

@@ -428,7 +428,7 @@ pub(crate) async fn set<E: Engine>(
         app.require_running()?;
         // The torrent can be removed or promoted while the body is arriving.
         // Use the same progress identity for the check and the update.
-        resolved.refresh(&app)?;
+        let info_hash = resolved.refresh(&app)?;
         let viewing = app.viewing()?;
         let previous = resolved.saved(&app)?.get(&file).copied();
         require_write_preconditions(&headers, &resolved, &file, previous.as_ref())?;
@@ -474,6 +474,7 @@ pub(crate) async fn set<E: Engine>(
                 viewing.set_progress(&profile.id, torrent, &file, progress);
             }
         }
+        crate::titles::file_progress_changed(&app, &profile.id, info_hash, &file);
         Ok::<_, Problem>((resolved, file, progress, previous.is_none()))
     })
     .await
@@ -494,39 +495,43 @@ pub(crate) async fn delete<E: Engine>(
     Path((profile, torrent, file_id)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
     let generation = app.restore_generation();
-    let _mutation = app.mutation(generation)?;
+    let mutation = app.mutation(generation)?;
     let mut resolved = resolve(&app, &profile, &torrent).await?;
     let file = file(&resolved.metadata, &file_id)?;
     let (profile, torrent) = (resolved.profile.clone(), resolved.torrent.clone());
-    app.require_running()?;
-    let _lane = app.write_lane().await;
-    resolved.refresh(&app)?;
-    let viewing = app.viewing()?;
-    if !resolved.saved(&app)?.contains_key(&file) {
-        return Err(no_progress());
-    }
-    match &resolved.temporary {
-        Some(info_hash) => {
-            app.store()
-                .delete_temporary_progress(&profile.id, info_hash, &file)
-                .await
-                .map_err(stored)?;
-            viewing.remove_temporary_progress(&profile.id, info_hash, &file);
+    app.complete_write(move |app, lane| async move {
+        let _mutation = mutation;
+        let _lane = lane;
+        let info_hash = resolved.refresh(&app)?;
+        let viewing = app.viewing()?;
+        if !resolved.saved(&app)?.contains_key(&file) {
+            return Err(no_progress());
         }
-        None => {
-            app.store()
-                .delete_progress(&profile.id, &torrent, &file)
-                .await
-                .map_err(stored)?;
-            viewing.remove_progress(&profile.id, &torrent, &file);
+        match &resolved.temporary {
+            Some(info_hash) => {
+                app.store()
+                    .delete_temporary_progress(&profile.id, info_hash, &file)
+                    .await
+                    .map_err(stored)?;
+                viewing.remove_temporary_progress(&profile.id, info_hash, &file);
+            }
+            None => {
+                app.store()
+                    .delete_progress(&profile.id, &torrent, &file)
+                    .await
+                    .map_err(stored)?;
+                viewing.remove_progress(&profile.id, &torrent, &file);
+            }
         }
-    }
-    // A viewing of the file stops inferring until the renderer plays it
-    // again.
-    if profile.kind == ProfileKind::Device {
-        app.inference().forget(&(torrent, file));
-    }
-    Ok(StatusCode::NO_CONTENT.into_response())
+        crate::titles::file_progress_changed(&app, &profile.id, info_hash, &file);
+        // A viewing of the file stops inferring until the renderer plays it
+        // again.
+        if profile.kind == ProfileKind::Device {
+            app.inference().forget(&(torrent, file));
+        }
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
+    .await
 }
 
 #[cfg(test)]

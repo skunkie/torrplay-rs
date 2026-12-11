@@ -94,17 +94,12 @@ fn has_invalid_body(found: &[Violation], needle: &str) -> bool {
 #[test]
 fn the_contract_parses_with_every_operation() {
     let contract = fresh();
-    assert_eq!(contract.operations.len(), 71);
-    assert!(
-        contract
-            .documented_responses()
-            .contains(&("getTorrent".into(), 200))
-    );
-    assert!(
-        contract
-            .documented_responses()
-            .contains(&("issueProgressWritePermit".into(), 200))
-    );
+    assert_eq!(contract.operations.len(), 73);
+    let responses = contract.documented_responses();
+    assert!(responses.contains(&("getTorrent".into(), 200)));
+    assert!(responses.contains(&("issueProgressWritePermit".into(), 200)));
+    assert!(responses.contains(&("getTitleEstimateState".into(), 200)));
+    assert!(responses.contains(&("saveTitleEstimate".into(), 412)));
 }
 
 #[test]

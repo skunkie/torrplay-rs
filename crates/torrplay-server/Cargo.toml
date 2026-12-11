@@ -57,5 +57,6 @@ torrplay-core = { workspace = true, features = ["fake"] }
 torrplay-fixtures.workspace = true
 torrplay-media.workspace = true
 torrplay-store = { workspace = true, features = ["test-support"] }
+tower = { version = "0.5", features = ["util"] }
 tracing-subscriber.workspace = true
 zip.workspace = true

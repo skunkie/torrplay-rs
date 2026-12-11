@@ -211,6 +211,10 @@ pub fn router<E: Engine>(app: Arc<App<E>>) -> Router {
                 .delete(titles::delete::<E>),
         )
         .route(
+            "/api/v1/profiles/{profile_id}/title-progress/{title_key}/estimates/{info_hash}/{file_id}",
+            get(titles::get_estimate::<E>).post(titles::save_estimate::<E>),
+        )
+        .route(
             "/api/v1/profiles/{profile_id}/up-next",
             get(up_next::list::<E>),
         )

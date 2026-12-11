@@ -6,16 +6,20 @@
 //! command in its own transaction.
 
 #[cfg(feature = "test-support")]
-use std::sync::Arc;
-#[cfg(feature = "test-support")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "test-support")]
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::mpsc;
+#[cfg(feature = "test-support")]
+use tokio::sync::oneshot;
 use torrplay_core::id::TorrentId;
 use torrplay_core::library::Library;
 use torrplay_core::lifecycle::Configuration;
 
+#[cfg(feature = "test-support")]
+use crate::WritePause;
 use crate::images::{self, Images};
 use crate::schema::{self, to_ns, version};
 use crate::{Command, StoreError, StoredTorrent};
@@ -27,6 +31,8 @@ pub(crate) struct Worker {
     pub(crate) failing: Arc<AtomicBool>,
     #[cfg(feature = "test-support")]
     pub(crate) failing_reads: Arc<AtomicBool>,
+    #[cfg(feature = "test-support")]
+    pub(crate) write_pause: Arc<Mutex<Option<WritePause>>>,
 }
 
 impl Worker {
@@ -306,6 +312,19 @@ impl Worker {
         #[cfg(feature = "test-support")]
         if self.failing.load(Ordering::SeqCst) {
             return Err(StoreError::Injected);
+        }
+        #[cfg(feature = "test-support")]
+        {
+            let pause = self
+                .write_pause
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(entered) = pause {
+                let (resume, released) = oneshot::channel();
+                let _ = entered.send(resume);
+                let _ = released.blocking_recv();
+            }
         }
         let transaction = self
             .connection

@@ -1053,6 +1053,12 @@ pub struct TitleProgressLinks {
     #[serde(rename = "self")]
     pub self_field: String,
 }
+///The title progress of the selected estimate resource.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TitleEstimateState {
+    ///The title progress, or null when none has been saved.
+    pub progress: Option<TitleEstimateProgress>,
+}
 ///The running process's build, platform, and resource use.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct System {
@@ -1400,6 +1406,28 @@ pub struct SettingsLinks {
     ///These settings.
     #[serde(rename = "self")]
     pub self_field: String,
+}
+///The title progress after an estimate is saved.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SavedTitleEstimateState {
+    pub progress: TitleEstimateProgress,
+}
+///The saved title position and completion state.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TitleEstimateProgress {
+    ///The fraction of the title completed.
+    ///Constraint: minimum=0, maximum=1
+    pub completion_ratio: f64,
+    ///The title's playback duration.
+    ///Constraint: exclusiveMinimum=0
+    pub duration_seconds: f64,
+    ///The title's saved playback position.
+    ///Constraint: minimum=0
+    pub position_seconds: f64,
+    ///When the title progress was saved.
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    ///Whether the title was marked viewed.
+    pub viewed: bool,
 }
 ///A single-use progress write permit and a snapshot for recovering a prior save.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2675,16 +2703,16 @@ pub struct PreloadCreation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset_bytes: Option<i64>,
 }
-///A file's progress as a player saves it, replacing the saved progress. The position must not exceed the duration.
+///Playback progress values to save for a file or title. The position must not exceed the duration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProgressUpdate {
-    ///The file's playback duration, rounded to the millisecond.
+    ///The playback duration, rounded to the millisecond.
     ///Constraint: maximum=1000000, exclusiveMinimum=0
     pub duration_seconds: f64,
     ///The playback position, rounded to the millisecond.
     ///Constraint: minimum=0, maximum=1000000
     pub position_seconds: f64,
-    ///Whether the file is viewed. Marking a file viewed that was not resets its position to 0, as reaching 90% does; a viewed file keeps the positions saved for it, so it can be watched again. False clears the mark.
+    ///Whether playback is marked as viewed. Reaching 90% or marking previously unviewed progress as viewed resets the position to 0. Below 90%, already viewed progress keeps the supplied position, and false clears the mark.
     pub viewed: bool,
 }
 ///A title's progress as a player saves it, replacing the saved progress. The position must not exceed the duration. torrent_id and file_id come together and must name an existing file.

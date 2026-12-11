@@ -2765,7 +2765,7 @@ paths:
           description: The title had no progress, and this was stored.
           headers:
             Location:
-              $ref: '#/components/headers/Location'
+              $ref: '#/components/headers/TitleProgressLocation'
           content:
             application/json:
               schema:
@@ -2818,6 +2818,155 @@ paths:
           $ref: '#/components/responses/MalformedRequest'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
+
+  /api/v1/profiles/{profile_id}/title-progress/{title_key}/estimates/{info_hash}/{file_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProfileId'
+      - $ref: '#/components/parameters/TitleKey'
+      - name: info_hash
+        in: path
+        required: true
+        description: The v1 info hash of the torrent played.
+        schema:
+          type: string
+          pattern: '^[0-9a-fA-F]{40}$'
+        example: '1234567890123456789012345678901234567890'
+      - $ref: '#/components/parameters/FileId'
+    get:
+      operationId: getTitleEstimateState
+      summary: Read the state used to guard a title estimate
+      description: >-
+        For a person profile, use this operation before reading any separate
+        progress used to choose the starting position. The strong ETag covers
+        the title and selected file, even when neither record has progress.
+        The device profile receives lifecycle-conflict.
+        Torrent removal alone does not invalidate the ETag. A server restart,
+        restore, or discarded observation can invalidate it. A nonmatching
+        If-Match returns 412. A matching If-None-Match returns 304 after any
+        If-Match condition passes.
+      tags: [Progress]
+      parameters:
+        - name: If-Match
+          in: header
+          description: A strong estimate ETag, a list of ETags, or * to require an existing estimate resource.
+          schema:
+            type: string
+          example: '"estimate-4de72988e5704ad45c3176f2"'
+        - $ref: '#/components/parameters/TitleEstimateIfNoneMatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/TitleEstimateState'
+        '304':
+          description: The estimate ETag matches If-None-Match.
+          headers:
+            ETag:
+              $ref: '#/components/headers/TitleEstimateETag'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Content-Location:
+              $ref: '#/components/headers/EstimateContentLocation'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/LifecycleConflict'
+        '412':
+          $ref: '#/components/responses/TitleEstimatePreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
+    post:
+      operationId: saveTitleEstimate
+      summary: Save a guarded estimate as title progress
+      description: >-
+        For a person profile, compare the supplied ETag with the current
+        title and file progress revisions in the same operation that saves
+        the title estimate. The device profile receives lifecycle-conflict.
+        Only title progress changes. If the torrent or file is gone, save
+        the title without a file link. A stale If-Match or matching If-None-Match
+        returns 412. Creating the title's progress returns 201 with its
+        location. Both success responses include the current estimate ETag.
+      tags: [Progress]
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          description: >-
+            An estimate ETag or a list of ETags. At least one strong tag
+            must match the current estimate ETag. An empty list, including
+            a comma-only value, receives 412. Omitting the header or sending
+            * receives 400.
+          schema:
+            type: string
+          example: '"estimate-4de72988e5704ad45c3176f2"'
+        - $ref: '#/components/parameters/TitleEstimateIfNoneMatch'
+      requestBody:
+        description: >-
+          The estimated position, duration, and viewed mark in a JSON body
+          of at most 16384 bytes. Larger bodies are content-too-large.
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProgressUpdate'
+            examples:
+              estimated:
+                summary: An estimated playback position
+                value:
+                  position_seconds: 140.0
+                  duration_seconds: 400.0
+                  viewed: false
+      responses:
+        '200':
+          description: The title's progress was updated.
+          headers:
+            ETag:
+              $ref: '#/components/headers/TitleEstimateETag'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Content-Location:
+              $ref: '#/components/headers/EstimateContentLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SavedTitleEstimateState'
+        '201':
+          description: The title's progress was created.
+          headers:
+            Location:
+              $ref: '#/components/headers/TitleProgressLocation'
+            ETag:
+              $ref: '#/components/headers/TitleEstimateETag'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Content-Location:
+              $ref: '#/components/headers/EstimateContentLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SavedTitleEstimateState'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '409':
+          $ref: '#/components/responses/LifecycleConflict'
+        '412':
+          $ref: '#/components/responses/TitleEstimatePreconditionFailed'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -4167,6 +4316,15 @@ components:
       schema:
         type: string
       example: '*'
+    TitleEstimateIfNoneMatch:
+      name: If-None-Match
+      in: header
+      description: >-
+        An ETag, a list of ETags, or * to match any current estimate state.
+        If both conditional headers are present, If-Match is evaluated first.
+      schema:
+        type: string
+      example: '"estimate-4de72988e5704ad45c3176f2"'
     IfNoneMatch:
       name: If-None-Match
       in: header
@@ -4199,6 +4357,13 @@ components:
         type: string
         format: uri-reference
       example: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+    TitleProgressLocation:
+      description: The created title-progress resource's URI.
+      required: true
+      schema:
+        type: string
+        format: uri-reference
+      example: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/title-progress/tmdb-movie-603
     StateETag:
       description: A strong validator that changes whenever the torrent's representation changes.
       required: true
@@ -4299,10 +4464,22 @@ components:
         type: string
         const: no-cache
       example: no-cache
+    TitleEstimateETag:
+      description: A strong validator for the observed title and file progress.
+      required: true
+      schema:
+        type: string
+        pattern: '^"estimate-[0-9a-f]{24}"$'
+      example: '"estimate-4de72988e5704ad45c3176f2"'
+    EstimateContentLocation:
+      description: The canonical URI of the estimate state.
+      required: true
+      schema:
+        type: string
+        format: uri-reference
+      example: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/title-progress/tmdb-movie-603/estimates/1234567890123456789012345678901234567890/fil_xfuperelxpqq4qhvgmtq62qwv4
     NoStore:
-      description: >-
-        Forbids caches from storing the response, which holds a secret or
-        reports health that must never be stale.
+      description: Forbids caches from storing the response.
       required: true
       schema:
         type: string
@@ -4630,6 +4807,47 @@ components:
                 title: Lifecycle conflict
                 status: 409
                 detail: The device profile's name is fixed.
+    TitleEstimatePreconditionFailed:
+      description: The estimate state does not satisfy an entity-tag condition.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            stale:
+              summary: The estimate ETag is stale
+              value:
+                type: tag:skunkie.github.io,2026:torrplay/problems/precondition-failed
+                title: Precondition failed
+                status: 412
+                detail: The estimate ETag is no longer current.
+    TitleEstimateState:
+      description: Title progress and its combined title and file ETag.
+      headers:
+        ETag:
+          $ref: '#/components/headers/TitleEstimateETag'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Content-Location:
+          $ref: '#/components/headers/EstimateContentLocation'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/TitleEstimateState'
+          examples:
+            unseen:
+              summary: No saved title progress
+              value:
+                progress: null
+            saved:
+              summary: The saved title estimate
+              value:
+                progress:
+                  completion_ratio: 0.35
+                  duration_seconds: 400.0
+                  position_seconds: 140.0
+                  updated_at: '2026-10-19T21:05:00Z'
+                  viewed: false
     ProgressPreconditionFailed:
       description: The progress does not satisfy the write precondition.
       content:
@@ -8036,7 +8254,7 @@ components:
     ProgressUpdate:
       type: object
       description: >-
-        A file's progress as a player saves it, replacing the saved progress.
+        Playback progress values to save for a file or title.
         The position must not exceed the duration.
       additionalProperties: false
       required: [position_seconds, duration_seconds, viewed]
@@ -8053,15 +8271,15 @@ components:
           format: double
           exclusiveMinimum: 0
           maximum: 1000000
-          description: The file's playback duration, rounded to the millisecond.
+          description: The playback duration, rounded to the millisecond.
           examples: [5400.0]
         viewed:
           type: boolean
           description: >-
-            Whether the file is viewed. Marking a file viewed that was not
-            resets its position to 0, as reaching 90% does; a viewed file
-            keeps the positions saved for it, so it can be watched again.
-            False clears the mark.
+            Whether playback is marked as viewed. Reaching 90% or marking
+            previously unviewed progress as viewed resets the position to 0.
+            Below 90%, already viewed progress keeps the supplied position,
+            and false clears the mark.
           examples: [false]
 
     ProgressPage:
@@ -8179,6 +8397,65 @@ components:
               format: uri-reference
               description: The last played file's content, to resume streaming.
               examples: [/api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content]
+
+    TitleEstimateState:
+      type: object
+      description: The title progress of the selected estimate resource.
+      additionalProperties: false
+      required: [progress]
+      properties:
+        progress:
+          description: The title progress, or null when none has been saved.
+          examples: [null]
+          oneOf:
+            - $ref: '#/components/schemas/TitleEstimateProgress'
+            - type: 'null'
+
+    SavedTitleEstimateState:
+      type: object
+      description: The title progress after an estimate is saved.
+      additionalProperties: false
+      required: [progress]
+      properties:
+        progress:
+          $ref: '#/components/schemas/TitleEstimateProgress'
+      examples:
+        - progress:
+            completion_ratio: 0.35
+            duration_seconds: 400.0
+            position_seconds: 140.0
+            updated_at: '2026-10-19T21:05:00Z'
+            viewed: false
+
+    TitleEstimateProgress:
+      type: object
+      description: The saved title position and completion state.
+      additionalProperties: false
+      required: [completion_ratio, duration_seconds, position_seconds, updated_at, viewed]
+      properties:
+        completion_ratio:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          description: The fraction of the title completed.
+        duration_seconds:
+          type: number
+          format: double
+          exclusiveMinimum: 0
+          description: The title's playback duration.
+        position_seconds:
+          type: number
+          format: double
+          minimum: 0
+          description: The title's saved playback position.
+        updated_at:
+          type: string
+          format: date-time
+          description: When the title progress was saved.
+        viewed:
+          type: boolean
+          description: Whether the title was marked viewed.
 
     TitleProgressUpdate:
       type: object

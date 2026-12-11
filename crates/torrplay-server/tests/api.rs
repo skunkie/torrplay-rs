@@ -2832,6 +2832,15 @@ mod scenario {
                 "application/json",
                 None,
             ),
+            (
+                Method::POST,
+                format!(
+                    "{profile}/title-progress/tmdb-movie-603/estimates/{}/fil_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "a".repeat(40)
+                ),
+                "application/json",
+                Some(profile_tag.as_str()),
+            ),
         ];
         for (method, path, media_type, if_match) in requests {
             let mut headers = vec![
@@ -3095,7 +3104,19 @@ mod scenario {
         let progress = format!("{profile}/torrents/{torrent}/progress");
         let file_id = file.rsplit('/').next().unwrap();
         let entry = format!("{profile}/up-next/upn_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let estimate = format!(
+            "{profile}/title-progress/tmdb-movie-603/estimates/{}/{file_id}",
+            "a".repeat(40)
+        );
         for exchange in [
+            server.get(&estimate).await,
+            server
+                .send(estimate_request(
+                    &estimate,
+                    "\"estimate-before\"",
+                    &json!({ "position_seconds": 1.0, "duration_seconds": 10.0, "viewed": false }),
+                ))
+                .await,
             server.get("/api/v1/profiles").await,
             server
                 .send(json_request(
@@ -6883,6 +6904,556 @@ mod scenario {
         server.stop().await;
     }
 
+    fn estimate_request(path: &str, etag: &str, progress: &Value) -> http::Request<Vec<u8>> {
+        let mut request = json_request(Method::POST, path, progress);
+        request
+            .headers_mut()
+            .insert(header::IF_MATCH, etag.parse().unwrap());
+        request
+    }
+
+    /// A single tag observes both records without relying on their timestamps.
+    pub async fn title_estimate_preconditions() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let profile = default_profile(&server).await;
+        let title = format!("{profile}/title-progress/tmdb-movie-603");
+        let media = catalog::media_names().metainfo();
+        let torrent = server.upload(&media.bytes, None).await.json();
+        let torrent_id = torrent["id"].as_str().unwrap();
+        let torrent_path = torrent["links"]["self"].as_str().unwrap();
+        let video = &file_ids(&server, torrent_path).await["video.mkv"];
+        let file = format!("{profile}/torrents/{torrent_id}/progress/{video}");
+        let path = format!("{title}/estimates/{}/{video}", hex(&media.info_hash));
+        let estimate =
+            json!({ "position_seconds": 140.0, "duration_seconds": 400.0, "viewed": false });
+
+        let unseen = server.get(&path).await;
+        assert_eq!(unseen.json()["progress"], Value::Null);
+        let unseen_etag = unseen.header(header::ETAG).unwrap();
+        let first_file = server
+            .send(put_progress(&file, 100.0, 400.0, false))
+            .await
+            .json();
+        let first_title = server
+            .send(put_progress(&title, 110.0, 400.0, false))
+            .await
+            .json();
+        let baseline = server.get(&path).await;
+        let before_file = baseline.header(header::ETAG).unwrap();
+        assert_ne!(unseen_etag, before_file);
+
+        assert_eq!(
+            server.send(empty(Method::DELETE, &file)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        // Restore the exact same representation, including its timestamp.
+        let exact_file = server
+            .send(put_progress(&file, 100.0, 400.0, false))
+            .await
+            .json();
+        assert_eq!(first_file, exact_file);
+        let rejected = server
+            .send(estimate_request(&path, before_file, &estimate))
+            .await;
+        assert_problem(
+            &rejected,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        assert_eq!(server.get(&title).await.json(), first_title);
+
+        let baseline = server.get(&path).await;
+        let before_title = baseline.header(header::ETAG).unwrap();
+        assert_ne!(before_file, before_title);
+        let other_title = format!("{profile}/title-progress/tmdb-movie-604");
+        server
+            .send(put_progress(&other_title, 180.0, 400.0, false))
+            .await;
+        assert_eq!(
+            server.get(&path).await.header(header::ETAG),
+            Some(before_title)
+        );
+        assert_eq!(
+            server.send(empty(Method::DELETE, &title)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let exact_title = server
+            .send(put_progress(&title, 260.0, 400.0, false))
+            .await
+            .json();
+        let rejected = server
+            .send(estimate_request(&path, before_title, &estimate))
+            .await;
+        assert_problem(
+            &rejected,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        assert_eq!(server.get(&title).await.json(), exact_title);
+
+        let latest = server.get(&path).await;
+        let etag = latest.header(header::ETAG).unwrap();
+        let written = server.send(estimate_request(&path, etag, &estimate)).await;
+        assert_eq!(written.status, StatusCode::OK);
+        assert_eq!(written.json()["progress"]["position_seconds"], 140.0);
+        assert_ne!(written.header(header::ETAG), Some(etag));
+
+        let saved_title = server.get(&title).await.json();
+        let file_path = format!("{torrent_path}/files/{video}");
+        assert_eq!(saved_title["torrent_id"], torrent_id);
+        assert_eq!(saved_title["file_id"], video.as_str());
+        assert_eq!(saved_title["links"]["file"], file_path.as_str());
+        assert_eq!(
+            saved_title["links"]["content"],
+            format!("{file_path}/content")
+        );
+
+        let next = server
+            .send(estimate_request(
+                &path,
+                written.header(header::ETAG).unwrap(),
+                &estimate,
+            ))
+            .await;
+        assert_eq!(next.status, StatusCode::OK);
+        assert_eq!(server.get(&file).await.json(), exact_file);
+        server.stop().await;
+    }
+
+    /// A same-hash persisted re-add does not hide a retained exact position.
+    pub async fn title_estimate_checks_retained_file_progress() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let title = format!("{profile}/title-progress/tmdb-movie-603");
+        let media = catalog::media_names();
+        let (torrent, _, file) = add_temporary(&server, &media, &profile).await;
+        let video = file.rsplit('/').next().unwrap();
+        let metainfo = media.metainfo();
+        let path = format!("{title}/estimates/{}/{video}", hex(&metainfo.info_hash));
+        let estimate =
+            json!({ "position_seconds": 140.0, "duration_seconds": 400.0, "viewed": false });
+        let baseline = server.get(&path).await;
+        let etag = baseline.header(header::ETAG).unwrap();
+
+        let saved = server.send(put_progress(&file, 250.0, 400.0, false)).await;
+        assert_eq!(saved.status, StatusCode::CREATED);
+        assert_eq!(saved.json()["position_seconds"], 250.0);
+        assert_eq!(
+            server.send(empty(Method::DELETE, &torrent)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let persisted = server.upload(&metainfo.bytes, None).await;
+        assert_eq!(persisted.status, StatusCode::CREATED);
+        let rejected = server.send(estimate_request(&path, etag, &estimate)).await;
+        assert_eq!(rejected.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(server.get(&title).await.status, StatusCode::NOT_FOUND);
+
+        let persisted_path = persisted.header(header::LOCATION).unwrap();
+        let persisted_id = persisted_path.rsplit('/').next().unwrap();
+        let persisted_file = format!("{profile}/torrents/{persisted_id}/progress/{video}");
+        let saved = server
+            .send(put_progress(&persisted_file, 300.0, 400.0, false))
+            .await;
+        assert_eq!(saved.status, StatusCode::CREATED);
+        assert_eq!(
+            server.get(&persisted_file).await.json()["position_seconds"],
+            300.0
+        );
+
+        let current = server.get(&path).await;
+        let etag = current.header(header::ETAG).unwrap();
+        assert_eq!(
+            server
+                .send(empty(Method::DELETE, persisted_path))
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+        let accepted = server.send(estimate_request(&path, etag, &estimate)).await;
+        assert_eq!(accepted.status, StatusCode::CREATED);
+        assert_eq!(server.get(&title).await.json()["torrent_id"], Value::Null);
+        server.stop().await;
+    }
+
+    pub async fn title_estimate_expires_with_temporary_progress() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let profile = default_profile(&server).await;
+        let title = format!("{profile}/title-progress/tmdb-movie-603");
+        let media = catalog::media_names();
+        let (torrent, _, file) = add_temporary(&server, &media, &profile).await;
+        let file_id = file.rsplit('/').next().unwrap();
+        let path = format!(
+            "{title}/estimates/{}/{file_id}",
+            hex(&media.metainfo().info_hash)
+        );
+        let saved = server.send(put_progress(&file, 250.0, 400.0, false)).await;
+        assert_eq!(saved.status, StatusCode::CREATED);
+        let observed = server.get(&path).await;
+        let tag = observed.header(header::ETAG).unwrap();
+        assert_eq!(observed.json()["progress"], Value::Null);
+
+        assert_eq!(
+            server.send(empty(Method::DELETE, &torrent)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        server.advance_clock(Duration::from_secs(
+            torrplay_core::settings::TEMPORARY_PROGRESS_SECONDS.default,
+        ));
+        server.app.expire_temporaries().await;
+        assert_eq!(
+            server.get(&path).await.header(header::ETAG),
+            Some(tag),
+            "the tag survives torrent removal and the exact retention boundary"
+        );
+
+        server.advance_clock(Duration::from_secs(1));
+        server.app.expire_temporaries().await;
+        let estimate =
+            json!({ "position_seconds": 140.0, "duration_seconds": 400.0, "viewed": false });
+        assert_problem(
+            &server.send(estimate_request(&path, tag, &estimate)).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        assert_eq!(server.get(&title).await.status, StatusCode::NOT_FOUND);
+        let (_, _, file) = add_temporary(&server, &media, &profile).await;
+        assert_eq!(server.get(&file).await.status, StatusCode::NOT_FOUND);
+        server.stop().await;
+    }
+
+    pub async fn title_estimate_rejects_evicted_title() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let profile_id = profile.rsplit('/').next().unwrap();
+        let limit = torrplay_core::profiles::TITLE_PROGRESS_LIMIT;
+        let titles: Vec<_> = (1..=limit)
+            .map(|number| torrplay_api::BackupTitleProgress {
+                duration_seconds: 400.0,
+                file_id: None,
+                position_seconds: 250.0,
+                title_key: format!("tmdb-movie-{number}"),
+                torrent_id: None,
+                updated_at: if number == 1 {
+                    "2026-10-19T21:04:00Z"
+                } else {
+                    "2026-10-19T21:05:00Z"
+                }
+                .parse()
+                .unwrap(),
+                viewed_at: None,
+            })
+            .collect();
+        super::backup::restore_title_progress(&server, profile_id, &titles).await;
+
+        let title = format!("{profile}/title-progress/tmdb-movie-1");
+        let path = format!(
+            "{title}/estimates/{}/fil_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "a".repeat(40)
+        );
+        let observed = server.get(&path).await;
+        let tag = observed.header(header::ETAG).unwrap();
+        assert_eq!(observed.json()["progress"]["position_seconds"], 250.0);
+
+        let replacement = format!("{profile}/title-progress/tmdb-movie-{}", limit + 1);
+        let saved = server
+            .send(put_progress(&replacement, 100.0, 400.0, false))
+            .await;
+        assert_eq!(saved.status, StatusCode::CREATED);
+        assert_eq!(server.get(&title).await.status, StatusCode::NOT_FOUND);
+
+        let estimate =
+            json!({ "position_seconds": 140.0, "duration_seconds": 400.0, "viewed": false });
+        assert_problem(
+            &server.send(estimate_request(&path, tag, &estimate)).await,
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+        );
+        assert_eq!(server.get(&title).await.status, StatusCode::NOT_FOUND);
+        server.stop().await;
+    }
+
+    pub async fn title_estimate_validation() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let device = device_profile(&server).await;
+        let progress =
+            json!({ "position_seconds": 140.0, "duration_seconds": 400.0, "viewed": false });
+        let suffix = "/title-progress/tmdb-movie-603/estimates/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/fil_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let path = format!("{profile}{suffix}");
+        let known = server.get(&path).await;
+        let tag = known.header(header::ETAG).unwrap();
+        server.app.store().fail_writes(true);
+        let failed = server.send(estimate_request(&path, tag, &progress)).await;
+        assert_problem(&failed, StatusCode::INTERNAL_SERVER_ERROR, "internal-error");
+        server.app.store().fail_writes(false);
+        assert_eq!(server.get(&path).await.header(header::ETAG), Some(tag));
+        for (profile, status) in [
+            (
+                "/api/v1/profiles/prf_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+                StatusCode::NOT_FOUND,
+            ),
+            (device.as_str(), StatusCode::CONFLICT),
+        ] {
+            let path = format!("{profile}{suffix}");
+            for response in [
+                server.get(&path).await,
+                server.send(estimate_request(&path, tag, &progress)).await,
+            ] {
+                assert_eq!(response.status, status);
+                if status == StatusCode::CONFLICT {
+                    assert_problem(&response, status, "lifecycle-conflict");
+                    assert_eq!(
+                        response.json()["detail"],
+                        "Title estimates are available only for person profiles."
+                    );
+                }
+            }
+        }
+        let malformed_path = path.replace("/tmdb-movie-603/", "/invalid/");
+        assert_eq!(
+            server
+                .send_unchecked(empty(Method::GET, &malformed_path))
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        for invalid in ["*", "invalid"] {
+            let request = estimate_request(&path, invalid, &progress);
+            assert_eq!(
+                server.send_unchecked(request).await.status,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let missing = json_request(Method::POST, &path, &progress);
+        assert_eq!(
+            server.send_unchecked(missing).await.status,
+            StatusCode::BAD_REQUEST
+        );
+        for empty_list in ["", ","] {
+            let request = estimate_request(&path, empty_list, &progress);
+            assert_problem(
+                &server.send(request).await,
+                StatusCode::PRECONDITION_FAILED,
+                "precondition-failed",
+            );
+        }
+        let unchanged = server.get(&path).await;
+        assert_eq!(unchanged.header(header::ETAG), Some(tag));
+        assert_eq!(unchanged.json()["progress"], Value::Null);
+
+        let mut invalid_media = estimate_request(&path, tag, &progress);
+        invalid_media
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        assert_eq!(
+            server.send_unchecked(invalid_media).await.status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        let mut large = estimate_request(&path, tag, &progress);
+        large.body_mut().resize(16_385, b' ');
+        assert_eq!(
+            server.send_unchecked(large).await.status,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let invalid = estimate_request(&path, tag, &json!({}));
+        assert_eq!(
+            server.send_unchecked(invalid).await.status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        server.stop().await;
+    }
+
+    pub async fn title_estimate_http_conditions() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let path = format!(
+            "{profile}/title-progress/tmdb-movie-603/estimates/{}/fil_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "a".repeat(40)
+        );
+        let initial = server.get(&path).await;
+        assert_eq!(initial.json()["progress"], Value::Null);
+        let tag = initial.header(header::ETAG).unwrap();
+        let weak_tag = format!("W/{tag}");
+        for matched in [
+            server
+                .send(with_header(
+                    Method::GET,
+                    &path,
+                    header::IF_NONE_MATCH,
+                    &weak_tag,
+                ))
+                .await,
+            server
+                .send_raw(with_header(
+                    Method::HEAD,
+                    &path,
+                    header::IF_NONE_MATCH,
+                    &weak_tag,
+                ))
+                .await,
+        ] {
+            assert_eq!(matched.status, StatusCode::NOT_MODIFIED);
+            assert_eq!(matched.header(header::ETAG), Some(tag));
+            assert_eq!(matched.header(header::CACHE_CONTROL), Some("no-store"));
+            assert_eq!(
+                matched.header(header::CONTENT_LOCATION),
+                Some(path.as_str())
+            );
+            assert!(matched.body.is_empty());
+        }
+
+        let mut rejected = with_header(Method::GET, &path, header::IF_MATCH, &weak_tag);
+        rejected
+            .headers_mut()
+            .insert(header::IF_NONE_MATCH, header::HeaderValue::from_static("*"));
+        // If-Match fails first, despite If-None-Match also matching.
+        assert_eq!(
+            server.send(rejected).await.status,
+            StatusCode::PRECONDITION_FAILED
+        );
+
+        let progress =
+            json!({ "position_seconds": 140.0, "duration_seconds": 400.0, "viewed": false });
+        for excluded in ["*", weak_tag.as_str()] {
+            let mut rejected = estimate_request(&path, tag, &progress);
+            rejected
+                .headers_mut()
+                .insert(header::IF_NONE_MATCH, excluded.parse().unwrap());
+            assert_problem(
+                &server.send(rejected).await,
+                StatusCode::PRECONDITION_FAILED,
+                "precondition-failed",
+            );
+        }
+        let still_empty = server.get(&path).await;
+        assert_eq!(still_empty.header(header::ETAG), Some(tag));
+        assert_eq!(still_empty.json()["progress"], Value::Null);
+        let mut accepted = estimate_request(&path, tag, &progress);
+        accepted.headers_mut().insert(
+            header::IF_NONE_MATCH,
+            header::HeaderValue::from_static(r#""other""#),
+        );
+        assert_eq!(server.send(accepted).await.status, StatusCode::CREATED);
+        server.stop().await;
+    }
+
+    pub async fn title_estimate_creates_title_progress() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let title = format!("{profile}/title-progress/tmdb-movie-603");
+        let path = format!(
+            "{title}/estimates/{}/fil_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "a".repeat(40)
+        );
+        assert_eq!(server.get(&title).await.status, StatusCode::NOT_FOUND);
+        let observed = server.get(&path).await;
+        assert_eq!(observed.json()["progress"], Value::Null);
+        let first = json!({ "position_seconds": 20, "duration_seconds": 100, "viewed": false });
+        let created = server
+            .send(estimate_request(
+                &path,
+                observed.header(header::ETAG).unwrap(),
+                &first,
+            ))
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED);
+        let location = created.header(header::LOCATION).unwrap();
+        assert_eq!(location, title);
+        assert_eq!(
+            created.header(header::CONTENT_LOCATION),
+            Some(path.as_str())
+        );
+        assert_eq!(created.json()["progress"]["position_seconds"], 20.0);
+        assert_eq!(server.get(location).await.json()["position_seconds"], 20.0);
+
+        let tag = created.header(header::ETAG).unwrap();
+        assert_ne!(Some(tag), observed.header(header::ETAG));
+        assert_eq!(Some(tag), server.get(&path).await.header(header::ETAG));
+        let next = json!({ "position_seconds": 30, "duration_seconds": 100, "viewed": false });
+        let updated = server.send(estimate_request(&path, tag, &next)).await;
+        assert_eq!(updated.status, StatusCode::OK);
+        assert!(updated.header(header::LOCATION).is_none());
+        assert_ne!(updated.header(header::ETAG), Some(tag));
+        assert_eq!(updated.json()["progress"]["position_seconds"], 30.0);
+        assert_eq!(server.get(location).await.json()["position_seconds"], 30.0);
+        server.stop().await;
+    }
+
+    pub async fn canceled_progress_deletes_invalidate_title_estimates() {
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use tower::ServiceExt;
+
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let title = format!("{profile}/title-progress/tmdb-movie-603");
+        let media = catalog::media_names();
+        let (_, _, file) = add_temporary(&server, &media, &profile).await;
+        let file_id = file.rsplit('/').next().unwrap();
+        let path = format!(
+            "{title}/estimates/{}/{file_id}",
+            hex(&media.metainfo().info_hash)
+        );
+        let stored_media = catalog::single_small().metainfo();
+        let torrent = server.upload(&stored_media.bytes, None).await.json();
+        let torrent_path = torrent["links"]["self"].as_str().unwrap();
+        let stored_file_id = &file_ids(&server, torrent_path).await["single-small.bin"];
+        let torrent_id = torrent["id"].as_str().unwrap();
+        let stored_file = format!("{profile}/torrents/{torrent_id}/progress/{stored_file_id}");
+        let stored_path = format!(
+            "{title}/estimates/{}/{stored_file_id}",
+            hex(&stored_media.info_hash)
+        );
+        let progress =
+            json!({ "position_seconds": 140.0, "duration_seconds": 400.0, "viewed": false });
+        let router = torrplay_server::router(server.app.clone());
+
+        for (deleted, estimate) in [
+            (&file, &path),
+            (&stored_file, &stored_path),
+            (&title, &path),
+        ] {
+            let saved = server
+                .send(put_progress(deleted, 250.0, 400.0, false))
+                .await;
+            assert_eq!(saved.status, StatusCode::CREATED);
+            let baseline = server.get(estimate).await;
+            let tag = baseline.header(header::ETAG).unwrap();
+            let request = request(Method::DELETE, deleted)
+                .header(header::HOST, "localhost")
+                .extension(ConnectInfo(
+                    "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(Body::empty())
+                .unwrap();
+            let paused = server.app.store().pause_next_write();
+            let handler = tokio::spawn(router.clone().oneshot(request));
+            let resume = tokio::time::timeout(Duration::from_secs(5), paused)
+                .await
+                .expect("the deletion reaches the store")
+                .expect("the worker pauses the write");
+            handler.abort();
+            assert!(handler.await.unwrap_err().is_cancelled());
+            drop(resume);
+
+            // The estimate shares the write lane and waits for the detached delete.
+            assert_problem(
+                &server
+                    .send(estimate_request(estimate, tag, &progress))
+                    .await,
+                StatusCode::PRECONDITION_FAILED,
+                "precondition-failed",
+            );
+            assert_eq!(server.get(deleted).await.status, StatusCode::NOT_FOUND);
+        }
+        let server = server.restart().await;
+        assert_eq!(server.get(&title).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(server.get(&stored_file).await.status, StatusCode::NOT_FOUND);
+        let (_, _, file) = add_temporary(&server, &media, &profile).await;
+        assert_eq!(server.get(&file).await.status, StatusCode::NOT_FOUND);
+        server.stop().await;
+    }
+
     /// PRG-08 to PRG-11 and the title progress operations' responses:
     /// saving, reading, listing with a prefix across pages, key validation,
     /// the device refusal, failures, and the file last played outliving
@@ -8788,6 +9359,7 @@ const EXEMPT: &[(&str, u16)] = &[
     ("getFileProgress", 500),
     ("listTitleProgress", 500),
     ("getTitleProgress", 500),
+    ("getTitleEstimateState", 500),
     ("listUpNext", 500),
     ("getUpNextEntry", 500),
     // These answer from the credentials in memory, and issuing a playback
@@ -8874,6 +9446,14 @@ scenarios!(
     preloads,
     viewings,
     title_progress,
+    title_estimate_preconditions,
+    title_estimate_checks_retained_file_progress,
+    title_estimate_expires_with_temporary_progress,
+    title_estimate_rejects_evicted_title,
+    title_estimate_validation,
+    title_estimate_http_conditions,
+    title_estimate_creates_title_progress,
+    canceled_progress_deletes_invalidate_title_estimates,
     temporary_progress,
     library,
     library_filters,
