@@ -1,10 +1,55 @@
 // SPDX-FileCopyrightText: 2026 TorrPlay
 // SPDX-License-Identifier: MIT
 
+import AppKit
 import Foundation
 import XCTest
 
 final class ChooserSmoke: XCTestCase {
+    @MainActor
+    func testPackagedHelpLaunchesIndependently() throws {
+        continueAfterFailure = false
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["TORRPLAY_SMOKE_APP"])
+        let bundle = URL(fileURLWithPath: path, isDirectory: true)
+        let app = XCUIApplication(url: bundle)
+        let helpBundle = bundle.appendingPathComponent("Contents/Helpers/TorrPlay Help.app")
+        let help = XCUIApplication(url: helpBundle)
+        XCTAssertEqual(app.state, .notRunning)
+        defer {
+            if help.state != .notRunning { help.terminate() }
+        }
+
+        let launcher = Process()
+        launcher.executableURL = bundle.appendingPathComponent("Contents/MacOS/torrplay-desktop")
+        launcher.arguments = ["--offline-help"]
+        let exited = expectation(description: "The Help launcher exited")
+        launcher.terminationHandler = { _ in exited.fulfill() }
+        try launcher.run()
+        defer {
+            if launcher.isRunning { launcher.terminate() }
+        }
+        let result = XCTWaiter.wait(for: [exited], timeout: 15)
+        XCTAssertEqual(result, .completed)
+        guard result == .completed else { return }
+        XCTAssertEqual(launcher.terminationStatus, 0)
+
+        let searchLabels = ["Find in Help", "Найти в справке"]
+        let search = help.webViews.firstMatch.descendants(matching: .any)
+            .matching(NSPredicate(format: "label IN %@", argumentArray: [searchLabels])).firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 25),
+                      "The CLI-launched viewer did not render Help search: \(help.debugDescription)")
+        let expectedPath = helpBundle.resolvingSymlinksInPath().path
+        let viewers = NSRunningApplication.runningApplications(withBundleIdentifier: "org.torrplay.desktop.help")
+        XCTAssertTrue(viewers.contains { $0.bundleURL?.resolvingSymlinksInPath().path == expectedPath })
+        XCTAssertEqual(app.state, .notRunning)
+        help.terminate()
+
+        help.launch()
+        XCTAssertTrue(search.waitForExistence(timeout: 25),
+                      "The relaunched viewer did not render Help search: \(help.debugDescription)")
+        XCTAssertEqual(app.state, .notRunning)
+    }
+
     @MainActor
     func testLaunchesBundledTorrPlayerFromChooser() throws {
         continueAfterFailure = false

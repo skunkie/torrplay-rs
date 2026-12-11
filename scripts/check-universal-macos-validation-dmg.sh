@@ -16,7 +16,7 @@ python3 tests/check_macos_dmg_layout.py "$mount"
 
 app="$stage/TorrPlay.app"
 ditto "$mount/TorrPlay.app" "$app"
-codesign --verify --deep --strict "$app"
+bash scripts/check-macos-help-bundle.sh "$app"
 player="$app/Contents/Helpers/TorrPlayer.app"
 renderer="$player/Contents/Helpers/TorrPlayerRenderer.app"
 for binary in "$app/Contents/MacOS/torrplay-desktop" "$app/Contents/MacOS/torrplay" \

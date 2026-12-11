@@ -734,7 +734,7 @@ jobs:
           cmp desktop/icons/icon.icns "$mount/.VolumeIcon.icns"
           app="$mount/TorrPlay.app"
           scripts/check-macos-icon.sh "$app"
-          codesign --verify --deep --strict "$app"
+          bash scripts/check-macos-help-bundle.sh "$app"
           cmp LICENSES/MIT.txt "$app/Contents/Resources/LICENSE.txt"
           cmp target/package-notices/universal-apple-darwin/THIRD-PARTY-NOTICES.txt \
             "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"

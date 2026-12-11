@@ -16,7 +16,12 @@ compile_error!(
     "build the application with the default `engine` feature, or the client with \
      `--no-default-features --features client`, not both"
 );
-#[cfg(not(any(feature = "engine", feature = "client")))]
+#[cfg(all(
+    feature = "macos-help",
+    any(not(target_os = "macos"), feature = "engine", feature = "client")
+))]
+compile_error!("build macOS Help with --no-default-features --features macos-help on macOS");
+#[cfg(not(any(feature = "engine", feature = "client", feature = "macos-help")))]
 compile_error!(
     "build the application with the default `engine` feature, or the client with \
      `--no-default-features --features client`"
@@ -28,16 +33,23 @@ compile_error!("native playback in the service client requires Linux or Windows"
 mod application;
 #[cfg(feature = "client")]
 mod client;
-#[cfg(any(windows, all(target_os = "macos", feature = "engine"), test))]
+#[cfg(any(
+    windows,
+    all(target_os = "macos", any(feature = "engine", feature = "macos-help")),
+    test
+))]
 mod help;
-#[cfg(any(target_os = "macos", all(target_os = "linux", test)))]
+#[cfg(any(
+    all(target_os = "macos", any(feature = "engine", feature = "macos-help")),
+    all(any(target_os = "linux", target_os = "macos"), test)
+))]
 mod help_instance;
 #[cfg(all(target_os = "linux", feature = "engine"))]
 mod help_launch;
 #[cfg(any(
     windows,
     target_os = "linux",
-    all(target_os = "macos", feature = "engine")
+    all(target_os = "macos", any(feature = "engine", feature = "macos-help"))
 ))]
 mod help_viewer;
 #[cfg(target_os = "linux")]
@@ -47,6 +59,7 @@ mod macos_installed_player;
 // For its tests only: `build.rs` uses it.
 #[cfg(test)]
 mod merge_patch;
+#[cfg(any(feature = "engine", feature = "client"))]
 mod opening;
 #[cfg(feature = "client")]
 mod owner;
@@ -76,6 +89,7 @@ mod player_session;
 mod progress_recovery;
 #[cfg(feature = "service-player")]
 mod service_playback;
+#[cfg(any(feature = "engine", feature = "client"))]
 mod window;
 
 use std::process::ExitCode;
@@ -84,6 +98,12 @@ fn context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
 
+#[cfg(feature = "macos-help")]
+fn main() -> ExitCode {
+    help_viewer::main()
+}
+
+#[cfg(not(feature = "macos-help"))]
 fn main() -> ExitCode {
     #[cfg(any(
         windows,

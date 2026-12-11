@@ -49,8 +49,11 @@ in the same session focuses the existing Help window. Help can launch
 before the main app, and closing the main window still shuts down the
 standalone server while Help stays open.
 
-Provide a standalone Help entry point in the macOS app bundle, a Help
-launcher in the Linux desktop packages, and a Help-only launch option for
+On macOS, embed a signed TorrPlay Help app with its own bundle identifier
+and open-book Dock icon. Bundle both guides inside Help so it can launch
+independently. Keep the outer TorrPlay app's HTML copies for direct recovery.
+A pinned Help tile launches the viewer directly. Provide a Help launcher
+in the Linux desktop packages and a Help-only launch option for
 the AppImage. Document how to use each entry point when the main window
 cannot start. Keep the bundled HTML and its direct-open recovery paths.
 For Help opened from a running AppImage, first stage a complete English
@@ -163,12 +166,12 @@ unsupported system locales, switching languages offline, restoring the
 user's selection, and finding text in both languages. Open both languages
 through the HTML recovery path.
 
-Before making the viewer the default, exercise each packaged entry point on
-macOS, Windows, and Linux, including both Linux standalone formats and both
-Linux service-client packages. Verify that the correct guide opens offline,
-that the contents, screenshots, themes, find shortcuts, and copying commands
-work. Exercise both launch orders, main-window shutdown with Help still
-open, and co-installed packages or versions. Verify that each entry point
+Exercise each packaged entry point on macOS, Windows, and Linux, including
+both Linux standalone formats and both Linux service-client packages. Verify
+that the correct guide opens offline and that the contents, screenshots,
+themes, find shortcuts, and copying commands work. Exercise both launch
+orders, main-window shutdown with Help still open, and co-installed packages
+or versions. Verify that each entry point
 opens its own guide and that reopening it focuses the correct window. Test
 the Windows service-only MSI offline on x64 and ARM64. With the service
 stopped and the optional client absent, verify that a standard user can

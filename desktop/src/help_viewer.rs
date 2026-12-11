@@ -22,10 +22,12 @@ use crate::linux_title_bar::packaged_help_candidate as help_candidate;
 
 const SCHEME: &str = "torrplay-help";
 const WINDOW: &str = "offline-help";
+#[cfg(not(target_os = "macos"))]
 const HELP_ICON: &[u8] = include_bytes!("../icons/help.png");
 const ENGLISH_PATH: &str = "/index.html";
 const RUSSIAN_PATH: &str = "/ru/index.html";
 
+#[cfg(not(feature = "macos-help"))]
 pub(crate) const USAGE_OPTION: &str =
     "  --offline-help  Open the offline Help viewer. Use as the only argument.";
 
@@ -89,6 +91,24 @@ fn acknowledge(path: &Path) -> std::io::Result<()> {
     std::fs::File::create_new(path).map(drop)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn launch() -> anyhow::Result<()> {
+    let bundle = crate::help::macos_help_bundle().context("finding the Help app bundle")?;
+    // Launch the exact bundled copy. Start a new process so per-guide
+    // instance detection can forward focus without selecting another install.
+    let status = std::process::Command::new("/usr/bin/open")
+        .args(["-n", "-a"])
+        .arg(bundle)
+        .status()
+        .context("opening the Help app bundle")?;
+    anyhow::ensure!(
+        status.success(),
+        "opening the Help app bundle failed: {status}"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn launch() -> anyhow::Result<()> {
     use std::process::{Command, Stdio};
 
@@ -109,6 +129,7 @@ fn language_preference() -> Option<PathBuf> {
     dirs::config_dir().map(|path| path.join("org.torrplay.help/language"))
 }
 
+#[cfg(not(feature = "macos-help"))]
 pub(crate) fn preferred_language() -> Language {
     Language::preferred(
         language_preference().as_deref(),
@@ -444,21 +465,6 @@ fn window_icon() -> anyhow::Result<tauri::image::Image<'static>> {
         info.width,
         info.height,
     ))
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn set_dock_icon() -> anyhow::Result<()> {
-    use objc2::{AnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
-
-    let main = MainThreadMarker::new().context("setting the Help icon on the main thread")?;
-    let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(HELP_ICON))
-        .context("loading the Help Dock icon")?;
-    // SAFETY: This is the Help-only process and AppKit is called on the main thread.
-    unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&image)) };
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -837,6 +843,12 @@ fn run(
     let pages = Arc::clone(&guide);
     let mut context = crate::context();
     context.config_mut().identifier = guide.identifier(request.as_ref());
+    #[cfg(target_os = "macos")]
+    {
+        let name = language.title().to_owned();
+        context.config_mut().product_name = Some(name.clone());
+        context.package_info_mut().name = name;
+    }
     #[cfg(not(target_os = "macos"))]
     context.set_default_window_icon(Some(window_icon()?));
     let readiness = Arc::new(Mutex::new(Readiness::default()));
@@ -905,10 +917,6 @@ fn run(
                 // create a window with shell properties.
                 *application = Some(handle.clone());
             }
-            #[cfg(target_os = "macos")]
-            if let Err(reason) = set_dock_icon() {
-                eprintln!("{reason:#}");
-            }
             let start = open_window(handle, preference, language, request, readiness);
             #[cfg(target_os = "macos")]
             let start = start.and_then(|()| {
@@ -929,6 +937,10 @@ fn run(
                 *error.borrow_mut() = Some(reason);
                 handle.exit(1);
             }
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(event, tauri::RunEvent::Reopen { .. }) {
+            focus_help(handle);
         }
         #[cfg(target_os = "macos")]
         if matches!(event, tauri::RunEvent::Exit) {
@@ -1020,6 +1032,18 @@ pub(crate) fn main() -> ExitCode {
     } else {
         None
     };
+    // The main macOS binary keeps the CLI entry point, but only the nested
+    // Help app initializes AppKit and opens a viewer window.
+    if cfg!(all(target_os = "macos", feature = "engine")) {
+        return match launch() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("TorrPlay Help: {error:#}");
+                show_recovery(english.as_deref(), language);
+                ExitCode::FAILURE
+            }
+        };
+    }
     let managed = request.is_some();
     let open = |#[cfg(windows)] application: Arc<Mutex<Option<AppHandle>>>| {
         let result = english
