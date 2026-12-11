@@ -1571,7 +1571,7 @@ event('completed', 2, 100)
                 )
             if change == "rotate":
                 rotated = "a replacement test password"
-                old_id = driver.script("return localStorage.getItem('torrplay.access-token-id')")
+                old_id = driver.script("return JSON.parse(localStorage.getItem('torrplay.access-token'))?.id")
                 driver.go("/settings/security")
                 driver.click("//button[normalize-space()='Change password']")
                 driver.script(
@@ -1587,7 +1587,7 @@ event('completed', 2, 100)
                 driver.click("//button[@type='submit' and normalize-space()='Change password']")
                 wait_until(
                     lambda: driver.script(
-                        "const current = localStorage.getItem('torrplay.access-token-id');"
+                        "const current = JSON.parse(localStorage.getItem('torrplay.access-token'))?.id;"
                         "return current && current !== arguments[0]",
                         old_id,
                     ),

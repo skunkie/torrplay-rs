@@ -6,7 +6,7 @@ import { tick, untrack } from "svelte";
 
 import { finishConfirmation, requestConfirmation } from "./confirmation.svelte";
 import { t } from "./i18n/index.svelte";
-import { demo, homePath, isDemoPath, libraryPath, match, pagePath } from "./routes";
+import { demo, homePath, isDemoPath, libraryPath, match, pagePath, returnPath } from "./routes";
 
 /** The page's location, which the history API changes without reloading:
  * its path, and its query, which pages keep their state in. */
@@ -203,6 +203,18 @@ export function navigate(target: string): void {
     if (returning) restoreFocus();
     else stopFocusing?.();
   }
+}
+
+/** Replace the password form so Back cannot reopen it after sign-in. */
+export function leaveSignIn(): void {
+  if (pageName() !== "signIn") return;
+  const next = returnPath(location.search);
+  window.history.replaceState(
+    window.history.state,
+    "",
+    routeAt(next)?.name === "signIn" ? homePath : next,
+  );
+  follow();
 }
 
 let playbackVisit: number | undefined;

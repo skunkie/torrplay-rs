@@ -5,6 +5,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { beforeEach, expect, it, vi } from "vitest";
 
+import App from "../App.svelte";
 import { ApiError } from "../lib/api/http";
 import type { Backend, CreatedAccessToken } from "../lib/backend";
 import { backendContext } from "../lib/context";
@@ -48,8 +49,17 @@ it("keeps the token and returns to the page that asked", async () => {
   expect(signIn).toHaveBeenCalledWith("correct horse", "Web browser");
   expect(session.token).toBe("tpa_secret");
   expect(session.tokenId).toBe("atk_new");
-  expect(localStorage.getItem("torrplay.access-token")).toBe("tpa_secret");
-  expect(localStorage.getItem("torrplay.access-token-id")).toBe("atk_new");
+  expect(localStorage.getItem("torrplay.access-token")).toBe(
+    JSON.stringify({ secret: "tpa_secret", id: "atk_new" }),
+  );
+});
+
+it("leaves a trailing-slash sign-in page even when next points back to it", async () => {
+  navigate("/sign-in/?next=%2Fsign-in%2F");
+  render(SignInPage, { context: backendContext(backend(async () => created)) });
+  await submit("correct horse");
+  await waitFor(() => expect(location.path).toBe("/"));
+  expect(session.tokenId).toBe("atk_new");
 });
 
 it("says when the password is wrong", async () => {
@@ -80,3 +90,62 @@ it("reads the profiles again after signing in, past a read that was refused befo
     expect(profiles.failed).toBe(false);
   });
 });
+
+it.each(["/sign-in/", "/sign-in?next=%2Fsettings"])(
+  "abandons the previous sign-in when navigating from %s",
+  async (from) => {
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      let finish!: (token: CreatedAccessToken) => void;
+      const slow = new Promise<CreatedAccessToken>((resolve) => {
+        finish = resolve;
+      });
+      navigate(from);
+      render(App, { backend: backend(async () => slow) });
+      await submit("first");
+      navigate("/sign-in?next=%2Flibrary");
+      await waitFor(() => expect(screen.getByLabelText("Password")).toHaveValue(""));
+      finish(created);
+      await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+      expect(session.token).toBeUndefined();
+      expect(location.path).toBe("/sign-in");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it.each([false, true])(
+  "revokes an abandoned sign-in after leaving (later logout: %s)",
+  async (laterLogout) => {
+    const fetch = vi.fn<(request: Request) => Promise<Response>>(
+      async () => new Response(null, { status: 204 }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    let finish!: (token: CreatedAccessToken) => void;
+    const slow = new Promise<CreatedAccessToken>((resolve) => {
+      finish = resolve;
+    });
+    const old = render(SignInPage, { context: backendContext(backend(async () => slow)) });
+    await submit("first");
+    old.unmount();
+    if (laterLogout) {
+      const next = render(SignInPage, {
+        context: backendContext(backend(async () => ({ ...created, secret: "tpa_second" }))),
+      });
+      await submit("second");
+      await waitFor(() => expect(session.token).toBe("tpa_second"));
+      next.unmount();
+      signOut();
+    }
+    finish(created);
+    await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    const request = fetch.mock.calls[0]?.[0];
+    expect(request?.method).toBe("DELETE");
+    expect(request?.headers.get("Authorization")).toBe("Bearer tpa_secret");
+    expect(request?.url).toContain("/access-tokens/atk_new");
+    vi.unstubAllGlobals();
+    expect(session.token).toBeUndefined();
+  },
+);

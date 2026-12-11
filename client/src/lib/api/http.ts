@@ -60,9 +60,15 @@ export function createHttp(options: HttpOptions) {
       }
       return request;
     },
-    onResponse({ response }) {
+    onResponse({ request, response }) {
       if (response.status === 401) {
-        options.unauthorized();
+        // A timed-out sign-out can finish after another account has signed in.
+        const current = options.token();
+        if (
+          request.headers.get("Authorization") ===
+          (current === undefined ? null : `Bearer ${current}`)
+        )
+          options.unauthorized();
       }
       return response;
     },

@@ -1819,7 +1819,14 @@ test.describe("on the real server", () => {
       await page.getByLabel("Password").fill(PASSWORD);
       await page.getByRole("button", { name: "Sign in" }).click();
       await expect(page).toHaveURL("/");
-      const secret = await page.evaluate(() => localStorage.getItem("torrplay.access-token"));
+      const secret = await page.evaluate(
+        () =>
+          (
+            JSON.parse(localStorage.getItem("torrplay.access-token") ?? "null") as {
+              secret: string;
+            } | null
+          )?.secret,
+      );
       const headers = { Authorization: `Bearer ${secret}` };
       expect((await request.get("/api/v1/settings", { headers })).ok()).toBe(true);
 
@@ -2383,7 +2390,10 @@ test.describe("the demo", () => {
     await page.goto("/library");
     await page.evaluate(() => {
       localStorage.setItem("torrplay.profile", "prf_real");
-      localStorage.setItem("torrplay.access-token", "secret");
+      localStorage.setItem(
+        "torrplay.access-token",
+        JSON.stringify({ secret: "secret", id: "atk_real" }),
+      );
     });
 
     await page.goto("/demo");
@@ -2399,7 +2409,7 @@ test.describe("the demo", () => {
       localStorage.getItem("torrplay.profile"),
       localStorage.getItem("torrplay.access-token"),
     ]);
-    expect(kept).toEqual(["prf_real", "secret"]);
+    expect(kept).toEqual(["prf_real", JSON.stringify({ secret: "secret", id: "atk_real" })]);
   });
 
   test("leaves through the menu, back to the real client", async ({ page }) => {

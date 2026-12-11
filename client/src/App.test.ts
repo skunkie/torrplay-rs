@@ -15,7 +15,7 @@ import { location, navigate, replaceQuery } from "./lib/navigation.svelte";
 import { playerChoice } from "./lib/player/choice.svelte";
 import { chooseProfile, resetProfiles } from "./lib/profile.svelte";
 import { addPath, homePath, libraryPath, settingsPath, titlePath } from "./lib/routes";
-import { signIn, signOut } from "./lib/session.svelte";
+import { session, signIn, signOut } from "./lib/session.svelte";
 import { fakeBackend, profile, system, torrent } from "./testing";
 
 const shown = torrent(1);
@@ -68,6 +68,7 @@ afterEach(() => {
   playerChoice.options = undefined;
   signOut();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   navigate(homePath);
 });
 
@@ -441,11 +442,147 @@ it("does not let a dropped file take away what was typed without asking", async 
   expect(location.path).toBe(settingsPath("playback"));
 });
 
+it("keeps a pending menu sign-out ahead of a password change", async () => {
+  signIn({ secret: "old", id: "old-id" });
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const invoke = vi.fn(async (choice: { action: string }) => {
+    if (choice.action === "invalidate") await pending;
+    return null;
+  });
+  playerChoice.supported = true;
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  const remove = vi.fn(async () => new Response(null, { status: 204 }));
+  vi.stubGlobal("fetch", remove);
+  const change = vi.fn(async () => {
+    throw new Error("wrong password");
+  });
+  navigate(settingsPath("security"));
+  render(App, {
+    backend: backend({
+      getPassword: async () => ({
+        updated_at: "2026-01-01T00:00:00Z",
+        links: { self: "/api/v1/password" },
+      }),
+      listAccessTokens: async () => [],
+      setPassword: change,
+    }),
+  });
+  await fireEvent.click(await screen.findByRole("button", { name: "Change password" }));
+  for (const label of ["Current password", "New password", "Repeat the new password"]) {
+    await fireEvent.input(await screen.findByLabelText(label), {
+      target: { value: label === "Current password" ? "old passphrase" : "new passphrase" },
+    });
+  }
+  await fireEvent.click(screen.getByLabelText(/Sign out every device/));
+  const submit = screen.getByRole("button", { name: "Change password" });
+  await fireEvent.click(screen.getByRole("button", { name: "Sign out", hidden: true }));
+  try {
+    expect(submit).toBeDisabled();
+    const form = submit.closest("form");
+    if (!form) throw new Error("Missing password form");
+    await fireEvent.submit(form);
+  } finally {
+    release();
+  }
+  await waitFor(() => expect(session.token).toBeUndefined());
+  expect(remove).toHaveBeenCalledOnce();
+  expect(change).not.toHaveBeenCalled();
+});
+
+it("finishes menu sign-out before a delayed password-change login and revokes its reply", async () => {
+  const invoke = vi.fn(async () => null);
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  signIn({ secret: "old", id: "old-id" });
+  let resolve!: () => void;
+  const pending = new Promise<void>((done) => {
+    resolve = done;
+  });
+  const issue = vi.fn(async () => {
+    await pending;
+    return {
+      secret: "new",
+      id: "new-id",
+      name: "browser",
+      scope: "api" as const,
+      created_at: "2026-01-01T00:00:00Z",
+      expires_at: null,
+      last_used_at: null,
+      links: { self: "/api/v1/access-tokens/new-id" },
+    };
+  });
+  const remove = vi.fn<(request: Request) => Promise<Response>>(
+    async () => new Response(null, { status: 204 }),
+  );
+  vi.stubGlobal("fetch", remove);
+  navigate(settingsPath("security"));
+  render(App, {
+    backend: backend({
+      getPassword: async () => ({
+        updated_at: "2026-01-01T00:00:00Z",
+        links: { self: "/api/v1/password" },
+      }),
+      listAccessTokens: async () => [],
+      setPassword: async () => {},
+      signIn: issue,
+    }),
+  });
+  await fireEvent.click(await screen.findByRole("button", { name: "Change password" }));
+  for (const label of ["Current password", "New password", "Repeat the new password"]) {
+    await fireEvent.input(await screen.findByLabelText(label), {
+      target: { value: label === "Current password" ? "old passphrase" : "new passphrase" },
+    });
+  }
+  await fireEvent.click(screen.getByLabelText(/Sign out every device/));
+  await fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+  await waitFor(() => expect(issue).toHaveBeenCalled());
+  await fireEvent.click(screen.getByRole("button", { name: "Sign out", hidden: true }));
+  await waitFor(() => expect(session.token).toBeUndefined());
+  expect(location.path).toBe("/sign-in");
+  resolve();
+  await waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
+  expect(remove.mock.calls[1]?.[0].url).toContain("/access-tokens/new-id");
+  expect(session.token).toBeUndefined();
+});
+
+it("keeps a single revocation in flight on repeated menu sign-out", async () => {
+  signIn({ secret: "tpa_secret", id: "tok_1" });
+  navigate(homePath);
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  const revoke = vi.fn<(request: Request) => Promise<Response>>(() => pending);
+  vi.stubGlobal("fetch", revoke);
+  render(App, { backend: backend() });
+  const button = await screen.findByRole("button", { name: "Sign out", hidden: true });
+  await fireEvent.click(button);
+  await waitFor(() => expect(revoke).toHaveBeenCalledOnce());
+  expect(button).toBeDisabled();
+  await fireEvent.click(button);
+  finish(new Response(null, { status: 204 }));
+  await waitFor(() => expect(location.path).toBe("/sign-in"));
+  expect(revoke).toHaveBeenCalledOnce();
+  expectDeviceRevocation(revoke.mock.calls[0]?.[0]);
+});
+
 it("signs out without waiting long for a server that does not answer", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   signIn({ secret: "tpa_secret", id: "tok_1" });
   navigate(homePath);
-  render(App, { backend: backend({ deleteAccessToken: () => new Promise(() => {}) }) });
+  vi.stubGlobal(
+    "fetch",
+    (request: Request) =>
+      new Promise((_, reject) => {
+        request.signal.addEventListener("abort", () => reject(request.signal.reason), {
+          once: true,
+        });
+      }),
+  );
+  render(App, { backend: backend() });
 
   await fireEvent.click(await screen.findByRole("button", { name: "Sign out", hidden: true }));
   expect(location.path).toBe(homePath);
@@ -455,18 +592,25 @@ it("signs out without waiting long for a server that does not answer", async () 
   vi.useRealTimers();
 });
 
+function expectDeviceRevocation(request: Request | undefined) {
+  expect(request?.method).toBe("DELETE");
+  expect(request?.url).toContain("/access-tokens/tok_1");
+  expect(request?.headers.get("Authorization")).toBe("Bearer tpa_secret");
+}
+
 it("revokes this device's token on signing out, and signs out even if that fails", async () => {
-  const deleteAccessToken = vi.fn(async () => {
+  const deleteAccessToken = vi.fn<(request: Request) => Promise<Response>>(async () => {
     throw new TypeError("offline");
   });
   signIn({ secret: "tpa_secret", id: "tok_1" });
   navigate(homePath);
-  render(App, { backend: backend({ deleteAccessToken }) });
+  vi.stubGlobal("fetch", deleteAccessToken);
+  render(App, { backend: backend() });
 
   await fireEvent.click(await screen.findByRole("button", { name: "Sign out", hidden: true }));
 
   await waitFor(() => expect(location.path).toBe("/sign-in"));
-  expect(deleteAccessToken).toHaveBeenCalledWith("tok_1");
+  expectDeviceRevocation(deleteAccessToken.mock.calls[0]?.[0]);
 });
 
 it("ends a page with the build, and goes without it when it cannot be read", async () => {
@@ -488,4 +632,23 @@ it("does not read the build on the sign-in page, which has no credential yet", a
   render(App, { props: { backend: backend({ getSystem }) } });
   await tick();
   expect(getSystem).not.toHaveBeenCalled();
+});
+
+it("keeps language and theme available on sign-in and shows Settings after sign-in", async () => {
+  navigate("/sign-in");
+  render(App, { backend: backend() });
+
+  const popover = document.getElementById("app-menu");
+  if (!popover) throw new Error("Missing app menu");
+  const menu = within(popover);
+  expect(menu.getByRole("combobox", { name: en.nav.language, hidden: true })).toBeInTheDocument();
+  expect(menu.getByRole("combobox", { name: en.nav.theme, hidden: true })).toBeInTheDocument();
+  expect(menu.queryByRole("link", { name: en.settings.title, hidden: true })).toBeNull();
+
+  signIn({ secret: "tpa_secret", id: "tok_1" });
+  navigate(homePath);
+  expect(await menu.findByRole("link", { name: en.settings.title, hidden: true })).toHaveAttribute(
+    "href",
+    settingsPath(),
+  );
 });
