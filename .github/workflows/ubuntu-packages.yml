@@ -28,6 +28,45 @@ env:
   RUSTUP_AUTO_INSTALL: "0"
 
 jobs:
+  torrplayer:
+    name: Build and test TorrPlayer
+    # Match the package runners and their libmpv ABI.
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    outputs:
+      artifact-id: ${{ steps.player.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          build-warnings: warn
+          cache-workspaces: player -> ../target/gpui-player
+      - name: Install TorrPlayer build dependencies
+        run: |
+          sudo apt-get -o Acquire::Languages=none update
+          sudo apt-get install -y libmpv-dev libfontconfig1-dev libfreetype-dev \
+            libxcb1-dev libxkbcommon-x11-dev
+      - name: Build TorrPlayer and its renderer
+        run: bash scripts/build-torrplayer-linux.sh target/linux-service-companion
+      - name: Test the GPUI player
+        run: cargo test --release --locked --manifest-path player/Cargo.toml --target-dir target/gpui-player
+      - name: Upload TorrPlayer and its renderer
+        id: player
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: torrplayer-ubuntu-24.04-${{ inputs.arch }}
+          path: |
+            target/linux-service-companion/torrplayer
+            target/linux-service-companion/torrplay-mpv-surface
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          overwrite: ${{ github.run_attempt > 1 }}
+
   ubuntu-service-build:
     name: Build the service executable
     # Match the oldest supported Ubuntu package targets (ADR 13).
@@ -90,7 +129,7 @@ jobs:
 
   service-package:
     name: Build and test the service packages
-    needs: ubuntu-service-build
+    needs: [ubuntu-service-build, torrplayer]
     if: inputs.references-ready
     # The oldest supported system, as ADR 13 decides: a binary needs the C
     # library and WebKitGTK it was linked against or newer.
@@ -109,9 +148,7 @@ jobs:
           cache-on-failure: false
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           build-warnings: warn
-          cache-workspaces: |
-            desktop -> target/client
-            player -> ../target/gpui-player
+          cache-workspaces: desktop -> target/client
       - name: Install WebKitGTK and reference check tools
         run: |
           # Packaging does not use translated package descriptions.
@@ -135,8 +172,13 @@ jobs:
       - name: Build the client
         working-directory: desktop
         run: cargo build --release --locked --no-default-features --features service-player --target-dir target/client
-      - name: Build TorrPlayer for the service client
-        run: bash scripts/build-torrplayer-linux.sh target/linux-service-companion
+      - name: Download TorrPlayer and its renderer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.torrplayer.outputs.artifact-id }}
+          path: target/linux-service-companion
+      - name: Restore TorrPlayer executable permissions
+        run: chmod +x target/linux-service-companion/{torrplayer,torrplay-mpv-surface}
       - name: Install cargo-deb
         run: |
           toolchain="$(rustup show active-toolchain)"
@@ -185,7 +227,7 @@ jobs:
 
   application-package:
     name: Build and test the application packages
-    needs: ubuntu-service-build
+    needs: [ubuntu-service-build, torrplayer]
     # The oldest supported system, as ADR 13 decides.
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
@@ -202,9 +244,7 @@ jobs:
           cache-on-failure: false
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           build-warnings: warn
-          cache-workspaces: |
-            desktop
-            player -> ../target/gpui-player
+          cache-workspaces: desktop
       # Ubuntu 24.04 names WebKit's WebDriver webkit2gtk-driver, as Debian does;
       # later releases call it webkitgtk-webdriver.
       - name: Install WebKitGTK and what the smoke test drives it with
@@ -231,6 +271,11 @@ jobs:
           path: target/release
       - name: Restore the service executable permission
         run: chmod +x target/release/torrplay
+      - name: Download TorrPlayer and its renderer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.torrplayer.outputs.artifact-id }}
+          path: target/linux-service-companion
       - name: Install the Tauri CLI
         run: python3 scripts/install-tauri-cli.py
       - name: Download the package notices
@@ -247,9 +292,7 @@ jobs:
           TORRPLAY_NOTICES_FILE: target/package-notices/${{ inputs.arch == 'arm64' && 'aarch64' || inputs.arch }}-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt
         run: |
           scripts/build-application-linux.sh target/debian/torrplay.deb \
-            target/appimage/torrplay.AppImage target/release/torrplay
-      - name: Test the GPUI player
-        run: cargo test --release --locked --manifest-path player/Cargo.toml --target-dir target/gpui-player
+            target/appimage/torrplay.AppImage target/release/torrplay target/linux-service-companion
       # The runner is disposable, so the test installs the package on it.
       - name: Install and check the package
         run: scripts/test-application-deb.sh --keep target/debian/torrplay.deb

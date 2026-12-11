@@ -15,22 +15,30 @@
 # distribution's source indexes for the installed mpv. DEB and APPIMAGE
 # are the packages to write. Pass TORRPLAY to use a prebuilt release service
 # executable for the same target, with the default features and web bundle.
-# Otherwise the script builds it. Set TORRPLAY_NOTICES_FILE to package a
-# prebuilt third-party notice for this target.
+# Otherwise the script builds it. Pass TORRPLAYER_DIR after TORRPLAY to reuse
+# the prebuilt player and renderer for the same target. Without that directory,
+# the script builds both. Set TORRPLAY_NOTICES_FILE to package a prebuilt
+# third-party notice for this target.
 #
 #   scripts/build-application-linux.sh target/debian/torrplay.deb target/appimage/torrplay.AppImage
 
 set -euo pipefail
 
-if [[ $# -lt 2 || $# -gt 3 ]]; then
-  echo "usage: $0 DEB APPIMAGE [TORRPLAY]" >&2
+if [[ $# -lt 2 || $# -gt 4 ]]; then
+  echo "usage: $0 DEB APPIMAGE [TORRPLAY [TORRPLAYER_DIR]]" >&2
   exit 2
 fi
 out=$1
 appimage_out=$2
-if [[ $# -eq 3 && ! ( -f $3 && -x $3 ) ]]; then
+if [[ $# -ge 3 && ! ( -f $3 && -x $3 ) ]]; then
   echo "not an executable service binary: $3" >&2
   exit 1
+fi
+if [[ $# -eq 4 ]]; then
+  if [[ ! -d $4 || ! -f $4/torrplayer || ! -f $4/torrplay-mpv-surface ]]; then
+    echo "expected torrplayer and torrplay-mpv-surface in: $4" >&2
+    exit 1
+  fi
 fi
 torrplay_binary=${3:-target/release/torrplay}
 mpv_source_out="${appimage_out%.AppImage}.mpv-source.tar"
@@ -71,7 +79,12 @@ fi
 if [[ $# -eq 2 ]]; then
   cargo build --release --locked -p torrplay --target-dir target
 fi
-bash scripts/build-torrplayer-linux.sh desktop/binaries "-$target"
+if [[ $# -eq 4 ]]; then
+  install -Dm755 "$4/torrplayer" "desktop/binaries/torrplayer-$target"
+  install -Dm755 "$4/torrplay-mpv-surface" "desktop/binaries/torrplay-mpv-surface-$target"
+else
+  bash scripts/build-torrplayer-linux.sh desktop/binaries "-$target"
+fi
 sidecar="desktop/binaries/torrplay-$target"
 if [[ ! $torrplay_binary -ef $sidecar ]]; then
   cp -- "$torrplay_binary" "$sidecar"
