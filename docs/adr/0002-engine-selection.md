@@ -6,9 +6,8 @@ SPDX-License-Identifier: MIT
 
 # 2. Torrent engine selection
 
-- Status: accepted. TorrPlay uses librqbit from the `torrplay/patches`
-  branch of the skunkie/rqbit fork, with the patches the
-  [capability report](#capability-report) lists.
+- Status: accepted. TorrPlay uses the skunkie/rqbit fork with the
+  [TorrPlay patch set](#patch-set).
 - Date: 2026-10-19
 
 ## Context
@@ -270,11 +269,12 @@ or `librqbit` manifest since the release, so `Cargo.lock` must record the
 Git source and revision. Any engine patches start from this revision.
 Return to a crates.io release once one contains these fixes.
 
-The patches live on the `torrplay/patches` branch of the
-[skunkie/rqbit](https://github.com/skunkie/rqbit) fork, cut from that
-revision with one commit per patch. TorrPlay pins
-`64fb1c38a4bb6740120d6cb6e33d7fa5c2f71e00` from that branch.
-`docs/development.md` describes how to update the pin.
+TorrPlay pins a commit in the [skunkie/rqbit](https://github.com/skunkie/rqbit)
+fork that includes the [patch set](#patch-set) and
+[tracker patch](#tracker-patch) below. The root `Cargo.toml` records the
+pinned revision.
+The [development guide](../development.md#updating-the-librqbit-fork)
+describes how to update the pin.
 
 ## Upstream work after 9.0.1
 
@@ -466,12 +466,12 @@ number of rounds and fails when nothing is evictable.
   the cache with pieces nothing could evict, and the failed write failed
   the torrent. The adapter adds memory torrents paused, attaches them, and
   then starts them.
-- **Starting a torrent as its initial check ends fails it.** librqbit
-  clears its check-running flag before it switches the torrent to paused,
-  and a start in between runs a second check, which finds the storage
-  already taken and fails the torrent. The adapter starts a torrent only
-  after `wait_until_initialized`; the upstream fix is to clear the flag
-  under the state lock.
+- **Starting a torrent as its initial check ended could fail it.** The
+  spike found that librqbit cleared its check-running flag before switching
+  the torrent to paused. Starting in that gap began a second check, which
+  found the storage already taken and failed the torrent. The adapter
+  waits for `wait_until_initialized` before starting a torrent. The
+  [tracker patch](#tracker-patch) also closes the race in the engine.
 - **No lock-order inversion** shows: four readers of two torrents that
   evict each other's pieces, two passes each, finish byte for byte, each
   read within its bound.
@@ -628,7 +628,7 @@ outside the prototype's scope.
 
 ### Patch set
 
-The fork's `torrplay/patches` branch holds 35 commits on upstream
+The baseline through `64fb1c38` has 35 commits on upstream
 `57e95d16`, each small enough to propose on its own:
 
 | Commit | Patch | Purpose |
@@ -660,14 +660,26 @@ The fork's `torrplay/patches` branch holds 35 commits on upstream
 | `eee77015` | Fix | Rebind the DHT UDP socket after a macOS receive returns `EADDRNOTAVAIL`. A regression test verifies that an active peer search sends a fresh query and receives its reply after the rebind |
 | `64fb1c38` | Fix | Log individual DHT receive failures at debug level and warn once when recovery requires repeated retries, with a regression test for the warning threshold and backoff reset |
 
-Two more patches remain candidates. Setting `TCP_NODELAY` on peer sockets
-cut the time to first byte after a reconnect from about 43 ms to about
-1 ms on loopback (ADR 3). Keeping a check-running flag until the state lock
-switches the torrent would fix the start-during-check race that E3 avoids
-in the adapter. Keeping peers while idle, once thought unneeded as P5,
-became P8: the milestone 5 benchmark found a torrent without streams losing
-its peers to their idle timeouts, and its first stream waiting seconds for
-librqbit's reconnect backoff.
+Keeping peers while idle, once thought unneeded as P5, became P8. The
+milestone 5 benchmark found that a torrent without streams lost its peers
+to idle timeouts and that its first stream waited seconds for librqbit's
+reconnect backoff.
+
+#### Tracker patch
+
+The tracker patch gates additional announces on verified public metadata,
+applies changes to running public torrents, and prevents removed torrents
+from picking up a restored library's tracker list. It also redacts
+tracker diagnostics, omits the redirect `Referer`, and bounds the cadence
+of regular HTTP announces. It keeps the initial-check flag set until the
+torrent state lock is held, closing the start-during-check race described
+in E3. See [Settings](../lifecycle.md#settings) for current tracker behavior.
+
+#### Remaining patch candidate
+
+Setting `TCP_NODELAY` on peer sockets remains a candidate. It cut the time
+to first byte after a reconnect from about 43 ms to about 1 ms on loopback
+(ADR 3).
 
 ### Milestone 2 scenarios
 

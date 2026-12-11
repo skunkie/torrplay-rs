@@ -17,6 +17,13 @@ SPDX-License-Identifier: MIT
 
 These override a stored setting for this run only:
 
+**\--additional-tracker** *URL*
+:   Replaces the saved additional tracker list for this run. Repeat for up
+    to eight distinct HTTP, HTTPS, or UDP URLs. Torrents use them after
+    their metadata verifies they are public. UDP announces use only the
+    host and port. Include a nonzero port. Leave out URLs containing
+    passwords or access tokens.
+
 **\--log-level** *LEVEL*
 :   **error**, **warn**, **info**, **debug**, or **trace**, instead of the
     *log_level* setting.
@@ -26,8 +33,8 @@ These override a stored setting for this run only:
     *log_level* setting, for diagnosing the engine.
 
 **\--no-dht**
-:   Disables DHT for this run and finds peers through trackers only. Use
-    the API to change the stored *dht_enabled* setting.
+:   Turns DHT off for this run. Use the API to change the stored
+    *dht_enabled* setting.
 
 **-h**, **\--help**
 :   Prints the usage and exits.

@@ -534,6 +534,8 @@ fn settings(explicit: &Explicit) -> api::BackupSettings {
         dlna_enabled: explicit.dlna_enabled,
         dlna_name: explicit.dlna_name.clone(),
         dht_enabled: explicit.dht_enabled,
+        additional_trackers: (!explicit.additional_trackers.is_empty())
+            .then(|| explicit.additional_trackers.clone()),
         log_level: explicit.log_level.map(|level| match level {
             LogLevel::Error => api::LogLevel::Error,
             LogLevel::Warn => api::LogLevel::Warn,
@@ -1001,6 +1003,7 @@ impl Checker<'_> {
             dlna_enabled: given.dlna_enabled,
             dlna_name: given.dlna_name.clone(),
             dht_enabled: given.dht_enabled,
+            additional_trackers: given.additional_trackers.clone().unwrap_or_default(),
             log_level: given
                 .log_level
                 .as_ref()

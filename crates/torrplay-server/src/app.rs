@@ -850,6 +850,7 @@ impl<E: Engine> App<E> {
             tracing::error!(%error, "the engine did not apply the stored settings");
         }
         self.set_settings(stored);
+        self.apply_additional_trackers();
         self
     }
 
@@ -1002,6 +1003,11 @@ impl<E: Engine> App<E> {
             // Turned off, the media server forgets its control points.
             server.subscriptions.clear();
         }
+    }
+
+    pub(crate) fn apply_additional_trackers(&self) {
+        self.engine
+            .set_additional_trackers(&self.settings().explicit.additional_trackers);
     }
 
     /// Registers the torrents the store held at startup, in creation order,
@@ -1199,6 +1205,8 @@ impl<E: Engine> App<E> {
             if let Err(error) = app.apply_dht().await {
                 tracing::error!(%error, "the DHT could not follow the restored settings");
             }
+            // The restored trackers belong to the replacement library.
+            app.apply_additional_trackers();
             let count = torrents.len();
             match app.restore(torrents).await {
                 Ok(()) => {

@@ -374,6 +374,9 @@ pub trait Engine: Send + Sync + 'static {
     /// changes nothing.
     fn apply_settings(&self, settings: &Settings) -> Result<(), EngineError>;
 
+    /// Applies the operator's stored extra trackers to public torrents.
+    fn set_additional_trackers(&self, _trackers: &[String]) {}
+
     /// Turns the DHT on or off, before the engine starts or while it runs.
     /// Turning it off ends every torrent's DHT search at once, while their
     /// trackers and connected peers remain; turning it on serves torrents

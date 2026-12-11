@@ -68,6 +68,7 @@ export const en = {
   },
   settings: {
     title: "Settings",
+    loadFailed: "Settings could not be loaded.",
     sections: {
       playback: "Playback and cache",
       network: "Network and DLNA",
@@ -85,6 +86,8 @@ export const en = {
       dlna: "DLNA",
     },
     units: { mib: "MiB", seconds: "s", minutes: "min", days: "days" },
+    invalidTrackers:
+      "Enter up to eight distinct HTTP, HTTPS, or UDP URLs, each up to 1,024 characters. Omit whitespace, usernames, passwords, and fragments. UDP URLs need a nonzero port and must differ by host or port.",
     fields: {
       cache_capacity_bytes: {
         label: "Memory for pieces",
@@ -134,9 +137,13 @@ export const en = {
         label: "Peers per torrent",
         hint: "Applies to a torrent when it starts.",
       },
+      additional_trackers: {
+        label: "Additional trackers",
+        hint: "Enter one URL per line. UDP announces use only the host and port. Settings and backups store the full URLs. Leave out URLs that contain passwords or access tokens.",
+      },
       dht_enabled: {
         label: "Find peers through DHT",
-        hint: "Finds peers without a tracker. Turning it on applies to a torrent when it starts. Private torrents never use it.",
+        hint: "Finds peers without a tracker. Turning it on applies when a torrent starts. TorrPlay can use DHT before a magnet’s metadata arrives and stops DHT discovery if the torrent is private.",
       },
       dlna_enabled: {
         label: "Share with TVs over DLNA",
@@ -147,6 +154,9 @@ export const en = {
         hint: "How TVs list this TorrPlay.",
       },
     },
+    trackersApply: "Changes apply to running public torrents when you save.",
+    trackersOverride:
+      "TorrPlay is using the command-line list for this run. Your saved list takes effect at a later start without the option.",
     dhtOverride: "The --no-dht option keeps it off for this run.",
     range: (min: number, max: number) => `Enter a whole number from ${min} to ${max}.`,
     changes: (count: number) =>
@@ -516,7 +526,8 @@ export const en = {
     downloadTitle: "Download a backup",
     downloadBody:
       "Torrents, profiles, progress, and settings in one zip file. Downloaded files and the password are not in it.",
-    downloadSecret: "Keep it private: torrent files can hold private trackers’ credentials.",
+    downloadSecret:
+      "Keep the archive private. Tracker URLs in settings and torrent sources can contain passwords or access tokens.",
     download: "Download",
     downloading: "Preparing…",
     restoreTitle: "Restore from a backup",

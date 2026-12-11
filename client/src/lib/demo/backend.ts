@@ -26,6 +26,7 @@ import { IMAGE_TYPES } from "../limits";
 import { LOG_LEVELS } from "../logs";
 import { parseMagnet } from "../magnet";
 import { rankedTorrents } from "../search";
+import { validAdditionalTrackers } from "../settings";
 import {
   accessTokenFixtures,
   DEMO_RUN,
@@ -1827,6 +1828,12 @@ export function demoBackend(now: () => number = Date.now): Backend {
           "precondition-failed",
           "The settings have changed since they were read.",
         );
+      }
+      if (patch.additional_trackers && !validAdditionalTrackers(patch.additional_trackers)) {
+        throw refused(422, "validation-failed", "The body is invalid.", {
+          title: "Validation failed",
+          errors: [{ pointer: "/additional_trackers", detail: "Invalid additional tracker list." }],
+        });
       }
       const at = now();
       advanceTransfers(at);

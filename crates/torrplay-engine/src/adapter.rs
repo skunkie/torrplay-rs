@@ -136,8 +136,10 @@ pub struct NetworkConfig {
     /// The nodes the DHT bootstraps from, or `None` for librqbit's public
     /// routers.
     pub dht_bootstrap: Option<Vec<String>>,
-    /// Whether trackers named by torrents and magnet URIs are contacted.
+    /// Whether the engine contacts source trackers and configured additional trackers.
     pub trackers: bool,
+    /// Operator-configured trackers for torrents with verified public metadata.
+    pub additional_trackers: HashSet<url::Url>,
     /// Peers every torrent connects to, besides those DHT and trackers
     /// find. Tests use it to reach local seeders.
     pub initial_peers: Vec<SocketAddr>,
@@ -152,6 +154,7 @@ impl NetworkConfig {
             dht: true,
             dht_bootstrap: None,
             trackers: true,
+            additional_trackers: HashSet::new(),
             initial_peers: Vec::new(),
         }
     }
@@ -165,6 +168,7 @@ impl NetworkConfig {
             dht: false,
             dht_bootstrap: Some(Vec::new()),
             trackers: false,
+            additional_trackers: HashSet::new(),
             initial_peers: peers,
         }
     }
@@ -355,6 +359,7 @@ pub struct LibrqbitEngine {
     /// Whether the session runs a DHT, which `start` reads and `set_dht`
     /// changes; the lock serializes them, since both await the session.
     dht_enabled: tokio::sync::Mutex<bool>,
+    additional_trackers: Mutex<HashSet<url::Url>>,
     /// Every reader's waits for missing pieces.
     piece_waits: Arc<PieceWaitRecorder>,
 }
@@ -543,6 +548,7 @@ impl LibrqbitEngine {
             torrents: Mutex::new(HashMap::new()),
             trust_bitfields: std::sync::atomic::AtomicBool::new(true),
             dht_enabled: tokio::sync::Mutex::new(config.network.dht),
+            additional_trackers: Mutex::new(config.network.additional_trackers.clone()),
             piece_waits: Arc::default(),
             config,
         })
@@ -619,6 +625,11 @@ impl LibrqbitEngine {
             cache,
             session,
         });
+        let trackers = self
+            .additional_trackers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        running.session.set_trackers(trackers.clone());
         *self.lock_phase() = Phase::Ready(running);
         drop(tunables);
         Ok(())
@@ -1702,6 +1713,23 @@ fn oversized_piece(piece_length: u32, capacity: u64) -> String {
 
 impl Engine for LibrqbitEngine {
     type Reader = RangeReader;
+
+    fn set_additional_trackers(&self, trackers: &[String]) {
+        if !self.config.network.additional_trackers.is_empty() {
+            return;
+        }
+        let mut configured = self
+            .additional_trackers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *configured = trackers
+            .iter()
+            .filter_map(|url| torrplay_core::settings::parse_additional_tracker(url))
+            .collect();
+        if let Phase::Ready(running) = &*self.lock_phase() {
+            running.session.set_trackers(configured.clone());
+        }
+    }
 
     fn apply_settings(&self, settings: &Settings) -> Result<(), EngineError> {
         let (tunables, running, resized) = {

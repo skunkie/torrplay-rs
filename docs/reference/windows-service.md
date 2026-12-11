@@ -80,8 +80,9 @@ To remove the password:
     .\torrplay.exe password remove --data-dir $data
 
 To create a backup in your user profile, choose an unused file name.
-TorrPlay refuses to overwrite an existing backup. Keep the archive private
-because its torrent metadata can contain private tracker passkeys:
+TorrPlay refuses to overwrite an existing backup. Keep the archive
+private. Tracker URLs in saved settings and torrent sources can contain
+passwords or access tokens.
 
     $backup = Join-Path $env:USERPROFILE 'torrplay-backup.zip'
     .\torrplay.exe backup create --output $backup --data-dir $data

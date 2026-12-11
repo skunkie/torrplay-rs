@@ -25,7 +25,7 @@ use crate::images::{self, Images};
 use crate::{StoreError, StoredTorrent};
 
 /// The schema version this build creates and migrates to.
-pub(crate) const VERSION: u32 = 20;
+pub(crate) const VERSION: u32 = 21;
 
 /// The schema at each version, applied in order to reach the next one.
 const MIGRATIONS: [&str; VERSION as usize] = [
@@ -298,6 +298,8 @@ const MIGRATIONS: [&str; VERSION as usize] = [
     // Version 20: temporary-torrent grace, with NULL for the default.
     "ALTER TABLE settings ADD COLUMN temporary_grace_seconds INTEGER
         CHECK (temporary_grace_seconds BETWEEN 0 AND 86400);",
+    // Version 21: the configured list of extra tracker announce URLs.
+    "ALTER TABLE settings ADD COLUMN additional_trackers TEXT NOT NULL DEFAULT '[]';",
 ];
 
 /// Opens the database at `path`, takes its lock, and migrates it.
@@ -576,7 +578,7 @@ pub(crate) fn settings(connection: &Connection) -> Result<Stored, StoreError> {
             "SELECT version, piece_wait_seconds, idle_reader_timeout_seconds, idle_reader_limit_per_torrent,
                     idle_reader_limit, drain_period_seconds, peer_limit, cache_capacity_bytes,
                     temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit, temporary_progress_seconds,
-                    background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, log_level
+                    background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, log_level, additional_trackers
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -591,6 +593,7 @@ pub(crate) fn settings(connection: &Connection) -> Result<Stored, StoreError> {
                     row.get::<_, Option<String>>(others + 2)?,
                     row.get::<_, Option<bool>>(others + 3)?,
                     row.get::<_, Option<String>>(others + 4)?,
+                    row.get::<_, String>(others + 5)?,
                 );
                 Ok((row.get::<_, i64>(0)?, values, switches))
             },
@@ -599,7 +602,14 @@ pub(crate) fn settings(connection: &Connection) -> Result<Stored, StoreError> {
     let Some((
         version,
         values,
-        (background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, log_level),
+        (
+            background_downloads_enabled,
+            dlna_enabled,
+            dlna_name,
+            dht_enabled,
+            log_level,
+            additional_trackers,
+        ),
     )) = row
     else {
         return Ok(Stored::default());
@@ -618,6 +628,8 @@ pub(crate) fn settings(connection: &Connection) -> Result<Stored, StoreError> {
         dlna_name,
         dht_enabled,
         log_level,
+        additional_trackers: serde_json::from_str(&additional_trackers)
+            .map_err(|_| corrupt("the additional tracker list"))?,
         ..Explicit::default()
     };
     for (bounds, value) in settings::ALL.iter().zip(values) {
@@ -675,8 +687,8 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
                                temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit,
                                temporary_progress_seconds,
                                background_downloads_enabled, dlna_enabled, dlna_name,
-                               dht_enabled, log_level)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                               dht_enabled, log_level, additional_trackers)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT (id) DO UPDATE SET
              version = excluded.version,
              piece_wait_seconds = excluded.piece_wait_seconds,
@@ -694,7 +706,8 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
              dlna_enabled = excluded.dlna_enabled,
              dlna_name = excluded.dlna_name,
              dht_enabled = excluded.dht_enabled,
-             log_level = excluded.log_level",
+             log_level = excluded.log_level,
+             additional_trackers = excluded.additional_trackers",
         rusqlite::params![
             version,
             piece_wait,
@@ -712,7 +725,9 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
             explicit.dlna_enabled,
             explicit.dlna_name,
             explicit.dht_enabled,
-            explicit.log_level.map(settings::LogLevel::as_str)
+            explicit.log_level.map(settings::LogLevel::as_str),
+            serde_json::to_string(&explicit.additional_trackers)
+                .map_err(|_| StoreError::Corrupt("the additional tracker list".into()))?
         ],
     )?;
     Ok(())

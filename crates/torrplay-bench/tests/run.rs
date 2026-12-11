@@ -56,6 +56,7 @@ async fn a_trace_runs_against_torrplay_through_the_local_tracker() -> anyhow::Re
             dht: false,
             dht_bootstrap: Some(Vec::new()),
             trackers: true,
+            additional_trackers: Default::default(),
             initial_peers: Vec::new(),
         },
     );
@@ -72,7 +73,7 @@ async fn a_trace_runs_against_torrplay_through_the_local_tracker() -> anyhow::Re
         torrplay::ServeOptions {
             overrides: torrplay::Overrides {
                 dht_enabled: Some(false),
-                log_level: None,
+                ..torrplay::Overrides::default()
             },
             ..torrplay::ServeOptions::default()
         },

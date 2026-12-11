@@ -27,6 +27,7 @@ SPDX-License-Identifier: MIT
     loaded: boolean;
     /** Whether a command-line option keeps the DHT off for this run. */
     dhtOverridden: boolean;
+    trackersOverridden: boolean;
     /** How many settings differ from those stored. */
     changes: number;
     /** What is wrong with what was typed, which holds back saving. */
@@ -50,6 +51,7 @@ SPDX-License-Identifier: MIT
     draft,
     loaded,
     dhtOverridden,
+    trackersOverridden,
     changes,
     problems,
     fieldErrors,
@@ -88,6 +90,7 @@ SPDX-License-Identifier: MIT
   }
 
   function problemText(problem: SettingProblem): string {
+    if (problem.kind === "trackers") return t().settings.invalidTrackers;
     return problem.kind === "range"
       ? t().settings.range(problem.min, problem.max)
       : t().common.nameRequired;
@@ -101,70 +104,108 @@ SPDX-License-Identifier: MIT
   {@const problem = problems[field.key]}
   {@const refused = fieldErrors[field.key]}
   {@const overridden = field.key === "dht_enabled" && dhtOverridden}
-  <div class="flex items-center gap-4 border-t border-empty py-3.5 md:gap-6">
-    <div class="flex min-w-0 grow flex-col gap-0.5">
-      <label for="setting-{field.key}" class="font-semibold">{label.label}</label>
-      <p id={hintId} class="text-meta text-text-muted">
-        {label.hint}
-        {#if overridden}
-          <span class="block text-arriving-text">{t().settings.dhtOverride}</span>
-        {/if}
-      </p>
-      {#if problem}
-        <InlineError id={errorId} message={problemText(problem)} />
-      {:else if refused}
-        <InlineError id={errorId} message={refused} />
-      {/if}
-    </div>
-    <div class="flex shrink-0 items-center gap-2">
-      {#if field.kind === "toggle"}
-        <!-- An override states what is in effect, not what is stored. -->
-        {@const on = !overridden && draft[field.key] === true}
-        <button
-          id="setting-{field.key}"
-          type="button"
-          role="switch"
-          aria-label={label.label}
-          aria-checked={on}
-          aria-describedby={hintId}
-          disabled={overridden}
-          class="relative h-7 w-11 cursor-pointer rounded-full disabled:cursor-default disabled:opacity-50 {on
-            ? 'bg-accent'
-            : 'bg-empty'}"
-          onclick={() => onchange(field.key, !on)}
-        >
-          <span
-            class="absolute top-0.75 size-5.5 rounded-full {on
-              ? 'left-4.75 bg-on-accent'
-              : 'left-0.75 bg-text'}"
-          ></span>
-        </button>
-      {:else}
-        {@const unit = unitOf(field)}
-        <!-- One width and one right edge for every field, whatever its unit. -->
-        <div
-          class="flex field w-27 items-center gap-1.5 outline-focus focus-within:outline-3 focus-within:outline-offset-2 md:w-37"
-        >
-          <input
-            id="setting-{field.key}"
-            type="text"
-            inputmode={field.kind === "number" ? "numeric" : "text"}
-            maxlength={field.kind === "text" ? field.maxLength : undefined}
-            aria-describedby={[hintId, unit && `${hintId}-unit`, (problem || refused) && errorId]
-              .filter(Boolean)
-              .join(" ")}
-            aria-invalid={problem !== undefined || refused !== undefined}
-            value={draft[field.key]}
-            class="w-full min-w-0 grow bg-transparent text-right outline-none"
-            oninput={(event) => onchange(field.key, event.currentTarget.value)}
-          />
-          {#if unit}
-            <span id="{hintId}-unit" class="shrink-0 text-meta text-text-muted">{unit}</span>
+  {#if field.kind === "trackers"}
+    {@const value = String(draft[field.key] ?? "")}
+    {@const trackerField =
+      "col-start-1 row-start-1 field h-auto min-w-0 w-full py-3 whitespace-pre-wrap wrap-anywhere"}
+    <div class="flex flex-col gap-2 border-t border-empty py-3.5">
+      <div class="flex flex-col gap-0.5">
+        <label for="setting-{field.key}" class="font-semibold">{label.label}</label>
+        <p id={hintId} class="text-meta text-text-muted">
+          {label.hint}
+          {#if trackersOverridden}
+            <span class="block text-arriving-text">{t().settings.trackersOverride}</span>
+          {:else}
+            <span class="block">{t().settings.trackersApply}</span>
           {/if}
-        </div>
-      {/if}
+        </p>
+        {#if problem}
+          <InlineError id={errorId} message={problemText(problem)} />
+        {:else if refused}
+          <InlineError id={errorId} message={refused} />
+        {/if}
+      </div>
+      <div class="grid grid-cols-1">
+        <!-- The hidden copy sizes the grid row and counts a trailing empty line. -->
+        <div aria-hidden="true" class="{trackerField} invisible">{value + "\u200b"}</div>
+        <textarea
+          id="setting-{field.key}"
+          rows="3"
+          spellcheck={false}
+          autocapitalize="off"
+          aria-describedby={problem || refused ? `${hintId} ${errorId}` : hintId}
+          aria-invalid={problem !== undefined || refused !== undefined}
+          {value}
+          class="{trackerField} resize-none overflow-hidden"
+          oninput={(event) => onchange(field.key, event.currentTarget.value)}></textarea>
+      </div>
     </div>
-  </div>
+  {:else}
+    <div class="flex items-center gap-4 border-t border-empty py-3.5 md:gap-6">
+      <div class="flex min-w-0 grow flex-col gap-0.5">
+        <label for="setting-{field.key}" class="font-semibold">{label.label}</label>
+        <p id={hintId} class="text-meta text-text-muted">
+          {label.hint}
+          {#if overridden}
+            <span class="block text-arriving-text">{t().settings.dhtOverride}</span>
+          {/if}
+        </p>
+        {#if problem}
+          <InlineError id={errorId} message={problemText(problem)} />
+        {:else if refused}
+          <InlineError id={errorId} message={refused} />
+        {/if}
+      </div>
+      <div class="flex shrink-0 items-center gap-2">
+        {#if field.kind === "toggle"}
+          <!-- An override states what is in effect, not what is stored. -->
+          {@const on = !overridden && draft[field.key] === true}
+          <button
+            id="setting-{field.key}"
+            type="button"
+            role="switch"
+            aria-label={label.label}
+            aria-checked={on}
+            aria-describedby={hintId}
+            disabled={overridden}
+            class="relative h-7 w-11 cursor-pointer rounded-full disabled:cursor-default disabled:opacity-50 {on
+              ? 'bg-accent'
+              : 'bg-empty'}"
+            onclick={() => onchange(field.key, !on)}
+          >
+            <span
+              class="absolute top-0.75 size-5.5 rounded-full {on
+                ? 'left-4.75 bg-on-accent'
+                : 'left-0.75 bg-text'}"
+            ></span>
+          </button>
+        {:else}
+          {@const unit = unitOf(field)}
+          <!-- One width and one right edge for every field, whatever its unit. -->
+          <div
+            class="flex field w-27 items-center gap-1.5 outline-focus focus-within:outline-3 focus-within:outline-offset-2 md:w-37"
+          >
+            <input
+              id="setting-{field.key}"
+              type="text"
+              inputmode={field.kind === "number" ? "numeric" : "text"}
+              maxlength={field.kind === "text" ? field.maxLength : undefined}
+              aria-describedby={[hintId, unit && `${hintId}-unit`, (problem || refused) && errorId]
+                .filter(Boolean)
+                .join(" ")}
+              aria-invalid={problem !== undefined || refused !== undefined}
+              value={draft[field.key]}
+              class="w-full min-w-0 grow bg-transparent text-right outline-none"
+              oninput={(event) => onchange(field.key, event.currentTarget.value)}
+            />
+            {#if unit}
+              <span id="{hintId}-unit" class="shrink-0 text-meta text-text-muted">{unit}</span>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/if}
 {/snippet}
 
 <SettingsShell {section} {current} {marked}>
@@ -224,7 +265,7 @@ SPDX-License-Identifier: MIT
             type="submit"
             form="settings-form"
             class="btn btn-primary"
-            disabled={busy || invalid}
+            disabled={busy || invalid || Boolean(loadError)}
           >
             {t().common.save}
           </button>

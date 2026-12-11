@@ -435,6 +435,7 @@ export function settingsFixture(): Settings {
     dlna_enabled: false,
     dlna_name: "TorrPlay",
     dht_enabled: true,
+    additional_trackers: [],
     log_level: "info",
     overrides: {},
     links: { self: "/api/v1/settings" },
