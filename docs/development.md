@@ -2200,9 +2200,9 @@ from its directory.
 Each index job pulls the assembled image through a disposable registry on
 its native architecture. These jobs use no publishing credentials.
 
-The build-only workflow ends with the verified OCI artifacts. The
-publication rehearsals will be added alongside the GHCR workflow as
-described in [ADR 18](adr/0018-docker-delivery.md#ci-and-publication).
+The regular **CI** workflow ends with the verified OCI artifacts. The
+[Docker release workflow](#publishing-docker-images) uses the same native
+jobs for build-only publication rehearsals and tagged releases.
 
 `ubuntu-sources.tsv` lists the installed binary packages, architectures,
 versions, and exact corresponding Ubuntu source packages and versions.
@@ -2247,6 +2247,41 @@ same disk data.
 It needs rootful Linux Docker Engine, curl, jq, and Python. CI also runs
 the bridge isolation test on a disposable runner and verifies the OCI
 index through a local registry on both native architectures.
+
+### Publishing Docker images
+
+Run **Docker release** manually to exercise publication against a
+disposable registry. Pull requests changing the release workflow or its
+scripts also run the rehearsal. The workflow calls **CI** at that ref, verifies
+both native index records and the matching image archives, and rehearses
+publishing the index, retrieving its attachments, and resuming a pending
+step after tagging. It also checks that publication preserves a conflicting
+Docker manifest list. Rehearsals use read-only GitHub permissions.
+
+For a release, push a stable tag of the form `vX.Y.Z` in
+`skunkie/torrplay-rs`. Both tested executables must report `X.Y.Z`.
+The workflow runs **CI** at the tagged commit and saves the two tested
+Ubuntu inventories in the release record artifact linked from the job
+summary. Use those inventories to make the matching sources available,
+then approve the pending deployment to the `docker-release` environment.
+That environment must have a required reviewer. The job checks for this
+rule before uploading any blobs to `ghcr.io/skunkie/torrplay-rs`.
+
+The workflow publishes the tested bytes, verifies each platform SBOM, and
+retrieves and verifies the signed provenance from GHCR before assigning
+the version tag. It then prepares a draft GitHub release with the OCI
+index digest and verification commands.
+
+If GHCR creates a private package on the first digest upload, set its
+visibility to public in GitHub package settings after verifying access to
+the sources, then rerun the failed jobs. The workflow requires anonymous
+pulls of both platform manifests before assigning the tag.
+
+If publication fails, rerun the failed jobs in the same workflow run.
+Keep the successful preparation job and its artifacts so publication
+reuses the saved release record and its artifact IDs. The workflow
+checks an existing version tag against the saved index before continuing.
+Review the draft notes before announcing the release.
 
 ### Running the Docker image
 

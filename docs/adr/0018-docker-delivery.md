@@ -198,7 +198,7 @@ password. Keep DLNA routes out of public reverse proxy configurations. See
    manifest for the runner's architecture. The build-only workflow ends
    with the verified OCI artifacts. Add publication rehearsals alongside
    the GHCR workflow.
-3. In the successor repository, accept stable release tags of the form
+3. In `skunkie/torrplay-rs`, accept stable release tags of the form
    `vX.Y.Z` and check the version against `torrplay --version` from both
    images. Run the reusable CI workflow at the exact tagged commit.
    A dedicated publish job consumes only artifacts from that run, verifies
@@ -207,8 +207,11 @@ password. Keep DLNA routes out of public reverse proxy configurations. See
    without rebuilding or rewriting them. Pin the publishing tools and
    keep application execution in the read-only jobs.
    Use the workflow's `GITHUB_TOKEN` with package write access confined
-   to publication. Set the OCI source, revision, license, and version
-   metadata during the build. Use `ghcr.io/<release-owner>/torrplay-rs`
+   to publication. Save each tested Ubuntu source inventory with the
+   release record. Require approval in the `docker-release` environment
+   after confirming source availability and before uploading any blobs
+   to the public registry. Set the OCI source, revision, license, and version
+   metadata during the build. Use `ghcr.io/skunkie/torrplay-rs`
    as the current image name.
    See [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
 4. Upload the tested OCI image index by digest before assigning the release
