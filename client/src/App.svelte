@@ -430,7 +430,7 @@ SPDX-License-Identifier: MIT
           </a>
         {/if}
       {/if}
-      <AppMenu />
+      <AppMenu showSettings={page?.name !== "signIn"} />
     </div>
   </header>
 {/if}
