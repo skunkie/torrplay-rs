@@ -209,6 +209,20 @@ jobs:
           scripts/test-windows-service.ps1 -Package target/msi/torrplay-service.msi `
             -Upgrade target/msi/torrplay-service-next.msi -Wizard -WithTorrPlayer `
             -PackageWithoutTorrPlayer $env:PACKAGE_WITHOUT_PLAYER
+      - name: Check remote desktop playback on Windows x64
+        if: inputs.arch == 'x64'
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          cargo build --locked --no-default-features --features windows-client-player,remote-ipc-smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the remote playback test client.' }
+          python tests/remote_native_smoke.py --disposable-account target/debug/torrplay-desktop.exe
+          $protocolResult = $LASTEXITCODE
+          python tests/remote_native_smoke.py --disposable-account target/debug/torrplay-desktop.exe --bundled ../target/torrplayer-windows
+          $bundledResult = $LASTEXITCODE
+          if ($protocolResult -ne 0 -or $bundledResult -ne 0) {
+            throw "Remote playback checks failed (protocol: $protocolResult, bundled: $bundledResult)."
+          }
       - name: Upload the tested installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

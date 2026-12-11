@@ -42,6 +42,7 @@ type Choice =
   | { action: "recover"; profile_id: string; credential: string | undefined }
   | {
       action: "save_built_in";
+      visit: number;
       target: PlayTarget;
       terminal: boolean;
       sample: { position_seconds: number; duration_seconds: number; viewed: boolean };
@@ -274,6 +275,7 @@ export function saveBuiltIn(
     try {
       await window.__TORRPLAY_PLAYER_CHOICE__?.({
         action: "save_built_in",
+        visit,
         target: { profile_id, torrent_id, file_id, credential },
         terminal: sample.position >= sample.duration,
         sample: {

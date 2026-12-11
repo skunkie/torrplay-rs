@@ -32,15 +32,24 @@ engine = [
     "dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:plist",
     "dep:getrandom", "dep:gtk", "dep:reqwest", "dep:serde", "dep:tauri-plugin-shell",
     "dep:tokio", "dep:torrplay", "dep:torrplay-api", "dep:torrplay-engine", "dep:webkit2gtk",
+    "dep:rustls", "dep:wry", "dep:objc2-web-kit", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
+    "dep:socket2", "dep:futures-util", "tokio/net", "tauri/unstable",
 ]
 # The client connects to the local service and uses the service manager to find it on
 # Windows. Build with `--no-default-features --features client`.
-client = ["dep:gtk", "dep:tauri-plugin-shell", "dep:webkit2gtk", "dep:windows-service"]
+client = [
+    "dep:gtk", "dep:reqwest", "dep:rustls", "dep:serde", "dep:tauri-plugin-shell",
+    "dep:tokio", "dep:torrplay-api", "dep:webkit2gtk", "dep:windows-service",
+    "dep:wry", "dep:zbus", "tauri/unstable",
+]
 service-player = [
     "client", "dep:getrandom", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
-    "dep:reqwest", "dep:serde", "dep:socket2", "dep:tokio", "dep:torrplay-api", "dep:tower-service", "tokio/net",
+    "dep:reqwest", "dep:serde", "dep:socket2", "dep:tokio", "dep:torrplay-api", "dep:tower-service",
+    "dep:futures-util", "tokio/net",
 ]
 windows-client-player = ["service-player"]
+# Observe WebView2 delivery and exercise native browser storage in smoke tests.
+remote-ipc-smoke = []
 
 [build-dependencies]
 serde_json = "1"
@@ -68,6 +77,11 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 png = "0.18"
 
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+wry = { version = "0.57", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+rustls = { version = "0.23", default-features = false, optional = true }
+
 [target.'cfg(windows)'.dependencies]
 torrplay-help-install = { path = "../crates/torrplay-help-install" }
 webview2-com = "0.39"
@@ -77,11 +91,12 @@ windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32
 windows-service = { version = "0.8", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+futures-util = { version = "0.3", optional = true }
 getrandom = { version = "0.3", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 socket2 = { version = "0.6", optional = true }
 torrplay-api = { path = "../crates/torrplay-api", optional = true }
@@ -90,16 +105,20 @@ tower-service = { version = "0.3", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }
 libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+rustls = { version = "0.23", default-features = false, optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
 tauri-plugin-shell = { version = "2.6", optional = true }
 webkit2gtk = { version = "2", features = ["v2_40"], optional = true }
+zbus = { version = "5", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1", features = ["process"] }
 block2 = { version = "0.6", optional = true }
 objc2 = { version = "0.6", optional = true }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "NSWorkspace", "block2", "std"], optional = true }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSError", "NSFileManager", "NSString", "NSURL", "std"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSResponder", "NSRunningApplication", "NSWorkspace", "block2", "std"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSKeyValueObserving", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "std"], optional = true }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["WKBackForwardList", "WKBackForwardListItem", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKNavigationResponse", "WKWebView", "block2", "std"], optional = true }
 plist = { version = "1", optional = true }
 
 [dev-dependencies]

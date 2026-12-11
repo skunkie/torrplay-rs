@@ -140,3 +140,11 @@ SPDX-License-Identifier = "MIT"
 path = "packaging/macos/dmg-background*.png"
 SPDX-FileCopyrightText = "2026 TorrPlay"
 SPDX-License-Identifier = "MIT"
+
+# ffmpeg generates the two remote playback fixtures from 100 seconds of
+# solid color at 320x180 and 6 fps (VP9, GOP length 12). Episode 1 changes
+# from red to green at 10 seconds, and episode 2 from yellow to blue at 30.
+[[annotations]]
+path = "desktop/tests/fixtures/remote-episode-*.webm"
+SPDX-FileCopyrightText = "2026 TorrPlay"
+SPDX-License-Identifier = "MIT"

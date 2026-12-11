@@ -30,7 +30,9 @@ use torrplay_api::{PlaybackToken, PlaybackTokenCreation, ProgressUpdate, Torrent
 use crate::player_session::{
     Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
 };
-use crate::progress_recovery::{NativeMediaUrl, ProgressIdentity, ProgressKey, ProgressRecovery};
+use crate::progress_recovery::{
+    BuiltInVisit, NativeMediaUrl, ProgressIdentity, ProgressKey, ProgressRecovery,
+};
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,14 +62,49 @@ impl TorrPlayerBuffer {
     }
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
+const PREFERENCES_FORMAT: u32 = 1;
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Preferences {
+    format_version: u32,
     player: Player,
     application_id: Option<String>,
     #[serde(default)]
     torrplayer_buffer: TorrPlayerBuffer,
     #[serde(skip)]
     revision: u64,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            format_version: PREFERENCES_FORMAT,
+            player: Player::default(),
+            application_id: None,
+            torrplayer_buffer: TorrPlayerBuffer::default(),
+            revision: 0,
+        }
+    }
+}
+
+impl Preferences {
+    fn load(path: &Path) -> Result<Self> {
+        let preferences = match fs::read(path) {
+            Ok(bytes) => {
+                serde_json::from_slice::<Self>(&bytes).context("reading player settings")?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(error).context("opening player settings"),
+        };
+        ensure!(
+            preferences.format_version == PREFERENCES_FORMAT,
+            "unsupported player settings format"
+        );
+        Ok(preferences)
+    }
 }
 
 #[derive(Serialize)]
@@ -137,6 +174,7 @@ pub(crate) enum Choice {
     },
     SaveBuiltIn {
         target: PlayTarget,
+        visit: BuiltInVisit,
         sample: ProgressUpdate,
         terminal: bool,
     },
@@ -627,6 +665,7 @@ pub(crate) struct NativePlayers {
     installed_playback: Mutex<Option<InstalledPlayback>>,
     launch_identity: Arc<LaunchIdentity>,
     progress_identity: ProgressIdentity,
+    watch_document: AtomicU64,
     unconfirmed: Arc<AtomicBool>,
 }
 
@@ -635,17 +674,67 @@ type InstalledPlayback = (tempfile::TempPath, NativeMediaUrl);
 #[cfg(all(target_os = "linux", feature = "service-player"))]
 type InstalledPlayback = NativeMediaUrl;
 
+#[derive(Default)]
+struct NativePlayersSlot(Mutex<Option<Arc<NativePlayers>>>);
+
 impl NativePlayers {
+    pub(crate) fn current(app: &AppHandle) -> Option<Arc<Self>> {
+        app.try_state::<NativePlayersSlot>()?.0.lock().ok()?.clone()
+    }
+
+    pub(crate) fn for_window(app: &AppHandle, origin: &Url) -> Option<Arc<Self>> {
+        Self::current(app)
+            .filter(|players| players.origin == *origin && !players.launch_identity.is_stopping())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clear(app: &AppHandle) {
+        if let Some(slot) = app.try_state::<NativePlayersSlot>()
+            && let Ok(mut players) = slot.0.lock()
+        {
+            players.take();
+        }
+    }
+
+    #[cfg(feature = "service-player")]
+    pub(crate) async fn retire_service_origin(app: &AppHandle, origin: &Url) -> Result<bool> {
+        let Some(players) = Self::current(app)
+            .filter(|players| players.origin != *origin || players.launch_identity.is_stopping())
+        else {
+            return Ok(false);
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        players.shutdown(tokio::time::sleep_until(deadline)).await?;
+        // A final command from the closed page can still own this journal.
+        // Do not let a new local state write until the old writer has left.
+        drop(
+            tokio::time::timeout_at(deadline, players.recovery.lock())
+                .await
+                .context("waiting for progress from the previous local service")?,
+        );
+        let slot = app.state::<NativePlayersSlot>();
+        let mut active = slot
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("native player choices state"))?;
+        if active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &players))
+        {
+            active.take();
+        }
+        Ok(true)
+    }
+
     pub fn attach(app: &AppHandle, origin: Url, data_dir: &Path) -> Result<()> {
+        if Self::current(app).is_some_and(|players| players.origin == origin) {
+            return Ok(());
+        }
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
         let capability_key = URL_SAFE_NO_PAD.encode(secret);
         let settings = app.path().app_config_dir()?.join("player.json");
-        let preferences = match fs::read(&settings) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("reading player settings")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Preferences::default(),
-            Err(error) => return Err(error).context("opening player settings"),
-        };
+        let preferences = Preferences::load(&settings)?;
         app.add_capability(
             serde_json::json!({
                 "identifier": "local-native-player",
@@ -665,28 +754,45 @@ impl NativePlayers {
             recovery
         };
         let recovery = Arc::new(AsyncMutex::new(recovery));
+        app.manage(NativePlayersSlot::default());
+        let slot = app.state::<NativePlayersSlot>();
+        let mut players = slot
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("native player choices state"))?;
         ensure!(
-            app.manage(Self {
-                origin,
-                capability_key,
-                settings,
-                torrplayer_buffer: watch::Sender::new(preferences.torrplayer_buffer),
-                preferences: Mutex::new(preferences),
-                recovery,
-                session: RwLock::new(None),
-                reservations: Mutex::new(LaunchReservations::default()),
-                installed_active: AtomicBool::new(false),
-                #[cfg(target_os = "macos")]
-                installed_playlist: Mutex::new(None),
-                #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
-                installed_playback: Mutex::new(None),
-                launch_identity: Arc::default(),
-                progress_identity: ProgressIdentity::default(),
-                unconfirmed: Arc::new(AtomicBool::new(false)),
-            }),
-            "native player choices were already initialized",
+            players.is_none(),
+            "native player choices were already initialized"
         );
+        *players = Some(Arc::new(Self {
+            origin,
+            capability_key,
+            settings,
+            torrplayer_buffer: watch::Sender::new(preferences.torrplayer_buffer),
+            preferences: Mutex::new(preferences),
+            recovery,
+            session: RwLock::new(None),
+            reservations: Mutex::new(LaunchReservations::default()),
+            installed_active: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            installed_playlist: Mutex::new(None),
+            #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
+            installed_playback: Mutex::new(None),
+            launch_identity: Arc::default(),
+            progress_identity: ProgressIdentity::default(),
+            watch_document: AtomicU64::new(0),
+            unconfirmed: Arc::new(AtomicBool::new(false)),
+        }));
         Ok(())
+    }
+
+    pub(crate) fn prepare_watch_document(&self, window: &WebviewWindow) {
+        let document = self.watch_document.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Err(error) = window.eval(format!(
+            "window.__TORRPLAY_PLAYER_CHOICE__?.setWatchDocument({document})"
+        )) {
+            tracing::warn!(%error, "could not bind the local player to the loaded page");
+        }
     }
 
     pub fn initialization_script(&self) -> String {
@@ -694,6 +800,9 @@ impl NativePlayers {
             "if (window === window.top && location.origin === {} &&
                 location.pathname !== '/demo' && !location.pathname.startsWith('/demo/')) {{
                 const key = {};
+                let documentId = 0;
+                let documentLoaded;
+                const documentReady = new Promise(resolve => {{ documentLoaded = resolve; }});
                 const send = (choice) => window.__TAURI_INTERNALS__.invoke('player_choice', {{ key, choice }});
                 const playTarget = ({{ profile_id, torrent_id, file_id, credential }}) =>
                     ({{ profile_id, torrent_id, file_id, credential }});
@@ -716,7 +825,7 @@ impl NativePlayers {
                         case 'save_built_in': {{
                             const {{ position_seconds, duration_seconds, viewed }} = choice.sample;
                             return {{ action, target: playTarget(choice.target), terminal: choice.terminal,
-                                sample: {{ position_seconds, duration_seconds, viewed }} }};
+                                visit: {{ document: documentId, number: choice.visit }}, sample: {{ position_seconds, duration_seconds, viewed }} }};
                         }}
                         case 'launch':
                             return {{ action, player: choice.player, generation: choice.generation,
@@ -753,6 +862,7 @@ impl NativePlayers {
                     }}
                 }};
                 const bridge = async (request, before) => {{
+                    if (request.action === 'save_built_in' && !documentId) await documentReady;
                     const choice = snapshot(request);
                     if (['launch', 'pick_application', 'clear_application'].includes(choice.action) &&
                         !navigator.userActivation?.isActive) {{
@@ -760,6 +870,10 @@ impl NativePlayers {
                     }}
                     return invoke(choice, before);
                 }};
+                Object.defineProperty(bridge, 'setWatchDocument', {{ value: (id) => {{
+                    documentId = Math.max(documentId, id);
+                    documentLoaded();
+                }} }});
                 Object.defineProperty(bridge, 'playbackAction', {{ value: () => {{
                     if (!navigator.userActivation?.isActive) return;
                     let used = false;
@@ -1286,8 +1400,15 @@ impl NativePlayers {
             active.context("a pending player launch did not settle before forced shutdown")?;
         #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
         self.withdraw_installed_playback();
-        if let Some(session) = active.take() {
-            session.stop(SessionAction::Finish).await?;
+        if let Some(session) = active.as_mut() {
+            let _ = session.action.send(SessionAction::Finish);
+            let result = tokio::select! {
+                biased;
+                result = &mut session.task => result,
+                () = &mut hurry => anyhow::bail!("TorrPlayer did not finish before forced shutdown"),
+            };
+            active.take();
+            result?;
         }
         Ok(())
     }
@@ -1418,6 +1539,7 @@ impl NativePlayers {
                     if *stop.borrow() != SessionAction::Play || !identity.admits(generation) {
                         return;
                     }
+                    recovery.begin_local_playback();
                     // Recovery may be writing the journal on a blocking worker.
                     // Keep its lock until that operation has settled.
                     let recovered = recovery
@@ -1542,7 +1664,7 @@ impl NativePlayers {
     }
 }
 
-fn valid_id(id: &str, prefix: &str) -> bool {
+pub(crate) fn valid_id(id: &str, prefix: &str) -> bool {
     id.strip_prefix(prefix).is_some_and(|value| {
         value.len() == 26
             && value
@@ -1566,6 +1688,13 @@ pub(crate) async fn playback_url(
     origin: &Url,
     playback: &FilePlayback,
 ) -> Result<NativeMediaUrl> {
+    #[cfg(any(
+        feature = "service-player",
+        all(feature = "engine", target_os = "macos")
+    ))]
+    if recovery.is_remote() {
+        return crate::remote::playback::retry_media(recovery, origin, playback).await;
+    }
     let credential = playback.credential.as_deref();
     let mut url = origin.join(&format!(
         "/api/v1/torrents/{}/files/{}/content",
@@ -1646,7 +1775,7 @@ pub(super) fn executable(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn configured_player() -> Option<PathBuf> {
+pub(crate) fn configured_player() -> Option<PathBuf> {
     if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
         return None;
     }
@@ -1675,7 +1804,7 @@ fn bundled_linux_client_player(launcher: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn configured_player() -> Option<PathBuf> {
+pub(crate) fn configured_player() -> Option<PathBuf> {
     bundled_player(&std::env::current_exe().ok()?)
 }
 
@@ -1697,7 +1826,7 @@ fn bundled_player(launcher: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn configured_player() -> Option<PathBuf> {
+pub(crate) fn configured_player() -> Option<PathBuf> {
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return None;
     }
@@ -1716,7 +1845,7 @@ fn bundled_windows_player(launcher: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn windows_player_lease(player: &Path) -> std::io::Result<(fs::File, Option<fs::File>)> {
+pub(crate) fn windows_player_lease(player: &Path) -> std::io::Result<(fs::File, Option<fs::File>)> {
     use std::io::ErrorKind::WouldBlock;
     use std::os::windows::fs::OpenOptionsExt as _;
 
@@ -1914,8 +2043,7 @@ pub(crate) async fn player_choice(
     choice: Choice,
 ) -> std::result::Result<ChoiceResponse, String> {
     async {
-        let state = window
-            .try_state::<NativePlayers>()
+        let state = NativePlayers::current(window.app_handle())
             .context("player choices are unavailable")?;
         ensure!(
             window.label() == crate::window::MAIN_WINDOW
@@ -1973,16 +2101,23 @@ pub(crate) async fn player_choice(
             }
             Choice::SaveBuiltIn {
                 ref target,
+                visit,
                 ref sample,
                 terminal,
             } => {
                 let authority = state.progress_identity.authority();
-                let may_submit =
-                    || authority.admits_write() && !state.launch_identity.is_stopping();
+                let may_submit = || {
+                    visit.document != 0
+                        && state.watch_document.load(Ordering::Acquire) == visit.document
+                        && authority.admits_write()
+                        && !state.launch_identity.is_stopping()
+                };
                 let mut recovery = state
                     .recovery
                     .try_lock()
                     .map_err(|_| anyhow::anyhow!("a player handoff is in progress"))?;
+                ensure!(may_submit(), "playback identity changed");
+                recovery.begin_built_in_visit(visit)?;
                 let playback = file_playback(&recovery, target.clone()).await?;
                 let settled = recovery
                     .recover_if_pending(
@@ -2078,9 +2213,8 @@ pub(crate) async fn player_choice(
             }
             _ => None,
         };
-        let app = window.app_handle().clone();
         tokio::task::spawn_blocking(move || {
-            app.state::<NativePlayers>()
+            state
                 .preference_options(choice, picked)
                 .map(ChoiceResponse::Options)
         })
@@ -2241,12 +2375,32 @@ mod tests {
     }
 
     #[test]
-    fn defaults_the_buffer_for_existing_preferences_and_saves_the_selected_preset() -> Result<()> {
-        let old: Preferences =
-            serde_json::from_str(r#"{"player":"installed","application_id":"test.desktop"}"#)?;
-        assert_eq!(old.torrplayer_buffer, TorrPlayerBuffer::Standard);
+    fn player_preferences_require_version_one() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("player.json");
+        assert_eq!(Preferences::load(&path)?.format_version, 1);
+        for unsupported in [
+            r#"{"player":"built_in"}"#,
+            r#"{"format_version":0,"player":"built_in"}"#,
+            r#"{"format_version":2,"player":"built_in"}"#,
+        ] {
+            fs::write(&path, unsupported)?;
+            assert!(Preferences::load(&path).is_err());
+            assert_eq!(fs::read_to_string(&path)?, unsupported);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn defaults_the_buffer_for_version_one_preferences_and_saves_the_selected_preset() -> Result<()>
+    {
+        let initial =
+            r#"{"format_version":1,"player":"installed","application_id":"test.desktop"}"#;
         let directory = tempfile::tempdir()?;
         let players = test_players(directory.path())?;
+        fs::write(&players.settings, initial)?;
+        let old = Preferences::load(&players.settings)?;
+        assert_eq!(old.torrplayer_buffer, TorrPlayerBuffer::Standard);
         *players.preferences()? = old;
         let launch_buffer = players.torrplayer_buffer.subscribe();
 
@@ -2262,6 +2416,7 @@ mod tests {
             assert_eq!(options.preferences_revision, revision);
             assert_eq!(*launch_buffer.borrow(), preset);
             let saved: Preferences = serde_json::from_slice(&fs::read(&players.settings)?)?;
+            assert_eq!(saved.format_version, 1);
             assert_eq!(saved.torrplayer_buffer, preset);
             assert_eq!(saved.revision, 0);
             assert_eq!(saved.torrplayer_buffer.as_str(), name);
@@ -2351,6 +2506,7 @@ mod tests {
             installed_playback: Mutex::new(None),
             launch_identity: Arc::default(),
             progress_identity: ProgressIdentity::default(),
+            watch_document: AtomicU64::new(0),
             unconfirmed: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -2774,6 +2930,45 @@ mod tests {
         );
         repeated?;
         players.stop(SessionAction::Finish).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_deadline_keeps_the_finishing_session_available_to_join() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let target = launch_request(0).target;
+        let (_, file) = watch::channel(target.file_id.clone());
+        let (action, finish_requested) = watch::channel(SessionAction::Play);
+        let (focus, _focus_requests) = mpsc::channel(1);
+        let (_report_ready, ready) = watch::channel(Some(true));
+        let (allow_finish, finished) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = finished.await;
+        });
+        *players.session.write().await = Some(LiveSession {
+            target,
+            file,
+            action,
+            focus,
+            ready,
+            task,
+        });
+
+        let forced = tokio::time::timeout(
+            Duration::from_secs(1),
+            players.shutdown(std::future::ready(())),
+        )
+        .await?;
+        assert!(forced.is_err());
+        assert!(*finish_requested.borrow() == SessionAction::Finish);
+        assert!(players.session.read().await.is_some());
+
+        allow_finish
+            .send(())
+            .map_err(|_| anyhow::anyhow!("finishing session was lost"))?;
+        players.shutdown(std::future::pending()).await?;
+        assert!(players.session.read().await.is_none());
         Ok(())
     }
 

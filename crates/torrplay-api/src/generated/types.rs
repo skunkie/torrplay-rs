@@ -1444,14 +1444,42 @@ pub struct TitleEstimateProgress {
     ///Whether the title was marked viewed.
     pub viewed: bool,
 }
-///A single-use progress write permit and a snapshot for recovering a prior save.
+///A playback sample paired with its expected file revision.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ProgressWritePermit {
+pub struct ProgressSaveRequest {
     ///Constraint: pattern=`^[0-9a-f]{32}$`
-    pub permit: String,
-    pub progress: Option<Progress>,
-    ///Constraint: pattern=`^[0-9a-f]{32}$`
-    pub revision: String,
+    pub expected_revision: String,
+    pub progress: ProgressUpdate,
+}
+///Playback progress values to save for a file or title. The position must not exceed the duration.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProgressUpdate {
+    ///The playback duration, rounded to the millisecond.
+    ///Constraint: maximum=1000000, exclusiveMinimum=0
+    pub duration_seconds: f64,
+    ///The playback position, rounded to the millisecond.
+    ///Constraint: minimum=0, maximum=1000000
+    pub position_seconds: f64,
+    ///Whether playback is marked as viewed. Reaching 90% or marking previously unviewed progress as viewed resets the position to 0. Below 90%, already viewed progress keeps the supplied position, and false clears the mark.
+    pub viewed: bool,
+}
+///The stored outcome of a save and its progress snapshot.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProgressSaveReceipt {
+    ///Whether this save committed.
+    pub applied: bool,
+    ///Links from the stored save receipt.
+    pub links: ProgressSaveReceiptLinks,
+    pub snapshot: FileProgressSnapshot,
+}
+///Links from the stored save receipt.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProgressSaveReceiptLinks {
+    ///This save receipt.
+    #[serde(rename = "self")]
+    pub self_field: String,
+    ///The current file progress snapshot, which can differ from the recorded result.
+    pub snapshot: String,
 }
 ///A page of a torrent's progress for a profile.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1470,44 +1498,6 @@ pub struct ProgressPageLinks {
     ///This page of progress.
     #[serde(rename = "self")]
     pub self_field: String,
-}
-///Where a profile is in a file. A file is in progress while its position is at least 1% of its duration.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Progress {
-    ///The position as a fraction of the duration, from 0.0 to 1.0.
-    ///Constraint: minimum=0, maximum=1
-    pub completion_ratio: f64,
-    ///The file's playback duration, to the millisecond.
-    ///Constraint: maximum=1000000, exclusiveMinimum=0
-    pub duration_seconds: f64,
-    ///The file's ID.
-    pub file_id: String,
-    ///Links from a file's progress.
-    pub links: ProgressLinks,
-    ///The playback position, to the millisecond.
-    ///Constraint: minimum=0
-    pub position_seconds: f64,
-    ///When the progress was last saved, in UTC.
-    pub updated_at: chrono::DateTime<chrono::Utc>,
-    ///Whether the file was viewed to 90% or marked viewed.
-    pub viewed: bool,
-    ///When the file was last marked viewed, or null if it is not.
-    pub viewed_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-///Links from a file's progress.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ProgressLinks {
-    ///The file's content, to resume streaming.
-    pub content: String,
-    ///The file the progress is of.
-    pub file: String,
-    ///The profile the progress belongs to.
-    pub profile: String,
-    ///This progress.
-    #[serde(rename = "self")]
-    pub self_field: String,
-    ///The torrent of the file.
-    pub torrent: String,
 }
 ///A JSON merge patch of a profile. The name cannot be removed.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -1903,6 +1893,67 @@ impl AsRef<str> for HealthStatus {
     fn as_ref(&self) -> &str {
         self.as_str()
     }
+}
+///A committed progress record and its write revision.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FileProgressSnapshot {
+    ///Links for the current snapshot and its save receipts.
+    pub links: FileProgressSnapshotLinks,
+    pub progress: Option<Progress>,
+    ///Constraint: pattern=`^[0-9a-f]{32}$`
+    pub revision: String,
+}
+///Where a profile is in a file. A file is in progress while its position is at least 1% of its duration.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Progress {
+    ///The position as a fraction of the duration, from 0.0 to 1.0.
+    ///Constraint: minimum=0, maximum=1
+    pub completion_ratio: f64,
+    ///The file's playback duration, to the millisecond.
+    ///Constraint: maximum=1000000, exclusiveMinimum=0
+    pub duration_seconds: f64,
+    ///The file's ID.
+    pub file_id: String,
+    ///Links from a file's progress.
+    pub links: ProgressLinks,
+    ///The playback position, to the millisecond.
+    ///Constraint: minimum=0
+    pub position_seconds: f64,
+    ///When the progress was last saved, in UTC.
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    ///Whether the file was viewed to 90% or marked viewed.
+    pub viewed: bool,
+    ///When the file was last marked viewed, or null if it is not.
+    pub viewed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+///Links from a file's progress.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProgressLinks {
+    ///The file's content, to resume streaming.
+    pub content: String,
+    ///The file the progress is of.
+    pub file: String,
+    ///The profile the progress belongs to.
+    pub profile: String,
+    ///This progress.
+    #[serde(rename = "self")]
+    pub self_field: String,
+    ///The current progress snapshot and write revision. Omitted for device profiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    ///The torrent of the file.
+    pub torrent: String,
+}
+///Links for the current snapshot and its save receipts.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FileProgressSnapshotLinks {
+    ///The file progress resource.
+    pub progress: String,
+    ///RFC 6570 URI template for PUT or GET of one save receipt. Expand it with a client-generated save_id.
+    pub save: String,
+    ///The current progress snapshot.
+    #[serde(rename = "self")]
+    pub self_field: String,
 }
 ///The API's entry point.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2721,18 +2772,6 @@ pub struct PreloadCreation {
     ///Constraint: minimum=0
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset_bytes: Option<i64>,
-}
-///Playback progress values to save for a file or title. The position must not exceed the duration.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ProgressUpdate {
-    ///The playback duration, rounded to the millisecond.
-    ///Constraint: maximum=1000000, exclusiveMinimum=0
-    pub duration_seconds: f64,
-    ///The playback position, rounded to the millisecond.
-    ///Constraint: minimum=0, maximum=1000000
-    pub position_seconds: f64,
-    ///Whether playback is marked as viewed. Reaching 90% or marking previously unviewed progress as viewed resets the position to 0. Below 90%, already viewed progress keeps the supplied position, and false clears the mark.
-    pub viewed: bool,
 }
 ///A title's progress as a player saves it, replacing the saved progress. The position must not exceed the duration. torrent_id and file_id come together and must name an existing file.
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -23,7 +23,7 @@ use crate::WritePause;
 use crate::images::{self, Images};
 use crate::schema::{self, to_ns, version};
 use crate::{Command, StoreError, StoredTorrent};
-use crate::{backup, credentials, profiles, progress_permits};
+use crate::{backup, credentials, profiles, progress_saves};
 
 pub(crate) struct Worker {
     pub(crate) connection: Connection,
@@ -43,11 +43,40 @@ impl Worker {
             // A caller that stopped waiting no longer needs the result.
             match command {
                 Command::Insert(torrent, reply) => {
-                    let _ = reply.send(self.write(|connection| insert(connection, &torrent)));
+                    let _ = reply.send(self.write(|connection| {
+                        insert(connection, &torrent)?;
+                        // A new persisted registration starts without the retained
+                        // temporary progress, so its revision starts fresh too.
+                        connection.execute(
+                            "DELETE FROM progress_revisions WHERE info_hash = ?1",
+                            [torrent.info_hash.as_bytes().as_slice()],
+                        )?;
+                        connection.execute(
+                            "DELETE FROM torrent_progress_epochs WHERE info_hash = ?1",
+                            [torrent.info_hash.as_bytes().as_slice()],
+                        )?;
+                        Ok(())
+                    }));
+                }
+                Command::RegisterTemporaryProgress(hash, reply) => {
+                    let _ =
+                        reply.send(self.write(|connection| {
+                            progress_saves::register_temporary(connection, hash)
+                        }));
                 }
                 Command::Promote(torrent, poster, reply) => {
                     let _ = reply.send(self.write(|connection| {
                         insert(connection, &torrent)?;
+                        connection.execute(
+                            "UPDATE progress_revisions SET temporary = 0
+                             WHERE temporary = 1 AND info_hash = ?1",
+                            [torrent.info_hash.as_bytes().as_slice()],
+                        )?;
+                        connection.execute(
+                            "UPDATE torrent_progress_epochs SET torrent_id = ?1, absent_since_ns = NULL
+                             WHERE info_hash = ?2",
+                            params![torrent.id.as_str(), torrent.info_hash.as_bytes().as_slice()],
+                        )?;
                         if let Some((image, bytes)) = poster {
                             images::set(
                                 connection,
@@ -162,33 +191,38 @@ impl Worker {
                             images::one(connection, Images::Avatars, id.as_str())
                         }));
                 }
-                Command::IssueProgressWritePermit(profile, hash, file, now, cutoff, reply) => {
-                    let _ = reply.send(self.write(|connection| {
-                        progress_permits::issue(connection, &profile, &hash, &file, now, cutoff)
-                    }));
+                Command::ProgressRevision(key, reply) => {
+                    let _ = reply
+                        .send(self.read(|connection| progress_saves::revision(connection, &key)));
                 }
-                Command::SetProgress(progress, permit, reply) => {
+                Command::ProgressReceipt(key, id, reply) => {
+                    let _ = reply.send(
+                        self.read(|connection| progress_saves::receipt(connection, &key, &id)),
+                    );
+                }
+                Command::SaveProgress(key, save, reply) => {
+                    let _ = reply.send(
+                        self.write(|connection| progress_saves::save(connection, &key, save)),
+                    );
+                }
+                Command::SetProgress(progress, reply) => {
                     let _ = reply.send(self.write(|connection| {
-                        let hash = progress_permits::info_hash(connection, &progress.torrent)?;
-                        if !progress_permits::advance(
+                        let hash = progress_saves::info_hash(connection, &progress.torrent)?;
+                        progress_saves::advance(
                             connection,
                             &progress.profile,
                             &hash,
                             &progress.file,
-                            permit.as_deref(),
-                            Some(progress.progress.updated_at),
-                        )? {
-                            return Ok(false);
-                        }
-                        profiles::set_progress(connection, &progress)?;
-                        Ok(true)
+                            progress.progress.updated_at,
+                        )?;
+                        profiles::set_progress(connection, &progress)
                     }));
                 }
-                Command::DeleteProgress(profile, torrent, file, reply) => {
+                Command::DeleteProgress(profile, torrent, file, now, reply) => {
                     let _ = reply.send(self.write(|connection| {
-                        let hash = progress_permits::info_hash(connection, &torrent)?;
+                        let hash = progress_saves::info_hash(connection, &torrent)?;
                         profiles::delete_progress(connection, &profile, &torrent, &file)?;
-                        progress_permits::advance(connection, &profile, &hash, &file, None, None)?;
+                        progress_saves::advance(connection, &profile, &hash, &file, now)?;
                         Ok(())
                     }));
                 }
@@ -204,42 +238,42 @@ impl Worker {
                         profiles::set_title_progress(connection, &progress)
                     }));
                 }
-                Command::SetTemporaryProgress(progress, permit, reply) => {
+                Command::SetTemporaryProgress(progress, reply) => {
                     let _ = reply.send(self.write(|connection| {
-                        if !progress_permits::advance(
+                        progress_saves::advance(
                             connection,
                             &progress.profile,
                             progress.info_hash.as_bytes(),
                             &progress.file,
-                            permit.as_deref(),
-                            Some(progress.progress.updated_at),
-                        )? {
-                            return Ok(false);
-                        }
-                        profiles::set_temporary_progress(connection, &progress)?;
-                        Ok(true)
+                            progress.progress.updated_at,
+                        )?;
+                        profiles::set_temporary_progress(connection, &progress)
                     }));
                 }
-                Command::DeleteTemporaryProgress(profile, info_hash, file, reply) => {
+                Command::DeleteTemporaryProgress(profile, info_hash, file, now, reply) => {
                     let _ = reply.send(self.write(|connection| {
                         profiles::delete_temporary_progress(
                             connection, &profile, &info_hash, &file,
                         )?;
-                        progress_permits::advance(
+                        progress_saves::advance(
                             connection,
                             &profile,
                             info_hash.as_bytes(),
                             &file,
-                            None,
-                            None,
+                            now,
                         )?;
                         Ok(())
                     }));
                 }
-                Command::ExpireTemporaryProgress(cutoff, reply) => {
+                Command::HasPrunableProgressRevisions(cutoff, now, active, reply) => {
+                    let _ = reply.send(self.read(|connection| {
+                        progress_saves::has_prunable(connection, cutoff, now, &active)
+                    }));
+                }
+                Command::ExpireTemporaryProgress(cutoff, now, active, reply) => {
                     let _ = reply.send(self.write(|connection| {
-                        profiles::expire_temporary_progress(connection, cutoff)?;
-                        progress_permits::expire(connection, cutoff)
+                        profiles::expire_temporary_progress(connection, cutoff, now)?;
+                        progress_saves::prune(connection, cutoff, now, &active)
                     }));
                 }
                 Command::DeleteTitleProgress(profile, key, reply) => {
@@ -279,7 +313,7 @@ impl Worker {
                 Command::Delete(id, reply) => {
                     let _ = reply.send(self.write(|connection| {
                         connection.execute(
-                            "DELETE FROM progress_write_permits
+                            "DELETE FROM progress_revisions
                              WHERE info_hash = (SELECT info_hash FROM torrents WHERE id = ?1)",
                             [id.as_str()],
                         )?;

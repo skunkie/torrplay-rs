@@ -282,10 +282,12 @@ report it. The menu and recovery route use the same bundled file.
 - For the Linux client, explain how it chooses the local service address
   and port and what to check if the connection fails. Cover browser access
   to a remote service. Include `--server` instructions for Linux and
-  Windows client builds that ship the remote mode from
-  [ADR 15](0015-remote-service-client.md). Keep Linux service administration
-  in the service man pages and keep `man torrplay-client` alongside the
-  HTML reference.
+  Windows service client builds and macOS application builds that ship the
+  remote mode from [ADR 15](0015-remote-service-client.md). In the macOS
+  reference, explain how to launch the installed `TorrPlay.app` in remote
+  mode, open its local window, and access Help while the remote server is
+  unavailable. Keep Linux service administration in the service man pages
+  and keep `man torrplay-client` alongside the HTML reference.
 - Show the package version and platform on the page. Use local section links
   to cross-reference commands and settings. Render UTF-8 with selectable
   examples and local styling. Opening the page requires no scripts, remote

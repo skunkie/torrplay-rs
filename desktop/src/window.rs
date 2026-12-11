@@ -12,8 +12,8 @@ use std::sync::Mutex;
 use anyhow::Context;
 use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{
-    AppHandle, DragDropEvent, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, DragDropEvent, Manager, Url, WebviewEvent, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
@@ -153,12 +153,19 @@ fn handle_download(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
     }
 }
 
-/// Reads `request` and hands it to the page, off the window's thread. A file that cannot
-/// be read says so, since whoever asked for it is waiting to see it.
+/// Reads `request` off the window thread, then schedules delivery to the local page.
+/// Report an unreadable file to the user who opened it.
 pub fn open_request(app: &AppHandle, request: Request) {
     let app = app.clone();
     std::thread::spawn(move || match opening::delivery_script(&request) {
-        Ok(script) => app.state::<Pages>().deliver(&app, script),
+        Ok(script) => {
+            let handle = app.clone();
+            if let Err(error) =
+                app.run_on_main_thread(move || handle.state::<Pages>().deliver(&handle, script))
+            {
+                tracing::warn!(%error, "the page cannot be handed what was opened");
+            }
+        }
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), "a torrent file cannot be opened");
             app.dialog()
@@ -271,10 +278,28 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
             let app = window.app_handle();
             let loaded = matches!(payload.event(), PageLoadEvent::Finished)
                 && payload.url().origin() == page_origin;
+            #[cfg(any(
+                all(
+                    feature = "engine",
+                    any(target_os = "linux", target_os = "macos", windows)
+                ),
+                feature = "service-player"
+            ))]
+            if loaded && let Some(players) = crate::player_choice::NativePlayers::current(app) {
+                players.prepare_watch_document(&window);
+            }
             app.state::<Pages>().page_loaded(&window, loaded);
         });
     #[cfg(windows)]
     let builder = builder.initialization_script(help_script);
+    #[cfg(all(
+        feature = "remote-ipc-smoke",
+        any(
+            all(target_os = "macos", feature = "engine"),
+            all(windows, feature = "client")
+        )
+    ))]
+    let builder = builder.initialization_script(crate::remote::storage_smoke_script(&own, "local"));
     #[cfg(any(
         all(
             feature = "engine",
@@ -282,7 +307,7 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
         ),
         feature = "service-player"
     ))]
-    let builder = match app.try_state::<crate::player_choice::NativePlayers>() {
+    let builder = match crate::player_choice::NativePlayers::for_window(app, &own) {
         Some(players) => builder.initialization_script(players.initialization_script()),
         None => builder,
     };
@@ -290,10 +315,22 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
     // GTK must attach the title bar before showing the native window.
     let builder = builder.visible(false);
     let window = builder.build().context("opening the window")?;
-    let dragged = window.clone();
     let handle = app.clone();
     window.on_window_event(move |event| {
-        if let WindowEvent::DragDrop(drag) = event {
+        if matches!(event, WindowEvent::Destroyed) {
+            handle.state::<Pages>().closed();
+        }
+    });
+    #[cfg(all(windows, feature = "client"))]
+    if let Err(error) = crate::remote::install_local_menu(&window) {
+        tracing::warn!(%error, "could not install the server menu");
+    }
+
+    let dragged = window.clone();
+    let handle = app.clone();
+    // Child WebViews deliver drag and drop events to the WebView listener.
+    window.on_webview_event(move |event| {
+        if let WebviewEvent::DragDrop(drag) = event {
             handle_drag(&handle, &dragged, drag);
         }
     });
@@ -389,18 +426,18 @@ struct Delivery {
 
 impl Pages {
     /// Runs `script` in the page, or once it has loaded.
-    pub fn deliver(&self, app: &AppHandle, script: String) {
+    fn deliver(&self, app: &AppHandle, script: String) {
         let Ok(mut delivery) = self.delivery.lock() else {
             return;
         };
-        if delivery.loaded {
-            drop(delivery);
-            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-                run_in_page(&window, &script);
-            }
-        } else {
-            delivery.waiting = Some(script);
+        if delivery.loaded
+            && let Some(window) = app.get_webview_window(MAIN_WINDOW)
+            && run_in_page(&window, &script)
+        {
+            delivery.waiting = None;
+            return;
         }
+        delivery.waiting = Some(script);
     }
 
     /// Notes whether the page has finished loading, running what waited if it has.
@@ -409,15 +446,28 @@ impl Pages {
             return;
         };
         delivery.loaded = loaded;
-        if loaded && let Some(script) = delivery.waiting.take() {
-            run_in_page(window, &script);
+        if loaded
+            && let Some(script) = &delivery.waiting
+            && run_in_page(window, script)
+        {
+            delivery.waiting = None;
+        }
+    }
+
+    fn closed(&self) {
+        if let Ok(mut delivery) = self.delivery.lock() {
+            delivery.loaded = false;
         }
     }
 }
 
-fn run_in_page(window: &WebviewWindow, script: &str) {
-    if let Err(error) = window.eval(script) {
-        tracing::warn!(%error, "the page cannot be handed what was opened");
+fn run_in_page(window: &WebviewWindow, script: &str) -> bool {
+    match window.eval(script) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "the page cannot be handed what was opened");
+            false
+        }
     }
 }
 

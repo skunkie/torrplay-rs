@@ -87,6 +87,11 @@ mod player_session;
     feature = "service-player"
 ))]
 mod progress_recovery;
+#[cfg(any(
+    all(feature = "client", any(target_os = "linux", windows)),
+    all(feature = "engine", target_os = "macos")
+))]
+mod remote;
 #[cfg(feature = "service-player")]
 mod service_playback;
 #[cfg(any(feature = "engine", feature = "client"))]

@@ -123,11 +123,13 @@ upstream TCP connection before sending credentials. Linux accepts the
 service account and the client's own user under its local-service
 ownership rule. The Linux relay also
 checks that each incoming connection belongs to the client's user. Each
-player receives a relay URL scoped to the file. Remote Tauri windows use
-the built-in player as specified in [ADR 15](0015-remote-service-client.md#local-integration).
+player receives a relay URL scoped to the file. In remote windows, the web
+UI uses the built-in player. The native shell offers a separate
+[Play in TorrPlayer action](0015-remote-service-client.md#play-in-torrplayer)
+with its own remote sign-in, profile choice, and a file-scoped relay.
 Service-only installs have no player dependency.
 
-Accept a native launch only for an explicit user playback action
+Accept a launch from web content only for an explicit user playback action
 originating in the trusted local window's top-level TorrPlay page.
 The media content URL must belong to that window's configured TorrPlay
 origin. The desktop shell chooses the saved application identifier
@@ -292,12 +294,10 @@ even if the GPUI window stays open. Capture the sample before the player
 clears its position or duration. Treat each completion as one logical save
 and prevent a later close from overwriting it with an earlier or reset
 sample. Keep the terminal sample in the desktop's recovery record until
-the server confirms the save or newer progress supersedes it. If recovery
-shows it did not commit, or fences an earlier attempt without confirming
-the result, retry the retained sample under the recovered write authority
-when it is still the latest progress for that file. Recovery must avoid
-applying the same completion twice if the first attempt committed. The
-retry must work after a restart or a switch away from the finished file,
+the server confirms the save or newer progress supersedes it. If a
+response is lost, reconcile the recorded save ID under
+[ADR 15's recovery rules](0015-remote-service-client.md#progress-saves-and-recovery).
+The retry must work after a restart or a switch away from the finished file,
 with no further samples from the player. If the viewer starts a replay,
 resume periodic saves with the confirmed viewed flag. Stop, cancellation,
 and playback failure can save the last valid sample under the usual rules.
@@ -314,28 +314,22 @@ that progress could not be confirmed and let the viewer continue
 playback with saving suspended for that server, profile, and file.
 Resume saving only when TorrPlay receives a definitive outcome or the
 server guarantees that the earlier request can no longer commit.
-A plain position read cannot fence an earlier write. The desktop uses
-the API's single-use progress write permit (`issueProgressWritePermit`
-in [OpenAPI][progress-permit]). Issuing a replacement permit fences the
-old permit and returns the last committed revision and progress.
-Recovery compares that revision with the old permit ID and the revision
-recorded before the save. The old permit ID confirms that specific
-write. The original revision allows a retry with the new permit. The
-desktop uses that authority to retry retained completions. A completion
-queued behind an earlier save can still need a write when either
-revision matches. Any other revision supersedes the retained sample.
+Use [ADR 15's save IDs and receipts](0015-remote-service-client.md#progress-saves-and-recovery)
+for every TorrPlayer launch that saves profile progress, including a
+one-launch override. A completion queued behind an earlier save can still
+need its own write after that save is confirmed. Confirm the earlier save's
+revision is still current before sending the queued completion.
 Deleting an idle temporary torrent preserves the recovery state for a
 re-add. [Expiration of saved temporary progress](../lifecycle.md#retention)
-advances the revision and invalidates its permit, superseding the prior
-sample. Resolve retained completions before clearing their records. Use
-this protocol for every TorrPlayer launch that saves profile progress,
-including a one-launch override.
+advances the revision, so an older sample cannot restore expired progress.
+Resolve retained completions before clearing their records.
 
-[progress-permit]: ../../api/openapi.yaml
-
-Release the outgoing built-in reader and preload before starting
-external playback. A failed launch leaves the watch page available for
-recovery. Ignore playback events from superseded sessions or sessions
+For a handoff initiated in the local watch page, release the outgoing
+built-in reader and preload before starting external playback. The native
+remote action starts from the selected profile's latest committed progress
+and leaves the remote web player under the user's control. A failed launch
+leaves the watch page available for recovery. Ignore playback events from
+superseded sessions or sessions
 whose originating authentication is no longer current.
 A later profile selection never retargets an existing session's saves.
 
@@ -759,8 +753,10 @@ Verify that browser playback uses the built-in player and that the
 browser shows neither **Default player** nor a player chooser, including
 after a playback error.
 
-Test native availability in trusted local and remote windows, requests
-from subframes, defaults and one-launch overrides, passive navigation,
+Test native availability in trusted local windows and verify that remote
+web content cannot start a native player. Test the shell-owned remote action
+as specified in [ADR 15](0015-remote-service-client.md#implementation-and-verification).
+Exercise requests from subframes, defaults and one-launch overrides, passive navigation,
 focus, startup failures, and expired grants. Verify that the watch-page
 chooser uses the shared handoff during playback and after an error,
 and that the old fragment route cannot launch the player. Verify that

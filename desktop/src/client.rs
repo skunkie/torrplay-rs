@@ -12,6 +12,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -22,6 +23,9 @@ use torrplay_settings_file::SettingsFile;
 use crate::opening::{self, Request};
 use crate::owner;
 use crate::window::{self, Notice, Pages};
+
+#[cfg(target_os = "linux")]
+mod linux_instance;
 
 /// The variable that gives the service its listen address, which tells the client
 /// where to find it. The service's default is every interface on port 8642.
@@ -42,6 +46,7 @@ const NAME: &str = "torrplay-client";
 
 const USAGE: &str = "\
 Usage: torrplay-client [TORRENT_FILE | MAGNET_URI]...
+       torrplay-client --server ORIGIN [--allow-lan-http]
 
 Opens the page of the TorrPlay service on this computer, at the port of the
 listen address its settings file gives in TORRPLAY_LISTEN [default: [::]:8642]:
@@ -52,6 +57,8 @@ settings file. A torrent file or magnet URI opens on the add page, in the
 running client if there is one.
 
 Options:
+  --server ORIGIN  Connect to a remote TorrPlay server
+  --allow-lan-http  Remember approval for the private HTTP origin
   -h, --help      Print help
   -V, --version   Print the version
 ";
@@ -60,12 +67,22 @@ Options:
 #[derive(Debug, PartialEq)]
 enum Command {
     Open(Vec<Request>),
+    #[cfg(any(windows, target_os = "linux"))]
+    Remote(Result<crate::remote::Target, crate::remote::Failure>),
     Help,
     Version,
 }
 
 fn parse(arguments: impl IntoIterator<Item = String>, directory: &Path) -> Result<Command, String> {
-    let (options, requests) = opening::split_arguments(arguments, directory, &[]);
+    #[cfg(any(windows, target_os = "linux"))]
+    let with_values = &["--server"];
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let with_values = &[];
+    let (options, requests) = opening::split_arguments(arguments, directory, with_values);
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(remote) = crate::remote::parse(&options, !requests.is_empty()) {
+        return Ok(Command::Remote(remote));
+    }
     match options.first().map(String::as_str) {
         None => Ok(Command::Open(requests)),
         Some("-h" | "--help") => Ok(Command::Help),
@@ -168,20 +185,157 @@ fn not_the_service(locale: Option<&str>) -> &'static str {
     }
 }
 
-/// Logs `message` and shows it under `notice`, then ends the client, since nothing
-/// shows standard error to someone who opened it from a menu.
-fn fail(app: &AppHandle, notice: Notice, message: &str) {
+#[derive(Default)]
+struct LocalOpening(AtomicBool);
+
+#[cfg(any(feature = "service-player", target_os = "linux"))]
+#[derive(Default)]
+struct ClientLaunches(Mutex<LaunchQueue>);
+
+#[cfg(any(feature = "service-player", target_os = "linux"))]
+#[derive(Default)]
+struct LaunchQueue {
+    phase: ShutdownPhase,
+    pending: Vec<Command>,
+    #[cfg(target_os = "linux")]
+    closed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LaunchQueue {
+    fn accept(&mut self, command: Command) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.pending.push(command);
+        true
+    }
+
+    // The same lock protects acknowledgement and the final exit decision.
+    fn close_if_idle(&mut self, opening: bool) -> bool {
+        #[cfg(feature = "service-player")]
+        if self.phase == ShutdownPhase::Finishing {
+            return false;
+        }
+        if opening || !self.pending.is_empty() {
+            self.phase = ShutdownPhase::Idle;
+            return false;
+        }
+        self.closed = true;
+        true
+    }
+}
+
+#[cfg(any(feature = "service-player", target_os = "linux"))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ShutdownPhase {
+    #[default]
+    Idle,
+    #[cfg(feature = "service-player")]
+    Finishing,
+    #[cfg(feature = "service-player")]
+    ExitPending,
+}
+
+#[cfg(any(feature = "service-player", target_os = "linux"))]
+fn launch_queue(app: &AppHandle) -> std::sync::MutexGuard<'_, LaunchQueue> {
+    app.state::<ClientLaunches>()
+        .inner()
+        .0
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(any(feature = "service-player", target_os = "linux"))]
+fn dispatch_launches(app: &AppHandle) {
+    let pending = {
+        let mut queue = launch_queue(app);
+        if queue.phase != ShutdownPhase::Idle {
+            return;
+        }
+        std::mem::take(&mut queue.pending)
+    };
+    for command in pending {
+        route(app, command);
+    }
+}
+
+#[cfg(any(feature = "service-player", target_os = "linux"))]
+fn has_client_window_or_opening(app: &AppHandle) -> bool {
+    app.state::<LocalOpening>().0.load(Ordering::Acquire) || !app.windows().is_empty()
+}
+
+/// Exit an idle client after the user dismisses its startup dialog.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn exit_after_failed_startup(app: &AppHandle) {
+    if app.get_window(crate::remote::LABEL).is_none()
+        && app.get_webview_window(window::MAIN_WINDOW).is_none()
+        && !app.state::<LocalOpening>().0.load(Ordering::Acquire)
+    {
+        app.exit(1);
+    }
+}
+
+/// Reports why the local window could not open.
+pub(crate) fn fail(app: &AppHandle, notice: Notice, message: &str) {
     tracing::error!(message, "the client cannot go on");
     eprintln!("{NAME}: {message}");
-    app.dialog()
+    let dialog = app
+        .dialog()
         .message(message)
         .title(window::notice_text(
             notice,
             sys_locale::get_locale().as_deref(),
         ))
-        .kind(MessageDialogKind::Error)
-        .blocking_show();
-    app.exit(1);
+        .kind(MessageDialogKind::Error);
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let close = if sys_locale::get_locale().is_some_and(|locale| locale.starts_with("ru")) {
+            "Закрыть"
+        } else {
+            "Close"
+        };
+        let handle = app.clone();
+        dialog
+            .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+                crate::remote::connect_label().into(),
+                close.into(),
+            ))
+            .show(move |connect| {
+                if connect {
+                    crate::remote::show_connect(&handle);
+                } else {
+                    exit_after_failed_startup(&handle);
+                }
+            });
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        dialog.blocking_show();
+        app.exit(1);
+    }
+}
+
+fn verify_service(app: &AppHandle, url: &Url, address: SocketAddr, source: &str) -> bool {
+    let locale = sys_locale::get_locale();
+    if !answers(address) {
+        let message = format!("{url} ({source})\n\n{}", how_to_start(locale.as_deref()));
+        fail(app, Notice::ServiceNotAnswering, &message);
+        return false;
+    }
+    match owner::trusted(address) {
+        Ok(true) => true,
+        Ok(false) => {
+            let message = format!("{url}\n\n{}", not_the_service(locale.as_deref()));
+            fail(app, Notice::NotTheService, &message);
+            false
+        }
+        Err(error) => {
+            let error = error.context("checking who listens at the service's address");
+            fail(app, Notice::ClientCouldNotStart, &format!("{error:#}"));
+            false
+        }
+    }
 }
 
 /// Opens the service's page, or says why it cannot.
@@ -199,31 +353,26 @@ fn open(app: &AppHandle) {
         Ok(found) => found,
         Err(error) => return fail(app, Notice::ClientCouldNotStart, &format!("{error:#}")),
     };
-    let locale = sys_locale::get_locale();
-    if !answers(address) {
-        let message = format!("{url} ({source})\n\n{}", how_to_start(locale.as_deref()));
-        return fail(app, Notice::ServiceNotAnswering, &message);
-    }
-    match owner::trusted(address) {
-        Ok(true) => {}
-        Ok(false) => {
-            let message = format!("{url}\n\n{}", not_the_service(locale.as_deref()));
-            return fail(app, Notice::NotTheService, &message);
-        }
-        Err(error) => {
-            let error = error.context("checking who listens at the service's address");
-            return fail(app, Notice::ClientCouldNotStart, &format!("{error:#}"));
-        }
+    if !verify_service(app, &url, address, &source) {
+        return;
     }
     #[cfg(feature = "service-player")]
-    if address.ip().is_loopback()
-        && let Err(error) = app
-            .path()
-            .app_local_data_dir()
-            .map_err(Into::into)
-            .and_then(|data| crate::player_choice::NativePlayers::attach(app, url.clone(), &data))
     {
-        tracing::warn!(%error, "could not enable native player choices for the local service");
+        use crate::player_choice::NativePlayers;
+        let retirement =
+            tauri::async_runtime::block_on(NativePlayers::retire_service_origin(app, &url));
+        if !matches!(&retirement, Ok(false)) && !verify_service(app, &url, address, &source) {
+            return;
+        }
+        let players = retirement.and_then(|_| {
+            if address.ip().is_loopback() {
+                NativePlayers::attach(app, url.clone(), &app.path().app_local_data_dir()?)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = players {
+            tracing::warn!(%error, "could not enable native player choices for the local service");
+        }
     }
     tracing::info!(%url, source, "opening the service's page");
     if let Err(error) = window::open_window(app, url) {
@@ -282,8 +431,7 @@ fn start_logging(app: &AppHandle) {
 /// The client's entry point.
 pub fn main() -> ExitCode {
     let directory = std::env::current_dir().unwrap_or_default();
-    let requests = match parse(std::env::args().skip(1), &directory) {
-        Ok(Command::Open(requests)) => requests,
+    let command = match parse(std::env::args().skip(1), &directory) {
         Ok(Command::Help) => {
             print!("{USAGE}");
             #[cfg(any(target_os = "linux", windows))]
@@ -298,8 +446,9 @@ pub fn main() -> ExitCode {
             eprintln!("{NAME}: {error}\n\n{USAGE}");
             return ExitCode::from(2);
         }
+        Ok(command) => command,
     };
-    match run(requests) {
+    match run(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{NAME}: {error:#}");
@@ -308,28 +457,70 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn run(requests: Vec<Request>) -> anyhow::Result<()> {
-    let app = tauri::Builder::default()
-        // First, so a second launch ends before the rest of it starts anything.
-        .plugin(tauri_plugin_single_instance::init(
-            |app, arguments, directory| {
-                let (_, requests) = opening::split_arguments(
-                    arguments.into_iter().skip(1),
-                    Path::new(&directory),
-                    &[],
-                );
-                if let Some(window) = app.get_webview_window(window::MAIN_WINDOW) {
-                    window::bring_forward(&window);
+fn route(app: &AppHandle, command: Command) {
+    let requests = match command {
+        Command::Open(requests) => requests,
+        #[cfg(any(windows, target_os = "linux"))]
+        Command::Remote(target) => return crate::remote::launch(app, target),
+        Command::Help | Command::Version => return,
+    };
+    for request in requests {
+        window::open_request(app, request);
+    }
+    if let Some(window) = app.get_webview_window(window::MAIN_WINDOW) {
+        window::bring_forward(&window);
+    } else if !app.state::<LocalOpening>().0.swap(true, Ordering::AcqRel) {
+        let handle = app.clone();
+        // The service probe and ownership check must stay off the window thread.
+        std::thread::spawn(move || {
+            open(&handle);
+            handle
+                .state::<LocalOpening>()
+                .0
+                .store(false, Ordering::Release);
+        });
+    }
+}
+
+fn run(command: Command) -> anyhow::Result<()> {
+    // Register the singleton before the rest of the app starts.
+    let app = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let app = app.plugin(linux_instance::plugin());
+    #[cfg(not(target_os = "linux"))]
+    let app = app.plugin(tauri_plugin_single_instance::init(
+        |app, arguments, directory| match parse(
+            arguments.into_iter().skip(1),
+            Path::new(&directory),
+        ) {
+            Ok(Command::Help | Command::Version) => {}
+            Ok(command) => {
+                let handle = app.clone();
+                #[cfg(feature = "service-player")]
+                let dispatch = {
+                    launch_queue(app).pending.push(command);
+                    app.run_on_main_thread(move || dispatch_launches(&handle))
+                };
+                #[cfg(not(feature = "service-player"))]
+                let dispatch = app.run_on_main_thread(move || route(&handle, command));
+                if dispatch.is_err() {
+                    tracing::warn!("could not dispatch a client launch");
                 }
-                for request in requests {
-                    window::open_request(app, request);
-                }
-            },
-        ))
+            }
+            Err(_) => tracing::warn!("a client launch supplied invalid arguments"),
+        },
+    ));
+    let app = app
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init());
     #[cfg(target_os = "linux")]
     let app = app.plugin(tauri_plugin_shell::init());
+    #[cfg(any(windows, target_os = "linux"))]
+    let app = app.manage(crate::remote::WindowTarget::default());
+    #[cfg(windows)]
+    let app = app.on_menu_event(|app, event| crate::remote::menu_action(app, event.id().as_ref()));
+    #[cfg(any(feature = "service-player", target_os = "linux"))]
+    let app = app.manage(ClientLaunches::default());
     #[cfg(feature = "service-player")]
     let app = app.invoke_handler(tauri::generate_handler![
         crate::player_choice::player_choice,
@@ -339,43 +530,82 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
     let app = app.invoke_handler(tauri::generate_handler![opening::pick_torrent_file]);
     let app = app
         .manage(Pages::default())
+        .manage(LocalOpening::default())
         .setup(move |app| {
             let handle = app.handle().clone();
             start_logging(&handle);
-            for request in requests {
-                window::open_request(&handle, request);
-            }
-            // Off the window's thread, since a dialog waits there for an answer.
-            std::thread::spawn(move || open(&handle));
+            route(&handle, command);
             Ok(())
         })
         .build(crate::context())
         .context("starting the client")?;
-    #[cfg(feature = "service-player")]
-    let mut finishing_player = false;
     app.run(move |_app, _event| {
         #[cfg(feature = "service-player")]
         if let tauri::RunEvent::ExitRequested {
             code: None, api, ..
         } = &_event
-            && _app
-                .try_state::<crate::player_choice::NativePlayers>()
-                .is_some()
+            && let Some(players) = crate::player_choice::NativePlayers::current(_app)
         {
             api.prevent_exit();
-            if !std::mem::replace(&mut finishing_player, true) {
+            let mut queue = launch_queue(_app);
+            if queue.phase == ShutdownPhase::Idle {
+                queue.phase = ShutdownPhase::Finishing;
                 let app = _app.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Some(players) = app.try_state::<crate::player_choice::NativePlayers>() {
-                        let shutdown = players.shutdown(std::future::pending());
-                        match tokio::time::timeout(Duration::from_secs(15), shutdown).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => tracing::warn!(%error, "could not finish TorrPlayer before exiting"),
-                            Err(error) => tracing::warn!(%error, "timed out finishing TorrPlayer before exiting"),
-                        }
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                    if let Err(error) = players.shutdown(tokio::time::sleep_until(deadline)).await {
+                        tracing::warn!(%error, "could not finish TorrPlayer before exiting");
                     }
-                    app.exit(0);
+                    let handle = app.clone();
+                    if app
+                        .run_on_main_thread(move || {
+                            let opening = has_client_window_or_opening(&handle);
+                            let exiting = {
+                                let mut queue = launch_queue(&handle);
+                                let exiting = queue.pending.is_empty() && !opening;
+                                queue.phase = if exiting {
+                                    ShutdownPhase::ExitPending
+                                } else {
+                                    ShutdownPhase::Idle
+                                };
+                                exiting
+                            };
+                            if exiting {
+                                handle.exit(0);
+                            } else {
+                                dispatch_launches(&handle);
+                            }
+                        })
+                        .is_err()
+                    {
+                        tracing::warn!("could not dispatch launches after TorrPlayer settled");
+                    }
                 });
+            }
+            return;
+        }
+        #[cfg(all(feature = "service-player", not(target_os = "linux")))]
+        if let tauri::RunEvent::ExitRequested {
+            code: Some(0), api, ..
+        } = &_event
+        {
+            let opening = has_client_window_or_opening(_app);
+            let mut queue = launch_queue(_app);
+            // The explicit exit is a separate event. A singleton launch may
+            // already have arrived by the time it is handled.
+            if queue.phase == ShutdownPhase::ExitPending && (!queue.pending.is_empty() || opening) {
+                api.prevent_exit();
+                queue.phase = ShutdownPhase::Idle;
+                drop(queue);
+                dispatch_launches(_app);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let tauri::RunEvent::ExitRequested { api, .. } = &_event {
+            let opening = has_client_window_or_opening(_app);
+            if !launch_queue(_app).close_if_idle(opening) {
+                api.prevent_exit();
+                dispatch_launches(_app);
             }
         }
         // How macOS asks an application to open something, rather than a command line.
@@ -398,6 +628,32 @@ mod tests {
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(ToString::to_string).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_launch_admission_never_acknowledges_a_discarded_request() -> anyhow::Result<()> {
+        let command = || {
+            parse(
+                strings(&["--server", "https://remote.example"]),
+                Path::new("/"),
+            )
+            .map_err(anyhow::Error::msg)
+        };
+        let mut queue = LaunchQueue::default();
+        assert!(queue.accept(command()?));
+        assert!(
+            !queue.close_if_idle(false),
+            "an acknowledged launch keeps the instance alive"
+        );
+        assert_eq!(queue.pending.pop(), Some(command()?));
+        assert!(queue.close_if_idle(false));
+        assert!(
+            !queue.accept(command()?),
+            "the launcher must retry after admission closes"
+        );
+        assert!(queue.pending.is_empty());
+        Ok(())
     }
 
     #[test]

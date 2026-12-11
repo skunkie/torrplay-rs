@@ -15,7 +15,7 @@ use torrplay_core::profiles::Profile;
 use crate::images::{self, Images};
 use crate::{
     StoreError, StoredDismissal, StoredProgress, StoredSettings, StoredTemporaryProgress,
-    StoredTitleProgress, StoredTorrent, profiles, schema, worker,
+    StoredTitleProgress, StoredTorrent, profiles, progress_saves, schema, worker,
 };
 
 /// The owner of a poster or an avatar a [`Replacement`] describes.
@@ -119,7 +119,13 @@ pub(crate) fn replace(
 ) -> Result<(), StoreError> {
     // Torrent files, labels, posters, avatars, progress, and dismissals go
     // with their torrents and profiles.
-    connection.execute_batch("DELETE FROM torrents; DELETE FROM profiles;")?;
+    connection.execute_batch(
+        "DELETE FROM torrents; DELETE FROM profiles; DELETE FROM torrent_progress_epochs;",
+    )?;
+    connection.execute(
+        "UPDATE progress_revision_epoch SET epoch = randomblob(16)",
+        [],
+    )?;
     schema::set_settings(connection, &replacement.settings)?;
     for torrent in &replacement.torrents {
         worker::insert(connection, torrent)?;
@@ -151,12 +157,27 @@ pub(crate) fn replace(
     }
     for progress in &replacement.progress {
         profiles::set_progress(connection, progress)?;
+        let hash = progress_saves::info_hash(connection, &progress.torrent)?;
+        progress_saves::advance(
+            connection,
+            &progress.profile,
+            &hash,
+            &progress.file,
+            progress.progress.updated_at,
+        )?;
     }
     for title in &replacement.titles {
         profiles::set_title_progress(connection, title)?;
     }
     for progress in &replacement.temporary_progress {
         profiles::set_temporary_progress(connection, progress)?;
+        progress_saves::advance(
+            connection,
+            &progress.profile,
+            progress.info_hash.as_bytes(),
+            &progress.file,
+            progress.progress.updated_at,
+        )?;
     }
     for dismissal in &replacement.dismissals {
         profiles::set_dismissal(connection, dismissal)?;
