@@ -696,7 +696,7 @@ export interface paths {
         };
         /**
          * Read a file's progress
-         * @description Returns the profile's progress of the file, which is not-found while none was saved. It is lifecycle-conflict until metadata is available.
+         * @description Returns the profile's progress of the file, which is not-found while none was saved. For a known file and person profile with no saved progress, the response links to its progress snapshot. It is lifecycle-conflict until metadata is available.
          */
         get: operations["getFileProgress"];
         /**
@@ -715,7 +715,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/write-permit": {
+    "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/snapshot": {
         parameters: {
             query?: never;
             header?: never;
@@ -738,13 +738,58 @@ export interface paths {
             };
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
-         * Issue a single-use permit for a file progress save
-         * @description Invalidates the previous permit and returns current progress and its revision in one operation. A save made with a permit consumes the permit and sets the revision to that permit's ID. Other progress changes, including expiration of temporary progress, invalidate the permit and assign a new revision. Recovery after an uncertain response issues a new permit and compares the revision to the old permit ID and to the revision seen when that permit was issued. An equal old permit ID confirms the save. An equal original revision means the save did not commit and the client may retry with the new permit. A different revision supersedes the save. Permit state belongs to the profile, info hash, and file ID across temporary re-adds and promotion. Temporary state follows progress retention. Only person profiles can issue permits.
+         * Read file progress and its write revision
+         * @description Reads a person profile's committed progress and write revision in one snapshot. A file without progress has a revision and a null progress value. Its save link expands with a client-generated save_id for both PUT to submit the save and GET to read its receipt. Reading a snapshot leaves progress unchanged.
          */
-        post: operations["issueProgressWritePermit"];
+        get: operations["getFileProgressSnapshot"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/saves/{save_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description The profile's ID.
+                 * @example prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                 */
+                profile_id: components["parameters"]["ProfileId"];
+                /**
+                 * @description The torrent's ID.
+                 * @example trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+                 */
+                torrent_id: components["parameters"]["TorrentId"];
+                /**
+                 * @description The file's ID within its torrent.
+                 * @example fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                file_id: components["parameters"]["FileId"];
+                /**
+                 * @description Twelve lowercase hexadecimal digits encoding Unix milliseconds, a hyphen, and 32 lowercase hexadecimal digits of client-generated randomness.
+                 * @example 019c1be40600-90c04bfe73814e9f87dccd528cd1bbdd
+                 */
+                save_id: components["parameters"]["ProgressSaveId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read the recorded outcome of a progress save
+         * @description Returns the stored outcome for this save ID, including rejected saves. A missing receipt can also mean the original PUT is still in flight.
+         */
+        get: operations["getFileProgressSave"];
+        /**
+         * Commit a progress save once and record its outcome
+         * @description For a person profile, atomically check the expected revision and record the outcome. A stale write records a rejection and leaves progress unchanged. A retry with the same ID and body returns the original outcome, even after a later update. Reusing the same ID with a different body returns a distinct conflict. Receipts are scoped to the profile, file, and logical torrent registration, including temporary re-adds and promotion. The server looks up an existing receipt before checking the ID timestamp. A new ID may be up to five minutes ahead of the server clock and is accepted for 24 hours from its embedded time. A new ID too far ahead receives progress-save-id-from-future and creates no receipt. Receipts are retained for at least the acceptance period. An expired ID cannot apply a save after cleanup. New save IDs receive 429 while the database retains 100000 receipts. Existing receipt retrieval and retries continue to work.
+         */
+        put: operations["putFileProgressSave"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3625,6 +3670,12 @@ export interface components {
                 self: string;
                 /**
                  * Format: uri-reference
+                 * @description The current progress snapshot and write revision. Omitted for device profiles.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                 */
+                snapshot?: string;
+                /**
+                 * Format: uri-reference
                  * @description The profile the progress belongs to.
                  * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                  */
@@ -3649,14 +3700,63 @@ export interface components {
                 content: string;
             };
         };
-        /** @description A single-use progress write permit and a snapshot for recovering a prior save. */
-        ProgressWritePermit: {
-            /** @example 90c04bfe73814e9f87dccd528cd1bbdd */
-            permit: string;
+        /** @description A committed progress record and its write revision. */
+        FileProgressSnapshot: {
             /** @example 3fd20cfbe76a49c0a2a5ade27fe9f69c */
             revision: string;
             /** @example null */
             progress: components["schemas"]["Progress"] | null;
+            /** @description Links for the current snapshot and its save receipts. */
+            links: {
+                /**
+                 * Format: uri-reference
+                 * @description The current progress snapshot.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                 */
+                self: string;
+                /**
+                 * Format: uri-reference
+                 * @description The file progress resource.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                progress: string;
+                /**
+                 * Format: uri-template
+                 * @description RFC 6570 URI template for PUT or GET of one save receipt. Expand it with a client-generated save_id.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/saves/{save_id}
+                 */
+                save: string;
+            };
+        };
+        /** @description A playback sample paired with its expected file revision. */
+        ProgressSaveRequest: {
+            /** @example 3fd20cfbe76a49c0a2a5ade27fe9f69c */
+            expected_revision: string;
+            progress: components["schemas"]["ProgressUpdate"];
+        };
+        /** @description The stored outcome of a save and its progress snapshot. */
+        ProgressSaveReceipt: {
+            /**
+             * @description Whether this save committed.
+             * @example true
+             */
+            applied: boolean;
+            snapshot: components["schemas"]["FileProgressSnapshot"];
+            /** @description Links from the stored save receipt. */
+            links: {
+                /**
+                 * Format: uri-reference
+                 * @description This save receipt.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/saves/019c1be40600-90c04bfe73814e9f87dccd528cd1bbdd
+                 */
+                self: string;
+                /**
+                 * Format: uri-reference
+                 * @description The current file progress snapshot, which can differ from the recorded result.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                 */
+                snapshot: string;
+            };
         };
         /** @description Playback progress values to save for a file or title. The position must not exceed the duration. */
         ProgressUpdate: {
@@ -4260,6 +4360,26 @@ export interface components {
                 "application/json": components["schemas"]["TitleEstimateState"];
             };
         };
+        /** @description The committed file progress and its write revision. */
+        FileProgressSnapshot: {
+            headers: {
+                "Cache-Control": components["headers"]["NoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["FileProgressSnapshot"];
+            };
+        };
+        /** @description The recorded outcome of this progress save. */
+        ProgressSaveReceipt: {
+            headers: {
+                "Cache-Control": components["headers"]["NoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ProgressSaveReceipt"];
+            };
+        };
         /** @description The progress does not satisfy the write precondition. */
         ProgressPreconditionFailed: {
             headers: {
@@ -4598,10 +4718,10 @@ export interface components {
          */
         SettingsIfMatch: string;
         /**
-         * @description A single-use ID from issueProgressWritePermit. A used, superseded, expired, or differently scoped permit receives 412. Omitting this header saves progress normally and invalidates any outstanding permit for the file.
-         * @example 90c04bfe73814e9f87dccd528cd1bbdd
+         * @description Twelve lowercase hexadecimal digits encoding Unix milliseconds, a hyphen, and 32 lowercase hexadecimal digits of client-generated randomness.
+         * @example 019c1be40600-90c04bfe73814e9f87dccd528cd1bbdd
          */
-        ProgressWritePermit: string;
+        ProgressSaveId: string;
         /**
          * @description A strong ETag returned by reading file progress, a list of those tags, or * to require existing progress. A failed condition receives 412.
          * @example "progress-5f1c0a9e2b7d4c3a8e6f1b2d"
@@ -6503,7 +6623,20 @@ export interface operations {
                 };
             };
             304: components["responses"]["NotModified"];
-            404: components["responses"]["NotFound"];
+            /** @description The file, profile, or saved progress was not found. */
+            404: {
+                headers: {
+                    /**
+                     * @description On a known file and person profile with no saved progress, links to the snapshot with the relation tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot.
+                     * @example </api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot>; rel="tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot"
+                     */
+                    Link?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             409: components["responses"]["LifecycleConflict"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
@@ -6523,11 +6656,6 @@ export interface operations {
                  * @example *
                  */
                 "If-None-Match"?: components["parameters"]["ProgressIfNoneMatch"];
-                /**
-                 * @description A single-use ID from issueProgressWritePermit. A used, superseded, expired, or differently scoped permit receives 412. Omitting this header saves progress normally and invalidates any outstanding permit for the file.
-                 * @example 90c04bfe73814e9f87dccd528cd1bbdd
-                 */
-                "Progress-Write-Permit"?: components["parameters"]["ProgressWritePermit"];
             };
             path: {
                 /**
@@ -6624,7 +6752,7 @@ export interface operations {
             503: components["responses"]["EngineUnavailable"];
         };
     };
-    issueProgressWritePermit: {
+    getFileProgressSnapshot: {
         parameters: {
             query?: never;
             header?: never;
@@ -6649,18 +6777,140 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The single-use permit and the current progress snapshot. */
-            200: {
+            200: components["responses"]["FileProgressSnapshot"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["LifecycleConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    getFileProgressSave: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description The profile's ID.
+                 * @example prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                 */
+                profile_id: components["parameters"]["ProfileId"];
+                /**
+                 * @description The torrent's ID.
+                 * @example trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+                 */
+                torrent_id: components["parameters"]["TorrentId"];
+                /**
+                 * @description The file's ID within its torrent.
+                 * @example fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                file_id: components["parameters"]["FileId"];
+                /**
+                 * @description Twelve lowercase hexadecimal digits encoding Unix milliseconds, a hyphen, and 32 lowercase hexadecimal digits of client-generated randomness.
+                 * @example 019c1be40600-90c04bfe73814e9f87dccd528cd1bbdd
+                 */
+                save_id: components["parameters"]["ProgressSaveId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["ProgressSaveReceipt"];
+            400: components["responses"]["MalformedRequest"];
+            /** @description The profile, file, or save receipt was not found. */
+            404: {
                 headers: {
                     "Cache-Control": components["headers"]["NoStore"];
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ProgressWritePermit"];
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            409: components["responses"]["LifecycleConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    putFileProgressSave: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description The profile's ID.
+                 * @example prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                 */
+                profile_id: components["parameters"]["ProfileId"];
+                /**
+                 * @description The torrent's ID.
+                 * @example trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+                 */
+                torrent_id: components["parameters"]["TorrentId"];
+                /**
+                 * @description The file's ID within its torrent.
+                 * @example fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                file_id: components["parameters"]["FileId"];
+                /**
+                 * @description Twelve lowercase hexadecimal digits encoding Unix milliseconds, a hyphen, and 32 lowercase hexadecimal digits of client-generated randomness.
+                 * @example 019c1be40600-90c04bfe73814e9f87dccd528cd1bbdd
+                 */
+                save_id: components["parameters"]["ProgressSaveId"];
+            };
+            cookie?: never;
+        };
+        /** @description The expected file revision and the sample to save. */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProgressSaveRequest"];
+            };
+        };
+        responses: {
+            200: components["responses"]["ProgressSaveReceipt"];
+            /** @description Save committed and receipt created. */
+            201: {
+                headers: {
+                    /** @description The receipt URI. */
+                    Location?: string;
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProgressSaveReceipt"];
+                };
+            };
+            /** @description The request is malformed or a new save ID is too far ahead of the server clock. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             404: components["responses"]["NotFound"];
-            409: components["responses"]["LifecycleConflict"];
+            408: components["responses"]["RequestTimeout"];
+            /** @description The revision is stale, the save ID was reused with a different request, the ID expired, or progress is unavailable for this file or profile. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            413: components["responses"]["ContentTooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
+            422: components["responses"]["ValidationFailed"];
+            /** @description The progress receipt table is full. The save was not applied. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
         };

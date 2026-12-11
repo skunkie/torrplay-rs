@@ -191,6 +191,24 @@ it("closes the old player before a credential mutation and blocks a new launch m
   expect(playerChoice.changingIdentity).toBe(false);
 });
 
+it("sends distinct watch visits when saving the same built-in video again", async () => {
+  const visits: number[] = [];
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "save_built_in") visits.push(choice.visit);
+      return null;
+    },
+    { playbackAction: () => undefined },
+  );
+  playerChoice.supported = true;
+  const visit = location.visit;
+  const sample = { position: 30, duration: 100 };
+  saveBuiltIn("torrent", "file", sample, visit);
+  saveBuiltIn("torrent", "file", sample, visit);
+  saveBuiltIn("torrent", "file", sample, visit + 2);
+  await vi.waitFor(() => expect(visits).toEqual([visit, visit, visit + 2]));
+});
+
 it("reserves external playback before releasing the preload and dispatches after the save settles", async () => {
   const status = {
     player: "torrplay" as const,

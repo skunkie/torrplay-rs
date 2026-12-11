@@ -4,10 +4,10 @@
 
 //! The native Linux title bar and its offline Help entry point.
 
+use std::cell::{Cell, RefCell};
 #[cfg(feature = "engine")]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "engine", feature = "service-player"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(feature = "engine", test))]
@@ -20,8 +20,12 @@ use crate::help_viewer::{Language, preferred_language};
 #[cfg(feature = "client")]
 const CLIENT_HELP_PATH: &str = "/usr/share/doc/torrplay-client/help/index.html";
 
-#[cfg(any(feature = "engine", feature = "service-player"))]
 static LIGHT_TITLE_BAR: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static STYLE_INSTALLED: Cell<bool> = const { Cell::new(false) };
+    static TITLE_BARS: RefCell<Vec<gtk::glib::WeakRef<gtk::HeaderBar>>> = const { RefCell::new(Vec::new()) };
+}
 
 #[cfg(any(feature = "engine", feature = "service-player"))]
 pub(crate) fn player_title_bar_theme() -> &'static str {
@@ -51,7 +55,19 @@ pub(crate) fn packaged_help_candidate() -> Option<PathBuf> {
 
 #[cfg(feature = "client")]
 pub(crate) fn packaged_help_candidate() -> Option<PathBuf> {
-    Some(PathBuf::from(CLIENT_HELP_PATH))
+    let executable = std::env::current_exe().ok();
+    Some(client_help_candidate(executable.as_deref()))
+}
+
+#[cfg(feature = "client")]
+fn client_help_candidate(executable: Option<&Path>) -> PathBuf {
+    executable
+        .and_then(Path::parent)
+        .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
+        .and_then(Path::parent)
+        .map(|prefix| prefix.join("share/doc/torrplay-client/help/index.html"))
+        .filter(|path| path.parent().is_some_and(Path::is_dir))
+        .unwrap_or_else(|| PathBuf::from(CLIENT_HELP_PATH))
 }
 
 pub(crate) fn packaged_help() -> Option<PathBuf> {
@@ -101,32 +117,60 @@ pub(crate) fn install(
         .has_subtitle(false)
         .show_close_button(true)
         .build();
-    header.set_decoration_layout(Some(":minimize,maximize,close"));
-    header.style_context().add_class("torrplay-title-bar");
-    if let Some(screen) = gtk::prelude::GtkWindowExt::screen(&native) {
-        let style = gtk::CssProvider::new();
-        style.load_from_data(include_bytes!("linux-title-bar.css"))?;
-        gtk::StyleContext::add_provider_for_screen(
-            &screen,
-            &style,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
-    if let Some(path) = packaged_help() {
-        let locale = sys_locale::get_locale();
-        let (title, label) = help_labels(locale.as_deref());
-        let help = gtk::Button::with_label(title);
-        help.set_valign(gtk::Align::Center);
-        help.set_tooltip_text(Some(label));
-        help.style_context().add_class("help");
-        let app = app.clone();
-        help.connect_clicked(move |_| open_help(&app, path.clone()));
-        header.pack_start(&help);
-    }
+    style_title_bar(&native, &header)?;
+    #[cfg(feature = "client")]
+    crate::remote::add_connection_menu(app, &native, &header);
+    add_help_button(app, &header);
     native.set_titlebar(Some(&header));
     header.show_all();
     follow_title_bar_theme(webview, &header);
     Ok(())
+}
+
+pub(crate) fn style_title_bar(
+    window: &gtk::ApplicationWindow,
+    header: &gtk::HeaderBar,
+) -> anyhow::Result<()> {
+    use gtk::prelude::*;
+
+    header.set_decoration_layout(Some(":minimize,maximize,close"));
+    let style = header.style_context();
+    style.add_class("torrplay-title-bar");
+    if LIGHT_TITLE_BAR.load(Ordering::Relaxed) {
+        style.add_class("light");
+    }
+    if !STYLE_INSTALLED.get()
+        && let Some(screen) = gtk::prelude::GtkWindowExt::screen(window)
+    {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_data(include_bytes!("linux-title-bar.css"))?;
+        gtk::StyleContext::add_provider_for_screen(
+            &screen,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        STYLE_INSTALLED.set(true);
+    }
+    TITLE_BARS.with_borrow_mut(|bars| {
+        bars.retain(|bar| bar.upgrade().is_some());
+        bars.push(header.downgrade());
+    });
+    Ok(())
+}
+
+pub(crate) fn add_help_button(app: &tauri::AppHandle, header: &gtk::HeaderBar) {
+    use gtk::prelude::*;
+
+    let Some(path) = packaged_help() else { return };
+    let locale = sys_locale::get_locale();
+    let (title, label) = help_labels(locale.as_deref());
+    let help = gtk::Button::with_label(title);
+    help.set_valign(gtk::Align::Center);
+    help.set_tooltip_text(Some(label));
+    help.style_context().add_class("action");
+    let app = app.clone();
+    help.connect_clicked(move |_| open_help(&app, path.clone()));
+    header.pack_start(&help);
 }
 
 fn follow_title_bar_theme(webview: &webkit2gtk::WebView, header: &gtk::HeaderBar) {
@@ -150,16 +194,20 @@ fn follow_title_bar_theme(webview: &webkit2gtk::WebView, header: &gtk::HeaderBar
     ] {
         let header = header.downgrade();
         manager.connect_script_message_received(Some(message), move |_, _| {
-            if let Some(header) = header.upgrade() {
-                #[cfg(any(feature = "engine", feature = "service-player"))]
-                LIGHT_TITLE_BAR.store(light, Ordering::Relaxed);
-                let style = header.style_context();
-                if light {
-                    style.add_class("light");
-                } else {
-                    style.remove_class("light");
-                }
+            if header.upgrade().is_none() || LIGHT_TITLE_BAR.swap(light, Ordering::Relaxed) == light
+            {
+                return;
             }
+            TITLE_BARS.with_borrow(|bars| {
+                for bar in bars.iter().filter_map(gtk::glib::WeakRef::upgrade) {
+                    let style = bar.style_context();
+                    if light {
+                        style.add_class("light");
+                    } else {
+                        style.remove_class("light");
+                    }
+                }
+            });
         });
         if !manager.register_script_message_handler_in_world(message, WORLD) {
             tracing::warn!("could not follow the web theme in the title bar");
@@ -458,6 +506,25 @@ fn open_help(app: &AppHandle, path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_help_uses_the_guide_from_an_extracted_package() -> anyhow::Result<()> {
+        let package = tempfile::tempdir()?;
+        let usr = package.path().join("usr");
+        let executable = usr.join("bin/torrplay-client");
+        assert_eq!(
+            client_help_candidate(Some(&executable)),
+            Path::new(CLIENT_HELP_PATH)
+        );
+        let help = usr.join("share/doc/torrplay-client/help");
+        std::fs::create_dir_all(&help)?;
+        assert_eq!(
+            client_help_candidate(Some(&executable)),
+            help.join("index.html")
+        );
+        Ok(())
+    }
 
     #[cfg(feature = "engine")]
     #[test]

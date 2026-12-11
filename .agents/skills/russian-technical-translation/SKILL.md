@@ -113,6 +113,7 @@ English message.
 | Previous episode | Предыдущая серия | |
 | Back 10 seconds / Forward 10 seconds | На 10 секунд назад / На 10 секунд вперёд | Playback controls. Keep the number and unit together. |
 | Progress | Прогресс просмотра; often omitted | `Осталось 26 мин` says it without the noun |
+| Playback position | Позиция просмотра | `Сохранять позицию просмотра` for progress saves |
 | Dismissal | Убрать из раздела «Продолжить просмотр» | The action; the noun is rarely shown |
 | Profile | Профиль | The chooser's heading is `Выберите профиль`; not `Кто смотрит?`, a calque, nor `Кто будет смотреть?` |
 | Device profile | Устройства | The client's label for it; never offered as someone to watch as |
@@ -203,6 +204,19 @@ the application starts, restores, or stops, the banner says
 `TorrPlay останавливается`; for the BitTorrent part, say `торрент-клиент`.
 
 ### Security
+
+| Remote connection term | Russian |
+| :--- | :--- |
+| Connect to Server… | Подключиться к серверу… |
+| Saved servers | Сохранённые серверы |
+| Last connected | Последнее подключение |
+| New server | Новый сервер |
+| Save server | Сохранить сервер |
+| Remove saved server | Удалить сохранённый сервер |
+| Unencrypted connection | Соединение без шифрования |
+| Allow unencrypted connection | Разрешить соединение без шифрования |
+| Forget HTTP approval | Отозвать разрешение на HTTP |
+| Reverse proxy | Обратный прокси-сервер |
 
 | Glossary term | Russian | Notes |
 | :--- | :--- | :--- |

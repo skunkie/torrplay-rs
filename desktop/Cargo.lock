@@ -5903,6 +5903,7 @@ dependencies = [
  "base64 0.23.1",
  "block2",
  "dirs",
+ "futures-util",
  "getrandom 0.3.4",
  "gtk",
  "http-body-util",
@@ -5912,11 +5913,13 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "objc2-web-kit",
  "plist",
  "png",
  "reqwest",
  "rfd",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "socket2",
@@ -5943,6 +5946,8 @@ dependencies = [
  "windows-core",
  "windows-service",
  "windows-sys 0.61.2",
+ "wry",
+ "zbus",
 ]
 
 [[package]]
@@ -6056,9 +6061,12 @@ version = "0.1.0"
 dependencies = [
  "rusqlite",
  "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "torrplay-core",
+ "url",
 ]
 
 [[package]]

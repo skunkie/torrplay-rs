@@ -38,6 +38,11 @@ pub(crate) enum ProblemType {
     NotAcceptable,
     RequestTimeout,
     LifecycleConflict,
+    StaleProgressSave,
+    ProgressSaveIdReused,
+    ProgressSaveIdFromFuture,
+    ProgressSaveExpired,
+    ProgressReceiptCapacity,
     DuplicateTorrent,
     TooManyPreloads,
     DuplicateProfile,
@@ -71,6 +76,11 @@ impl ProblemType {
             Self::NotAcceptable => "not-acceptable",
             Self::RequestTimeout => "request-timeout",
             Self::LifecycleConflict => "lifecycle-conflict",
+            Self::StaleProgressSave => "stale-progress-save",
+            Self::ProgressSaveIdReused => "progress-save-id-reused",
+            Self::ProgressSaveIdFromFuture => "progress-save-id-from-future",
+            Self::ProgressSaveExpired => "progress-save-expired",
+            Self::ProgressReceiptCapacity => "progress-receipt-capacity",
             Self::DuplicateTorrent => "duplicate-torrent",
             Self::TooManyPreloads => "too-many-preloads",
             Self::DuplicateProfile => "duplicate-profile",
@@ -104,6 +114,11 @@ impl ProblemType {
             Self::NotAcceptable => "Not acceptable",
             Self::RequestTimeout => "Request timeout",
             Self::LifecycleConflict => "Lifecycle conflict",
+            Self::StaleProgressSave => "Stale progress save",
+            Self::ProgressSaveIdReused => "Progress save ID reused",
+            Self::ProgressSaveIdFromFuture => "Progress save ID from the future",
+            Self::ProgressSaveExpired => "Progress save expired",
+            Self::ProgressReceiptCapacity => "Progress receipt capacity reached",
             Self::DuplicateTorrent => "Duplicate torrent",
             Self::TooManyPreloads => "Too many preloads",
             Self::DuplicateProfile => "Duplicate profile",
@@ -127,7 +142,7 @@ impl ProblemType {
 
     fn status(self) -> StatusCode {
         match self {
-            Self::MalformedRequest => StatusCode::BAD_REQUEST,
+            Self::MalformedRequest | Self::ProgressSaveIdFromFuture => StatusCode::BAD_REQUEST,
             Self::AuthenticationRequired => StatusCode::UNAUTHORIZED,
             Self::InsufficientScope | Self::InvalidCredentials | Self::Forbidden => {
                 StatusCode::FORBIDDEN
@@ -137,6 +152,9 @@ impl ProblemType {
             Self::NotAcceptable => StatusCode::NOT_ACCEPTABLE,
             Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::LifecycleConflict
+            | Self::StaleProgressSave
+            | Self::ProgressSaveIdReused
+            | Self::ProgressSaveExpired
             | Self::DuplicateTorrent
             | Self::TooManyPreloads
             | Self::DuplicateProfile
@@ -150,7 +168,7 @@ impl ProblemType {
             Self::MisdirectedRequest => StatusCode::MISDIRECTED_REQUEST,
             Self::ValidationFailed | Self::UnsupportedTorrent => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
-            Self::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
+            Self::TooManyAttempts | Self::ProgressReceiptCapacity => StatusCode::TOO_MANY_REQUESTS,
             Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             Self::EngineUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::InsufficientStorage => StatusCode::INSUFFICIENT_STORAGE,

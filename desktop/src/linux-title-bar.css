@@ -45,17 +45,21 @@ headerbar.torrplay-title-bar.light {
   min-width: 32px;
 }
 
-.torrplay-title-bar button.help {
+.torrplay-title-bar button.action {
   padding: 0 12px;
   font-size: 13px;
   font-weight: 600;
 }
 
-.torrplay-title-bar button:hover {
+.torrplay-title-bar button:disabled {
+  opacity: 0.55;
+}
+
+.torrplay-title-bar button:hover:not(:disabled) {
   background: #334155;
 }
 
-.torrplay-title-bar.light button:hover {
+.torrplay-title-bar.light button:hover:not(:disabled) {
   background: #fff;
 }
 

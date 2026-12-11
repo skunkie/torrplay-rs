@@ -524,6 +524,10 @@ async fn register_torrent<E: Engine>(
                 let lane = app
                     .try_torrent_lane(&record.id)
                     .ok_or_else(lifecycle_busy)?;
+                app.store()
+                    .register_temporary_progress(hash)
+                    .await
+                    .map_err(store_failed)?;
                 app.temporaries()
                     .insert(record.id.clone(), source.clone(), app.now());
                 app.registry()?.insert(record.clone()).map_err(|error| {

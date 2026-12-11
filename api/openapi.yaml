@@ -2333,6 +2333,7 @@ paths:
                         updated_at: '2026-10-19T20:15:00Z'
                         links:
                           self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                          snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                           profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                           torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                           file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2360,7 +2361,9 @@ paths:
       summary: Read a file's progress
       description: >-
         Returns the profile's progress of the file, which is not-found while
-        none was saved. It is lifecycle-conflict until metadata is available.
+        none was saved. For a known file and person profile with no saved progress, the
+        response links to its progress snapshot. It is lifecycle-conflict
+        until metadata is available.
       tags: [Progress]
       parameters:
         - $ref: '#/components/parameters/IfNoneMatch'
@@ -2389,6 +2392,7 @@ paths:
                     updated_at: '2026-10-19T20:15:00Z'
                     links:
                       self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                       profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2396,7 +2400,24 @@ paths:
         '304':
           $ref: '#/components/responses/NotModified'
         '404':
-          $ref: '#/components/responses/NotFound'
+          description: The file, profile, or saved progress was not found.
+          headers:
+            Link:
+              description: On a known file and person profile with no saved progress, links to the snapshot with the relation tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot.
+              schema:
+                type: string
+              example: '</api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot>; rel="tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot"'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                no_progress:
+                  value:
+                    type: tag:skunkie.github.io,2026:torrplay/problems/not-found
+                    title: Not found
+                    status: 404
+                    detail: The file has no saved progress for this profile.
         '409':
           $ref: '#/components/responses/LifecycleConflict'
         '500':
@@ -2422,7 +2443,6 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ProgressIfMatch'
         - $ref: '#/components/parameters/ProgressIfNoneMatch'
-        - $ref: '#/components/parameters/ProgressWritePermit'
       requestBody:
         description: >-
           The position, duration, and viewed mark, in a JSON body of at most
@@ -2466,6 +2486,7 @@ paths:
                     updated_at: '2026-10-19T20:15:00Z'
                     links:
                       self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                       profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2492,6 +2513,7 @@ paths:
                     updated_at: '2026-10-19T20:15:00Z'
                     links:
                       self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                       profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2533,46 +2555,175 @@ paths:
         '503':
           $ref: '#/components/responses/EngineUnavailable'
 
-  /api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/write-permit:
+  /api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/snapshot:
     parameters:
       - $ref: '#/components/parameters/ProfileId'
       - $ref: '#/components/parameters/TorrentId'
       - $ref: '#/components/parameters/FileId'
-    post:
-      operationId: issueProgressWritePermit
-      summary: Issue a single-use permit for a file progress save
+    get:
+      operationId: getFileProgressSnapshot
+      summary: Read file progress and its write revision
       description: >-
-        Invalidates the previous permit and returns current progress and its revision in one
-        operation. A save made with a permit consumes the permit and sets the revision to that
-        permit's ID. Other progress changes, including expiration of temporary progress,
-        invalidate the permit and assign a new revision.
-        Recovery after an uncertain response issues a new permit and compares the revision to
-        the old permit ID and to the revision seen when that permit was issued. An equal old
-        permit ID confirms the save. An equal original revision means the save did not commit
-        and the client may retry with the new permit. A different revision supersedes the save.
-        Permit state belongs to the profile, info hash, and file ID across temporary re-adds
-        and promotion. Temporary state follows progress retention. Only person profiles can
-        issue permits.
+        Reads a person profile's committed progress and write revision in
+        one snapshot. A file without progress has a revision and a null
+        progress value. Its save link expands with a client-generated
+        save_id for both PUT to submit the save and GET to read its receipt.
+        Reading a snapshot leaves progress unchanged.
       tags: [Progress]
       responses:
         '200':
-          description: The single-use permit and the current progress snapshot.
+          $ref: '#/components/responses/FileProgressSnapshot'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/LifecycleConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
+
+  /api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/saves/{save_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProfileId'
+      - $ref: '#/components/parameters/TorrentId'
+      - $ref: '#/components/parameters/FileId'
+      - $ref: '#/components/parameters/ProgressSaveId'
+    put:
+      operationId: putFileProgressSave
+      summary: Commit a progress save once and record its outcome
+      description: >-
+        For a person profile, atomically check the expected revision and
+        record the outcome. A stale write records a rejection and leaves
+        progress unchanged. A retry with the same ID and body returns the
+        original outcome, even after a later update. Reusing the same ID
+        with a different body returns a distinct conflict. Receipts are
+        scoped to the profile, file, and logical torrent registration,
+        including temporary re-adds and promotion. The server looks up an
+        existing receipt before checking the ID timestamp. A new ID may be
+        up to five minutes ahead of the server clock and is accepted for
+        24 hours from its embedded time. A new ID too far ahead receives
+        progress-save-id-from-future and creates no receipt. Receipts are
+        retained for at least the acceptance period. An expired ID cannot apply a save after cleanup. New save
+        IDs receive 429 while the database retains 100000 receipts. Existing
+        receipt retrieval and retries continue to work.
+      tags: [Progress]
+      requestBody:
+        description: The expected file revision and the sample to save.
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProgressSaveRequest'
+            examples:
+              playback:
+                value:
+                  expected_revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
+                  progress: { position_seconds: 20.0, duration_seconds: 100.0, viewed: false }
+      responses:
+        '200':
+          $ref: '#/components/responses/ProgressSaveReceipt'
+        '201':
+          description: Save committed and receipt created.
           headers:
+            Location:
+              description: The receipt URI.
+              schema:
+                type: string
+                format: uri-reference
             Cache-Control:
               $ref: '#/components/headers/NoStore'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProgressWritePermit'
+                $ref: '#/components/schemas/ProgressSaveReceipt'
               examples:
-                no_progress:
-                  summary: A file with no saved progress
+                committed:
                   value:
-                    permit: 90c04bfe73814e9f87dccd528cd1bbdd
-                    revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
-                    progress: null
+                    applied: true
+                    links:
+                      self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/saves/019c1be40600-90c04bfe73814e9f87dccd528cd1bbdd
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                    snapshot:
+                      links:
+                        self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                        progress: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                        save: '/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/saves/{save_id}'
+                      revision: ee62cfbe76a49c0a2a5ade27fe9f6910
+                      progress:
+                        file_id: fil_xfuperelxpqq4qhvgmtq62qwv4
+                        position_seconds: 1325.5
+                        duration_seconds: 5400.0
+                        completion_ratio: 0.2455
+                        viewed: false
+                        viewed_at: null
+                        updated_at: '2026-10-19T20:15:00Z'
+                        links:
+                          self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                          snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                          profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                          torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+                          file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
+                          content: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content
+        '400':
+          description: The request is malformed or a new save ID is too far ahead of the server clock.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                future_save_id:
+                  value:
+                    type: tag:skunkie.github.io,2026:torrplay/problems/progress-save-id-from-future
+                    title: Progress save ID from the future
+                    status: 400
+                    detail: The progress save ID is more than five minutes ahead of the server clock.
         '404':
           $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '409':
+          description: The revision is stale, the save ID was reused with a different request, the ID expired, or progress is unavailable for this file or profile.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          description: The progress receipt table is full. The save was not applied.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
+    get:
+      operationId: getFileProgressSave
+      summary: Read the recorded outcome of a progress save
+      description: >-
+        Returns the stored outcome for this save ID, including rejected saves.
+        A missing receipt can also mean the original PUT is still in flight.
+      tags: [Progress]
+      responses:
+        '200':
+          $ref: '#/components/responses/ProgressSaveReceipt'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '404':
+          description: The profile, file, or save receipt was not found.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '409':
           $ref: '#/components/responses/LifecycleConflict'
         '500':
@@ -4299,17 +4450,15 @@ components:
       schema:
         type: string
       example: '"set-2"'
-    ProgressWritePermit:
-      name: Progress-Write-Permit
-      in: header
-      description: >-
-        A single-use ID from issueProgressWritePermit. A used, superseded, expired,
-        or differently scoped permit receives 412. Omitting this header saves
-        progress normally and invalidates any outstanding permit for the file.
+    ProgressSaveId:
+      name: save_id
+      in: path
+      required: true
+      description: Twelve lowercase hexadecimal digits encoding Unix milliseconds, a hyphen, and 32 lowercase hexadecimal digits of client-generated randomness.
+      example: '019c1be40600-90c04bfe73814e9f87dccd528cd1bbdd'
       schema:
         type: string
-        pattern: '^[0-9a-f]{32}$'
-      example: 90c04bfe73814e9f87dccd528cd1bbdd
+        pattern: '^[0-9a-f]{12}-[0-9a-f]{32}$'
     ProgressIfMatch:
       name: If-Match
       in: header
@@ -4859,6 +5008,62 @@ components:
                   position_seconds: 140.0
                   updated_at: '2026-10-19T21:05:00Z'
                   viewed: false
+    FileProgressSnapshot:
+      description: The committed file progress and its write revision.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FileProgressSnapshot'
+          examples:
+            no_progress:
+              summary: A file with no saved progress
+              value:
+                revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
+                progress: null
+                links:
+                  self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                  progress: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                  save: '/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/saves/{save_id}'
+    ProgressSaveReceipt:
+      description: The recorded outcome of this progress save.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ProgressSaveReceipt'
+          examples:
+            committed:
+              value:
+                applied: true
+                links:
+                  self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/saves/019c1be40600-90c04bfe73814e9f87dccd528cd1bbdd
+                  snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                snapshot:
+                  links:
+                    self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                    progress: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                    save: '/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/saves/{save_id}'
+                  revision: ee62cfbe76a49c0a2a5ade27fe9f6910
+                  progress:
+                    file_id: fil_xfuperelxpqq4qhvgmtq62qwv4
+                    position_seconds: 1325.5
+                    duration_seconds: 5400.0
+                    completion_ratio: 0.2455
+                    viewed: false
+                    viewed_at: null
+                    updated_at: '2026-10-19T20:15:00Z'
+                    links:
+                      self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                      profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                      torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+                      file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      content: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content
     ProgressPreconditionFailed:
       description: The progress does not satisfy the write precondition.
       content:
@@ -8274,6 +8479,11 @@ components:
               format: uri-reference
               description: This progress.
               examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4]
+            snapshot:
+              type: string
+              format: uri-reference
+              description: The current progress snapshot and write revision. Omitted for device profiles.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot]
             profile:
               type: string
               format: uri-reference
@@ -8295,16 +8505,12 @@ components:
               description: The file's content, to resume streaming.
               examples: [/api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content]
 
-    ProgressWritePermit:
+    FileProgressSnapshot:
       type: object
-      description: A single-use progress write permit and a snapshot for recovering a prior save.
+      description: A committed progress record and its write revision.
       additionalProperties: false
-      required: [permit, revision, progress]
+      required: [revision, progress, links]
       properties:
-        permit:
-          type: string
-          pattern: '^[0-9a-f]{32}$'
-          examples: [90c04bfe73814e9f87dccd528cd1bbdd]
         revision:
           type: string
           pattern: '^[0-9a-f]{32}$'
@@ -8314,6 +8520,65 @@ components:
           oneOf:
             - $ref: '#/components/schemas/Progress'
             - type: 'null'
+        links:
+          type: object
+          description: Links for the current snapshot and its save receipts.
+          required: [self, progress, save]
+          properties:
+            self:
+              type: string
+              format: uri-reference
+              description: The current progress snapshot.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot]
+            progress:
+              type: string
+              format: uri-reference
+              description: The file progress resource.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4]
+            save:
+              type: string
+              format: uri-template
+              description: RFC 6570 URI template for PUT or GET of one save receipt. Expand it with a client-generated save_id.
+              examples: ['/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/saves/{save_id}']
+    ProgressSaveRequest:
+      description: A playback sample paired with its expected file revision.
+      type: object
+      additionalProperties: false
+      required: [expected_revision, progress]
+      properties:
+        expected_revision:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          examples: [3fd20cfbe76a49c0a2a5ade27fe9f69c]
+        progress:
+          $ref: '#/components/schemas/ProgressUpdate'
+    ProgressSaveReceipt:
+      description: The stored outcome of a save and its progress snapshot.
+      type: object
+      additionalProperties: false
+      required: [applied, snapshot, links]
+      properties:
+        applied:
+          type: boolean
+          description: Whether this save committed.
+          examples: [true]
+        snapshot:
+          $ref: '#/components/schemas/FileProgressSnapshot'
+        links:
+          type: object
+          description: Links from the stored save receipt.
+          required: [self, snapshot]
+          properties:
+            self:
+              type: string
+              format: uri-reference
+              description: This save receipt.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/saves/019c1be40600-90c04bfe73814e9f87dccd528cd1bbdd]
+            snapshot:
+              type: string
+              format: uri-reference
+              description: The current file progress snapshot, which can differ from the recorded result.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot]
     ProgressUpdate:
       type: object
       description: >-

@@ -428,13 +428,29 @@ pub(crate) fn progress_path(profile: &ProfileId, torrent: &TorrentId) -> String 
     format!("{}/torrents/{torrent}/progress", profile_path(profile))
 }
 
+pub(crate) fn file_progress_path(
+    profile: &ProfileId,
+    torrent: &TorrentId,
+    file: &FileId,
+) -> String {
+    format!("{}/{file}", progress_path(profile, torrent))
+}
+
+pub(crate) fn progress_snapshot_path(
+    profile: &ProfileId,
+    torrent: &TorrentId,
+    file: &FileId,
+) -> String {
+    format!("{}/snapshot", file_progress_path(profile, torrent, file))
+}
+
 /// Seconds from milliseconds.
 fn seconds(milliseconds: u64) -> f64 {
     milliseconds as f64 / 1000.0
 }
 
 pub(crate) fn progress(
-    profile: &ProfileId,
+    profile: &Profile,
     torrent: &TorrentId,
     file: &FileId,
     value: &Progress,
@@ -449,8 +465,10 @@ pub(crate) fn progress(
         viewed_at: value.viewed_at.map(Into::into),
         updated_at: value.updated_at.into(),
         links: api::ProgressLinks {
-            self_field: format!("{}/{file}", progress_path(profile, torrent)),
-            profile: profile_path(profile),
+            self_field: file_progress_path(&profile.id, torrent, file),
+            snapshot: (profile.kind == ProfileKind::Person)
+                .then(|| progress_snapshot_path(&profile.id, torrent, file)),
+            profile: profile_path(&profile.id),
             torrent: torrent_path(torrent),
             content: format!("{file_path}/content"),
             file: file_path,

@@ -12,6 +12,28 @@ infrastructure, and the Cargo workspace with the engine, contract tooling, and
 server crates. Update the contract and lifecycle semantics before implementing
 public HTTP behavior.
 
+## Development-build compatibility
+
+Backward compatibility with earlier TorrPlay builds is out of scope until
+the project tags release `1.0.0`. Use disposable data when testing changes to
+stored formats.
+
+A feature branch represents one cohesive change. Any migration it
+provides starts from a format on the base branch. Intermediate revisions
+of the feature branch have no migration support for any stored format.
+
+TorrPlay supports database migrations during development. The current
+[database migration](adr/0008-database.md#schema-initialization-and-migration)
+upgrades schema 20 or 21 to schema 22. Before the first public release, we
+plan to squash the development migrations into the initial schema for
+that release.
+
+The desktop player's preferences (`player.json`), remote connection
+settings (`remote-servers.json`), and local and remote TorrPlayer recovery
+journals require `format_version` 1. If an earlier build wrote an
+unversioned file in a test account, move it aside before testing. TorrPlay
+leaves the old file untouched and creates a version 1 file on the next save.
+
 ## Checks available now
 
 Run from the repository root:
@@ -82,6 +104,16 @@ document must break each project rule in `.vacuum.yml`, so a new rule needs a
 planted violation there; and documents with a single warning or info finding
 must fail the minimum score. It needs jq. Run it after changing the ruleset,
 the fixtures, or the vacuum version.
+
+When adding or removing an operation in `api/openapi.yaml`, update the
+expected operation count in `the_contract_parses_with_every_operation` in
+[`crates/torrplay-contract/src/tests.rs`](../crates/torrplay-contract/src/tests.rs).
+For each new operation, check that the parser recognizes its operation ID and
+expected response. Run the contract harness tests from the repository root.
+
+```sh
+cargo test --locked -p torrplay-contract --lib
+```
 
 Keep HTTP behavior tests separate from engine tests so lifecycle and protocol
 semantics can be verified with a fake engine and controlled payloads.
@@ -896,9 +928,16 @@ For manual recovery, open `/usr/share/doc/torrplay-client/help/index.html`.
 Before switching from a hand installation to the RPM, stop and disable the
 service with `sudo systemctl disable --now torrplay`. Move
 `/etc/systemd/system/torrplay.service` to a backup location outside systemd's
-unit search paths, then run `sudo systemctl daemon-reload`. Leave
-`/etc/torrplay`, the `torrplay.service.d` drop-ins, and the data directory
-in place. If you used `scripts/linux-service.sh install`, also move
+unit search paths, then run `sudo systemctl daemon-reload`. Keep
+`/etc/torrplay` and the `torrplay.service.d` drop-ins. Reuse the data
+directory if the RPM can open or
+[migrate](adr/0008-database.md#schema-initialization-and-migration) its
+database. For an unsupported schema, export a
+[portable backup](lifecycle.md#backup-and-restore) with the
+hand-installed binary before moving it. Keep the original data directory
+and configure the packaged service to use a fresh one. Restore the
+supported archive there with the packaged binary while the service is
+stopped. If you used `scripts/linux-service.sh install`, also move
 `/usr/local/bin/torrplay` and `/etc/sysusers.d/torrplay.conf` to the backup
 location. After installing the RPM, review retained drop-ins before starting
 the service. Any `ExecStart=` override should point to the packaged
@@ -1171,6 +1210,68 @@ python3 scripts/check-reference.py --torrplay target/release/torrplay \
 
 Run the check without the two executable paths to verify rendering and
 settings-template coverage before building the binaries.
+
+On a Linux test host with a private IPv4 address, exercise the remote
+window and its separation from a local window on a virtual display. Use a
+`service-player` build to include native playback and progress coverage.
+In addition to the desktop smoke prerequisites, install `openssl` and
+`xprop` (provided by `x11-utils` on Ubuntu). The HTTPS fixture also uses
+`cc` and `pkg-config` with the GIO headers from the WebKitGTK build
+dependencies to load a temporary CA in the test processes.
+
+```sh
+TORRPLAY_SMOKE_SERVICE_PLAYER=1 dbus-run-session -- python3 \
+  desktop/tests/remote_client_smoke.py desktop/target/client/release/torrplay-desktop
+```
+
+On an interactive Windows or macOS test desktop with private IPv4, sign
+in to a disposable OS account with English as the desktop language.
+Close any running TorrPlay windows. Run
+`python3 desktop/tests/remote_native_smoke.py --disposable-account PATH_TO_BINARY`
+(`python` on Windows). The test uses the account's real TorrPlay
+preferences and leaves LAN HTTP approvals for its temporary origins.
+When reusing a disposable account, keep `remote-servers.json` only if it
+uses the current format (`format_version` 1). Move older test preferences
+aside before the run so the client can create a fresh file.
+The test selects its fixture address from the default route. If that
+route uses another interface, pass `--fixture-ipv4 192.168.1.20` with
+a private IPv4 address assigned to the test desktop.
+Build the Windows client with
+`--no-default-features --features windows-client-player,remote-ipc-smoke`
+and the macOS protocol-test app with `--features remote-ipc-smoke`. The
+test uses a synthetic service and a companion that implements the
+TorrPlayer session protocol.
+It checks the native connection dialog's Enter key, saved server
+selection and editing, the last-connected entry, and LAN HTTP consent
+reset and revocation. It also checks sign-in, profile resume, both
+episode directions, relay range requests, progress saves, and IPC
+isolation in the main page and a subframe. It rejects a later Watch
+navigation, checks that Play is
+disabled, and retries the connection. A separate check verifies cookies
+and local storage at the same origin in both launch orders and after
+reopening each window. It also checks that connecting from the local
+window brings the remote window forward. The Windows test build checks
+IPC with WebView2 observers and verifies the fixture's process owns the
+local listener.
+On macOS, the storage check starts the embedded engine with a temporary
+data directory. The macOS automation requires permission to control the
+test app with System Events.
+
+Pass `--bundled` to exercise the real player. Give it the Windows runtime
+directory containing `torrplayer.exe`, or the signed macOS
+`TorrPlayer.app` inside `TorrPlay.app/Contents/Helpers`. On macOS, pass
+`TorrPlay.app/Contents/MacOS/torrplay-desktop` from the same signed app as
+the desktop binary, so the test runs it in place. The test checks rendered
+video in both episodes, progress on shutdown, and closing
+TorrPlayer after a reported progress conflict without a second warning.
+On macOS, use a U.S. QWERTY keyboard layout for episode-switch keys.
+Grant the terminal or test runner Accessibility permission to send
+keys and Screen Recording permission to capture the bundled player's
+window.
+CI runs both forms of the test on Windows x64 and macOS 26 Apple Silicon
+using the TorrPlayer runtime built by the same packaging workflow. See
+[ADR 15's packaged checks](adr/0015-remote-service-client.md#implementation-and-verification)
+for the rest of the remote desktop verification.
 
 ### Installing the pinned Pandoc on Linux
 
@@ -1582,8 +1683,9 @@ playlists. In both the standalone app and the local Service Client, open
 **Settings → Playback and cache → Choose application**, select the player's
 `.exe`, then start a local fixture from Watch. Verify playback, close the
 player, and switch back to the built-in player. Repeat with TorrPlayer
-omitted at setup. A Service Client window opened with `--server` uses the
-browser player controls.
+omitted at setup. Remote mode keeps browser playback available
+and adds a [native Play in TorrPlayer action](adr/0015-remote-service-client.md#play-in-torrplayer)
+when the companion is installed.
 
 For the Service MSI, build the companion, prepare both Help versions, and set
 `$next` as described in [Running the service on Windows](#running-the-service-on-windows).
@@ -1766,6 +1868,12 @@ enabled and a test torrent whose seeder you can pause and restart.
    from the Dock's Quit action. Repeat with a profile
    change and verify the outgoing player closes without writing to the
    incoming profile.
+   Bind the embedded server to a private LAN address with `--listen` and
+   connect a remote TorrPlay window to that same address. Start TorrPlayer
+   from the remote window, seek to a new position, and immediately quit
+   TorrPlay. Relaunch and verify that the selected remote profile resumes
+   from the final position. Repeat by closing the remote window and then
+   immediately quitting TorrPlay while its final save is still in progress.
 4. In **Settings → Playback and cache**, choose VLC in the application
    picker. Open a title with saved progress, choose VLC in the player
    dropdown, then press **Play**. Repeat the readiness and **Play now**
@@ -2341,10 +2449,10 @@ volume mounted at `/data` for that instance. The Docker CLI example uses
 `torrplay-data`. The default Compose project uses `torrplay_data`, and a
 project started with `-p torrplay-lab` uses `torrplay-lab_data`.
 
-Use the stopped service's exact image. The password command can migrate
-the database, so read the image ID from the stopped container instead of
-resolving a tag again. The command below uses the Docker CLI example's
-container and volume names. For Compose, use the ID returned by
+Use the stopped service's exact image. The password command requires the
+current database schema. Read the image ID from the stopped container to
+use the same schema as the service. The command below uses the Docker CLI
+example's container and volume names. For Compose, use the ID returned by
 `docker compose -f packaging/docker/compose.yml ps -a -q torrplay` as
 `service_container`, with the same `-f` and `-p` options used to start the
 service. Set `data_volume` to that instance's volume name.
@@ -2377,11 +2485,14 @@ Use brackets around IPv6 literals, as in `[::1]:8642`.
 
 To upgrade, stop the container, retain the prior image digest and
 configuration, and back up both the data volume and any separate download
-volume. Recreate the container with the new image and the same volumes.
-For rollback, restore both volumes from the pre-upgrade copy before
-starting the old image. TorrPlay's
-[portable backup](lifecycle.md#backup-and-restore) exports library records
-and settings.
+volume. Recreate the container with the same volumes if the new image can
+open or [migrate](adr/0008-database.md#schema-initialization-and-migration)
+the existing database. For an unsupported schema, use the old image to
+export a supported [portable backup](lifecycle.md#backup-and-restore).
+Restore the archive with the new image on a fresh data volume before
+starting the service. The archive carries library records and settings.
+Keep downloaded media separately. For rollback, restore both volumes from
+the pre-upgrade copy before starting the old image.
 
 ### Validating Docker DLNA on a LAN
 
