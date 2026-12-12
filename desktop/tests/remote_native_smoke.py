@@ -295,8 +295,17 @@ def ui(pid, action, value="", *, owner=None):
     arguments = [str(pid), action, value]
     if owner is not None:
         arguments.append(owner)
-    result = subprocess.run([*command, *arguments], check=True, timeout=35,
-                            stdout=subprocess.PIPE if capture else None, text=True)
+    try:
+        result = subprocess.run([*command, *arguments], check=True, timeout=35,
+                                stdout=subprocess.PIPE if capture else None, text=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        if WINDOWS and action.startswith("caption-"):
+            log = Path(os.environ["LOCALAPPDATA"]) / "org.torrplay.client/logs/client.log"
+            if log.is_file():
+                for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if "title bar" in line or "Windows menu" in line:
+                        print(line, file=sys.stderr)
+        raise
     return result.stdout.strip() if result.stdout is not None else None
 
 

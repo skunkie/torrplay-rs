@@ -21,15 +21,10 @@ function Find-ByType($Parent, $ControlType) {
     Find-Control $Parent ([Windows.Automation.AutomationElement]::ControlTypeProperty) $ControlType
 }
 function Find-CaptionButton($Parent, [string]$Name) {
-    $condition = [Windows.Automation.PropertyCondition]::new(
-        [Windows.Automation.AutomationElement]::NameProperty, $Name
-    )
-    foreach ($match in $Parent.FindAll($desc, $condition)) {
-        if ($match.Current.NativeWindowHandle -ne 0 -and
-            $match.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
-            !$match.Current.IsOffscreen) {
-            return $match
-        }
+    $parentHandle = [IntPtr]$Parent.Current.NativeWindowHandle
+    $nativeHandle = [CaptionNative]::FindWindowEx($parentHandle, [IntPtr]::Zero, 'Button', $Name)
+    if ($nativeHandle -ne [IntPtr]::Zero -and [CaptionNative]::IsWindowVisible($nativeHandle)) {
+        return [Windows.Automation.AutomationElement]::FromHandle($nativeHandle)
     }
 }
 function Wait-Control([string]$Description, [scriptblock]$Find) {
@@ -173,6 +168,21 @@ $owner = Wait-Control 'remote window' {
     }
 }
 if ($Action -in 'connect-open', 'caption-check', 'caption-help') {
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class CaptionNative {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string name);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hwnd);
+}
+'@
+    foreach ($label in @('Menu', 'Help')) {
+        $parentHandle = [IntPtr]$owner.Current.NativeWindowHandle
+        $child = [CaptionNative]::FindWindowEx($parentHandle, [IntPtr]::Zero, 'Button', $label)
+        Write-Output "Caption $label HWND=$child visible=$([CaptionNative]::IsWindowVisible($child))"
+    }
     $menu = Wait-Control 'caption Menu button' { Find-CaptionButton $owner 'Menu' }
     $help = Wait-Control 'caption Help button' { Find-CaptionButton $owner 'Help' }
     if ($menu.Current.BoundingRectangle.Right -gt $help.Current.BoundingRectangle.Left) {
