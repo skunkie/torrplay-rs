@@ -1813,6 +1813,9 @@ pub struct PasswordLinks {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NativePlaybackSession {
     pub expires_at: chrono::DateTime<chrono::Utc>,
+    ///ID of the web sign-in that issued the grant, or null when no password is configured.
+    ///Constraint: pattern=`^atk_[a-z2-7]{26}$`
+    pub issuer_access_token_id: Option<String>,
     pub target: NativePlaybackTarget,
     ///Bearer credential scoped to this desktop playback session.
     pub token: String,

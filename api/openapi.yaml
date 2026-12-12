@@ -9335,13 +9335,17 @@ components:
 
     NativePlaybackSession:
       type: object
-      required: [token, target, expires_at]
+      required: [token, target, issuer_access_token_id, expires_at]
       properties:
         token:
           description: Bearer credential scoped to this desktop playback session.
           type: string
         target:
           $ref: '#/components/schemas/NativePlaybackTarget'
+        issuer_access_token_id:
+          type: [string, 'null']
+          description: ID of the web sign-in that issued the grant, or null when no password is configured.
+          pattern: '^atk_[a-z2-7]{26}$'
         expires_at:
           type: string
           format: date-time

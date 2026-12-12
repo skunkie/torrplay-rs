@@ -724,17 +724,31 @@ def main(binary, bundled=None, *, preferences, address, conflict=False):
                         raise RuntimeError(f"desktop exited with status {app.returncode}")
                     check_ipc(fixture, root)
                     owner = f"{origin} (Unencrypted connection)"
+                    caption_failures = []
+
+                    def check_caption(title, page):
+                        actions = ("system-caption-check", "caption-help", "caption-keyboard") if caption_smoke else (
+                            "caption-check", "system-caption-check",
+                        )
+                        for action in actions:
+                            try:
+                                ui(app.pid, action, page, owner=title)
+                            except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+                                if not caption_smoke:
+                                    raise
+                                failure = f"{title} {action}: {error}"
+                                caption_failures.append(failure)
+                                print(failure, file=sys.stderr)
+
                     if WINDOWS:
-                        ui(app.pid, "caption-help" if caption_smoke else "caption-check", owner=owner)
-                        ui(app.pid, "system-caption-check", owner=owner)
+                        check_caption(owner, origin)
                     if not bundled:
                         check_later_navigation(app.pid, origin, fixture)
                         subprocess.run([str(executable), *local_args], env=env, check=True, timeout=20)
                         wait_until(lambda: ui(app.pid, "window-exists", owner=local_title),
                                    "the local window that owns the server picker")
                         if WINDOWS:
-                            ui(app.pid, "caption-help", owner=local_title)
-                            ui(app.pid, "system-caption-check", owner=local_title)
+                            check_caption(local_title, listen)
                         with fixture_server(address, Fixture(ENTRY), known_origins(preferences)) as (alternate, alternate_fixture):
                             check_connect_dialog(app.pid, local_title, origin, preferences,
                                                  fixture, alternate, alternate_fixture)
@@ -782,6 +796,8 @@ def main(binary, bundled=None, *, preferences, address, conflict=False):
                             f"{failure}; service requests: {fixture.requests}; saves: {fixture.changes}"
                         ) from failure
                     assert not fixture.errors, fixture.errors
+                    if caption_failures:
+                        raise RuntimeError("; ".join(caption_failures))
                 finally:
                     if app.poll() is None:
                         app.terminate()

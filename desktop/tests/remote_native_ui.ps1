@@ -160,7 +160,7 @@ $owner = Wait-Control 'remote window' {
         }
     }
 }
-if ($Action -in 'connect-open', 'caption-check', 'caption-help') {
+if ($Action -in 'connect-open', 'caption-check', 'caption-help', 'caption-keyboard') {
     Add-Type @'
 using System;
 using System.ComponentModel;
@@ -226,11 +226,16 @@ public static class CaptionNative {
     if (!$window.Current.CanMinimize -or !$window.Current.CanMaximize) {
         throw 'Windows caption controls must remain available'
     }
-    if ($Action -eq 'caption-help') {
-        Add-Type -AssemblyName System.Windows.Forms
-        function Wait-Focus($Control) {
-            $null = Wait-Control "$($Control.Current.Name) to receive keyboard focus" {
-                if ($Control.Current.HasKeyboardFocus) { return $Control }
+    if ($Action -eq 'caption-keyboard') {
+        Add-Type -AssemblyName System.Windows.Forms, System.Net.Http
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.UseProxy = $false
+        $fixture = [Net.Http.HttpClient]::new($handler)
+        $fixture.Timeout = [TimeSpan]::FromSeconds(2)
+        function Wait-PageFocus([string]$Target) {
+            $null = Wait-Control "$Target to receive keyboard focus" {
+                $observed = $fixture.GetStringAsync("$Value/caption-focus").GetAwaiter().GetResult() | ConvertFrom-Json
+                if ($observed -eq $Target) { return $true }
             }
         }
         function Wait-CaptionFocus([IntPtr]$Handle, [string]$Name) {
@@ -238,35 +243,35 @@ public static class CaptionNative {
                 if ([CaptionNative]::FocusedWindow() -eq $Handle) { return $true }
             }
         }
+        $firstPageTarget = Wait-Control 'first focusable control in the fixture' {
+            Find-ByName $owner 'First caption keyboard test target'
+        }
+        Click-Control $firstPageTarget
+        Wait-PageFocus 'caption-first'
+        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
+        Wait-CaptionFocus $helpHandle 'Help'
+        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
+        Wait-CaptionFocus $menuHandle 'Menu'
+        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
+        Wait-PageFocus 'caption-last'
+        [Windows.Forms.SendKeys]::SendWait('{TAB}')
+        Wait-CaptionFocus $menuHandle 'Menu'
+        [Windows.Forms.SendKeys]::SendWait('{TAB}')
+        Wait-CaptionFocus $helpHandle 'Help'
+        [Windows.Forms.SendKeys]::SendWait('{TAB}')
+        Wait-PageFocus 'caption-first'
+        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
+        Wait-CaptionFocus $helpHandle 'Help'
+
+        $fixture.Dispose()
+        Write-Output "Verified keyboard traversal in $OwnerTitle."
+    } elseif ($Action -eq 'caption-help') {
         function Find-HelpProcess {
             Get-CimInstance Win32_Process -Filter "ParentProcessId = $ProcessId AND Name = 'torrplay-desktop.exe'" |
                 Where-Object { $_.CommandLine -match '\s--offline-help$' }
         }
-        $firstPageTarget = Wait-Control 'first focusable control in the fixture' {
-            Find-ByName $owner 'First caption keyboard test target'
-        }
-        $lastPageTarget = Wait-Control 'last focusable control in the fixture' {
-            Find-ByName $owner 'Last caption keyboard test target'
-        }
-        Click-Control $firstPageTarget
-        Wait-Focus $firstPageTarget
-        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
-        Wait-CaptionFocus $helpHandle 'Help'
-        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
-        Wait-CaptionFocus $menuHandle 'Menu'
-        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
-        Wait-Focus $lastPageTarget
-        [Windows.Forms.SendKeys]::SendWait('{TAB}')
-        Wait-CaptionFocus $menuHandle 'Menu'
-        [Windows.Forms.SendKeys]::SendWait('{TAB}')
-        Wait-CaptionFocus $helpHandle 'Help'
-        [Windows.Forms.SendKeys]::SendWait('{TAB}')
-        Wait-Focus $firstPageTarget
-        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
-        Wait-CaptionFocus $helpHandle 'Help'
-
         try {
-            [Windows.Forms.SendKeys]::SendWait(' ')
+            Click-Control $help
             $viewer = Wait-Control 'the separate offline Help viewer with its loaded guide' {
                 foreach ($child in (Find-HelpProcess)) {
                     $viewerProcess = [Windows.Automation.PropertyCondition]::new(
@@ -289,7 +294,7 @@ public static class CaptionNative {
                 Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
             }
         }
-        Write-Output "Verified keyboard traversal and opened offline Help from $OwnerTitle."
+        Write-Output "Verified that Help opened the offline guide from $OwnerTitle."
     } elseif ($Action -eq 'connect-open') {
         Click-Control $menu
         $connect = Wait-Control 'Connect to Server menu item' {

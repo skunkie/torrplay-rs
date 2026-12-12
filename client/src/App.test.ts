@@ -163,7 +163,9 @@ it("shows only the default player setting in a remote session", async () => {
   navigate(settingsPath("playback"));
   render(App, { backend: backend() });
 
-  expect(await screen.findByLabelText(en.playerChoice.defaultPlayer)).toBeInTheDocument();
+  expect(
+    await screen.findByRole("combobox", { name: en.playerChoice.defaultPlayer }),
+  ).toBeEnabled();
   expect(screen.queryByRole("button", { name: en.playerChoice.chooseApplication })).toBeNull();
   expect(screen.queryByText(en.playerChoice.advanced)).toBeNull();
 });

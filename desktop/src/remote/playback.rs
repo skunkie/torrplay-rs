@@ -37,10 +37,6 @@ const QUIT_TIMEOUT: Duration = FINISH_TIMEOUT
     .saturating_add(Duration::from_secs(1));
 const JSON_LIMIT: usize = 1024 * 1024;
 
-fn play_label() -> &'static str {
-    language("Play in TorrPlayer", "Воспроизвести в TorrPlayer")
-}
-
 pub(super) struct Player {
     own: Url,
     window: Window,
@@ -57,6 +53,11 @@ struct PlayerTasks {
 
 struct Active {
     action: watch::Sender<SessionAction>,
+    focus: mpsc::Sender<()>,
+    current_file: watch::Receiver<String>,
+    torrent_id: String,
+    profile_id: String,
+    issuer_access_token_id: Option<String>,
     started: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     settled: watch::Receiver<bool>,
@@ -69,6 +70,8 @@ struct Active {
 
 struct PlaybackLaunch {
     session: NativePlaybackSession,
+    focus: mpsc::Receiver<()>,
+    current_file: watch::Sender<String>,
     revocation: CredentialRevocation,
     skip_preload: watch::Receiver<bool>,
     stopped: watch::Sender<bool>,
@@ -123,6 +126,20 @@ enum NoticeState {
 }
 
 impl Active {
+    fn focus_if_matching(&self, session: &NativePlaybackSession) -> bool {
+        self.ready.load(Ordering::Acquire)
+            && !*self.stopped.borrow()
+            && *self.action.borrow() == SessionAction::Play
+            && self.torrent_id == session.target.torrent_id
+            && self.profile_id == session.target.profile_id
+            && self.issuer_access_token_id == session.issuer_access_token_id
+            && *self.current_file.borrow() == session.target.file_id
+            && !matches!(
+                self.focus.try_send(()),
+                Err(mpsc::error::TrySendError::Closed(()))
+            )
+    }
+
     async fn finish(&mut self, timeout: Duration) -> Option<PlaybackWarning> {
         let launched = || self.started.load(Ordering::Acquire);
         let warning = match tokio::time::timeout(timeout, &mut self.task).await {
@@ -195,11 +212,24 @@ impl Player {
             "the remote window is closing"
         );
         ensure!(
-            tasks.active.is_none(),
+            tasks
+                .active
+                .as_ref()
+                .is_none_or(|active| *active.settled.borrow()),
             "a native playback session is active"
         );
         self.start(&mut tasks.active, path, session);
         Ok(())
+    }
+
+    pub(super) fn focus_delegated(&self, session: &NativePlaybackSession) -> bool {
+        let Ok(tasks) = self.tasks.lock() else {
+            return false;
+        };
+        let Some(active) = &tasks.active else {
+            return false;
+        };
+        active.focus_if_matching(session)
     }
 
     pub(super) fn delegated_state(&self) -> (bool, bool) {
@@ -289,8 +319,15 @@ impl Player {
         let revocation = CredentialRevocation::new();
         let revoked = revocation.finished.clone();
         let (skip_preload, skip_requested) = watch::channel(false);
+        let (focus, focus_requested) = mpsc::channel(1);
+        let (current_file, current_episode) = watch::channel(session.target.file_id.clone());
+        let torrent_id = session.target.torrent_id.clone();
+        let profile_id = session.target.profile_id.clone();
+        let issuer_access_token_id = session.issuer_access_token_id.clone();
         let launch = PlaybackLaunch {
             session,
+            focus: focus_requested,
+            current_file,
             revocation,
             skip_preload: skip_requested,
             stopped: mark_stopped,
@@ -353,6 +390,11 @@ impl Player {
         });
         *active = Some(Active {
             action,
+            focus,
+            current_file: current_episode,
+            torrent_id,
+            profile_id,
+            issuer_access_token_id,
             started,
             ready,
             settled,
@@ -461,7 +503,7 @@ impl Player {
                         .transient_for(&parent)
                         .modal(true)
                         .destroy_with_parent(true)
-                        .title(play_label())
+                        .title("TorrPlayer")
                         .message_type(gtk::MessageType::Warning)
                         .buttons(gtk::ButtonsType::Ok)
                         .text(message)
@@ -484,7 +526,7 @@ impl Player {
                 parent
                     .dialog()
                     .message(message)
-                    .title(play_label())
+                    .title("TorrPlayer")
                     .kind(MessageDialogKind::Warning)
                     .parent(&parent)
                     .show(move |_| closed());
@@ -500,6 +542,8 @@ impl Player {
     ) -> Result<Option<PlaybackWarning>> {
         let PlaybackLaunch {
             session,
+            focus,
+            current_file,
             revocation,
             mut skip_preload,
             stopped,
@@ -680,16 +724,15 @@ impl Player {
             let unconfirmed = Arc::new(AtomicBool::new(recovery.resume_unconfirmed(&playback.key)));
             let (ready, receive) = oneshot::channel();
             let identity = ProgressIdentity::default();
-            let current = watch::channel(file_id.clone()).0;
             let (result, ready) = tokio::join!(
                 companion.run(
                     &mut recovery,
                     playback,
                     media,
-                    EpisodeNavigation::new(episodes, self.own.clone(), current),
+                    EpisodeNavigation::new(episodes, self.own.clone(), current_file),
                     SessionControl {
                         action,
-                        focus: mpsc::channel(1).1,
+                        focus,
                         ready,
                         allow_startup_recovery: false,
                         unconfirmed: unconfirmed.clone(),
@@ -1136,6 +1179,55 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn focus_requires_the_current_episode_profile_and_sign_in() -> Result<()> {
+        let (focus, mut requested) = mpsc::channel(1);
+        let (current, current_file) = watch::channel("first".to_owned());
+        let mut active = Active {
+            action: watch::channel(SessionAction::Play).0,
+            focus,
+            current_file,
+            torrent_id: "series".into(),
+            profile_id: "ana".into(),
+            issuer_access_token_id: Some("access-token-one".into()),
+            started: Arc::new(AtomicBool::new(true)),
+            ready: Arc::new(AtomicBool::new(true)),
+            settled: watch::channel(false).1,
+            stopped: watch::channel(false).1,
+            notice: watch::channel(NoticeState::Pending).1,
+            task: tauri::async_runtime::spawn(async { None }),
+            revoked: watch::channel(()).1,
+            skip_preload: watch::channel(false).0,
+        };
+        let mut session = NativePlaybackSession {
+            token: "synthetic-session".into(),
+            expires_at: std::time::SystemTime::UNIX_EPOCH.into(),
+            issuer_access_token_id: Some("access-token-one".into()),
+            target: torrplay_api::NativePlaybackTarget {
+                torrent_id: "series".into(),
+                profile_id: "ana".into(),
+                file_id: "first".into(),
+            },
+        };
+        assert!(active.focus_if_matching(&session));
+        assert_eq!(requested.try_recv(), Ok(()));
+        current.send_replace("second".into());
+        assert!(!active.focus_if_matching(&session));
+        session.target.file_id = "second".into();
+        session.target.profile_id = "sam".into();
+        assert!(!active.focus_if_matching(&session));
+        session.target.profile_id = "ana".into();
+        session.issuer_access_token_id = Some("access-token-two".into());
+        assert!(!active.focus_if_matching(&session));
+        session.issuer_access_token_id = Some("access-token-one".into());
+        assert!(active.focus_if_matching(&session));
+        assert_eq!(requested.try_recv(), Ok(()));
+        active.action.send_replace(SessionAction::Finish);
+        assert!(!active.focus_if_matching(&session));
+        assert_eq!((&mut active.task).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn timed_out_playback_still_revokes_its_issued_token() -> Result<()> {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
@@ -1192,6 +1284,11 @@ mod tests {
         });
         let mut active = Active {
             action: watch::channel(SessionAction::Play).0,
+            focus: mpsc::channel(1).0,
+            current_file: watch::channel(String::new()).1,
+            torrent_id: String::new(),
+            profile_id: String::new(),
+            issuer_access_token_id: None,
             started: Arc::new(AtomicBool::new(true)),
             ready: Arc::new(AtomicBool::new(true)),
             settled: watch::channel(false).1,

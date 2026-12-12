@@ -115,7 +115,7 @@ function remoteChoice() {
           stop();
           reject(new Error("Remote player request timed out"));
         },
-        command.action === "stop" ? 23_000 : 12_000,
+        command.action === "stop" || command.action === "prepare" ? 23_000 : 12_000,
       );
       const receive = (event: Event) => {
         const reply = JSON.parse((event as CustomEvent<string>).detail) as {
@@ -152,9 +152,26 @@ function remoteChoice() {
       return send<Options>({ action: "options" });
     }
     const { credential, ...target } = choice.target;
+    const visit = location.visit;
     const http = createHttp({ token: () => credential, unauthorized: () => {} });
     const { grant } = unwrap(await http.POST("/api/v1/native-playback-grants", { body: target }));
-    const { reservation } = await send<{ reservation: number }>({ action: "reserve", grant });
+    if (
+      location.visit !== visit ||
+      playerChoice.changingIdentity ||
+      profiles.current?.id !== target.profile_id ||
+      session.token !== credential
+    )
+      throw new Error("Playback request changed");
+    const reserved = await send<{ focused: true } | { reservation: number }>({
+      action: "reserve",
+      grant,
+      generation: choice.generation,
+    });
+    if ("focused" in reserved) {
+      await before?.(true);
+      return send<Options>({ action: "options" });
+    }
+    const { reservation } = reserved;
     const operation = (action: string) => ({ action, reservation });
     let canceled = false;
     const cancel = () => {
@@ -573,8 +590,6 @@ export function explicitPlayback(
     preparation: LaunchPreparation,
     outgoing: OutgoingPlayback | undefined,
   ): Promise<void> {
-    await preparation.begin();
-    if (!sameAction()) throw new Error("Playback request changed");
     if (preparation.desktop) {
       const desktop = preparation.desktop;
       const cancel = () => {
@@ -592,6 +607,8 @@ export function explicitPlayback(
         cancel,
       };
       try {
+        await preparation.begin();
+        if (!sameAction()) throw new Error("Playback request changed");
         await preparation.finish();
         preparedForDispatch = true;
       } finally {
@@ -601,6 +618,8 @@ export function explicitPlayback(
       }
       return;
     }
+    await preparation.begin();
+    if (!sameAction()) throw new Error("Playback request changed");
     // Capture the original credential so even late cancellation goes to the same server and identity.
     const { torrent_id, file_id } = playTarget;
     const http = createHttp({

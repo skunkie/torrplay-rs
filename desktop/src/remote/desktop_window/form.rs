@@ -160,7 +160,7 @@ fn show(
     title: &str,
     height: f64,
     initial: String,
-    server_settings: Option<std::path::PathBuf>,
+    server_settings: std::path::PathBuf,
     accept: impl FnMut(Fields) -> After + Send + 'static,
 ) -> Result<Window> {
     let label = LABEL_CONNECT;
@@ -179,20 +179,15 @@ fn show(
     let accept = Mutex::new(accept);
     let pending_connection = Arc::new(Mutex::new(None));
     let launch_after_close = pending_connection.clone();
-    let builder = wry::WebViewBuilder::new();
-    let builder = if let Some(path) = server_settings {
-        builder.with_on_page_load_handler(move |event, uri| {
+    let view = wry::WebViewBuilder::new()
+        .with_on_page_load_handler(move |event, uri| {
             if matches!(event, wry::PageLoadEvent::Finished)
                 && allowed(&uri)
-                && let Ok(prefs) = Preferences::load(&path)
+                && let Ok(prefs) = Preferences::load(&server_settings)
             {
                 refresh_server_choices(&prefs);
             }
         })
-    } else {
-        builder
-    };
-    let view = builder
         .with_incognito(true)
         .with_asynchronous_custom_protocol(SCHEME.into(), move |_, request, reply| {
             if !allowed(&request.uri().to_string()) {
@@ -375,7 +370,7 @@ pub(in crate::remote) fn connect_dialog(app: &AppHandle) -> Result<()> {
         connect_label(),
         460.0,
         initial,
-        Some(path.clone()),
+        path.clone(),
         move |fields| {
             let action = fields.get("action").map(String::as_str).unwrap_or_default();
             if action == "close" {

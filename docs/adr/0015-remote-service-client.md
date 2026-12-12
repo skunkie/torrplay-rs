@@ -228,6 +228,10 @@ unsupported files untouched.
   normal unauthenticated access policy. Apply the same target, profile,
   scope, expiry, and single-use checks in both modes. The handoff uses the
   active profile without asking for another sign-in or confirmation.
+- Bring an already-playing TorrPlayer window forward when the current
+  episode, profile, and issuing web sign-in match. A fresh grant is still
+  required for this action. Finish and reap the previous player before
+  dispatching a different selection.
 - Before disturbing browser playback, validate the sender, exchange the
   grant, validate that the selected file is a video, and reserve the
   native launch. Bind the reservation to the WebView, navigation, issuing

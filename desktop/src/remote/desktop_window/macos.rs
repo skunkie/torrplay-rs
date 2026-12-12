@@ -104,6 +104,7 @@ define_class!(
                 // another response. The current document was already checked.
                 if remote.page_ready.get() && !remote.navigating.get() && !unsafe { view.isLoading() } {
                     self.remember_history(view);
+                    remote.bridge.invalidate(false);
                 }
             }
         }

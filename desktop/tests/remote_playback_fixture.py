@@ -14,7 +14,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 TORRENT = "trr_" + "a" * 26
 FILES = ["fil_" + letter * 26 for letter in "bc"]
@@ -95,6 +95,7 @@ if (bridge) {{
   play.onclick = async () => {{
     play.disabled = true;
     try {{
+      const {{ generation }} = await native({{ action: "options" }});
       const response = await fetch({json.dumps(GRANTS)}, {{
         method: "POST",
         headers: {{ "Content-Type": "application/json", Authorization: "Bearer {SECRET}" }},
@@ -102,7 +103,7 @@ if (bridge) {{
       }});
       if (!response.ok) throw new Error("grant request returned " + response.status);
       const {{ grant }} = await response.json();
-      const {{ reservation }} = await native({{ action: "reserve", grant }});
+      const {{ reservation }} = await native({{ action: "reserve", grant, generation }});
       await native({{ action: "prepare", reservation }});
       const deadline = performance.now() + 30000;
       while (performance.now() < deadline) {{
@@ -198,6 +199,7 @@ class Fixture:
         self.waiting_for_preload = False
         self.page_status = page_status
         self.caption_keyboard = caption_keyboard
+        self.caption_focus = (0, "")
         self.late_navigation = late_navigation
         self.navigate_to_rejected_watch = False
         self.block_completion_journal = None
@@ -254,6 +256,14 @@ class Fixture:
                     return self.send(b"<!doctype html><title>Unavailable</title>", 404, "text/html")
                 if path == "/smoke-navigation" and fixture.late_navigation:
                     return self.send(fixture.navigate_to_rejected_watch)
+                if path == "/caption-focus" and fixture.caption_keyboard:
+                    return self.send(fixture.caption_focus[1])
+                if path == "/caption-focus-event" and fixture.caption_keyboard:
+                    focus = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    event = (int(focus["sequence"][0]), focus["target"][0])
+                    if event[0] > fixture.caption_focus[0]:
+                        fixture.caption_focus = event
+                    return self.send(b"", 204)
                 if path in ("/", WATCH[0], "/ipc-frame"):
                     top = path != "/ipc-frame"
                     frame = "top" if top else "frame"
@@ -263,6 +273,16 @@ class Fixture:
                         'window.addEventListener("load", () => fetch("/blocked-frame-complete"));'
                         if top and fixture.blocked_frame else ""
                     )
+                    caption_probe = """<script>
+let focusSequence = 0;
+function reportCaptionFocus() {
+  const target = document.hasFocus() ? document.activeElement?.id ?? '' : '';
+  fetch('/caption-focus-event?' + new URLSearchParams({target, sequence: ++focusSequence}));
+}
+for (const event of ['focusin', 'focusout', 'focus', 'blur']) {
+  window.addEventListener(event, () => setTimeout(reportCaptionFocus, 0));
+}
+</script>""" if top and fixture.caption_keyboard else ""
                     navigation = ""
                     if top and fixture.late_navigation:
                         navigation = f"""
@@ -290,12 +310,13 @@ fetch('/transport/{frame}?' + new URLSearchParams(transports));
 {frame_barrier}
 {navigation}
 </script>
-{'<button type="button">First caption keyboard test target</button>' if top and fixture.caption_keyboard else ''}
+{'<button type="button" id="caption-first">First caption keyboard test target</button>' if caption_probe else ''}
 {remote_player_page(fixture.final_save_release is not None) if top else ''}
 { '<iframe src="/ipc-frame" title="IPC isolation probe"></iframe>' if top else '' }
 { '<iframe src="/blocked-frame"></iframe>' if top and fixture.blocked_frame else '' }
 {unavailable}
-{'<button type="button">Last caption keyboard test target</button>' if top and fixture.caption_keyboard else ''}"""
+{'<button type="button" id="caption-last">Last caption keyboard test target</button>' if caption_probe else ''}
+{caption_probe}"""
                     return self.send(script.encode(), fixture.page_status if top else 200, "text/html")
                 if path == "/transport/top":
                     fixture.browser = urlsplit(self.path).query
@@ -339,6 +360,7 @@ fetch('/transport/{frame}?' + new URLSearchParams(transports));
                         token=NATIVE_SECRET, target=dict(
                             profile_id=PROFILES[1], torrent_id=TORRENT, file_id=FILES[0],
                         ),
+                        issuer_access_token_id=None,
                         expires_at=(datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
                     ), 201)
                 if path == CURRENT_SESSION:

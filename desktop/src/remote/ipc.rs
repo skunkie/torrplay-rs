@@ -53,7 +53,7 @@ pub(super) struct Message {
 pub(super) enum Command {
     Options,
     Set { player: Choice },
-    Reserve { grant: String },
+    Reserve { grant: String, generation: u64 },
     Prepare { reservation: u64 },
     Status { reservation: u64 },
     Skip { reservation: u64 },
@@ -183,7 +183,11 @@ impl Bridge {
                 self.player.finish_delegated().await?;
                 self.options(None)
             }
-            Command::Reserve { grant } => {
+            Command::Reserve {
+                grant,
+                generation: expected,
+            } => {
+                ensure!(expected == generation, "the playback request changed");
                 let _exchange = self
                     .exchanging
                     .try_lock()
@@ -192,10 +196,7 @@ impl Bridge {
                     player_choice::configured_player().is_some(),
                     "TorrPlayer is unavailable"
                 );
-                ensure!(
-                    !self.player.delegated_state().0 && self.pending().is_none(),
-                    "a native launch is pending"
-                );
+                ensure!(self.pending().is_none(), "a native launch is pending");
                 let own = self.own.clone();
                 let approval = approval_lease(&self.app, &own)
                     .map_err(|failure| anyhow::anyhow!(failure.message()))?;
@@ -219,6 +220,10 @@ impl Bridge {
                 {
                     self.revoke(session, approval);
                     anyhow::bail!("the playback request changed");
+                }
+                if self.player.focus_delegated(&session) {
+                    self.revoke(session, approval);
+                    return Ok(json!({"focused": true}));
                 }
                 let id = self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                 *pending = Some(Reservation {
@@ -249,22 +254,40 @@ impl Bridge {
                 Ok(json!({"reservation": id}))
             }
             Command::Prepare { reservation } => {
-                let mut pending = self.pending();
-                let pending = pending
-                    .as_mut()
-                    .filter(|pending| {
+                let (session, approval) = {
+                    let mut pending = self.pending();
+                    let pending = pending
+                        .as_mut()
+                        .filter(|pending| {
+                            pending.id == reservation && Instant::now() < pending.deadline
+                        })
+                        .context("the playback reservation expired")?;
+                    pending.approval.check()?;
+                    let session = pending
+                        .session
+                        .take()
+                        .context("the playback reservation was prepared already")?;
+                    (session, pending.approval.clone())
+                };
+                if let Err(error) = self.player.finish_delegated().await {
+                    self.revoke(session, approval);
+                    return Err(error);
+                }
+                let pending = self.pending();
+                if generation != self.generation.load(Ordering::Acquire)
+                    || approval.check().is_err()
+                    || !pending.as_ref().is_some_and(|pending| {
                         pending.id == reservation && Instant::now() < pending.deadline
                     })
-                    .context("the playback reservation expired")?;
-                pending.approval.check()?;
-                let session = pending
-                    .session
-                    .take()
-                    .context("the playback reservation was prepared already")?;
+                {
+                    self.revoke(session, approval);
+                    anyhow::bail!("the playback request changed");
+                }
                 if let Err(error) = self.player.play_delegated(session.clone()) {
-                    self.revoke(session, pending.approval.clone());
+                    self.revoke(session, approval);
                     anyhow::bail!(error);
                 }
+                drop(pending);
                 self.options(None)
             }
             Command::Status { reservation } => {

@@ -1253,8 +1253,8 @@ reset and revocation. A separate check verifies cookies and local storage
 at the same origin in both launch orders and after reopening each window.
 It also checks that connecting from the local window brings the remote
 window forward. On Windows, the protocol test exercises Tab and Shift+Tab
-between the caption and the WebView, opens the offline Help viewer with
-the keyboard, and clicks the native minimize, maximize, restore, and
+between the caption and the WebView, opens the offline Help viewer from
+the title bar, and clicks the native minimize, maximize, restore, and
 close buttons in both the local and remote windows. The Windows test
 build verifies that the fixture's process owns the local listener.
 On macOS, the storage check starts the embedded engine with a temporary

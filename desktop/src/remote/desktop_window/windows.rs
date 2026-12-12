@@ -18,7 +18,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    NavigationStartingEventHandler, ProcessFailedEventHandler,
 };
 use windows_core::{BOOL, Interface};
 use wry::WebViewExtWindows;
@@ -97,9 +97,16 @@ pub(super) fn observe(view: &wry::WebView, window: &tauri::Window) -> Result<()>
                 })),
                 &mut 0,
             )?;
+        #[cfg(feature = "service-player")]
         native.add_SourceChanged(
-            &SourceChangedEventHandler::create(Box::new(|sender, _| {
-                if let Some(remote) = current_controller(sender) {}
+            &webview2_com::SourceChangedEventHandler::create(Box::new(|sender, args| {
+                if let (Some(remote), Some(args)) = (current_controller(sender), args) {
+                    let mut new_document = BOOL(0);
+                    args.IsNewDocument(&mut new_document)?;
+                    if !new_document.as_bool() {
+                        remote.bridge.invalidate(false);
+                    }
+                }
                 Ok(())
             })),
             &mut 0,

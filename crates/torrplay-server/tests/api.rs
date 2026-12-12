@@ -8706,6 +8706,10 @@ mod scenario {
                 .await;
             assert_eq!(session.status, StatusCode::CREATED, "{session:?}");
             let body = session.json();
+            assert_eq!(
+                body.get("issuer_access_token_id"),
+                Some(&json!(issuer.as_ref().map(|(id, _)| id)))
+            );
             let token = body["token"].as_str().unwrap();
             let replay = server
                 .send(json_request(Method::POST, SESSIONS, &exchange))

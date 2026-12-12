@@ -4294,6 +4294,8 @@ export interface components {
             /** @description Bearer credential scoped to this desktop playback session. */
             token: string;
             target: components["schemas"]["NativePlaybackTarget"];
+            /** @description ID of the web sign-in that issued the grant, or null when no password is configured. */
+            issuer_access_token_id: string | null;
             /** Format: date-time */
             expires_at: string;
         };

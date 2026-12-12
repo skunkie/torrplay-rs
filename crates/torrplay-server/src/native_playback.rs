@@ -220,6 +220,7 @@ pub(crate) async fn exchange<E: Engine>(
     let body = NativePlaybackSession {
         token,
         target: session.target.clone(),
+        issuer_access_token_id: session.issuer.as_ref().map(ToString::to_string),
         expires_at: session.expires.into(),
     };
     state.sessions.insert(digest, session);
