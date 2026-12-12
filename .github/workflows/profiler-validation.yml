@@ -1,0 +1,329 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+name: Profiler validation
+
+on:
+  push:
+    branches:
+      - feat/heap-profiling
+    paths:
+      - .github/workflows/profiler-validation.yml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - bench/profiler/**
+      - crates/torrplay-profiler/**
+      - crates/torrplay/**
+      - crates/torrplay-bench/**
+      - crates/torrplay-core/**
+      - crates/torrplay-engine/**
+      - crates/torrplay-fixtures/**
+      - crates/torrplay-server/**
+      - crates/torrplay-settings-file/**
+      - desktop/**
+      - client/**
+      - scripts/test-windows-service.ps1
+      - scripts/windows-service.ps1
+      - scripts/windows-service-config.ps1
+      - scripts/windows-service-edition.ps1
+      - scripts/windows-offline-help.ps1
+      - packaging/windows/torrplay.env
+      - packaging/macos/torrplay.env
+      - docs/adr/0019-heap-profiling.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: profiler-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PPROF_VERSION: v0.0.0-20260802141513-ef3492d7dac3
+  GO_VERSION: '1.27.5'
+
+jobs:
+  windows:
+    name: Windows service capture and shutdown (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve a live allocation on Windows
+        shell: pwsh
+        env:
+          GOBIN: ${{ runner.temp }}/profiler-tools
+        run: |
+          go install "github.com/google/pprof@$env:PPROF_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup target add $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo run --locked --release --manifest-path bench/profiler/Cargo.toml --target $env:TARGET --features bounded-pprof -- capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = "bench/profiler/target/$env:TARGET/release/torrplay-profiler-spike.exe"
+          $symbolizer = Get-Command llvm-symbolizer.exe -ErrorAction SilentlyContinue
+          if ($symbolizer) {
+            $llvm = $symbolizer.Source
+          } else {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $llvm = & $vswhere -latest -products '*' -find 'VC\Tools\Llvm\**\llvm-symbolizer.exe' | Select-Object -First 1
+          }
+          if (-not $llvm) { throw 'llvm-symbolizer.exe was not found on the runner' }
+          python bench/profiler/verify_capture.py capture --binary $binary --pprof "$env:GOBIN/pprof.exe" --platform windows --symbolizer $llvm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PROFILER_SYMBOLIZER=$llvm" >> $env:GITHUB_ENV
+      - name: Verify profiler configuration and capture through the service manager
+        shell: pwsh
+        env:
+          GOBIN: ${{ runner.temp }}/profiler-tools
+          CARGO_PROFILE_RELEASE_DEBUG: '1'
+        run: |
+          cargo build --locked --release -p torrplay --target $env:TARGET --no-default-features --features heap-profiling
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          scripts/test-windows-service.ps1 "target/$env:TARGET/release/torrplay.exe" -ProfilerTarget $env:TARGET `
+            -ProfilerPprof "$env:GOBIN/pprof.exe" -ProfilerSymbolizer $env:PROFILER_SYMBOLIZER
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: profiler-windows-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          path: capture/
+
+  android:
+    name: Experimental Android backend (x64 capture, ARM64 build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      NDK_VERSION: '27.3.13750724'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Android backend and probes
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '1'
+          # Record ELF build IDs in the probe and standalone backend.
+          RUSTFLAGS: '-C link-arg=-Wl,--build-id=sha1'
+        run: |
+          sdk_tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$sdk_tools/sdkmanager" "ndk;$NDK_VERSION" platform-tools emulator "system-images;android-35;google_apis;x86_64"
+          printf '%s\n' "$sdk_tools" "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          toolchain="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$toolchain/x86_64-linux-android35-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android35-clang"
+          export CC_x86_64_linux_android="$CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"
+          export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+          export AR_x86_64_linux_android="$toolchain/llvm-ar"
+          export AR_aarch64_linux_android="$toolchain/llvm-ar"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK_VERSION"
+          rustup target add x86_64-linux-android aarch64-linux-android
+          for target in x86_64-linux-android aarch64-linux-android; do
+            cargo build --locked --release --manifest-path bench/profiler/Cargo.toml --features bounded-pprof --target "$target"
+            cargo build --locked --release -p torrplay --no-default-features --features heap-profiling --target "$target"
+          done
+      - name: Resolve a live allocation in Android
+        env:
+          GOBIN: ${{ runner.temp }}/profiler-tools
+        run: |
+          go install "github.com/google/pprof@$PPROF_VERSION"
+          sudo chmod a+rw /dev/kvm
+          export ANDROID_SDK_HOME="$RUNNER_TEMP/profiler-home"
+          export ANDROID_USER_HOME="$ANDROID_SDK_HOME/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | avdmanager create avd --force --name profiler --path "$ANDROID_AVD_HOME/profiler.avd" --package 'system-images;android-35;google_apis;x86_64'
+          emulator="$ANDROID_HOME/emulator/emulator"
+          "$emulator" -list-avds | grep -Fx profiler
+          "$emulator" -avd profiler -no-window -no-audio -no-boot-anim -no-snapshot -gpu software > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          cleanup() { adb emu kill || kill "$emulator_pid" || true; }
+          trap cleanup EXIT
+          deadline=$((SECONDS + 240))
+          until [[ $(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r") == 1 ]]; do
+            if ! kill -0 "$emulator_pid" || (( SECONDS >= deadline )); then
+              cat "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          binary=bench/profiler/target/x86_64-linux-android/release/torrplay-profiler-spike
+          adb push "$binary" /data/local/tmp/profiler
+          adb shell chmod 755 /data/local/tmp/profiler
+          timeout 60 adb shell /data/local/tmp/profiler /data/local/tmp/profiler-capture
+          adb pull /data/local/tmp/profiler-capture capture
+          python3 bench/profiler/verify_capture.py capture --binary "$binary" --pprof "$GOBIN/pprof" \
+            --platform android --mapped-name profiler
+          python3 bench/profiler/check_listener.py --target x86_64-linux-android --memory rss_bytes --pprof "$GOBIN/pprof" \
+            android target/x86_64-linux-android/release/torrplay
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: profiler-android-attempt-${{ github.run_attempt }}
+          path: |
+            capture/
+            ${{ runner.temp }}/emulator.log
+
+  macos:
+    name: macOS universal desktop capture and shutdown (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 40
+    outputs:
+      artifact-id: ${{ steps.universal.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Verify native mapping, capture, and shutdown
+        env:
+          GOBIN: ${{ runner.temp }}/profiler-tools
+        run: |
+          go install "github.com/google/pprof@$PPROF_VERSION"
+          cargo test --locked --release -p torrplay-profiler --features listener,probe
+          cargo run --locked --release --manifest-path bench/profiler/Cargo.toml --features bounded-pprof -- capture
+          binary=bench/profiler/target/release/torrplay-profiler-spike
+          python3 bench/profiler/verify_capture.py capture --binary "$binary" --pprof "$GOBIN/pprof" \
+            --platform macos --symbolizer /usr/bin/atos
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: client/.node-version
+      - name: Build the embedded web client
+        working-directory: client
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Check the integrated listener natively on Apple Silicon
+        env:
+          GOBIN: ${{ runner.temp }}/profiler-tools
+          CARGO_PROFILE_RELEASE_DEBUG: '1'
+        run: |
+          test "$(uname -m)" = arm64
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release --manifest-path desktop/Cargo.toml --features heap-profiling --target "$target"
+          done
+          binary="$RUNNER_TEMP/torrplay-desktop-universal"
+          lipo -create -output "$binary" \
+            desktop/target/aarch64-apple-darwin/release/torrplay-desktop \
+            desktop/target/x86_64-apple-darwin/release/torrplay-desktop
+          lipo "$binary" -verify_arch arm64 x86_64
+          codesign --force --sign - "$binary"
+          python3 bench/profiler/check_listener.py --target aarch64-apple-darwin --memory resident_size_bytes \
+            --pprof "$GOBIN/pprof" --symbolizer /usr/bin/atos \
+            launch "$binary" --arch arm64
+          tar -czf "$RUNNER_TEMP/profiler-macos-universal.tar.gz" -C "$RUNNER_TEMP" torrplay-desktop-universal
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: universal
+        with:
+          name: profiler-macos-universal-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/profiler-macos-universal.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  macos-intel:
+    name: macOS universal desktop capture and shutdown (Intel)
+    needs: macos
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.macos.outputs.artifact-id }}
+          path: ${{ runner.temp }}
+      - name: Check the integrated listener natively on Intel
+        env:
+          GOBIN: ${{ runner.temp }}/profiler-tools
+        run: |
+          test "$(uname -m)" = x86_64
+          go install "github.com/google/pprof@$PPROF_VERSION"
+          tar -xzf "$RUNNER_TEMP/profiler-macos-universal.tar.gz" -C "$RUNNER_TEMP"
+          python3 bench/profiler/check_listener.py --target x86_64-apple-darwin --memory resident_size_bytes \
+            --pprof "$GOBIN/pprof" --symbolizer /usr/bin/atos \
+            launch "$RUNNER_TEMP/torrplay-desktop-universal" --arch x86_64
+
+  linux-x64:
+    name: Linux x86_64 capture and shutdown
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the standalone server on Linux x86_64
+        env:
+          GOBIN: ${{ runner.temp }}/profiler-tools
+          CARGO_PROFILE_RELEASE_DEBUG: '1'
+        run: |
+          test "$(uname -m)" = x86_64
+          go install "github.com/google/pprof@$PPROF_VERSION"
+          cargo build --locked --release -p torrplay --no-default-features --features heap-profiling
+          python3 bench/profiler/check_listener.py --target x86_64-unknown-linux-gnu --memory rss_bytes \
+            --pprof "$GOBIN/pprof" launch target/release/torrplay
+
+  linux:
+    name: Linux ARM64 shutdown and playback
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check bounded encoding and cancellation
+        run: |
+          timeout 120 cargo test --locked --release -p torrplay-profiler --features listener,probe
+      - name: Validate bounded export with pprof
+        env:
+          GOBIN: ${{ runner.temp }}/profiler-tools
+          TORRPLAY_SPIKE_BOUNDED_STRESS: '1'
+        run: |
+          go install "github.com/google/pprof@$PPROF_VERSION"
+          cargo test --locked --release --manifest-path bench/profiler/Cargo.toml --features bounded-pprof
+          cargo run --locked --release --manifest-path bench/profiler/Cargo.toml --features bounded-pprof -- "$RUNNER_TEMP/pprof-capture"
+          python3 bench/profiler/verify_pprof.py "$RUNNER_TEMP/pprof-capture" bench/profiler/target/release/torrplay-profiler-spike "$GOBIN/pprof"
+      - name: Verify the profiler validation harness
+        run: |
+          python3 bench/profiler/test_workflow.py
+          python3 bench/profiler/test_listener_check.py
+          python3 bench/profiler/test_verify_capture.py
+      - name: Replay playback and validate live bundles
+        env:
+          PPROF_BINARY: ${{ runner.temp }}/profiler-tools/pprof
+          CARGO_PROFILE_RELEASE_DEBUG: '1'
+        run: python3 bench/profiler/playback.py "$RUNNER_TEMP/profiler-playback"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: profiler-playback-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/profiler-playback/*.json
+            ${{ runner.temp }}/profiler-playback/*.jsonl
+            ${{ runner.temp }}/profiler-playback/active-bundles/*.zip
+            ${{ runner.temp }}/pprof-capture/*.pb.gz

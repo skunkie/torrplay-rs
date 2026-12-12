@@ -590,6 +590,12 @@ impl Exposition {
             cache.usage_bytes,
         );
         self.single(
+            "torrplay_cache_resident_bytes",
+            "gauge",
+            "Bytes in resident piece buffers.",
+            cache.resident_bytes,
+        );
+        self.single(
             "torrplay_cache_pinned_bytes",
             "gauge",
             "Resident pieces covered by a pinned range.",

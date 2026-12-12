@@ -21,6 +21,10 @@ use torrplay::{
     BackupAction, Command, Config, LogLevel, McpConfig, PasswordChange, PasswordChanged, USAGE,
 };
 
+#[cfg(feature = "heap-profiling")]
+#[global_allocator]
+static ALLOCATOR: torrplay::ProfilingAllocator = torrplay::ProfilingAllocator;
+
 fn main() -> ExitCode {
     // Before parsing, since the service reads its settings from its settings
     // file rather than the environment, and reports a usage error to the service
@@ -46,6 +50,12 @@ fn main() -> ExitCode {
             _ => return service::main(arguments),
         }
     }
+    #[cfg(feature = "heap-profiling")]
+    let profiler = {
+        let settings = torrplay::ProfilerSettings::from_environment();
+        settings.enable_startup_sampling();
+        settings
+    };
     let listen_variable = std::env::var_os(torrplay::LISTEN_VARIABLE)
         .map(|value| value.to_string_lossy().into_owned());
     let mut config = match torrplay::parse_args(arguments, listen_variable) {
@@ -68,6 +78,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    #[cfg(feature = "heap-profiling")]
+    {
+        config.profiler = profiler;
+    }
     if let Some(value) = std::env::var_os(torrplay::ALLOWED_HOSTS_VARIABLE)
         && let Err(error) = config.add_allowed_hosts(&value.to_string_lossy())
     {

@@ -244,6 +244,9 @@ pub struct Config {
     /// The download directory, or `None` for the data directory's; see
     /// [`Config::download_dir`].
     pub download_dir: Option<PathBuf>,
+    /// The independent profiler listener's startup settings.
+    #[cfg(feature = "heap-profiling")]
+    pub profiler: ProfilerSettings,
 }
 
 impl Default for Config {
@@ -259,6 +262,8 @@ impl Default for Config {
             dht: true,
             data_dir: None,
             download_dir: None,
+            #[cfg(feature = "heap-profiling")]
+            profiler: ProfilerSettings::default(),
         }
     }
 }
@@ -1096,6 +1101,9 @@ pub struct ServeOptions {
     pub run: Run,
     /// The log files the log records are read from, if they are written.
     pub log_files: Option<LogFiles>,
+    /// Stops profiling when the application begins normal or error teardown.
+    #[cfg(feature = "heap-profiling")]
+    pub profiler_stop: Option<tokio_util::sync::CancellationToken>,
 }
 
 /// The requests to stop that [`serve`] follows.
@@ -1130,6 +1138,11 @@ pub struct EngineDidNotStart;
 /// must not hold the process.
 pub const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(1);
 
+/// Installs the instrumented allocator in each engine-owning executable
+/// that explicitly builds with the heap-profiling feature.
+#[cfg(feature = "heap-profiling")]
+pub use torrplay_profiler::{Allocator as ProfilingAllocator, Settings as ProfilerSettings};
+
 /// What [`start_logging`] hands to [`run_server`].
 #[derive(Debug)]
 pub struct Startup {
@@ -1137,8 +1150,18 @@ pub struct Startup {
     pub log: LogControl,
     /// The process run.
     pub run: Run,
+    #[cfg(feature = "heap-profiling")]
+    profiler_stop: tokio_util::sync::CancellationToken,
     /// The log files, if they could be opened.
     pub log_files: Option<LogFiles>,
+}
+
+#[cfg(feature = "heap-profiling")]
+impl Startup {
+    /// Cancel diagnostics as soon as shutdown is requested, before any shell teardown.
+    pub fn profiler_stop(&self) -> tokio_util::sync::CancellationToken {
+        self.profiler_stop.clone()
+    }
 }
 
 /// Starts logging for `config` in `format`, to the data directory's log files and
@@ -1176,6 +1199,8 @@ pub fn start_logging(config: &Config, format: LogFormat) -> Startup {
         ),
     }
     Startup {
+        #[cfg(feature = "heap-profiling")]
+        profiler_stop: tokio_util::sync::CancellationToken::new(),
         log,
         run,
         log_files,
@@ -1289,6 +1314,8 @@ pub async fn run_server(
     stop: StopRequests<impl Future<Output = ()>, impl Future<Output = ()>>,
 ) -> anyhow::Result<()> {
     let Startup {
+        #[cfg(feature = "heap-profiling")]
+        profiler_stop,
         log,
         run,
         log_files,
@@ -1316,11 +1343,41 @@ pub async fn run_server(
         )
     })?;
     let address = listener.local_addr()?;
+    let engine = LibrqbitEngine::new(config.engine_config(folder.path(), &download_dir));
+    #[cfg(feature = "heap-profiling")]
+    let profiler = {
+        let engine = Arc::downgrade(&engine);
+        torrplay_profiler::Listener::from_settings(
+            config.profiler.clone(),
+            profiler_stop.clone(),
+            run.id().to_string(),
+            env!("CARGO_PKG_VERSION"),
+            env!("TORRPLAY_PROFILER_TARGET"),
+            Box::new(move || {
+                let stats = engine.upgrade()?.diagnostic_cache()?.memory_charges()?;
+                Some(serde_json::json!({
+                    "capacity_bytes": stats.capacity_bytes,
+                    "usage_bytes": stats.usage_bytes,
+                    "reservation_bytes": stats.reservation_bytes,
+                    "heap_bytes": stats.heap_bytes,
+                    "mapped_bytes": stats.mapped_bytes,
+                    "retained_bytes": stats.retained_bytes,
+                    "teardown_bytes": stats.teardown_bytes,
+                }))
+            }),
+        )
+        .await
+        .context("starting the loopback profiler")?
+    };
+    #[cfg(feature = "heap-profiling")]
+    if let Some(listener) = &profiler {
+        tracing::info!(address = %listener.address(), "the loopback profiler is listening");
+    }
     tracing::info!(%address, "the API is listening");
     listening(address);
-    serve(
+    let result = serve(
         listener,
-        LibrqbitEngine::new(config.engine_config(folder.path(), &download_dir)),
+        engine,
         store,
         contents,
         ServeOptions {
@@ -1329,11 +1386,25 @@ pub async fn run_server(
             log: Some(log),
             run,
             log_files,
+            #[cfg(feature = "heap-profiling")]
+            profiler_stop: profiler.as_ref().map(|_| profiler_stop),
         },
         ShutdownTimings::default(),
         stop,
     )
-    .await
+    .await;
+    #[cfg(feature = "heap-profiling")]
+    let result = if let Some(profiler) = profiler {
+        result.and(
+            profiler
+                .close()
+                .await
+                .context("stopping the loopback profiler"),
+        )
+    } else {
+        result
+    };
+    result
 }
 
 /// Serves the API on `listener` over `engine`, which must not be started
@@ -1513,6 +1584,10 @@ pub async fn serve(
         Ok(false) => Ok(()),
         Err(error) => Err(error),
     };
+    #[cfg(feature = "heap-profiling")]
+    if let Some(profiler_stop) = options.profiler_stop {
+        profiler_stop.cancel();
+    }
     if let Err(error) = &result {
         tracing::error!(error = %format!("{error:#}"), "stopping after a failure");
     }
@@ -1891,6 +1966,8 @@ mod tests {
                 dht: false,
                 data_dir: Some("/srv/torrplay".into()),
                 download_dir: Some("/media/torrplay".into()),
+                #[cfg(feature = "heap-profiling")]
+                profiler: ProfilerSettings::default(),
             }
         );
         assert_eq!(

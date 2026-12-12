@@ -50,9 +50,9 @@ const POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; 
     media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self'; \
     object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
-/// The paths the application's own interfaces own: an unknown one there is
-/// a missing resource, never a client page.
-const RESERVED: [&str; 7] = [
+/// Interface namespaces reserved from the client, including profiling on its
+/// dedicated listener.
+const RESERVED: [&str; 8] = [
     "/api",
     "/dlna",
     "/stremio",
@@ -60,6 +60,7 @@ const RESERVED: [&str; 7] = [
     "/metrics",
     "/livez",
     "/readyz",
+    "/debug/pprof",
 ];
 
 /// Answers a request no route matched: a file of the client, or for a

@@ -83,6 +83,13 @@ impl TorrPlay {
         Ok(())
     }
 
+    /// Readers serving a stream in progress.
+    pub async fn active_readers(&self) -> anyhow::Result<u64> {
+        self.json("/api/v1/statistics").await?["active_reader_count"]
+            .as_u64()
+            .context("no active_reader_count")
+    }
+
     /// Applies native settings using the current ETag.
     pub(crate) async fn update_settings(&self, patch: Value) -> anyhow::Result<()> {
         let path = "/api/v1/settings";

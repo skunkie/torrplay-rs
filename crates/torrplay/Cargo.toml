@@ -21,6 +21,7 @@ unwrap_used = "warn"
 
 [features]
 default = ["client"]
+heap-profiling = ["dep:torrplay-profiler"]
 # Serves the web client from client/dist, which `pnpm build` writes; a
 # release build embeds it and fails without it, and a debug build reads it
 # at runtime.
@@ -91,6 +92,7 @@ torrplay-core.workspace = true
 torrplay-dlna.workspace = true
 torrplay-engine.workspace = true
 torrplay-mcp.workspace = true
+torrplay-profiler = { path = "../torrplay-profiler", features = ["listener"], optional = true }
 torrplay-server.workspace = true
 torrplay-store.workspace = true
 tracing.workspace = true

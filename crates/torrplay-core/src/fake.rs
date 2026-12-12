@@ -1561,6 +1561,7 @@ mod tests {
         let cache = CacheStatistics {
             capacity_bytes: 268_435_456,
             usage_bytes: 201_326_592,
+            resident_bytes: 187_432_960,
             pinned_bytes: 33_554_432,
             eviction_count: 140,
         };

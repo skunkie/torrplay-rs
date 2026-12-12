@@ -4,6 +4,8 @@
 
 //! The `torrplay-bench` command: `fixtures`, `tracker`, `seed`, and `run`.
 
+mod piece_waits;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -19,7 +21,7 @@ use torrplay_bench::environment::Environment;
 use torrplay_bench::fixtures::{self, FixtureDir};
 use torrplay_bench::grace::{self, GraceRun};
 use torrplay_bench::runner::{self, RunRecord};
-use torrplay_bench::target::{GoTorrPlay, TorrPlay};
+use torrplay_bench::target::{GoTorrPlay, Target, TorrPlay};
 use torrplay_bench::{seed, summary, trace, tracker};
 
 const USAGE: &str = "\
@@ -32,12 +34,20 @@ Usage:
       Seeds all benchmark fixtures or the selected fixture from <DIR>'s content.
   torrplay-bench run (--trace <FILE> | --scenario grace) --dir <DIR> --out <FILE>
                      (--torrplay <BINARY> | --go-torrplay <BINARY>) [--label <KEY=VALUE>]...
-                     [--server-log-filter <TARGETS>]
+                     [--server-log-filter <TARGETS>] [--profiler-bundles <DIR>]
+                     [--piece-waits <FILE>] [--control-window-ns <N>]
       Starts a fresh server of either implementation, replays the trace
       once, stops it, and writes the run's measurements as JSON.
       The grace scenario requires a native server that supports grace.
       The server's logs go to standard error; --server-log-filter passes
       TorrPlay's --log-filter, as in librqbit=debug, for diagnosis.
+      With a profiler-enabled TorrPlay trace, --profiler-bundles saves
+      captures at startup, during full-cache playback, and after playback.
+      Set TORRPLAY_PROFILER_PORT and TORRPLAY_PROFILER_TOKEN_FILE.
+      --piece-waits writes histogram deltas for a native trace, including
+      the full-cache capture interval when --profiler-bundles is set.
+      --control-window-ns measures a matching full-cache interval without
+      a capture and requires --piece-waits.
   torrplay-bench compare --baseline <IMPLEMENTATION> --candidate <IMPLEMENTATION>
                          --out <FILE> [--traces <DIR>] <RUN>...
       Checks the candidate's runs against the baseline's, by network profile
@@ -333,6 +343,244 @@ enum Implementation {
     GoTorrPlay,
 }
 
+struct ProfilerBundles<'a> {
+    directory: &'a Path,
+    url: String,
+    token: String,
+}
+
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(4);
+const FULL_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
+const CACHE_POLL: Duration = Duration::from_millis(25);
+
+impl<'a> ProfilerBundles<'a> {
+    fn new(directory: &'a Path) -> anyhow::Result<Self> {
+        let port = std::env::var("TORRPLAY_PROFILER_PORT")?.parse::<u16>()?;
+        anyhow::ensure!(port != 0, "profiler validation needs an explicit port");
+        let token_file = std::env::var_os("TORRPLAY_PROFILER_TOKEN_FILE")
+            .context("the profiler token file is required")?;
+        let token = std::fs::read_to_string(token_file)?;
+        std::fs::create_dir(directory)?;
+        Ok(Self {
+            directory,
+            url: format!("http://127.0.0.1:{port}/debug/pprof/bundle"),
+            token: token.trim_ascii_end().to_owned(),
+        })
+    }
+
+    async fn replay(
+        &self,
+        client: &reqwest::Client,
+        base: String,
+        pid: u32,
+        trace: &trace::Trace,
+        fixtures: &FixtureDir,
+        measure_piece_waits: bool,
+    ) -> anyhow::Result<(RunRecord, Option<piece_waits::Window>)> {
+        use reqwest::StatusCode;
+
+        let target = Arc::new(TorrPlay::new(client.clone(), base.clone()));
+        target.configure(trace.cache_capacity_bytes).await?;
+        let rejected = client
+            .get(&self.url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await?;
+        anyhow::ensure!(
+            rejected.status() == StatusCode::UNAUTHORIZED,
+            "the profiler accepted an unauthenticated request"
+        );
+        let wrong_token = client
+            .get(&self.url)
+            .bearer_auth("invalid")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await?;
+        anyhow::ensure!(
+            wrong_token.status() == StatusCode::UNAUTHORIZED,
+            "the profiler accepted an invalid credential",
+        );
+        let public = client
+            .get(format!("{base}/debug/pprof/bundle"))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await?;
+        anyhow::ensure!(
+            public.status() == StatusCode::NOT_FOUND,
+            "the application serves the profiler route"
+        );
+
+        self.save("startup", &self.capture(client, "startup").await?)?;
+        let metrics_url = format!("{base}/metrics");
+        let playback = runner::run(Arc::clone(&target), client.clone(), pid, trace, fixtures);
+        let during = async {
+            loop {
+                if target.active_readers().await? > 0 {
+                    let before = if measure_piece_waits {
+                        piece_waits::read_at_capacity(
+                            client,
+                            &metrics_url,
+                            trace.cache_capacity_bytes,
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
+                    let ready = if measure_piece_waits {
+                        before.is_some()
+                    } else {
+                        target.cache().await?.usage_bytes == trace.cache_capacity_bytes
+                    };
+                    if ready
+                        && let Some((bundle, window)) = piece_waits::measure(
+                            before,
+                            self.capture_once(client),
+                            piece_waits::read_sample(client, &metrics_url),
+                        )
+                        .await?
+                        && target.active_readers().await? > 0
+                        && is_full_resident_cache(&bundle, trace.cache_capacity_bytes)?
+                    {
+                        self.save("full-cache", &bundle)?;
+                        return anyhow::Ok(window);
+                    }
+                }
+                tokio::time::sleep(CACHE_POLL).await;
+            }
+        };
+        let (record, capture_waits) = during_playback(playback, during).await?;
+        self.save(
+            "post-playback",
+            &self.capture(client, "post-playback").await?,
+        )?;
+        Ok((record, capture_waits))
+    }
+
+    async fn capture(&self, client: &reqwest::Client, phase: &str) -> anyhow::Result<Vec<u8>> {
+        tokio::time::timeout(CAPTURE_TIMEOUT, async {
+            loop {
+                if let Some(bytes) = self.capture_once(client).await? {
+                    return anyhow::Ok(bytes);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("waiting for the {phase} profile bundle"))?
+        .with_context(|| format!("capturing the {phase} profile bundle"))
+    }
+
+    async fn capture_once(&self, client: &reqwest::Client) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut response = client
+            .get(&self.url)
+            .bearer_auth(&self.token)
+            .timeout(CAPTURE_TIMEOUT)
+            .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Ok(None);
+        }
+        response = response.error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(
+                bytes.len() + chunk.len() <= 393 * 1024,
+                "profile bundle exceeds the limit"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Some(bytes))
+    }
+
+    fn save(&self, phase: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        std::fs::write(self.directory.join(format!("{phase}.zip")), bytes)?;
+        Ok(())
+    }
+}
+
+async fn during_playback<T>(
+    playback: impl Future<Output = anyhow::Result<RunRecord>>,
+    window: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<(RunRecord, T)> {
+    tokio::pin!(playback);
+    let window = tokio::select! {
+        result = tokio::time::timeout(FULL_CACHE_TIMEOUT, window) => {
+            result.context("waiting for the full-cache window during playback")??
+        }
+        result = &mut playback => {
+            result?;
+            anyhow::bail!("playback ended before the full-cache window finished");
+        }
+    };
+    Ok((playback.await?, window))
+}
+
+async fn control_window(
+    target: &TorrPlay,
+    client: &reqwest::Client,
+    metrics_url: &str,
+    capacity_bytes: u64,
+    duration: Duration,
+) -> anyhow::Result<piece_waits::Window> {
+    loop {
+        if target.active_readers().await? > 0
+            && let Some(before) =
+                piece_waits::read_at_capacity(client, metrics_url, capacity_bytes).await?
+        {
+            let (_, window) = piece_waits::measure(
+                Some(before),
+                async {
+                    tokio::time::sleep(duration).await;
+                    Ok(Some(()))
+                },
+                piece_waits::read_sample(client, metrics_url),
+            )
+            .await?
+            .context("the control interval did not finish")?;
+            if target.active_readers().await? > 0 {
+                return window.context("the control interval has no measurements");
+            }
+        }
+        tokio::time::sleep(CACHE_POLL).await;
+    }
+}
+
+fn is_full_resident_cache(bundle: &[u8], capacity: u64) -> anyhow::Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Metadata {
+        cache: CacheCharges,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct CacheCharges {
+        reservation_bytes: u64,
+        heap_bytes: u64,
+        mapped_bytes: u64,
+        retained_bytes: u64,
+        teardown_bytes: u64,
+    }
+
+    use std::io::{Cursor, Read};
+
+    const METADATA_BYTES: usize = 8 * 1024;
+    let mut archive = zip::ZipArchive::new(Cursor::new(bundle))?;
+    let file = archive.by_name("metadata.json")?;
+    let mut encoded = Vec::new();
+    file.take((METADATA_BYTES + 1) as u64)
+        .read_to_end(&mut encoded)?;
+    anyhow::ensure!(
+        encoded.len() <= METADATA_BYTES,
+        "profile metadata exceeds its size limit"
+    );
+    let metadata: Metadata = serde_json::from_slice(&encoded)?;
+    let cache = metadata.cache;
+    Ok(cache.reservation_bytes == 0
+        && cache.retained_bytes == 0
+        && cache.teardown_bytes == 0
+        && cache.heap_bytes.checked_add(cache.mapped_bytes) == Some(capacity))
+}
+
 async fn run(options: &Options) -> anyhow::Result<()> {
     options.only(&[
         "trace",
@@ -343,6 +591,9 @@ async fn run(options: &Options) -> anyhow::Result<()> {
         "out",
         "label",
         "server-log-filter",
+        "profiler-bundles",
+        "piece-waits",
+        "control-window-ns",
     ])?;
     let (name, trace) = match (options.optional("trace")?, options.optional("scenario")?) {
         (Some(path), None) => {
@@ -380,6 +631,37 @@ async fn run(options: &Options) -> anyhow::Result<()> {
     let log_filter = options.one("server-log-filter").ok();
     if log_filter.is_some() && implementation == Implementation::GoTorrPlay {
         anyhow::bail!("--server-log-filter applies to TorrPlay only");
+    }
+
+    let profiler = options
+        .optional("profiler-bundles")?
+        .map(|path| ProfilerBundles::new(Path::new(path)))
+        .transpose()?;
+    anyhow::ensure!(
+        profiler.is_none() || (implementation == Implementation::TorrPlay && trace.is_some()),
+        "--profiler-bundles requires a TorrPlay trace",
+    );
+
+    let piece_waits_path = options.optional("piece-waits")?;
+    anyhow::ensure!(
+        piece_waits_path.is_none()
+            || (implementation == Implementation::TorrPlay && trace.is_some()),
+        "--piece-waits requires a TorrPlay trace",
+    );
+    let control_duration = options
+        .optional("control-window-ns")?
+        .map(|value| value.parse::<u64>().map(Duration::from_nanos))
+        .transpose()
+        .context("invalid --control-window-ns")?;
+    if let Some(duration) = control_duration {
+        anyhow::ensure!(
+            piece_waits_path.is_some() && profiler.is_none(),
+            "--control-window-ns requires --piece-waits and excludes --profiler-bundles",
+        );
+        anyhow::ensure!(
+            !duration.is_zero() && duration < FULL_CACHE_TIMEOUT,
+            "--control-window-ns must be positive and less than 10 seconds",
+        );
     }
 
     let api = SocketAddr::from(([127, 0, 0, 1], free_port().await?));
@@ -440,20 +722,65 @@ async fn run(options: &Options) -> anyhow::Result<()> {
         .spawn()
         .with_context(|| format!("starting {binary}"))?;
     let pid = child.id().context("the server has no process ID")?;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build()?;
     let base = format!("http://{api}");
     wait_ready(&client, &format!("{base}{ready_path}"), &mut child).await?;
     let ready_ms = launched.elapsed().as_secs_f64() * 1000.0;
 
+    let metrics_url = format!("{base}/metrics");
+    let piece_waits_before = if piece_waits_path.is_some() {
+        Some(piece_waits::read(&client, &metrics_url).await?)
+    } else {
+        None
+    };
+    let mut capture_waits = None;
+    let mut control_waits = None;
     let record = match (implementation, trace.as_ref()) {
+        (Implementation::TorrPlay, Some(trace)) if profiler.is_some() => {
+            let profiler = profiler
+                .as_ref()
+                .context("missing profiler configuration")?;
+            profiler
+                .replay(
+                    &client,
+                    base,
+                    pid,
+                    trace,
+                    &fixtures,
+                    piece_waits_path.is_some(),
+                )
+                .await
+                .map(|(run, during)| {
+                    capture_waits = during;
+                    Measurement::Trace(run)
+                })
+        }
         (Implementation::TorrPlay, Some(trace)) => {
             let target = Arc::new(TorrPlay::new(client.clone(), base));
-            match target.configure(trace.cache_capacity_bytes).await {
-                Ok(()) => runner::run(target, client.clone(), pid, trace, &fixtures)
-                    .await
-                    .map(Measurement::Trace),
-                Err(error) => Err(error),
+            async {
+                target.configure(trace.cache_capacity_bytes).await?;
+                let playback =
+                    runner::run(Arc::clone(&target), client.clone(), pid, trace, &fixtures);
+                let record = if let Some(duration) = control_duration {
+                    let (record, window) = during_playback(
+                        playback,
+                        control_window(
+                            &target,
+                            &client,
+                            &metrics_url,
+                            trace.cache_capacity_bytes,
+                            duration,
+                        ),
+                    )
+                    .await?;
+                    control_waits = Some(window);
+                    record
+                } else {
+                    playback.await?
+                };
+                Ok(Measurement::Trace(record))
             }
+            .await
         }
         (Implementation::GoTorrPlay, Some(trace)) => {
             let target = Arc::new(GoTorrPlay::new(client.clone(), base));
@@ -468,10 +795,17 @@ async fn run(options: &Options) -> anyhow::Result<()> {
             .await
             .map(Measurement::Grace),
     };
+    let playback_waits = match piece_waits_before {
+        Some(before) if record.is_ok() => piece_waits::read(&client, &metrics_url)
+            .await
+            .and_then(|after| piece_waits::delta(&before, after))
+            .map(Some),
+        _ => Ok(None),
+    };
     let stopping = Instant::now();
     let exit_success = stop(&mut child, pid).await?;
     let seeders = match fixtures.read_announce() {
-        Ok(announce) => tracker::seeder_count(&client, &announce).await,
+        Ok(announce) => tracker::seeder_count(&reqwest::Client::new(), &announce).await,
         Err(error) => Err(error),
     };
     let seeders = seeders
@@ -480,6 +814,15 @@ async fn run(options: &Options) -> anyhow::Result<()> {
     let go_binary = (implementation == Implementation::GoTorrPlay).then(|| Path::new(&binary));
     let environment = Environment::detect(go_binary, seeders);
     let record = record?;
+
+    if let (Some(path), Some(playback)) = (piece_waits_path, playback_waits?) {
+        let report = serde_json::json!({
+            "playback": playback,
+            "full_cache_capture": capture_waits,
+            "full_cache_control": control_waits,
+        });
+        std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+    }
 
     let file = RunFile {
         trace: name,
@@ -498,4 +841,44 @@ async fn run(options: &Options) -> anyhow::Result<()> {
     };
     std::fs::write(options.one("out")?, serde_json::to_vec_pretty(&file)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use super::is_full_resident_cache;
+
+    #[test]
+    fn full_cache_capture_requires_buffers_in_use() -> anyhow::Result<()> {
+        let capacity = 8 * 1024 * 1024;
+        for (reservation, heap, mapped, retained, teardown, expected) in [
+            (capacity, 0, 0, 0, 0, false),
+            (0, capacity, 0, capacity, 0, false),
+            (0, 0, capacity, 0, capacity, false),
+            (0, 0, capacity / 2, 0, 0, false),
+            (0, 0, capacity, 0, 0, true),
+            (0, capacity / 2, capacity / 2, 0, 0, true),
+        ] {
+            let metadata = serde_json::json!({
+                "cache": {
+                    "reservation_bytes": reservation,
+                    "heap_bytes": heap,
+                    "mapped_bytes": mapped,
+                    "retained_bytes": retained,
+                    "teardown_bytes": teardown,
+                },
+            });
+            let mut bundle = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            bundle.start_file("metadata.json", zip::write::SimpleFileOptions::default())?;
+            bundle.write_all(&serde_json::to_vec(&metadata)?)?;
+            let bundle = bundle.finish()?.into_inner();
+            assert_eq!(
+                is_full_resident_cache(&bundle, capacity)?,
+                expected,
+                "{metadata}"
+            );
+        }
+        Ok(())
+    }
 }
