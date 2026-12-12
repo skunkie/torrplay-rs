@@ -698,9 +698,8 @@ def main(binary, bundled=None, *, preferences, address, conflict=False, caption_
         executable = stage(binary, root, bundled)
         media = [(HERE / f"fixtures/remote-episode-{index}.webm").read_bytes()
                  for index in (1, 2)] if bundled else None
-        caption_smoke = WINDOWS and bundled is None
         fixture = Fixture(ENTRY, media, late_navigation=bundled is None and not caption_only,
-                          caption_keyboard=caption_smoke)
+                          caption_keyboard=caption_only)
         fixture.drop_next_save_response = bundled is not None and not conflict
         probe = video_probe(root) if bundled else None
         try:
@@ -717,7 +716,7 @@ def main(binary, bundled=None, *, preferences, address, conflict=False, caption_
                            TORRPLAY_FIXTURE_ROOT=str(root))
                 if bundled is None:
                     if WINDOWS:
-                        local_fixture = Fixture(ENTRY, caption_keyboard=True)
+                        local_fixture = Fixture(ENTRY, caption_keyboard=caption_only)
                         listen, _ = local_service.enter_context(fixture_server("127.0.0.1", local_fixture))
                         env.update(TORRPLAY_LISTEN=listen.removeprefix("http://"),
                                    TORRPLAY_SMOKE_FIXTURE_PID=str(os.getpid()),
@@ -735,56 +734,54 @@ def main(binary, bundled=None, *, preferences, address, conflict=False, caption_
                         raise RuntimeError(f"desktop exited with status {app.returncode}")
                     check_ipc(fixture, root)
                     owner = f"{origin} (Unencrypted connection)"
-                    caption_failures = []
-
-                    def check_caption(title, page):
-                        actions = ("system-caption-check", "caption-help", "caption-keyboard") if caption_smoke else (
-                            "caption-check", "system-caption-check",
-                        )
-                        for action in actions:
-                            try:
-                                ui(app.pid, action, page, owner=title)
-                            except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as error:
-                                if not caption_smoke:
-                                    raise
-                                failure = f"{title} {action}: {error}"
-                                caption_failures.append(failure)
-                                print(failure, file=sys.stderr)
-
-                    if WINDOWS:
-                        check_caption(owner, origin)
-                    if not bundled:
-                        if not caption_only:
-                            check_later_navigation(app.pid, origin, fixture)
-                        subprocess.run([str(executable), *local_args], env=env, check=True, timeout=20)
-                        wait_until(lambda: ui(app.pid, "window-exists", owner=local_title),
-                                   "the local window that owns the server picker")
-                        if WINDOWS:
-                            check_caption(local_title, listen)
-                        if not caption_only:
-                            with fixture_server(address, Fixture(ENTRY), known_origins(preferences)) as (alternate, alternate_fixture):
-                                check_connect_dialog(app.pid, local_title, origin, preferences,
-                                                     fixture, alternate, alternate_fixture)
-                        if caption_smoke:
-                            try:
-                                ui(app.pid, "system-caption-close", owner=local_title)
-                            except (AssertionError, OSError, RuntimeError) as error:
-                                caption_failures.append(f"{local_title} system-caption-close: {error}")
-                                print(caption_failures[-1], file=sys.stderr)
-                                ui(app.pid, "close", owner=local_title)
-                        else:
-                            ui(app.pid, "close", owner=local_title)
-                        wait_until(lambda: not ui(app.pid, "window-exists", owner=local_title),
-                                   "the local window closing before playback")
                     if caption_only:
-                        try:
-                            ui(app.pid, "system-caption-close", owner=owner)
-                            assert app.wait(timeout=20) == 0
-                        except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as error:
-                            caption_failures.append(f"{owner} system-caption-close: {error}")
+                        caption_failures = []
+
+                        def check_caption(title, page):
+                            for action in ("system-caption-check", "caption-help", "caption-keyboard"):
+                                try:
+                                    ui(app.pid, action, page, owner=title)
+                                except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+                                    failure = f"{title} {action}: {error}"
+                                    caption_failures.append(failure)
+                                    print(failure, file=sys.stderr)
+
+                        def close_caption_case(title):
+                            try:
+                                ui(app.pid, "system-caption-close", owner=title)
+                                assert app.wait(timeout=20) == 0
+                            except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+                                caption_failures.append(f"{title} system-caption-close: {error}")
+                                print(caption_failures[-1], file=sys.stderr)
+                                if app.poll() is None:
+                                    app.terminate()
+                                    app.wait(timeout=5)
+
+                        # Each session gets the desktop to itself so the other
+                        # window cannot cover the native button under the pointer.
+                        check_caption(owner, origin)
+                        close_caption_case(owner)
+                        app = subprocess.Popen([str(executable), *local_args], env=env)
+                        wait_until(lambda: ui(app.pid, "window-exists", owner=local_title),
+                                   "the local Windows caption fixture")
+                        check_caption(local_title, listen)
+                        close_caption_case(local_title)
                         if caption_failures:
                             raise RuntimeError("; ".join(caption_failures))
                         return
+                    if WINDOWS and bundled:
+                        ui(app.pid, "caption-check", owner=owner)
+                    if not bundled:
+                        check_later_navigation(app.pid, origin, fixture)
+                        subprocess.run([str(executable), *local_args], env=env, check=True, timeout=20)
+                        wait_until(lambda: ui(app.pid, "window-exists", owner=local_title),
+                                   "the local window that owns the server picker")
+                        with fixture_server(address, Fixture(ENTRY), known_origins(preferences)) as (alternate, alternate_fixture):
+                            check_connect_dialog(app.pid, local_title, origin, preferences,
+                                                 fixture, alternate, alternate_fixture)
+                        ui(app.pid, "close", owner=local_title)
+                        wait_until(lambda: not ui(app.pid, "window-exists", owner=local_title),
+                                   "the local window closing before playback")
                     wait_until(fixture.play_control_ready.is_set, "the in-page Play control")
                     ui(app.pid, "page-play", owner=owner)
                     wait_until(lambda: fixture.exchanges or fixture.errors, "the page's grant exchange")
@@ -810,7 +807,7 @@ def main(binary, bundled=None, *, preferences, address, conflict=False, caption_
                                        "profile resume and both episode switches")
                             assert not player_log.exists() or not player_log.read_text(), player_log.read_text()
                         assert not fixture.errors, fixture.errors
-                        ui(app.pid, "system-caption-close" if caption_smoke else "close", owner=owner)
+                        ui(app.pid, "close", owner=owner)
                         wait_until(lambda: fixture.revoked, "native credential revocation")
                         assert app.wait(timeout=20) == 0
                         check_ipc(fixture, root)
@@ -826,8 +823,6 @@ def main(binary, bundled=None, *, preferences, address, conflict=False, caption_
                             f"{failure}; service requests: {fixture.requests}; saves: {fixture.changes}"
                         ) from failure
                     assert not fixture.errors, fixture.errors
-                    if caption_failures:
-                        raise RuntimeError("; ".join(caption_failures))
                 finally:
                     if app.poll() is None:
                         app.terminate()
@@ -863,8 +858,10 @@ if __name__ == "__main__":
     binary = options.desktop.resolve()
     bundled = options.bundled.resolve() if options.bundled else None
     address = options.fixture_ipv4 or private_address()
-    main(binary, bundled, preferences=settings_path, address=address, caption_only=options.caption_only)
+    if WINDOWS and not bundled:
+        main(binary, preferences=settings_path, address=address, caption_only=True)
     if not options.caption_only:
+        main(binary, bundled, preferences=settings_path, address=address)
         if bundled:
             main(binary, bundled, preferences=settings_path, address=address, conflict=True)
         else:
