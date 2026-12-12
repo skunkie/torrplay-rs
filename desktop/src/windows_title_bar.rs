@@ -23,10 +23,10 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, BeginPaint, COLOR_BTNFACE, COLOR_BTNTEXT, DEFAULT_GUI_FONT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, EndPaint, FillRect,
-    GetStockObject, GetSysColor, GetSysColorBrush, InvalidateRect, PAINTSTRUCT, ScreenToClient,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BLACK_BRUSH, BeginPaint, COLOR_BTNFACE, COLOR_BTNTEXT, ClientToScreen, DEFAULT_GUI_FONT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, EndPaint,
+    FillRect, GetStockObject, GetSysColor, GetSysColorBrush, InvalidateRect, PAINTSTRUCT,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -553,9 +553,11 @@ unsafe extern "system" fn caption_proc(
             }
             WM_LBUTTONUP | WM_NCLBUTTONUP if caption.pressed_system_button.get().is_some() => {
                 let pressed = caption.pressed_system_button.take();
+                let mut point = screen_point(lparam);
+                let screen_position =
+                    message == WM_NCLBUTTONUP || ClientToScreen(hwnd, &mut point).as_bool();
                 let _ = ReleaseCapture();
-                let mut point = POINT::default();
-                if GetCursorPos(&mut point).is_ok()
+                if screen_position
                     && let Ok(layout) = Layout::for_window(hwnd)
                     && let Some(pressed) = pressed
                     && layout.system_button_hit(point) == Some(LRESULT(pressed as isize))
