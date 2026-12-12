@@ -144,9 +144,14 @@ export async function withServiceTorrent(origin, fixture, play) {
     await play({
       password,
       watch: `/watch/${torrent.id}/${file.id}`,
-      async saved() {
+      async readProgress() {
         const response = await request(progress, {}, [404]);
-        return response.ok && (await response.json()).position_seconds > 0;
+        if (!response.ok) {
+          await response.body?.cancel();
+          return null;
+        }
+        const { position_seconds, viewed } = await response.json();
+        return { position_seconds, viewed };
       },
     });
   } finally {

@@ -386,13 +386,20 @@ fn open_window(
     request: Option<AppImageRequest>,
     readiness: Arc<Mutex<Readiness>>,
 ) -> anyhow::Result<()> {
-    let url = format!("{SCHEME}://localhost{}", language.path()).parse()?;
+    let url: Url = format!("{SCHEME}://localhost{}", language.path()).parse()?;
     let previous = Mutex::new(language);
-    let window = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::CustomProtocol(url))
+    #[cfg(target_os = "linux")]
+    let show_after_styling = request.is_none();
+    // On GTK, installing the title bar can recreate the native window.
+    #[cfg(target_os = "linux")]
+    let initial = WebviewUrl::External("about:blank".parse()?);
+    #[cfg(not(target_os = "linux"))]
+    let initial = WebviewUrl::CustomProtocol(url);
+    let window = WebviewWindowBuilder::new(app, WINDOW, initial)
         .title(language.title())
         .inner_size(1050.0, 780.0)
         .min_inner_size(360.0, 400.0)
-        .visible(request.is_none() && !cfg!(windows))
+        .visible(request.is_none() && !cfg!(any(windows, target_os = "linux")))
         .initialization_script(include_str!("help-viewer.js"))
         .on_navigation(|url| navigation_language(url).is_some())
         .on_new_window(|_, _| NewWindowResponse::Deny)
@@ -433,6 +440,50 @@ fn open_window(
             }
         })
         .build()?;
+    #[cfg(target_os = "linux")]
+    {
+        let help = window.clone();
+        window.with_webview(move |platform| {
+            use gtk::prelude::*;
+            use javascriptcore::ValueExt;
+            use webkit2gtk::WebViewExt;
+
+            let webview = platform.inner();
+            let view = webview.clone();
+            // Read the same system preference as the guide before mapping the window.
+            webview.evaluate_javascript(
+                "matchMedia('(prefers-color-scheme: light)').matches",
+                None,
+                None,
+                None::<&gtk::gio::Cancellable>,
+                move |result| {
+                    let styled =
+                        result
+                            .context("reading the initial Help theme")
+                            .and_then(|value| {
+                                crate::linux_title_bar::install_help(
+                                    &help,
+                                    &view,
+                                    value.to_boolean(),
+                                )
+                            });
+                    if let Err(error) = styled {
+                        eprintln!("TorrPlay Help: {error:#}");
+                    }
+                    view.load_uri(url.as_str());
+                    if show_after_styling {
+                        match help.gtk_window() {
+                            Ok(window) => window.show_all(),
+                            Err(error) => {
+                                eprintln!("TorrPlay Help: {error:#}");
+                                help.app_handle().exit(1);
+                            }
+                        }
+                    }
+                },
+            );
+        })?;
+    }
     #[cfg(windows)]
     {
         set_windows_large_icon(&window)?;

@@ -3,6 +3,23 @@
 // SPDX-License-Identifier: MIT
 
 document.addEventListener("DOMContentLoaded", () => {
+  const themePicker = document.querySelector(".theme-picker");
+  if (themePicker && CSS.supports("(color: light-dark(white, black)) and selector(:has(*))")) {
+    // The Linux title bar follows the same theme as the guide.
+    const syncTheme = () => {
+      const choice = themePicker.querySelector('input[name="help-theme"]:checked')?.id;
+      const root = document.documentElement;
+      if (choice === "help-theme-light" || choice === "help-theme-dark") {
+        root.dataset.theme = choice === "help-theme-light" ? "light" : "dark";
+      } else {
+        delete root.dataset.theme;
+      }
+    };
+    themePicker.addEventListener("change", syncTheme);
+    window.addEventListener("pageshow", syncTheme);
+    syncTheme();
+  }
+
   const form = document.querySelector(".help-find");
   const tools = document.querySelector(".help-tools");
   const languageLink = document.querySelector(".help-language");

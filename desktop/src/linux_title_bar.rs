@@ -101,17 +101,6 @@ pub(crate) fn install(
         .has_subtitle(false)
         .show_close_button(true)
         .build();
-    header.set_decoration_layout(Some(":minimize,maximize,close"));
-    header.style_context().add_class("torrplay-title-bar");
-    if let Some(screen) = gtk::prelude::GtkWindowExt::screen(&native) {
-        let style = gtk::CssProvider::new();
-        style.load_from_data(include_bytes!("linux-title-bar.css"))?;
-        gtk::StyleContext::add_provider_for_screen(
-            &screen,
-            &style,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
     if let Some(path) = packaged_help() {
         let locale = sys_locale::get_locale();
         let (title, label) = help_labels(locale.as_deref());
@@ -123,9 +112,50 @@ pub(crate) fn install(
         help.connect_clicked(move |_| open_help(&app, path.clone()));
         header.pack_start(&help);
     }
-    native.set_titlebar(Some(&header));
+    install_header(&native, webview, &header)
+}
+
+pub(crate) fn install_help(
+    window: &tauri::WebviewWindow,
+    webview: &webkit2gtk::WebView,
+    light: bool,
+) -> anyhow::Result<()> {
+    use gtk::prelude::*;
+
+    let native = window.gtk_window()?;
+    // GTK also updates the header when Help changes the window title.
+    let header = gtk::HeaderBar::builder()
+        .title(native.title().as_deref().unwrap_or_default())
+        .has_subtitle(false)
+        .show_close_button(true)
+        .build();
+    if light {
+        header.style_context().add_class("light");
+    }
+    install_header(&native, webview, &header)
+}
+
+fn install_header(
+    native: &gtk::ApplicationWindow,
+    webview: &webkit2gtk::WebView,
+    header: &gtk::HeaderBar,
+) -> anyhow::Result<()> {
+    use gtk::prelude::*;
+
+    header.set_decoration_layout(Some(":minimize,maximize,close"));
+    header.style_context().add_class("torrplay-title-bar");
+    if let Some(screen) = gtk::prelude::GtkWindowExt::screen(native) {
+        let style = gtk::CssProvider::new();
+        style.load_from_data(include_bytes!("linux-title-bar.css"))?;
+        gtk::StyleContext::add_provider_for_screen(
+            &screen,
+            &style,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+    native.set_titlebar(Some(header));
     header.show_all();
-    follow_title_bar_theme(webview, &header);
+    follow_title_bar_theme(webview, header);
     Ok(())
 }
 

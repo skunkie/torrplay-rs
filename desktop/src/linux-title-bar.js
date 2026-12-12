@@ -20,5 +20,11 @@
 
   new MutationObserver(update).observe(root, { attributeFilter: ["data-theme"] });
   system.addEventListener("change", update);
+  window.addEventListener("pageshow", (event) => {
+    if (!event.persisted) return;
+    // Another document may have changed the native header while this one was cached.
+    previous = undefined;
+    update();
+  });
   update();
 })();

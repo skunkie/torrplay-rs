@@ -116,7 +116,7 @@ try {
   if (fixture) {
     if (!/^[1-9][0-9]*$/.test(clientPid)) throw new Error("Expected the installed client's process ID.");
     stage = "creating an authenticated local playback fixture";
-    await withServiceTorrent(origin, fixture, async ({ password, watch, saved }) => {
+    await withServiceTorrent(origin, fixture, async ({ password, watch, readProgress }) => {
       await call("Page.navigate", { url: new URL(`/sign-in?next=${encodeURIComponent(watch)}`, origin).href });
       await waitFor("finding the service sign-in form", () => evaluate("!!document.querySelector('form input[type=password]')"));
       await evaluate(`(() => {
@@ -135,9 +135,13 @@ try {
         `document.querySelector("main button[popovertarget]")?.parentElement.parentElement
           .querySelector(":scope > button:not(:disabled)")`,
       ));
-      await waitFor("waiting for the native playback handoff", () => evaluate(
-        "window.__TORRPLAY_PLAYER_CHOICE__({action: 'options'}).then(options => options.torrplay_active)",
-      ), 30_000);
+      const nativePlayback = () => evaluate(
+        "window.__TORRPLAY_PLAYER_CHOICE__({action: 'options'})",
+      );
+      await waitFor("waiting for the native playback handoff", async () => {
+        const { torrplay_active, torrplay_starting } = await nativePlayback();
+        return torrplay_active && !torrplay_starting;
+      }, 30_000);
       stage = "checking the installed player process";
       await bound(promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
         `for ($i = 0; $i -lt 10; $i++) {
@@ -146,10 +150,24 @@ try {
         }
         exit 1`,
       ], { timeout: 15_000 }));
-      await waitFor("waiting for native playback progress in the service", saved, 30_000);
+      // The service resets the resume position when the short clip finishes.
+      const saved = (progress) => progress && (progress.position_seconds > 0 || progress.viewed);
+      let lastPlayback;
+      await waitFor("waiting for native playback progress in the service", async () => {
+        const progress = await readProgress();
+        if (saved(progress)) return true;
+        const { torrplay_active, torrplay_starting, unconfirmed } = await nativePlayback();
+        lastPlayback = { torrplay_active, torrplay_starting, unconfirmed, progress };
+        return false;
+      }, 30_000).catch((error) => {
+        if (lastPlayback) console.error("Native playback state:", lastPlayback);
+        throw error;
+      });
       stage = "stopping the native player and checking its saved progress";
       await evaluate("window.__TORRPLAY_PLAYER_CHOICE__({action: 'stop', stopped_installed: false})");
-      if (!(await saved())) throw new Error("File progress was missing after closing TorrPlayer.");
+      if (!saved(await readProgress())) {
+        throw new Error("File progress was missing after closing TorrPlayer.");
+      }
       console.log("Verified playback from Watch and saved progress in the installed Service Client.");
     });
     await call("Page.navigate", { url: new URL("/", origin).href });

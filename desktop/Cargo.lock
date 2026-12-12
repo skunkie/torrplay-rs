@@ -5908,6 +5908,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "javascriptcore-rs",
  "libc",
  "objc2",
  "objc2-app-kit",
