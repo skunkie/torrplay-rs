@@ -184,7 +184,8 @@ def ffmpeg_notices(config, versions):
         fail("the documented FFmpeg builds do not ship identical license files")
     license_summary, lgpl = licenses.pop()
     return [
-        RULE, "FFmpeg", RULE, "", config["notice"].format(version=version), "",
+        RULE, "FFmpeg", RULE, "",
+        config["notice"].format(version=version, source_revision=config["source_revision"]), "",
         license_summary, "",
         RULE, "GNU Lesser General Public License, version 2.1", RULE, "", lgpl, "",
     ]
@@ -199,13 +200,17 @@ def section(title, groups):
     return lines
 
 
-def scalar_notice():
+def scalar_bundle_notice():
     directory = Path("crates/torrplay-server/assets/scalar")
     digest = (directory / "standalone.js.sha256").read_text(encoding="utf-8").split()[0]
     notice = (directory / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8").strip()
     if not notice.splitlines()[0].endswith(f", SHA-256 {digest}"):
         fail("the Scalar notices do not match the vendored bundle; run scripts/update-scalar.sh")
-    return [RULE, "Scalar API reference", RULE, "", notice, ""]
+    return notice
+
+
+def scalar_notice():
+    return [RULE, "Scalar API reference", RULE, "", scalar_bundle_notice(), ""]
 
 
 def write_notices(out, header, groups, footer):
