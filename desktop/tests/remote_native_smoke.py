@@ -192,6 +192,7 @@ def windows_menu(pid, action, owner):
     user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user.GetForegroundWindow.restype = wintypes.HWND
     user.IsWindowEnabled.argtypes = [wintypes.HWND]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
     visit = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user.EnumWindows.argtypes = [visit, wintypes.LPARAM]
 
@@ -246,18 +247,29 @@ def windows_menu(pid, action, owner):
         ]
         user.SendMessageTimeoutW.restype = wintypes.LPARAM
         def click(index, expected):
+            wait_until(lambda: user.IsWindowVisible(hwnd), f"{owner} to show its caption", seconds=10)
             # Both sessions can occupy the same rectangle on the test desktop.
             if not user.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0013):  # HWND_TOP, no move/size/activate
                 raise ctypes.WinError(ctypes.get_last_error())
             user.SetForegroundWindow(hwnd)
-            frame = wintypes.RECT()
-            bounds = wintypes.RECT()
-            assert user.GetWindowRect(hwnd, ctypes.byref(frame))
-            assert dwm.DwmGetWindowAttribute(hwnd, 5, ctypes.byref(bounds), ctypes.sizeof(bounds)) == 0
-            width = bounds.right - bounds.left
-            assert width > 0 and bounds.bottom > bounds.top, "DWM caption buttons must be visible"
-            x = frame.left + bounds.left + (2 * index + 1) * width // 6
-            y = frame.top + (bounds.top + bounds.bottom) // 2
+            def button_point():
+                frame = wintypes.RECT()
+                bounds = wintypes.RECT()
+                if not user.GetWindowRect(hwnd, ctypes.byref(frame)) or dwm.DwmGetWindowAttribute(
+                    hwnd, 5, ctypes.byref(bounds), ctypes.sizeof(bounds),
+                ) != 0:
+                    return None
+                width = bounds.right - bounds.left
+                if width <= 0 or bounds.bottom <= bounds.top:
+                    return None
+                x = frame.left + bounds.left + (2 * index + 1) * width // 6
+                y = frame.top + (bounds.top + bounds.bottom) // 2
+                if user.WindowFromPoint(wintypes.POINT(x, y)) == hwnd:
+                    return x, y, frame, bounds
+                return None
+
+            x, y, frame, bounds = wait_until(button_point, f"{owner}'s system button {expected} to be unobstructed",
+                                            seconds=10)
             point = ((y & 0xffff) << 16) | (x & 0xffff)
             actual = ctypes.c_size_t()
             assert user.SendMessageTimeoutW(hwnd, 0x0084, 0, point, 2, 2000, ctypes.byref(actual))
@@ -266,8 +278,6 @@ def windows_menu(pid, action, owner):
                       f"window=({frame.left}, {frame.top}, {frame.right}, {frame.bottom}); "
                       f"DWM buttons=({bounds.left}, {bounds.top}, {bounds.right}, {bounds.bottom})",
                       file=sys.stderr)
-            wait_until(lambda: user.WindowFromPoint(wintypes.POINT(x, y)) == hwnd,
-                       f"{owner}'s system button {expected} to be unobstructed", seconds=5)
             if not user.SetCursorPos(x, y):
                 raise ctypes.WinError(ctypes.get_last_error())
             user.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
@@ -738,7 +748,7 @@ def main(binary, bundled=None, *, preferences, address, conflict=False, caption_
                         caption_failures = []
 
                         def check_caption(title, page):
-                            for action in ("system-caption-check", "caption-help", "caption-keyboard"):
+                            for action in ("caption-help", "caption-keyboard", "system-caption-check"):
                                 try:
                                     ui(app.pid, action, page, owner=title)
                                 except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as error:
