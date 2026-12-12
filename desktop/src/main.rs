@@ -96,6 +96,8 @@ mod remote;
 mod service_playback;
 #[cfg(any(feature = "engine", feature = "client"))]
 mod window;
+#[cfg(all(windows, feature = "client"))]
+mod windows_title_bar;
 
 use std::process::ExitCode;
 

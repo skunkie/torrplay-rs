@@ -25,6 +25,9 @@ issue after pressing Play need a way to switch.
 Add **Default player** under playback settings in the trusted local
 desktop window. Store the choice and any selected application in that
 desktop installation. The initial default is **Built-in player**.
+Remote sessions offer **Default player** for the supported choices and
+store a separate preference for each server origin. Use ADR 15's
+[inheritance and fallback rules](0015-remote-service-client.md#play-in-torrplayer).
 Backward compatibility with earlier TorrPlay Rust builds is out of scope
 until the first public release.
 
@@ -123,18 +126,21 @@ upstream TCP connection before sending credentials. Linux accepts the
 service account and the client's own user under its local-service
 ownership rule. The Linux relay also
 checks that each incoming connection belongs to the client's user. Each
-player receives a relay URL scoped to the file. In remote windows, the web
-UI uses the built-in player. The native shell offers a separate
-[Play in TorrPlayer action](0015-remote-service-client.md#play-in-torrplayer)
-with its own remote sign-in, profile choice, and a file-scoped relay.
+player receives a relay URL scoped to the file. Remote windows use the same
+in-page controls for the built-in player and TorrPlayer. The desktop
+accepts remote playback through [ADR 15's scoped IPC bridge](0015-remote-service-client.md#local-integration).
+The service authorizes the handoff for the web session's active profile,
+and the desktop supplies a file-scoped relay.
 Service-only installs have no player dependency.
 
-Accept a launch from web content only for an explicit user playback action
-originating in the trusted local window's top-level TorrPlay page.
-The media content URL must belong to that window's configured TorrPlay
-origin. The desktop shell chooses the saved application identifier
-itself. Web content supplies neither a program path nor command
-arguments.
+The local flow accepts an explicit playback action from the trusted local
+window's top-level page. Its media URL must belong to that window's
+configured TorrPlay origin. The desktop chooses the saved application
+identifier. Remote launch uses only the bundled TorrPlayer and a grant
+from the connected service. The remote bridge trusts the approved top-level
+origin to request playback as [ADR 15](0015-remote-service-client.md#local-integration)
+describes. The desktop constructs its media URL and controls the executable
+and command arguments in both flows.
 
 ### Launch and recovery
 
@@ -181,9 +187,12 @@ and Russian labels and follows its keyboard and remote navigation conventions.
 
 The desktop shell reserves an external launch before the client exits
 fullscreen or releases the built-in playback and preload. For a new
-launch, the client settles the outgoing built-in handoff and completes
-the [preload step](#external-player-preload) before dispatching the
-reservation. A reservation the client abandons expires, and identity changes
+launch, settle the outgoing built-in handoff and complete the
+[preload step](#external-player-preload) before dispatching the player to
+the OS. For ADR 15 remote launches, the web UI settles the outgoing player
+and asks the desktop to prepare its reservation. The desktop owns preload
+and its cancellation during preparation. Only final dispatch starts the
+player process. A reservation the client abandons expires. Identity changes
 and shutdown invalidate any uncommitted reservation. Show that a launch is
 in progress and require a new action for a different playback request after
 the launch resolves. While the reservation or GPUI startup is pending,

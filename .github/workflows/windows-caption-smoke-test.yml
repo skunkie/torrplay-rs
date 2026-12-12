@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+name: Windows caption smoke
+
+on:
+  push:
+    branches:
+      - test/adr15-windows-caption-20261212
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_AUTO_INSTALL: "0"
+
+jobs:
+  native-caption:
+    name: Windows x64 native desktop smoke
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: desktop
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          cache-on-failure: false
+          cache-save-if: false
+          build-warnings: warn
+          cache-workspaces: desktop
+      - name: Build the native desktop test client
+        run: cargo build --locked --no-default-features --features windows-client-player,remote-ipc-smoke
+      - name: Exercise both Windows sessions
+        run: python -u tests/remote_native_smoke.py --disposable-account target/debug/torrplay-desktop.exe

@@ -25,6 +25,19 @@ use wry::WebViewExtWindows;
 
 use super::{Failure, RemoteWindow, current, tell_browser};
 
+#[cfg(feature = "service-player")]
+pub(super) const PLAYER_SCRIPT: &str = r#"
+    if (window === window.top) {
+        window.addEventListener('torrplay-remote-player-discover', () => {
+            window.dispatchEvent(new Event('torrplay-remote-player-ready'));
+        });
+        window.addEventListener('torrplay-remote-player-request', event => {
+            if (typeof event.detail === 'string' && event.detail.length <= 4096)
+                window.chrome.webview.postMessage(event.detail);
+        });
+    }
+"#;
+
 fn current_controller(sender: Option<ICoreWebView2>) -> Option<std::rc::Rc<RemoteWindow>> {
     let sender = sender?;
     current().filter(|remote| remote.with_view(|view| view.webview() == sender) == Some(true))
@@ -38,18 +51,34 @@ pub(super) fn observe(view: &wry::WebView, window: &tauri::Window) -> Result<()>
     // retains these event delegates for the lifetime of this controller.
     unsafe {
         let settings = native.Settings()?;
-        // Wry has no IPC handler here. Also disable WebView2's page-side
-        // transport and host objects so the runtime rejects messages itself.
-        settings.SetIsWebMessageEnabled(false)?;
+        // The remote view has no Wry IPC or host objects. WebView2's
+        // top-level event delivers only the dedicated playback messages.
+        settings.SetIsWebMessageEnabled(cfg!(feature = "service-player"))?;
         settings.SetAreHostObjectsAllowed(false)?;
         let mut web_messages = BOOL(0);
         let mut host_objects = BOOL(0);
         settings.IsWebMessageEnabled(&mut web_messages)?;
         settings.AreHostObjectsAllowed(&mut host_objects)?;
         anyhow::ensure!(
-            !web_messages.as_bool() && !host_objects.as_bool(),
-            "the remote WebView has a native message transport"
+            web_messages.as_bool() == cfg!(feature = "service-player") && !host_objects.as_bool(),
+            "the remote WebView transport configuration did not apply"
         );
+        #[cfg(feature = "service-player")]
+        native.add_WebMessageReceived(
+            &webview2_com::WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+                if let (Some(remote), Some(args)) = (current_controller(sender), args) {
+                    let mut source = windows_core::PWSTR::null();
+                    args.Source(&mut source)?;
+                    let source = webview2_com::take_pwstr(source);
+                    let mut message = windows_core::PWSTR::null();
+                    if args.TryGetWebMessageAsString(&mut message).is_ok() {
+                        remote.dispatch_ipc(&source, &webview2_com::take_pwstr(message));
+                    }
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
         #[cfg(feature = "remote-ipc-smoke")]
         observe_test_messages(&native)?;
         native

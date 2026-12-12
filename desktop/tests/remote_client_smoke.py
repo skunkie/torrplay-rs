@@ -27,7 +27,7 @@ import unittest
 from urllib.parse import parse_qs, quote, urlsplit
 
 import smoke
-from remote_playback_fixture import Fixture, LocalDrain, PASSWORD, WATCH
+from remote_playback_fixture import CURRENT_SESSION, Fixture, LocalDrain, WATCH
 
 
 def private_address():
@@ -53,7 +53,8 @@ def find_window(windows, environment, title):
             ["xprop", "-id", str(item), "WM_NAME"],
             capture_output=True, text=True, check=False, env=environment.variables,
         ).stdout
-        if f'"{title}"' in properties:
+        if (f'"{title}"' in properties
+                or title.startswith(("http://", "https://")) and f'"{title} (' in properties):
             return item
     return None
 
@@ -172,9 +173,8 @@ window.addEventListener("torrplay-inbox", () => {
 <p>TorrPlay test service</p>"""
 
 
-# GTK supplies the dialog widgets. Use their accessible interfaces without
-# assuming pixel positions or the current locale.
-NATIVE_PLAYBACK_INPUT = smoke.NATIVE_BUTTON_ACTION.split("Atspi.init()")[0] + r"""
+# Dismiss the transient progress warning through GTK's accessible controls.
+NATIVE_PROGRESS_WARNING = smoke.NATIVE_BUTTON_ACTION.split("Atspi.init()")[0] + r"""
 Atspi.init()
 desktop = Atspi.get_desktop(0)
 for _ in range(60):
@@ -183,32 +183,18 @@ for _ in range(60):
         try:
             for index in range(app.get_child_count()):
                 window = app.get_child_at_index(index)
-                if sys.argv[1] == "password":
-                    entry = find(window, lambda item: item.get_role() == Atspi.Role.PASSWORD_TEXT, 7)
-                    if entry is not None and entry.get_editable_text_iface().set_text_contents(sys.argv[2]):
+                warning = find(window, lambda item: item.get_name() in (
+                    "TorrPlayer could not confirm that progress was saved.",
+                    "TorrPlayer не удалось подтвердить сохранение позиции."), 7)
+                if warning is not None:
+                    button = find(window, lambda item: item.get_role() == Atspi.Role.PUSH_BUTTON
+                                  and item.get_name() in ("OK", "ОК"), 7)
+                    if button is not None and button.get_action_iface().do_action(0):
                         raise SystemExit(0)
-                elif sys.argv[1] == "profile":
-                    combo = find(window, lambda item: item.get_role() == Atspi.Role.COMBO_BOX, 7)
-                    if combo is not None:
-                        action = combo.get_action_iface()
-                        if action is not None and action.do_action(0):
-                            time.sleep(0.15)
-                        profile = find(app, lambda item: item.get_name() == sys.argv[2], 12)
-                        if profile is not None and profile.get_action_iface().do_action(0):
-                            raise SystemExit(0)
-                elif sys.argv[1] == "close-warning":
-                    warning = find(window, lambda item: item.get_name() in (
-                        "TorrPlayer could not confirm that progress was saved.",
-                        "TorrPlayer не удалось подтвердить сохранение позиции."), 7)
-                    if warning is not None:
-                        button = find(window, lambda item: item.get_role() == Atspi.Role.PUSH_BUTTON
-                                      and item.get_name() in ("OK", "ОК"), 7)
-                        if button is not None and button.get_action_iface().do_action(0):
-                            raise SystemExit(0)
         except GLib.Error:
             continue
     time.sleep(0.15)
-raise SystemExit("could not fill the native playback dialog")
+raise SystemExit("could not dismiss the playback warning")
 """
 
 
@@ -222,7 +208,19 @@ while time.monotonic() < deadline:
         try:
             for index in range(app.get_child_count()):
                 window = app.get_child_at_index(index)
-                if window.get_name() != sys.argv[1]:
+                title = window.get_name() or ""
+                if title != sys.argv[1] and not title.startswith(sys.argv[1] + " ("):
+                    continue
+                if sys.argv[2] == "remote-menu":
+                    browser = find(window, lambda item: item.get_name() in (
+                        "Open in browser", "Открыть в браузере")
+                        and item.get_state_set().contains(Atspi.StateType.SHOWING), 12)
+                    if browser is not None:
+                        connect = find(window, lambda item: item.get_name() in (
+                            "Connect to Server…", "Подключиться к серверу…"), 12)
+                        if connect is not None:
+                            raise SystemExit("the remote Menu offered to connect to a server")
+                        raise SystemExit(0)
                     continue
                 if sys.argv[2] == "approval":
                     approval = find(window, lambda item: item.get_name() in (
@@ -246,10 +244,9 @@ while time.monotonic() < deadline:
                         raise SystemExit(0)
                 play = find(window, lambda item: item.get_role() == Atspi.Role.PUSH_BUTTON
                             and item.get_name() in (
-                                "Play in TorrPlayer", "Воспроизвести в TorrPlayer"), 7)
-                if play is None:
-                    continue
-                enabled = play.get_state_set().contains(Atspi.StateType.SENSITIVE)
+                                "Play in TorrPlayer", "Воспроизвести в TorrPlayer")
+                            and item.get_state_set().contains(Atspi.StateType.SHOWING), 18)
+                enabled = play is not None and play.get_state_set().contains(Atspi.StateType.SENSITIVE)
                 if sys.argv[2] == "rejected":
                     if enabled:
                         raise SystemExit("remote Play is enabled on the rejected page")
@@ -258,6 +255,10 @@ while time.monotonic() < deadline:
                     continue
                 if sys.argv[2] == "ready":
                     raise SystemExit(0)
+                if sys.argv[2] == "play":
+                    if play.get_action_iface().do_action(0):
+                        raise SystemExit(0)
+                    continue
                 link = find(window, lambda item: item.get_role() == Atspi.Role.LINK
                             and item.get_name() == "Unavailable page", 14)
                 if link is not None and link.get_action_iface().do_action(0):
@@ -364,6 +365,8 @@ class RemoteWindowTests(unittest.TestCase):
             for thread in threads:
                 thread.start()
             a, b = (f"http://{address}:{service.server_port}" for service in services)
+            environment.variables["TORRPLAY_LISTEN"] = a.removeprefix("http://")
+            environment.variables["TORRPLAY_SETTINGS_FILE"] = f"{environment.root}/absent.env"
             try:
                 app = environment.start(("--server", a, "--allow-lan-http"))
                 try:
@@ -383,8 +386,10 @@ class RemoteWindowTests(unittest.TestCase):
                     second.page_status = 200
                     native(smoke.NATIVE_BUTTON_ACTION, b, "Retry", "Повторить")
                     self.assertTrue(retry_started.wait(10), "the second page has not started loading")
-                    native(smoke.NATIVE_BUTTON_ACTION, b, "Menu", "Меню")
-                    native(smoke.NATIVE_BUTTON_ACTION, b, "Connect to Server…", "Подключиться к серверу…")
+                    self.assertEqual(environment.start().wait(timeout=10), 0)
+                    native(smoke.NATIVE_BUTTON_ACTION, "TorrPlay Client", "Menu", "Меню")
+                    native(smoke.NATIVE_BUTTON_ACTION, "TorrPlay Client",
+                           "Connect to Server…", "Подключиться к серверу…")
                     draft = ("https://draft.example", "Draft server name")
                     native(NATIVE_RECENT_SERVER, b, "edit", *draft)
                     release_page.set()
@@ -399,7 +404,7 @@ class RemoteWindowTests(unittest.TestCase):
                                     ("Connect to Server…", "Подключиться к серверу…")),
                         10, "Connect dialog closing",
                     )
-                    self.assertEqual(windows.close_all(), 1)
+                    self.assertEqual(windows.close_all(), 2)
                     self.assertEqual(app.wait(timeout=15), 0)
                 finally:
                     if app.poll() is None:
@@ -442,6 +447,10 @@ class RemoteWindowTests(unittest.TestCase):
         self.playback(cold_switch=False, cancel_startup=True)
 
     @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_SERVICE_PLAYER") == "1", "service-player build")
+    def test_switching_to_built_in_waits_for_the_native_final_save(self):
+        self.playback(cold_switch=False, hold_final_save=True)
+
+    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_SERVICE_PLAYER") == "1", "service-player build")
     def test_rejected_watch_page_cannot_enable_native_play(self):
         self.playback(cold_switch=False, page_status=404)
 
@@ -455,7 +464,7 @@ class RemoteWindowTests(unittest.TestCase):
 
     def playback(self, cold_switch, page_status=200, refuse_final_save=False, cancel_startup=False,
                  late_navigation=False, lose_completion=False, revoke_reconnect=False,
-                 delayed_preload=False, https=False):
+                 delayed_preload=False, https=False, hold_final_save=False):
         environment = smoke.Environment()
         self.addCleanup(shutil.rmtree, environment.root)
         environment.arguments = []
@@ -474,7 +483,8 @@ class RemoteWindowTests(unittest.TestCase):
         if lose_completion:
             (root / "unretained-completion").touch()
         fixture = Fixture(ENTRY_POINT, cold_switch=cold_switch, page_status=page_status,
-                          late_navigation=late_navigation, delayed_preload=delayed_preload)
+                          late_navigation=late_navigation, delayed_preload=delayed_preload,
+                          hold_final_save=hold_final_save)
         address = "127.0.0.1" if https else private_address()
         server = (TlsFixtureServer((address, 0), fixture.handle(), tls_context(environment))
                   if https else http.server.ThreadingHTTPServer((address, 0), fixture.handle()))
@@ -512,31 +522,22 @@ class RemoteWindowTests(unittest.TestCase):
                         preferences = json.loads(settings.read_text())
                         self.assertEqual(preferences["last_connected"], own)
                         self.assertEqual(preferences["saved_servers"], [])
-                        subprocess.run([sys.executable, "-c", smoke.NATIVE_BUTTON_ACTION,
-                                        own, "Menu", "Меню"],
-                                       env=environment.variables, check=True, timeout=15)
-                        subprocess.run([sys.executable, "-c", smoke.NATIVE_BUTTON_ACTION,
-                                        own, "Connect to Server…", "Подключиться к серверу…"],
-                                       env=environment.variables, check=True, timeout=15)
-                        subprocess.run([sys.executable, "-c", NATIVE_RECENT_SERVER, own],
-                                       env=environment.variables, check=True, timeout=15)
-                        subprocess.run([sys.executable, "-c", smoke.NATIVE_BUTTON_ACTION,
-                                        "", "Cancel", "Отмена"],
-                                       env=environment.variables, check=True, timeout=15)
                         self.assertEqual(fixture.requests.count("GET /api/v1"), 2)
-                        self.assertFalse(fixture.requested_profiles)
+                        self.assertEqual(fixture.exchanges, 0)
                         self.assertEqual(windows.close_all(), 1)
                     elif page_status == 200:
                         self.exercise_player(environment, windows, own, fixture, refuse_final_save,
                                              cancel_startup, lose_completion, revoke_reconnect)
                     else:
-                        smoke.wait_until(lambda: fixture.browser, smoke.READY_SECONDS,
-                                         "the rejected page's Watch route")
+                        smoke.wait_until(lambda: "GET /" in fixture.requests, smoke.READY_SECONDS,
+                                         "the request for the rejected page")
                         check_page_state("rejected")
-                        self.assertFalse(fixture.requested_profiles)
+                        self.assertEqual(fixture.exchanges, 0)
                         self.assertEqual(windows.close_all(), 1)
                     self.assertEqual(app.wait(timeout=20), 0)
                 finally:
+                    if fixture.final_save_release is not None:
+                        fixture.final_save_release.set()
                     if app.poll() is None:
                         app.terminate()
                         app.wait(timeout=10)
@@ -552,24 +553,37 @@ class RemoteWindowTests(unittest.TestCase):
 
         smoke.wait_until(lambda: fixture.browser and fixture.frame_browser, smoke.READY_SECONDS,
                          "the remote Watch route and its subframe")
-        for page in (fixture.browser, fixture.frame_browser):
+        for page, bridge in ((fixture.browser, "true"), (fixture.frame_browser, "false")):
             transports = parse_qs(page)
-            for transport in ("tauri", "wry", "webkit", "webview2"):
+            self.assertEqual(transports["bridge"], [bridge])
+            for transport in ("tauri", "wry", "webkit", "privileged"):
                 self.assertEqual(transports[transport], ["false"])
-        native(smoke.NATIVE_BUTTON_ACTION, own, "Play in TorrPlayer", "Воспроизвести в TorrPlayer")
-        native(NATIVE_PLAYBACK_INPUT, "password", PASSWORD)
-        native(smoke.NATIVE_BUTTON_ACTION, "Sign in to TorrPlay", "Continue")
-        native(NATIVE_PLAYBACK_INPUT, "profile", "Selected")
-        native(smoke.NATIVE_BUTTON_ACTION, "Play in TorrPlayer", "Continue")
+        smoke.wait_until(lambda: fixture.play_control_ready.is_set() or fixture.errors,
+                         smoke.READY_SECONDS, "the in-page native playback control")
+        self.assertEqual(fixture.errors, [])
+        native(NATIVE_PAGE_STATE, own, "play")
+        smoke.wait_until(lambda: fixture.exchanges or fixture.errors, smoke.READY_SECONDS,
+                         "the page's grant being exchanged")
+        self.assertEqual(fixture.errors, [])
+        self.assertEqual(fixture.exchanges, 1)
+        self.assertFalse(fixture.requested_profiles)
+        self.assertFalse(fixture.signed_in)
         root = Path(environment.root)
         if cancel_startup:
             smoke.wait_until(lambda: (root / "companion-still-starting").exists(),
                              smoke.READY_SECONDS, "the companion awaiting its first sample")
+            polls = fixture.play_pending_polls
+            smoke.wait_until(lambda: fixture.play_pending_polls > polls or fixture.play_control_started.is_set(),
+                             5, "the bridge reporting that startup is still pending")
+            self.assertFalse(fixture.play_control_started.is_set())
             self.assertEqual(windows.close_all(), 1)
             smoke.wait_until(lambda: fixture.revoked, 15, "native credential revocation")
             self.assertEqual(fixture.errors, [])
             self.assertEqual(fixture.changes, [])
             return
+        smoke.wait_until(lambda: fixture.play_control_started.is_set() or fixture.errors,
+                         smoke.READY_SECONDS, "the page acknowledging the first playback sample")
+        self.assertEqual(fixture.errors, [])
         if fixture.cold_switch:
             if fixture.preload_reply is not None:
                 self.assertTrue(fixture.preload_created.wait(8), fixture.errors)
@@ -586,7 +600,7 @@ class RemoteWindowTests(unittest.TestCase):
                 deletes = [request for request in fixture.requests if request.startswith("DELETE ")]
                 self.assertGreaterEqual(len(deletes), 2, fixture.requests)
                 self.assertIn("/preloads/", deletes[-2])
-                self.assertIn("/access-tokens/", deletes[-1])
+                self.assertEqual(deletes[-1], f"DELETE {CURRENT_SESSION}")
                 self.assertEqual(fixture.errors, [])
                 return
             smoke.wait_until(lambda: fixture.waiting_for_preload, smoke.READY_SECONDS,
@@ -606,6 +620,16 @@ class RemoteWindowTests(unittest.TestCase):
         self.assertEqual(fixture.errors, [])
         self.assertEqual((root / "player.stderr").read_text(), "")
         self.assertTrue((root / "companion-ready").exists())
+        if fixture.final_save_release is not None:
+            fixture.stop_requested = True
+            self.assertTrue(fixture.final_save_received.wait(4), fixture.requests)
+            self.assertFalse(fixture.stop_ack.wait(0.5), "Stop acknowledged before the final save settled")
+            fixture.final_save_release.set()
+            self.assertTrue(fixture.stop_ack.wait(5), fixture.requests)
+            self.assertTrue(fixture.revoked, "Stop acknowledged before the native session ended")
+            self.assertEqual(fixture.changes, [(0, 23, True), (1, 52, False), (0, 29, True)])
+            self.assertEqual(windows.close_all(), 1)
+            return
         fixture.refuse_progress = refuse_final_save
         remote, = windows.closable()
         windows.close(remote)
@@ -635,7 +659,7 @@ class RemoteWindowTests(unittest.TestCase):
                     updated = settings.with_suffix(".tmp")
                     updated.write_text(json.dumps(prefs))
                     updated.replace(settings)
-            native(NATIVE_PLAYBACK_INPUT, "close-warning")
+            native(NATIVE_PROGRESS_WARNING)
         if lose_completion:
             self.assertTrue(fixture.blocked_completion)
             self.assertEqual(fixture.changes, [(1, 52, False), (0, 29, True)])
@@ -1047,6 +1071,11 @@ printf '%s\n' '{"event":"closed","position":42,"duration":100}'
             lambda: next((name for name in names if lookup_window(name)), None),
             10, "native server dialog from the local window",
         )
+        properties = subprocess.check_output(
+            ["xprop", "-id", str(lookup_window(local_dialog)), "WM_TRANSIENT_FOR"],
+            text=True, env=environment.variables, timeout=5,
+        )
+        self.assertIn(f"window id # {local:#x}", properties)
         click(local_dialog, "Cancel", "Отмена")
         smoke.wait_until(lambda: not lookup_window(local_dialog), 10, "local server dialog to close")
         smoke.wait_until(lambda: windows.has_focus(local), 10, "local window focus after Cancel")
@@ -1056,20 +1085,12 @@ printf '%s\n' '{"event":"closed","position":42,"duration":100}'
         self.assertEqual(events.count(("/api/v1", None)), 1, "same origin reuses the existing window")
 
         click(origin, "Menu", "Меню")
-        click(origin, *names)
-        dialog = smoke.wait_until(
-            lambda: next((name for name in names if lookup_window(name)), None),
-            10, "native server dialog",
+        subprocess.run(
+            [sys.executable, "-c", NATIVE_PAGE_STATE, origin, "remote-menu"],
+            env=environment.variables, check=True, timeout=15,
         )
-        properties = subprocess.check_output(
-            ["xprop", "-id", str(lookup_window(dialog)), "WM_TRANSIENT_FOR"],
-            text=True, env=environment.variables, timeout=5,
-        )
-        self.assertIn(f"window id # {remote:#x}", properties)
-        click(dialog, "Cancel", "Отмена")
-        smoke.wait_until(lambda: not lookup_window(dialog), 10, "native server dialog to close")
-        smoke.wait_until(lambda: windows.has_focus(remote), 10, "remote window focus after Cancel")
-        self.assertEqual(events.count(("/api/v1", None)), 1, "cancel makes no request")
+        click(origin, "Menu", "Меню")
+        self.assertEqual(events.count(("/api/v1", None)), 1, "opening the menu makes no request")
 
         windows.close(remote)
         smoke.wait_until(lambda: not lookup_window(origin), smoke.READY_SECONDS, "remote window to close")
@@ -1098,6 +1119,92 @@ printf '%s\n' '{"event":"closed","position":42,"duration":100}'
         smoke.wait_until(lambda: not lookup_window("TorrPlay Client"), smoke.READY_SECONDS, "reopened local window to close")
         windows.close(smoke.wait_until(lambda: lookup_window(origin), smoke.READY_SECONDS, "reopened remote window"))
         self.assertEqual(process.wait(timeout=15), 0)
+
+
+    def test_forgetting_approval_replaces_the_live_remote_page_without_contacting_server(self):
+        environment = smoke.Environment()
+        self.addCleanup(shutil.rmtree, environment.root)
+        environment.arguments = []
+        environment.variables["TORRPLAY_SETTINGS_FILE"] = f"{environment.root}/absent.env"
+        windows = smoke.Windows()
+        self.addCleanup(windows.close_display)
+        address = private_address()
+        condition = threading.Condition()
+        remote_requests = []
+
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                remote = self.headers.get("Host", "").startswith(address + ":")
+                if remote:
+                    with condition:
+                        remote_requests.append(self.path)
+                        condition.notify_all()
+                if self.path == "/api/v1":
+                    body, media = ENTRY_POINT, "application/json"
+                elif remote and self.path == "/":
+                    body = b"""<!doctype html><p>Live remote page</p><script>
+                    setInterval(() => fetch('/heartbeat', {cache: 'no-store'}).catch(() => {}), 90);
+                    </script>"""
+                    media = "text/html"
+                else:
+                    body, media = b"<!doctype html><p>Fixture</p>", "text/html"
+                self.send_response(200)
+                self.send_header("Content-Type", media)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # Revocation may drop an in-flight browser request.
+
+            def log_message(self, *_):
+                pass
+
+        def native(script, *arguments):
+            subprocess.run(
+                [sys.executable, "-c", script, *arguments],
+                env=environment.variables, check=True, timeout=18,
+            )
+
+        with (http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page) as local,
+              http.server.ThreadingHTTPServer((address, 0), Page) as remote):
+            services = (local, remote)
+            threads = [threading.Thread(target=service.serve_forever) for service in services]
+            for thread in threads:
+                thread.start()
+            environment.variables["TORRPLAY_LISTEN"] = f"127.0.0.1:{local.server_port}"
+            origin = f"http://{address}:{remote.server_port}"
+            app = environment.start(("--server", origin, "--allow-lan-http"))
+            try:
+                with condition:
+                    self.assertTrue(condition.wait_for(
+                        lambda: remote_requests.count("/heartbeat") >= 2, smoke.READY_SECONDS,
+                    ), "the active remote page was not making requests")
+                self.assertEqual(environment.start().wait(timeout=10), 0)
+                native(smoke.NATIVE_BUTTON_ACTION, "TorrPlay Client", "Menu", "Меню")
+                native(smoke.NATIVE_BUTTON_ACTION, "TorrPlay Client",
+                       "Connect to Server…", "Подключиться к серверу…")
+                native(smoke.NATIVE_BUTTON_ACTION, "", "Forget HTTP approval", "Отозвать разрешение на HTTP")
+                native(NATIVE_PAGE_STATE, origin, "approval")
+                preferences = (Path(environment.variables["XDG_CONFIG_HOME"])
+                               / "org.torrplay.client" / "remote-servers.json")
+                self.assertNotIn(origin, json.loads(preferences.read_text())["lan_http_approvals"])
+                with condition:
+                    requests_at_error = len(remote_requests)
+                    self.assertFalse(condition.wait_for(
+                        lambda: len(remote_requests) > requests_at_error, 1.25,
+                    ), f"the revoked origin received new requests: {remote_requests[requests_at_error:]}")
+                native(smoke.NATIVE_BUTTON_ACTION, "", "Cancel", "Отмена")
+                self.assertEqual(windows.close_all(), 2)
+                self.assertEqual(app.wait(timeout=15), 0)
+            finally:
+                if app.poll() is None:
+                    app.terminate()
+                    app.wait(timeout=10)
+                for service, thread in zip(services, threads):
+                    service.shutdown()
+                    thread.join(10)
+                    self.assertFalse(thread.is_alive())
 
 
 if __name__ == "__main__":

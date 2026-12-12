@@ -8645,6 +8645,236 @@ mod scenario {
         server.stop().await;
     }
 
+    const GRANTS: &str = "/api/v1/native-playback-grants";
+    const SESSIONS: &str = "/api/v1/native-playback-sessions";
+    const CURRENT: &str = "/api/v1/native-playback-sessions/current";
+
+    async fn native_video_target(server: &TestServer, profile: &str) -> Value {
+        let profile = profile.rsplit('/').next().unwrap();
+        let uploaded = server
+            .upload(&catalog::media_names().metainfo().bytes, None)
+            .await;
+        assert_eq!(uploaded.status, StatusCode::CREATED, "{uploaded:?}");
+        let torrent = uploaded.json();
+        let files = file_ids(server, torrent["links"]["self"].as_str().unwrap()).await;
+        json!({ "torrent_id": torrent["id"], "file_id": files["video.mkv"], "profile_id": profile })
+    }
+
+    pub async fn native_playback_grants_are_single_use_and_scope_progress_to_the_selected_profile()
+    {
+        for password_protected in [false, true] {
+            let server = TestServer::start().await;
+            let person = default_profile(&server).await;
+            let device = device_profile(&server).await;
+            let target = native_video_target(&server, &person).await;
+            let torrent = target["torrent_id"].as_str().unwrap();
+            let file = target["file_id"].as_str().unwrap();
+            let issuer = if password_protected {
+                set_first_password(&server).await;
+                Some(sign_in(&server, "Desktop handoff", "api").await)
+            } else {
+                None
+            };
+            let request = if let Some((_, secret)) = &issuer {
+                bearer_json(Method::POST, GRANTS, secret, &target)
+            } else {
+                json_request(Method::POST, GRANTS, &target)
+            };
+            let grant = server.send(request).await;
+            assert_eq!(grant.status, StatusCode::OK, "{grant:?}");
+            let exchange = json!({ "grant": grant.json()["grant"] });
+            let session = server
+                .send(json_request(Method::POST, SESSIONS, &exchange))
+                .await;
+            assert_eq!(session.status, StatusCode::CREATED, "{session:?}");
+            let body = session.json();
+            let token = body["token"].as_str().unwrap();
+            let replay = server
+                .send(json_request(Method::POST, SESSIONS, &exchange))
+                .await;
+            assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+            let snapshot =
+                |profile| format!("{profile}/torrents/{torrent}/progress/{file}/snapshot");
+            let own = server
+                .send(bearer_empty(Method::GET, &snapshot(&person), token))
+                .await;
+            assert_eq!(own.status, StatusCode::OK, "{own:?}");
+            let other = server
+                .send(bearer_empty(Method::GET, &snapshot(&device), token))
+                .await;
+            assert_eq!(other.status, StatusCode::FORBIDDEN);
+            let settings = server
+                .send_unchecked(bearer_empty(Method::GET, "/api/v1/settings", token))
+                .await;
+            assert_eq!(settings.status, StatusCode::FORBIDDEN);
+            let valid = server.send(bearer_empty(Method::GET, CURRENT, token)).await;
+            assert_eq!(valid.status, StatusCode::NO_CONTENT);
+            if let Some((id, secret)) = issuer {
+                let path = format!("/api/v1/access-tokens/{id}");
+                assert_eq!(
+                    server
+                        .send(bearer_empty(Method::DELETE, &path, &secret))
+                        .await
+                        .status,
+                    StatusCode::NO_CONTENT
+                );
+            } else {
+                assert_eq!(
+                    server
+                        .send(bearer_empty(Method::DELETE, CURRENT, token))
+                        .await
+                        .status,
+                    StatusCode::NO_CONTENT
+                );
+            }
+            assert_eq!(
+                server
+                    .send(bearer_empty(Method::GET, CURRENT, token))
+                    .await
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+            server.stop().await;
+        }
+    }
+
+    pub async fn native_playback_grants_reject_unavailable_targets() {
+        use axum::body::{Body, to_bytes};
+        use axum::extract::ConnectInfo;
+        use tower::ServiceExt;
+
+        let server = TestServer::start().await;
+        let person = default_profile(&server).await;
+        let target = native_video_target(&server, &person).await;
+
+        let mut missing_file = target.clone();
+        missing_file["file_id"] = json!("fil_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_problem(
+            &server
+                .send(json_request(Method::POST, GRANTS, &missing_file))
+                .await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
+        let mut device_target = target.clone();
+        let device = device_profile(&server).await;
+        device_target["profile_id"] = json!(device.rsplit('/').next().unwrap());
+        assert_problem(
+            &server
+                .send(json_request(Method::POST, GRANTS, &device_target))
+                .await,
+            StatusCode::CONFLICT,
+            "lifecycle-conflict",
+        );
+        for path in [GRANTS, SESSIONS] {
+            assert_problem(
+                &server
+                    .send_unchecked(json_request(Method::POST, path, &json!({})))
+                    .await,
+                StatusCode::BAD_REQUEST,
+                "malformed-request",
+            );
+        }
+
+        let grant = server
+            .send(json_request(Method::POST, GRANTS, &target))
+            .await;
+        assert_eq!(grant.status, StatusCode::OK);
+        let exchange = json!({ "grant": grant.json()["grant"] });
+        let remote = torrplay_server::router(server.app.clone());
+        for (path, body) in [(GRANTS, &target), (SESSIONS, &exchange)] {
+            let mut request = json_request(Method::POST, path, body);
+            request.extensions_mut().insert(ConnectInfo(
+                "203.0.113.7:50000".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let reply = remote
+                .clone()
+                .oneshot(request.clone().map(Body::from))
+                .await
+                .unwrap();
+            let (parts, body) = reply.into_parts();
+            let reply = http::Response::from_parts(parts, to_bytes(body, 16384).await.unwrap());
+            torrplay_contract::contract()
+                .unwrap()
+                .check(&request, &reply)
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        assert_eq!(
+            server
+                .send(json_request(Method::POST, SESSIONS, &exchange))
+                .await
+                .status,
+            StatusCode::CREATED,
+            "a denied remote request did not consume the grant"
+        );
+
+        set_first_password(&server).await;
+        assert_eq!(
+            server
+                .send(json_request(Method::POST, GRANTS, &target))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        server.stop().await;
+    }
+
+    pub async fn native_playback_registries_bound_issuance_and_exchange() {
+        const LIMIT: usize = 512;
+        let server = TestServer::start_with_fixed_clock().await;
+        let target = native_video_target(&server, &default_profile(&server).await).await;
+        let issue = || server.send(json_request(Method::POST, GRANTS, &target));
+        let exchange =
+            |request_body| server.send(json_request(Method::POST, SESSIONS, &request_body));
+
+        let mut grants = Vec::with_capacity(LIMIT);
+        for _ in 0..LIMIT {
+            let response = issue().await;
+            assert_eq!(response.status, StatusCode::OK);
+            grants.push(response.json());
+        }
+        assert_problem(
+            &issue().await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine-unavailable",
+        );
+        let mut first_session = None;
+        for grant in grants {
+            let response = exchange(grant).await;
+            assert_eq!(response.status, StatusCode::CREATED);
+            first_session.get_or_insert_with(|| response.json());
+        }
+
+        let next = issue().await;
+        assert_eq!(
+            next.status,
+            StatusCode::OK,
+            "consumed grants free their slots"
+        );
+        let grant = next.json();
+        assert_problem(
+            &exchange(grant.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine-unavailable",
+        );
+        let session = first_session.unwrap();
+        let token = session["token"].as_str().unwrap();
+        assert_eq!(
+            server
+                .send(bearer_empty(Method::DELETE, CURRENT, token))
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            exchange(grant).await.status,
+            StatusCode::CREATED,
+            "a full session registry did not consume the grant"
+        );
+        server.stop().await;
+    }
+
     /// AUT-01: without a password requests need no token, and nothing
     /// issues one; invalid bodies are refused first.
     pub async fn authentication_off() {
@@ -10034,6 +10264,9 @@ scenarios!(
     device_profile_name_taken,
     profiles_restart,
     profiles_store_failures,
+    native_playback_grants_are_single_use_and_scope_progress_to_the_selected_profile,
+    native_playback_grants_reject_unavailable_targets,
+    native_playback_registries_bound_issuance_and_exchange,
     authentication_off,
     authentication_on,
     sign_in_limits,

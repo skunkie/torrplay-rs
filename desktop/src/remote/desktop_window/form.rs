@@ -60,6 +60,7 @@ enum After {
     Stay(String),
     Close,
     Connect(Target),
+    Revoked(String, tauri::Url),
 }
 
 fn allowed(uri: &str) -> bool {
@@ -83,12 +84,43 @@ fn html_page(fields: &str, script_policy: &str, script: &str) -> String {
         r#"<!doctype html><html lang="{}"><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action torrplay-dialog://local http://torrplay-dialog.local; base-uri 'none'{script_policy}">
     <style>
-    :root {{ color-scheme: light dark; font: 14px system-ui; }}
+    :root {{
+      color-scheme: light dark;
+      font: 14px/1.4 system-ui;
+      --tile: #1e293b; --field: #0f172a; --border: #334155; --text: #f1f5f9;
+      --accent: #38bdf8; --accent-hover: #7dd3fc; --on-accent: #082f49; --focus: #fbbf24;
+      background: var(--tile);
+      color: var(--text);
+    }}
+    @media (prefers-color-scheme: light) {{
+      :root {{
+        --tile: #eef2f7; --field: #fff; --border: #cbd5e1; --text: #0f172a;
+        --accent: #0277b6; --accent-hover: #0369a1; --on-accent: #fff; --focus: #b45309;
+      }}
+    }}
     body {{ margin: 24px; }}
     form {{ display: grid; gap: 12px; }}
     label {{ display: grid; gap: 4px; }}
     label.inline {{ display: flex; align-items: center; }}
-    input, select, button {{ font: inherit; padding: 5px 7px; }}
+    input, select, button {{ font: inherit; min-width: 0; }}
+    input:not([type="checkbox"]), select, button {{
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 9px;
+      background: var(--field);
+      color: inherit;
+    }}
+    input[type="checkbox"] {{ accent-color: var(--accent); }}
+    button:disabled {{ opacity: 0.55; }}
+    button:hover:not(:disabled) {{ background: var(--tile); }}
+    button[value="connect"] {{
+      background: var(--accent);
+      border-color: transparent;
+      color: var(--on-accent);
+      font-weight: 600;
+    }}
+    button[value="connect"]:hover:not(:disabled) {{ background: var(--accent-hover); }}
+    :focus-visible {{ outline: 2px solid var(--focus); outline-offset: 2px; }}
     p {{ margin: 0; overflow-wrap: anywhere; }}
     .buttons {{ display: flex; flex-wrap: wrap; gap: 8px; }}
     .profiles {{ display: grid; gap: 6px; max-height: 180px; overflow: auto; }}
@@ -150,7 +182,7 @@ fn show(
     }
     let window = builder.build()?;
     let close = window.clone();
-    let initial = Mutex::new(initial);
+    let initial = Arc::new(Mutex::new(initial));
     let accept = Mutex::new(accept);
     let pending_connection = Arc::new(Mutex::new(None));
     let launch_after_close = pending_connection.clone();
@@ -169,20 +201,20 @@ fn show(
     };
     let view = builder
         .with_incognito(true)
-        .with_custom_protocol(SCHEME.into(), move |_, request| {
+        .with_asynchronous_custom_protocol(SCHEME.into(), move |_, request, reply| {
             if !allowed(&request.uri().to_string()) {
-                return response(StatusCode::FORBIDDEN, String::new());
+                return reply.respond(response(StatusCode::FORBIDDEN, String::new()));
             }
             if request.method() == Method::GET {
-                return response(
+                return reply.respond(response(
                     StatusCode::OK,
                     initial
                         .lock()
                         .map_or_else(|_| String::new(), |page| page.clone()),
-                );
+                ));
             }
             let Some(fields) = field(&request) else {
-                return response(StatusCode::BAD_REQUEST, String::new());
+                return reply.respond(response(StatusCode::BAD_REQUEST, String::new()));
             };
             let next = accept
                 .lock()
@@ -192,7 +224,34 @@ fn show(
                     if let Ok(mut page) = initial.lock() {
                         page.clone_from(&next);
                     }
-                    response(StatusCode::OK, next)
+                    reply.respond(response(StatusCode::OK, next));
+                }
+                After::Revoked(next, url) => {
+                    let app = close.app_handle().clone();
+                    if app
+                        .state::<crate::remote::WindowTarget>()
+                        .revoke_approval(&url)
+                    {
+                        let initial = initial.clone();
+                        // Do not destroy a controller from inside WebView2's
+                        // protocol callback. Wait to respond until the remote
+                        // view has been stopped on the UI thread.
+                        tauri::async_runtime::spawn(async move {
+                            let handle = app.clone();
+                            let _ = app.run_on_main_thread(move || {
+                                super::approval_removed(&handle);
+                                if let Ok(mut page) = initial.lock() {
+                                    page.clone_from(&next);
+                                }
+                                reply.respond(response(StatusCode::OK, next));
+                            });
+                        });
+                    } else {
+                        if let Ok(mut page) = initial.lock() {
+                            page.clone_from(&next);
+                        }
+                        reply.respond(response(StatusCode::OK, next));
+                    }
                 }
                 After::Close | After::Connect(_) => {
                     if let After::Connect(target) = next
@@ -209,7 +268,7 @@ fn show(
                             let _ = dispatch.destroy();
                         });
                     });
-                    response(StatusCode::OK, String::new())
+                    reply.respond(response(StatusCode::OK, String::new()));
                 }
             }
         })
@@ -321,7 +380,17 @@ pub(in crate::remote) fn connect_dialog(app: &AppHandle) -> Result<()> {
             app.get_window(LABEL_PLAYBACK).is_none() && window.is_focused().unwrap_or(false)
         })
         .or_else(|| app.get_window(crate::window::MAIN_WINDOW));
-    let initial = connect_page(&prefs, "", "", None, None);
+    let last_connected = prefs.last_connected.as_deref();
+    let name = last_connected
+        .and_then(|origin| prefs.saved_server(origin))
+        .map_or("", |server| server.name.as_str());
+    let initial = connect_page(
+        &prefs,
+        last_connected.unwrap_or_default(),
+        name,
+        last_connected,
+        None,
+    );
     show(
         app,
         parent,
@@ -470,7 +539,10 @@ pub(in crate::remote) fn connect_dialog(app: &AppHandle) -> Result<()> {
                         prefs = Preferences::load(&path).unwrap_or_default();
                         Some(Failure::Settings)
                     } else {
-                        None
+                        return After::Revoked(
+                            connect_page(&prefs, &canonical, name, editing, None),
+                            url,
+                        );
                     }
                 }
                 _ => Some(Failure::Arguments),
@@ -491,9 +563,10 @@ fn connect_page(
     let options = server_options(prefs, editing);
     let warning = address(input).ok().filter(|url| url.scheme() == "http").map_or_else(String::new, |url| {
         if prefs.approved(&url) {
-            format!(r#"<input type="hidden" name="approval_origin" value="{}"><p>{}</p><div class="buttons"><button name="action" value="revoke">{}</button></div>"#,
+            format!(r#"<input type="hidden" name="approval_origin" value="{}"><p>{}</p><p>{}</p><div class="buttons"><button name="action" value="revoke">{}</button></div>"#,
                 escape(&origin(&url)),
                 language("Unencrypted connections are allowed for this address.", "Для этого адреса разрешены соединения без шифрования."),
+                super::super::approval_notice(),
                 language("Forget HTTP approval", "Отозвать разрешение на HTTP"))
         } else {
             format!(r#"<input type="hidden" name="approval_origin" value="{}">

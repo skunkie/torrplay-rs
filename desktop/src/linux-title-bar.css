@@ -79,3 +79,163 @@ headerbar.torrplay-title-bar.light {
 .torrplay-title-bar separator.titlebutton {
   opacity: 0;
 }
+
+popover.torrplay-connection-menu {
+  padding: 8px;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  background: #1e293b;
+  color: #f1f5f9;
+}
+
+popover.torrplay-connection-menu.light {
+  border-color: #cbd5e1;
+  background: #eef2f7;
+  color: #0f172a;
+}
+
+popover.torrplay-connection-menu button {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: #334155;
+  color: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  box-shadow: none;
+  text-shadow: none;
+  outline-offset: -3px;
+}
+
+popover.torrplay-connection-menu button:hover {
+  background: #475569;
+}
+
+popover.torrplay-connection-menu.light button {
+  background: #fff;
+}
+
+popover.torrplay-connection-menu.light button:hover {
+  background: #f8fafc;
+}
+
+popover.torrplay-connection-menu button:focus {
+  outline: 2px solid #fbbf24;
+}
+
+popover.torrplay-connection-menu.light button:focus {
+  outline-color: #b45309;
+}
+
+.torrplay-connection-dialog {
+  background: #1e293b;
+  color: #f1f5f9;
+  font-family: sans-serif;
+  font-size: 14px;
+}
+
+.torrplay-connection-dialog.light {
+  background: #eef2f7;
+  color: #0f172a;
+}
+
+.torrplay-connection-dialog label {
+  color: inherit;
+}
+
+.torrplay-connection-dialog entry,
+.torrplay-connection-dialog button:not(.titlebutton),
+.torrplay-connection-dialog check {
+  border: 1px solid #334155;
+  border-radius: 8px;
+  background: #0f172a;
+  color: inherit;
+  box-shadow: none;
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+}
+
+.torrplay-connection-dialog.light entry,
+.torrplay-connection-dialog.light button:not(.titlebutton),
+.torrplay-connection-dialog.light check {
+  border-color: #cbd5e1;
+  background: #fff;
+}
+
+.torrplay-connection-dialog button:not(.titlebutton):hover:not(:disabled) {
+  background: #334155;
+}
+
+.torrplay-connection-dialog.light button:not(.titlebutton):hover:not(:disabled) {
+  background: #f8fafc;
+}
+
+.torrplay-connection-dialog button:disabled {
+  opacity: 0.55;
+}
+
+.torrplay-connection-dialog button.suggested-action:not(.titlebutton),
+.torrplay-connection-dialog check:checked {
+  border-color: #38bdf8;
+  background: #38bdf8;
+  color: #082f49;
+}
+
+.torrplay-connection-dialog.light button.suggested-action:not(.titlebutton),
+.torrplay-connection-dialog.light check:checked {
+  border-color: #0277b6;
+  background: #0277b6;
+  color: #fff;
+}
+
+.torrplay-connection-dialog button.suggested-action:not(.titlebutton):hover:not(:disabled) {
+  background: #7dd3fc;
+}
+
+.torrplay-connection-dialog.light button.suggested-action:not(.titlebutton):hover:not(:disabled) {
+  background: #0369a1;
+}
+
+.torrplay-connection-dialog entry:focus,
+.torrplay-connection-dialog button:not(.titlebutton):focus,
+.torrplay-connection-dialog checkbutton:focus check {
+  outline: 2px solid #fbbf24;
+  outline-offset: -3px;
+}
+
+.torrplay-connection-dialog.light entry:focus,
+.torrplay-connection-dialog.light button:not(.titlebutton):focus,
+.torrplay-connection-dialog.light checkbutton:focus check {
+  outline-color: #b45309;
+}
+
+.torrplay-connection-dialog combobox menu {
+  padding: 4px;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  background: #1e293b;
+  color: #f1f5f9;
+}
+
+.torrplay-connection-dialog.light combobox menu {
+  border-color: #cbd5e1;
+  background: #eef2f7;
+  color: #0f172a;
+}
+
+.torrplay-connection-dialog combobox menuitem {
+  padding: 5px 8px;
+  border-radius: 4px;
+  color: inherit;
+  font-size: 14px;
+}
+
+.torrplay-connection-dialog combobox menuitem:hover {
+  background: #334155;
+  color: inherit;
+}
+
+.torrplay-connection-dialog.light combobox menuitem:hover {
+  background: #fff;
+}

@@ -279,6 +279,7 @@ pub(crate) struct SessionControl {
     pub action: watch::Receiver<SessionAction>,
     pub focus: mpsc::Receiver<()>,
     pub ready: oneshot::Sender<Result<()>>,
+    pub allow_startup_recovery: bool,
     pub unconfirmed: Arc<AtomicBool>,
     pub authority: ProgressAuthority,
 }
@@ -389,7 +390,7 @@ impl Companion {
         Ok(Some(command.0))
     }
 
-    /// Calls `ready` after the first playback sample or when recovery is available.
+    /// Calls `ready` after the first playback sample or when startup recovery is allowed.
     /// All subsequent progress writes and close-time writes share this task.
     pub async fn run(
         mut self,
@@ -403,6 +404,7 @@ impl Companion {
             mut action,
             mut focus,
             ready,
+            allow_startup_recovery,
             unconfirmed,
             authority,
         } = control;
@@ -420,7 +422,7 @@ impl Companion {
             .and_then(Event::sample);
         let mut recovery_offer = None;
         let failed_to_load = first.is_some_and(|event| event.event == EventType::Failed);
-        if failed_to_load {
+        if failed_to_load && allow_startup_recovery {
             recovery_offer = self
                 .offer_recovery(recovery, &playback, &navigation, playing)
                 .await?;

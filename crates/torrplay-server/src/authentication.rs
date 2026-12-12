@@ -141,7 +141,8 @@ pub(crate) async fn guard<E: Engine>(
     if requirement == Requirement::Host {
         return next.run(request).await;
     }
-    if !credentials.is_enabled() {
+    let password_enabled = credentials.is_enabled();
+    if !password_enabled {
         // As the ConnectInfo extractor does, a test's MockConnectInfo stands
         // in for the connection's address.
         let extensions = request.extensions();
@@ -162,9 +163,38 @@ pub(crate) async fn guard<E: Engine>(
             )
             .into_response();
         }
-        return next.run(request).await;
     }
     let route = route.as_ref().map(MatchedPath::as_str);
+    if route == Some("/api/v1/native-playback-sessions") && request.method() == Method::POST {
+        return next.run(request).await;
+    }
+    if let Some(token) = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, token)| {
+            scheme.eq_ignore_ascii_case("bearer")
+                && token.starts_with(crate::native_playback::SESSION_PREFIX)
+        })
+        .map(|(_, token)| token)
+    {
+        let session = match crate::native_playback::authorize(
+            &app,
+            token,
+            route.unwrap_or_default(),
+            request.uri().path(),
+            request.method(),
+        ) {
+            Ok(session) => session,
+            Err(problem) => return problem.into_response(),
+        };
+        request.extensions_mut().insert(session);
+        return next.run(request).await;
+    }
+    if !password_enabled {
+        return next.run(request).await;
+    }
     let (credential, in_query) = match credential(&request, route, requirement) {
         Ok(found) => found,
         Err(problem) => return problem.into_response(),

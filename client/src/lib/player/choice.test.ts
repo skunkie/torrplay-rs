@@ -209,6 +209,23 @@ it("sends distinct watch visits when saving the same built-in video again", asyn
   await vi.waitFor(() => expect(visits).toEqual([visit, visit, visit + 2]));
 });
 
+it("keeps a previously viewed mark when saving an earlier playback position", async () => {
+  const invoke = vi.fn(async () => null);
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+
+  saveBuiltIn("torrent", "file", { position: 30, duration: 100 }, location.visit, { viewed: true });
+
+  await vi.waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "save_built_in",
+        sample: { position_seconds: 30, duration_seconds: 100, viewed: true },
+      }),
+    ),
+  );
+});
+
 it("reserves external playback before releasing the preload and dispatches after the save settles", async () => {
   const status = {
     player: "torrplay" as const,
@@ -885,4 +902,26 @@ it("launches a playable file after a missing preload and cancels if the OS rejec
   await vi.advanceTimersByTimeAsync(0);
   expect(flow.submitted).toHaveBeenCalledOnce();
   expect(flow.cancel).toHaveBeenCalledOnce();
+});
+
+it("uses the server's viewed result for the next queued remote browser save", async () => {
+  vi.resetModules();
+  window.addEventListener(
+    "torrplay-remote-player-discover",
+    () => window.dispatchEvent(new Event("torrplay-remote-player-ready")),
+    { once: true },
+  );
+  const marks: boolean[] = [];
+  vi.stubGlobal("fetch", async (request: Request) => {
+    const sample = (await request.json()) as { viewed: boolean };
+    marks.push(sample.viewed);
+    return Response.json({ viewed: true });
+  });
+  const remote = await import("./choice.svelte");
+  const progress = { viewed: false };
+
+  remote.saveBuiltIn("torrent", "file", { position: 95, duration: 100 }, 0, progress);
+  remote.saveBuiltIn("torrent", "file", { position: 30, duration: 100 }, 0, progress);
+
+  await vi.waitFor(() => expect(marks).toEqual([false, true]));
 });

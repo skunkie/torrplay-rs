@@ -69,7 +69,7 @@ SPDX-License-Identifier: MIT
   let added = $state(false);
   let libraryError = $state<string>();
   /** Whether the file is viewed, which every save keeps. */
-  let viewed = false;
+  const viewedState = { viewed: false };
   let saver: ProgressSaver | undefined;
 
   let preload = $state<PlaybackPreload>();
@@ -190,7 +190,7 @@ SPDX-License-Identifier: MIT
       files = listed;
       grant = current;
       progress = held.find((entry) => entry.file_id === fileId);
-      viewed = progress?.viewed ?? false;
+      viewedState.viewed = progress?.viewed ?? false;
       if (!listed.some((candidate) => candidate.id === fileId)) {
         error = t().player.fileNotFound;
       }
@@ -216,7 +216,7 @@ SPDX-License-Identifier: MIT
     const id = profileId;
     if (!id || error) return;
     if (playerChoice.supported) {
-      if (!held) saveBuiltIn(torrentId, fileId, sample, watchVisit);
+      if (!held) saveBuiltIn(torrentId, fileId, sample, watchVisit, viewedState);
       return;
     }
     backend
@@ -224,11 +224,15 @@ SPDX-License-Identifier: MIT
         id,
         torrentId,
         fileId,
-        { position_seconds: sample.position, duration_seconds: sample.duration, viewed },
+        {
+          position_seconds: sample.position,
+          duration_seconds: sample.duration,
+          viewed: viewedState.viewed,
+        },
         { keepalive },
       )
       .then(
-        (saved) => (viewed = saved.viewed),
+        (saved) => (viewedState.viewed = saved.viewed),
         // A failed save is retried by the next one.
         () => {},
       );

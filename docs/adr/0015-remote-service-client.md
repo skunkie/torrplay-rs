@@ -67,11 +67,16 @@ and allows the user to retry the local launch.
 
 ### Connect to Server dialog
 
-- Put **Connect to Server…** in the native **File** menu on macOS, the
-  title-bar **Menu** on Linux, and the native **Server** menu on Windows. Offer
+- Put **Connect to Server…** in the native **File** menu on macOS and
+  under the title-bar **Menu** on Linux and Windows. On Windows, keep
+  the system minimize, maximize, and close buttons alongside TorrPlay's
+  **Menu** and **Help** buttons. Offer
   the same action from local startup errors so users can connect when the
   local service or engine is unavailable. The shell owns the dialog and
   its entry points.
+- In the remote window, show **Open in browser** in place of **Connect to
+  Server…**. Open the local window to choose another server from the
+  dialog, or use `--server`.
 - Provide a server address field, **Connect**, and **Cancel**. Use an HTTPS
   example in the field's guidance. For a valid private LAN HTTP origin
   without remembered approval, show an unchecked **Allow unencrypted
@@ -97,6 +102,9 @@ and allows the user to retry the local launch.
 - Selecting an entry fills the address field. The user chooses **Connect**
   to start the connection. Changing or removing an entry leaves any
   already-open window on its configured origin.
+- When the dialog opens, select the most recent successful server and fill
+  its address and saved name, if any. Leave the form empty if no connection
+  has succeeded. Preselecting a server never starts a connection.
 - Keep the list available in remote-only mode and when the local service
   is down. After the remote page loads successfully, show that origin
   first in the list. Keep the usual label for a saved server. For an
@@ -115,9 +123,22 @@ and allows the user to retry the local launch.
   Approval for one origin grants no access over HTTP to a different address
   or port.
 - When the dialog shows an origin with remembered approval, display its
-  unencrypted status and offer **Forget HTTP approval**. Forgetting approval
-  requires explicit opt-in on the next connection to that origin. The
-  **Unencrypted connection** label remains visible in an HTTP remote window.
+  unencrypted status and offer **Forget HTTP approval**. Explain that this
+  stops the open remote session and its TorrPlayer playback for that origin.
+  Persist the removal and close request admission for that exact origin
+  before reporting success. Cancel in-flight requests and replace the
+  affected remote WebView with the shell's approval error. Invalidate
+  pending launches and active native playback locally. Close relay response
+  bodies, cancel their upstream reads, and stop the player immediately.
+  Send no further HTTP requests to the origin while approval is absent,
+  including authorization checks, final progress saves, or cleanup requests
+  for preloads and credentials. Preserve unsettled saves for recovery.
+  An already-sent save may still commit. Keep its ID so a later authorized
+  session can read its receipt.
+- Require a fresh explicit opt-in before contacting the origin again.
+  A late successful response cannot resume the stopped session, even after
+  reapproval. The **Unencrypted connection** label appears on the same
+  title-bar line as the server address during an approved HTTP connection.
 
 ### Per-user storage
 
@@ -187,38 +208,93 @@ unsupported files untouched.
 
 ### Play in TorrPlayer
 
-- Offer **Play in TorrPlayer** in the remote window's native controls when
-  the bundled TorrPlayer is available. Enable it on an eligible Watch route.
-  Track the top-level URL through the native WebView, including
-  same-document history changes and Back and Forward navigation.
-  Update the action and invalidate a pending launch if the selected file
-  changes. This requires no script bridge in the page.
-  Keep the web UI's built-in playback available. This is a one-time launch
-  and leaves the local default player preference alone.
-- On an explicit user action, read the remote window's current top-level
-  URL through the shell. Accept the same-origin Watch route
-  `/watch/{torrent_id}/{file_id}` and use its IDs only as a hint. Validate
-  them and fetch the file metadata through the configured service's REST
-  API. Require a video and show its name and server origin in a native
-  dialog before launch. Build media requests from the validated IDs
-  and configured origin. The remote page supplies no executable, arguments,
-  media URL, or credentials to the shell. Page navigation, scripts, and
-  subframes cannot initiate a launch.
-- If the service requires authentication, sign in through a native prompt
-  against the configured origin using the existing access-token API. Keep
-  the bounded-lifetime token in the shell's memory for that remote window.
-  Browser and native sign-ins are independent. The shell never reads or
-  exports the WebView's token. Use the same HTTPS validation or remembered
-  LAN HTTP approval for authentication, metadata, profile and progress
-  operations, preload, and media requests. Follow no redirects and keep
-  passwords, tokens, and playback URLs out of logs and settings.
-- List the remote service's person profiles in the native dialog and let the
-  user choose which one to play as. The dialog owns this choice independently
-  of the WebView's active profile. Ask users switching from the built-in
-  player to pause it and let its progress save before confirming. After
-  confirmation, reconcile matching pending saves under the recovery rules
-  below, then read the latest committed position, viewed state, and revision
-  for the selected profile and video. Use this order both at launch and on
+- Use ADR 17's in-page player chooser, **Play** and **Resume** controls,
+  saved default, and one-time player override for **Built-in player** and
+  **TorrPlayer** in remote sessions on Linux, Windows, and macOS. The
+  shipped UI follows ADR 17's rules for navigation, reloads, and automatic
+  advance. It requests a native launch only from a playback action. The
+  desktop provides the choice in the page instead of the remote title bar.
+- The desktop stores each remote default in `player.json`, keyed by
+  normalized server origin. The remote **Default player** setting reads
+  and updates only that origin's preference through IPC. An origin with
+  no explicit preference inherits the local default when it is available
+  remotely. If the preference is **Installed player**, or TorrPlayer or
+  the bridge is unavailable, use **Built-in player** without changing the
+  saved preference. A one-time override leaves both defaults untouched.
+- On a TorrPlayer action, the web UI requests a short-lived, single-use
+  grant for the selected video and active profile, then sends it through
+  IPC. On a password-protected service, issue it under the existing web
+  session. On a service without a password, issue it under the service's
+  normal unauthenticated access policy. Apply the same target, profile,
+  scope, expiry, and single-use checks in both modes. The handoff uses the
+  active profile without asking for another sign-in or confirmation.
+- Before disturbing browser playback, validate the sender, exchange the
+  grant, validate that the selected file is a video, and reserve the
+  native launch. Bind the reservation to the WebView, navigation, issuing
+  session, profile, and selected file. Grant rejection or unavailability
+  leaves existing playback intact. Only after reservation does the web UI
+  settle outgoing progress, reader, and preload under ADR 17. It then asks
+  the desktop over IPC to prepare the reservation. The desktop rechecks the target and
+  authorization, reads the resume snapshot, and owns the native preload
+  and its cancellation. Preparation starts no process. The desktop
+  dispatches TorrPlayer to the OS only when preload is ready, the user
+  chooses **Play now**, or ADR 17's preload failure fallback applies. The
+  web UI reads the preparation status over IPC to
+  show ADR 17's preload view. **Back** cancels the reservation and
+  **Play now** requests dispatch without waiting for preload readiness.
+  Revalidate the reservation and authorization before dispatch. Expire
+  abandoned reservations and roll back failed or canceled handoffs under
+  ADR 17.
+- Keep the exchanged credential in shell memory. Scope it to
+  playback, episode switching within the authorized torrent, and the
+  selected profile's progress for those files. Defer recovery for other
+  torrents until a later authorized launch for the same origin, profile,
+  and recorded torrent identity.
+  Define grant issuance, exchange, scope, expiry, replay rejection,
+  and revocation in OpenAPI before implementation. Use the existing
+  progress endpoints and save receipt protocol.
+- Apply HTTPS validation or remembered LAN HTTP approval to the grant
+  exchange, authorization checks, metadata, profile and progress
+  operations, preload, and media requests. Follow no redirects. Keep
+  passwords, session secrets, grants, playback credentials, and media URLs
+  out of logs and settings.
+  If the web session expires, use its normal sign-in flow.
+- Limit native credentials to their issuing authorization and to a bounded
+  lifetime specified in OpenAPI. Issuer revocation, expiry, and password
+  changes that invalidate authorization also invalidate its grants and
+  credentials. Enabling password protection invalidates grants issued under
+  the unauthenticated access policy. A native credential cannot extend its
+  own expiry.
+- While a reservation, startup, or playback is active, the desktop checks
+  authorization with the service at least every five seconds, independently
+  of media and progress traffic. The exchange counts as the first check.
+  Allow no more than 15 seconds from the start of the most recent successful
+  check, measured on the desktop's monotonic clock. Earlier known expiry or
+  explicit invalidation takes effect immediately. At invalidation or loss of
+  that check deadline, cancel pending work, close existing downstream relay
+  bodies, cancel their upstream reads, and stop the player. This applies
+  after HTTP headers have been sent and during a single continuous GET.
+  Late responses cannot restart playback after the desktop stops it.
+- A remote web UI with the bridge enabled asks the desktop over IPC to
+  invalidate the issuing session before clearing its web sign-in. The
+  desktop stops work and active playback for that session, discards its
+  credentials, and acknowledges the invalidation independently of the
+  server. The web UI makes its bounded server revocation attempt and
+  clears its stored sign-in even if that attempt fails. Report unconfirmed
+  server revocation. Any surviving server authorization remains bounded
+  by its existing expiry. Subsequent native playback needs a new grant.
+  When the bridge is disabled or the UI runs in a standalone browser, use
+  normal web sign-out. If a previously available bridge fails to acknowledge
+  invalidation, still clear the stored web sign-in while the document is
+  open. Report that native shutdown could not be confirmed and direct the
+  user to the desktop window's close control to stop its native playback.
+- Once the desktop stops on invalidation, preserve unsettled progress for
+  recovery with fresh authorization. Skip the final save with an invalid
+  credential. A save sent earlier can have an uncertain outcome and keeps
+  its receipt ID for recovery.
+- After authorization, reconcile matching pending saves under the recovery
+  rules below, then read the latest committed position, viewed state, and
+  revision for the selected profile and video. Use this order at launch and on
   episode switches. Resume at the position from that snapshot, or at the
   beginning when the server confirms there is no saved progress. If a save
   remains unresolved, play from the latest committed snapshot with saving
@@ -230,14 +306,17 @@ unsupported files untouched.
 - Bind the playback session and its periodic, completion, and close saves
   to the remote origin, selected profile, file, and native authentication
   session. Use [progress saves and recovery](#progress-saves-and-recovery)
-  for each submission. Changing the profile in the web UI or a later
-  native dialog cannot retarget the active session's saves.
+  for each submission. On a profile change, the web UI asks the desktop to
+  invalidate the old selection and waits for acknowledgment before using
+  the new profile for launches. Cancel pending grant exchanges,
+  reservations, and native startups for the old profile, including changes
+  within one document. A player that has already reported ready keeps its
+  original profile. A change of sign-in also invalidates the old session
+  under the sign-out rules above.
 - Use [ADR 17's bounded preload and launch lifecycle](0017-player-choice.md#external-player-preload)
-  and the file-scoped loopback relay model. For remote playback, the shell
-  settles only playback, readers, and preloads that it owns. Starting the
-  native preload can proceed with the paused WebView media still loaded
-  after the shell reads the latest committed progress. The web UI keeps
-  control of its reader and preload. The shell uses the standard
+  and the file-scoped loopback relay model. The web UI settles the reader
+  and preload it owns before native preload begins. The shell settles
+  playback and resources it owns, uses the standard
   content endpoint and keeps upstream credentials. TorrPlayer receives
   only a file-scoped relay URL with a session-specific key. Bind the relay
   to loopback, limit it to GET and HEAD for that file, preserve content and
@@ -259,20 +338,23 @@ unsupported files untouched.
   within the original native session while it remains authorized for the
   same origin and profile. After reopening the window or restarting the
   app, establish a newly authorized native session for that origin and
-  profile before recovery. Sign in again if the service requires
-  authentication. Reconcile that profile's pending saves even if the
-  session starts on a different title or episode. Confirm the torrent
+  profile before recovery using a fresh grant from the web session.
+  Reconcile that profile's pending saves within the newly authorized
+  torrent, including saves for other episodes. Keep records for other
+  torrents until playback authorizes them. Confirm the torrent
   identity before recovery. If a temporary torrent was re-added under
   a new ID, look up its current registration by the recorded info hash.
   Persist the save ID, expected revision, and sample without credentials
   or relay URLs.
   Local and remote recovery journals require `format_version` 1. Leave
   unsupported files untouched.
-- Closing the remote window ends playback it started and gives the final
-  save ADR 17's bounded shutdown interval. Preserve unresolved saves for
-  recovery under that protocol. Then make a bounded attempt to revoke an
-  issued native token, even if playback exceeded its shutdown deadline,
-  and discard it. After the bounded finish, keep the
+- Closing the remote window ends playback it started. If the connection
+  remains approved and the credential valid, give the final save ADR 17's
+  bounded shutdown interval and make a bounded token revocation attempt,
+  even if playback exceeded its shutdown deadline. Preserve unresolved
+  saves and discard local credentials. If LAN HTTP approval was lost, stop
+  locally under the remembered approval rules and let server-side
+  credentials expire. After the bounded finish, keep the
   remote window open until the user acknowledges any new final warning.
   Keep browser playback available.
 
@@ -354,13 +436,44 @@ Native playback requires the service to support these operations.
 
 ### Local integration
 
-- Disable IPC for the remote WebView at the native boundary. Create it
-  without an IPC handler or reject all messages from its native WebView
-  identity before dispatch to application commands, plugins, and built-in
-  channels. Keep it outside local-window capability scopes and omit native
-  bridge scripts used by the local window. The service's browser UI owns its
-  sign-in, file selection, and built-in playback. The shell owns
-  **Play in TorrPlayer**.
+- Enable a dedicated TorrPlayer IPC bridge for the remote WebView. Limit
+  it to availability, the current origin's player preference, reserving,
+  preparing, reading preparation status, skipping the preload wait or
+  canceling a bounded playback request, and invalidating that window's
+  profile selection or issuing session. Verify the reservation binding for
+  every operation on a reservation. Availability, preference, and identity
+  operations require the appropriate view, origin, and identity checks
+  without requiring a reservation. Preparation status carries only the
+  progress and outcome needed by the chooser. A
+  reservation requires a service-issued grant. At the native boundary require
+  the registered remote WebView, its top-level frame, and the exact
+  configured origin. Reject messages from subframes and stale navigation
+  contexts, unknown operations, and malformed or oversized requests
+  before dispatch. Keep the remote view outside local-window capability
+  scopes. The bridge exposes no filesystem, shell, opener, plugin, or
+  general application commands.
+- Verify the sender with native frame and origin information. On macOS,
+  check the WKWebView message's frame information, including main-frame
+  status. On Windows, use WebView2's top-level web-message event and
+  validate its native source. On Linux, require a WebKitGTK transport
+  that can establish top-level delivery independently of the page.
+  The generic Wry IPC request's URL cannot establish frame identity.
+  Leave the bridge disabled on any runtime until its transport can verify
+  the frame and origin. Keep built-in playback available there.
+- Connecting authorizes the configured origin to use this limited bridge.
+  An authorized top-level page can request playback without proving a
+  user gesture. Its scripts can therefore launch TorrPlayer without a
+  click if they obtain a valid grant. The shipped UI sends launch requests
+  only on playback actions. Explain this scope in **Connect to Server…**
+  and the CLI help. The LAN HTTP opt-in also explains that a party able to
+  modify the connection can act as the configured origin. The shell
+  selects the bundled executable,
+  constructs media URLs, and controls all arguments. The request carries
+  no program path, command arguments, arbitrary media URL, password,
+  browser cookie, or browser session token. Bound pending work and cancel
+  invalidated requests on navigation or window close. Loss of LAN HTTP
+  approval stops the connection and active playback under the
+  [remembered approval rules](#remembered-lan-http-approval).
 - Give the remote WebView its own browser data store, separate from the
   local window's store, on all three platforms. Cookies, web storage, and
   sign-in state stay separate even when an approved private HTTP origin
@@ -460,9 +573,16 @@ Native playback requires the service to support these operations.
    HTTP on the three packaged WebViews. Verify same-origin
    navigation and confirm that redirects, popups, and external schemes
    launch nothing in the OS. Check that the shell's browser action opens
-   only the configured origin. Verify that messages from the remote top-level
-   page and subframes reach no native command, plugin, or channel handler, and
-   that the shell-owned TorrPlayer action still works.
+   only the configured origin. Verify that the approved top-level WebView
+   can query TorrPlayer availability, change only its own player default,
+   and submit a valid playback reservation. Reject messages from both
+   same-origin and cross-origin subframes, stale or wrong-origin views,
+   and malformed, oversized, or unknown requests. Verify that missing
+   native frame or origin evidence leaves the bridge disabled and the
+   built-in player usable. Verify that remote frames cannot invoke other
+   native commands, plugins, or channels.
+   Check that Connect and CLI help disclose the origin's authority to
+   launch TorrPlayer, including the effect of LAN HTTP interception.
    Verify that downloads and local file or magnet events remain unavailable
    to the remote WebView. On each packaged WebView, configure the local
    listener and the remote window with the same approved private HTTP origin.
@@ -474,13 +594,10 @@ Native playback requires the service to support these operations.
    through the page, and playback against a test service. Exercise local
    and remote launches in both orders. Connect from both the native controls
    and local startup errors, and verify keyboard navigation and focus return
-   when the dialog is dismissed. On Windows and macOS, open the local
-   window's server picker while a remote TorrPlayer sign-in prompt is open
-   and verify each dialog remains usable. On Windows, start a remote Play request with
-   its sign-in response delayed, then open the server picker from the same
-   remote window. Verify closing one form leaves the owner disabled until
-   the other closes. Exercise a repeated remote origin, a
-   different remote origin, and closing and reopening either window across
+   when the dialog is dismissed. Exercise the server picker during a pending
+   remote playback request. Verify that canceling or changing servers
+   invalidates a request whose grant exchange is delayed. Exercise repeated
+   and different remote origins and closing and reopening either window across
    the dialog and CLI entry points.
    Queue a same-origin reconnect during remote playback shutdown. Revoke
    LAN HTTP approval before the replacement opens and verify that it shows
@@ -512,24 +629,44 @@ Native playback requires the service to support these operations.
    With the local Connect dialog open, repeat the local launch and verify
    the dialog keeps keyboard focus. Check offline Help in both modes with
    the remote service unavailable.
-4. On each packaged runtime with TorrPlayer available, verify native launch
-   and seeking against HTTPS and approved LAN HTTP services, including a
-   password-protected service with a separate browser sign-in. Verify that
-   ordinary in-page navigation into Watch enables the native action without
-   starting playback in TorrPlayer. Use Back, Forward, and in-page file
-   changes during a pending launch to verify the old selection cannot
-   dispatch. Test rejection of invalid Watch routes and file IDs. Check that
-   the shell sends no requests to redirect destinations.
+4. On each packaged runtime with TorrPlayer available, compare local and
+   remote **Play**, **Resume**, the player chooser, the saved default, and
+   the one-time override. Verify the remote default survives restart and
+   stays isolated from other origins and the local default. Check inheritance
+   and fallback when the local default is **Installed player** or the bridge
+   or TorrPlayer is unavailable. Verify native launch and seeking over HTTPS
+   and approved LAN HTTP. On a password-protected service, sign in through
+   the web UI once and verify successive native launches use the active
+   profile without another password prompt or profile picker. Repeat on a
+   service without a password and verify that its grants remain scoped.
+   Verify that ordinary Watch navigation, reload, and automatic advance in
+   the shipped UI send no native launch request. With a test page on the
+   approved origin, verify the bridge can launch from a valid grant without
+   claiming a user gesture. Exercise Back, Forward, and file changes during
+   a pending launch. Reject invalid targets, expired and replayed grants,
+   and grants for another origin, profile, or file. Check that requests
+   never follow redirects.
    Confirm that a relay URL serves only its registered file. Switch episodes
    in both directions and verify per-file resume and progress, relay
    replacement, and rejection of late events for the outgoing file. Test
    cancellation, launch failure, and a Windows service client installed
-   without TorrPlayer. Verify a native launch can preload while paused web
-   media remains loaded, with its reader and preload still owned by the
-   WebView. With two person profiles that have different saved positions,
-   verify that the selected profile resumes correctly, including
-   when the browser has a different active profile. Test the start position
+   without TorrPlayer. Verify a rejected grant or failed reservation leaves
+   built-in playback intact. Verify a successful reservation lets the web
+   UI settle its progress, reader, and preload before the desktop prepares
+   native preload. Verify preparation starts no process and the desktop
+   dispatches only after readiness, **Play now**, or the fallback. Cancel at
+   reservation and during preload and verify the outgoing playback recovers.
+   Check the preload view reports the desktop reservation's state. Verify
+   **Play now** skips the wait only for that active reservation, and a
+   stale request cannot dispatch playback.
+   With two person profiles that have different saved positions,
+   change the active web profile between launches and verify each launch
+   uses the appropriate saved position. Test the start position
    without saved progress and the retry after a progress read failure.
+   Change the profile without navigating between reservation and
+   preparation, and again between preparation and player readiness.
+   Verify the old pending launch is canceled in both cases and a ready
+   player keeps writing progress to its original profile.
    Verify that a resume lookup and a canceled launch create no receipt
    and leave progress unchanged. Cover files with and without existing
    progress. Verify that periodic, completion, and close saves reach the
@@ -547,24 +684,56 @@ Native playback requires the service to support these operations.
    expired ID cannot apply a save after receipt cleanup. After an uncertain
    save and a restart, verify that recovery cannot use a local session or a
    different remote origin with matching profile and file IDs. Verify recovery
-   with fresh native authorization for the original server and profile.
+   with fresh native authorization for the original server, profile, and
+   torrent. Start playback for a different torrent and verify it leaves
+   the pending record untouched. Return to the recorded torrent and
+   verify recovery runs before reading the resume snapshot.
    On reopen and on an episode switch, reconcile a retained save that changes
    the committed position. Verify that resume and the first new save use
    the position and revision after recovery. Verify that saving remains
    suspended while a matching record is unresolved. If recovery changes the
    revision after playback starts, verify that a new playback from the
    recovered snapshot is required before saving resumes.
+   On an approved LAN HTTP connection, hold a relay GET open while the
+   service would still authorize playback. Choose **Forget HTTP approval**
+   and verify the relay body closes, its upstream read is canceled, and
+   TorrPlayer stops without waiting for the next authorization check. Check
+   that the remote window shows the approval error and that neither the
+   WebView nor the shell sends another HTTP request to that origin,
+   including authorization checks, progress saves, and cleanup requests.
+   A late success must leave playback stopped, and recovery of an unsettled
+   save must wait for fresh approval and authorization. Verify that the
+   local window remains usable and that approvals for other origins remain
+   intact. Exercise a new connection to another approved origin and a
+   connection over HTTPS.
    Close the remote window during playback and verify final progress settles
-   before native credentials are discarded.
+   before valid native credentials are discarded. Simulate sign-out,
+   expiry, and revocation during reservation, active playback, and an
+   episode switch. On a service without a password, enable password
+   protection during playback. Hold one media GET open without further
+   media or progress requests. Verify invalidation or loss of authorization
+   checks closes the downstream body within the check deadline and cancels
+   the upstream read. Delay a successful check beyond that deadline and
+   verify it cannot restart the player. Reject or time out server revocation
+   on sign-out and verify the player still stops locally when IPC can
+   acknowledge invalidation. With the bridge disabled, verify normal
+   sign-out. Simulate a missing acknowledgment from a previously available
+   bridge and verify the web session is cleared before the window closes,
+   the user sees why native shutdown is unconfirmed, and reopening does
+   not restore the old sign-in. Verify pending launches and episode switches stop
+   on invalidation and that no new progress save
+   uses the invalid credential. Reconcile a save whose outcome was
+   uncertain at the time of revocation after fresh authorization.
    Verify that browser playback remains available.
 5. Update the service client and macOS application references when the mode
    ships. Document the dialog, saved servers, CLI launch commands, HTTPS
    default, how to grant and forget LAN HTTP approval, the risks of plain
-   HTTP, **Play in TorrPlayer** and its profile selection, failure messages,
-   and reverse-proxy setup.
+   HTTP, the shared player chooser and active-profile behavior, failure
+   messages, and reverse-proxy setup.
    Include these instructions in the offline Help from [ADR 14](0014-offline-help.md).
 
-The automated remote smoke coverage currently uses these entry points.
+Extend the existing remote smoke suites below to cover the IPC bridge and
+shared playback controls before shipping.
 
 | Platform | Automated coverage | Packaged checks still pending |
 | --- | --- | --- |
@@ -576,8 +745,9 @@ The automated remote smoke coverage currently uses these entry points.
 
 Users can open a remote service in a packaged desktop window and continue to
 use the same web UI in a standalone browser. The server remains responsible
-for authentication, authorization, and media. Remote window isolation must
-be verified on each WebView implementation. HTTPS deployments need a
+for authentication, authorization, and media. Connecting grants the
+configured origin a limited native playback capability. Verify command and
+storage isolation on each WebView implementation. HTTPS deployments need a
 trusted endpoint, such as a service behind a configured reverse proxy. The
 explicit HTTP opt-in lets users connect to a service on a private LAN
 without TLS.

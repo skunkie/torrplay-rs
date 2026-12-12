@@ -1241,18 +1241,22 @@ Build the Windows client with
 and the macOS protocol-test app with `--features remote-ipc-smoke`. The
 test uses a synthetic service and a companion that implements the
 TorrPlayer session protocol.
-It checks the native connection dialog's Enter key, saved server
-selection and editing, the last-connected entry, and LAN HTTP consent
-reset and revocation. It also checks sign-in, profile resume, both
-episode directions, relay range requests, progress saves, and IPC
-isolation in the main page and a subframe. It rejects a later Watch
-navigation, checks that Play is
-disabled, and retries the connection. A separate check verifies cookies
-and local storage at the same origin in both launch orders and after
-reopening each window. It also checks that connecting from the local
-window brings the remote window forward. The Windows test build checks
-IPC with WebView2 observers and verifies the fixture's process owns the
-local listener.
+The fixture's in-page Play control uses a scoped grant and the remote
+playback bridge with a signed-in test profile. The smoke verifies profile
+resume, both episode directions, relay range requests, progress saves,
+and that the bridge is available only in the top-level page. It checks
+that neither the main page nor the subframe has generic application IPC.
+It rejects a later Watch navigation, checks that Play is disabled,
+and retries the connection. The native connection dialog checks cover
+Enter, the last-connected entry, saved servers, and LAN HTTP consent
+reset and revocation. A separate check verifies cookies and local storage
+at the same origin in both launch orders and after reopening each window.
+It also checks that connecting from the local window brings the remote
+window forward. On Windows, the protocol test exercises Tab and Shift+Tab
+between the caption and the WebView, opens the offline Help viewer with
+the keyboard, and clicks the native minimize, maximize, restore, and
+close buttons in both the local and remote windows. The Windows test
+build verifies that the fixture's process owns the local listener.
 On macOS, the storage check starts the embedded engine with a temporary
 data directory. The macOS automation requires permission to control the
 test app with System Events.
@@ -1623,7 +1627,10 @@ stopped.
    files in the selected program directory. Disconnect from the network
    and open **TorrPlay Service Help** from Start. Switch back to the client
    and press **F1**. Verify that the same guide opens and the client stays on
-   the current screen. Reconnect after the check.
+   the current screen. Reconnect and open a remote client window. Use the
+   title-bar **Help** button in both windows. Check the caption at 100% and
+   150% display scaling, including dragging, resizing, and the Windows
+   minimize, maximize, restore, and close controls.
 3. In **Settings → Apps**, uninstall **TorrPlay Service**. Verify that the
    client, service, program files, Help shortcut, and firewall rules are
    removed, and that `%ProgramData%\TorrPlay` remains.
@@ -1683,9 +1690,9 @@ playlists. In both the standalone app and the local Service Client, open
 **Settings → Playback and cache → Choose application**, select the player's
 `.exe`, then start a local fixture from Watch. Verify playback, close the
 player, and switch back to the built-in player. Repeat with TorrPlayer
-omitted at setup. Remote mode keeps browser playback available
-and adds a [native Play in TorrPlayer action](adr/0015-remote-service-client.md#play-in-torrplayer)
-when the companion is installed.
+omitted at setup. In the remote window, use the
+[in-page player chooser](adr/0015-remote-service-client.md#play-in-torrplayer)
+to launch the bundled companion with the active profile and sign-in.
 
 For the Service MSI, build the companion, prepare both Help versions, and set
 `$next` as described in [Running the service on Windows](#running-the-service-on-windows).

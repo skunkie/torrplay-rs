@@ -20,6 +20,18 @@ function Find-ByName($Parent, $Name) {
 function Find-ByType($Parent, $ControlType) {
     Find-Control $Parent ([Windows.Automation.AutomationElement]::ControlTypeProperty) $ControlType
 }
+function Find-CaptionButton($Parent, [string]$Name) {
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, $Name
+    )
+    foreach ($match in $Parent.FindAll($desc, $condition)) {
+        if ($match.Current.NativeWindowHandle -ne 0 -and
+            $match.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+            !$match.Current.IsOffscreen) {
+            return $match
+        }
+    }
+}
 function Wait-Control([string]$Description, [scriptblock]$Find) {
     do {
         try {
@@ -54,7 +66,7 @@ if ($Action -eq 'connect-exists') {
     if ($null -ne (Find-ConnectDialog)) { Write-Output 'open' }
     return
 }
-if ($Action -like 'connect-*') {
+if ($Action -like 'connect-*' -and $Action -ne 'connect-open') {
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = Wait-Control 'Connect to Server dialog' { Find-ConnectDialog }
     $editType = [Windows.Automation.PropertyCondition]::new(
@@ -160,11 +172,102 @@ $owner = Wait-Control 'remote window' {
         }
     }
 }
-function Find-Prompt($Name) {
-    foreach ($candidate in $root.FindAll($top, $process)) {
-        if ($candidate.Current.Name -eq $Name) { return $candidate }
+if ($Action -in 'connect-open', 'caption-check', 'caption-help') {
+    $menu = Wait-Control 'caption Menu button' { Find-CaptionButton $owner 'Menu' }
+    $help = Wait-Control 'caption Help button' { Find-CaptionButton $owner 'Help' }
+    if ($menu.Current.BoundingRectangle.Right -gt $help.Current.BoundingRectangle.Left) {
+        throw 'Help must follow Menu in the caption'
     }
-    Find-ByName $owner $Name
+    $window = $owner.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
+    if (!$window.Current.CanMinimize -or !$window.Current.CanMaximize) {
+        throw 'Windows caption controls must remain available'
+    }
+    if ($Action -eq 'caption-help') {
+        Add-Type -AssemblyName System.Windows.Forms
+        function Wait-Focus($Control) {
+            $null = Wait-Control "$($Control.Current.Name) to receive keyboard focus" {
+                if ($Control.Current.HasKeyboardFocus) { return $Control }
+            }
+        }
+        function Find-HelpProcess {
+            Get-CimInstance Win32_Process -Filter "ParentProcessId = $ProcessId AND Name = 'torrplay-desktop.exe'" |
+                Where-Object { $_.CommandLine -match '\s--offline-help$' }
+        }
+        $firstPageTarget = Wait-Control 'first focusable control in the fixture' {
+            Find-ByName $owner 'First caption keyboard test target'
+        }
+        $lastPageTarget = Wait-Control 'last focusable control in the fixture' {
+            Find-ByName $owner 'Last caption keyboard test target'
+        }
+        $menu.SetFocus()
+        Wait-Focus $menu
+        [Windows.Forms.SendKeys]::SendWait('{TAB}')
+        Wait-Focus $help
+        [Windows.Forms.SendKeys]::SendWait('{TAB}')
+        Wait-Focus $firstPageTarget
+        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
+        Wait-Focus $help
+        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
+        Wait-Focus $menu
+        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
+        Wait-Focus $lastPageTarget
+        [Windows.Forms.SendKeys]::SendWait('{TAB}')
+        Wait-Focus $menu
+        [Windows.Forms.SendKeys]::SendWait('{TAB}')
+        Wait-Focus $help
+
+        try {
+            [Windows.Forms.SendKeys]::SendWait(' ')
+            $viewer = Wait-Control 'the separate offline Help viewer with its loaded guide' {
+                foreach ($child in (Find-HelpProcess)) {
+                    $viewerProcess = [Windows.Automation.PropertyCondition]::new(
+                        [Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$child.ProcessId
+                    )
+                    foreach ($candidate in $root.FindAll($top, $viewerProcess)) {
+                        if (!$candidate.Current.IsOffscreen -and
+                            (Find-ByName $candidate 'TorrPlay offline Help smoke guide')) { return $candidate }
+                    }
+                }
+            }
+            $viewerProcessId = $viewer.Current.ProcessId
+            $viewer.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+            $processToWait = Get-Process -Id $viewerProcessId -ErrorAction SilentlyContinue
+            if ($processToWait -and !$processToWait.WaitForExit(5000)) {
+                throw 'The offline Help viewer did not exit after closing'
+            }
+        } finally {
+            Find-HelpProcess | ForEach-Object {
+                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Write-Output "Verified keyboard traversal and opened offline Help from $OwnerTitle."
+    } elseif ($Action -eq 'connect-open') {
+        Invoke-Control $menu
+        $connect = Wait-Control 'Connect to Server menu item' {
+            $label = 'Connect to Server' + [char]0x2026
+            foreach ($parent in @($owner) + @($root.FindAll($top, $process))) {
+                $item = Find-ByName $parent $label
+                if ($item -and !$item.Current.IsOffscreen) { return $item }
+            }
+        }
+        Invoke-Control $connect
+    }
+    return
+}
+if ($Action -eq 'page-play-state') {
+    $button = Find-ByName $owner 'Play in TorrPlayer'
+    if ($button -and $button.Current.IsEnabled -and !$button.Current.IsOffscreen) {
+        Write-Output 'enabled'
+    }
+    return
+}
+if ($Action -eq 'page-play') {
+    $button = Wait-Control 'in-page Play button' {
+        $control = Find-ByName $owner 'Play in TorrPlayer'
+        if ($control -and $control.Current.IsEnabled -and !$control.Current.IsOffscreen) { return $control }
+    }
+    Invoke-Control $button
+    return
 }
 if ($Action -eq 'storage-observation') {
     [void](Wait-Control 'browser storage observation' { Find-ByName $owner $Value })
@@ -237,25 +340,4 @@ public static class RemoteWarningDialog {
     return
 }
 
-switch ($Action) {
-    { $_ -in 'sign-in-visible', 'cancel-sign-in' } {
-        $cancel = Wait-Control 'sign-in cancel button' {
-            Find-ByName (Find-Prompt 'Sign in to TorrPlay') 'Cancel'
-        }
-        if ($Action -eq 'cancel-sign-in') { Invoke-Control $cancel }
-    }
-    'password' {
-        $dialog = Wait-Control 'sign-in dialog' { Find-Prompt 'Sign in to TorrPlay' }
-        $edit = Wait-Control 'password input' { Find-ByType $dialog ([Windows.Automation.ControlType]::Edit) }
-        $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($Value)
-        Invoke-Control (Wait-Control 'continue button' { Find-ByName $dialog 'Continue' })
-    }
-    'profile' {
-        $dialog = Wait-Control 'profile dialog' { Find-Prompt 'Play in TorrPlayer' }
-        $combo = Wait-Control 'profile list' { Find-ByType $dialog ([Windows.Automation.ControlType]::ComboBox) }
-        $combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
-        $option = Wait-Control 'profile row' { Find-ByName $dialog $Value }
-        $option.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
-        Invoke-Control (Wait-Control 'continue button' { Find-ByName $dialog 'Continue' })
-    }
-}
+throw "Unknown native smoke action $Action"

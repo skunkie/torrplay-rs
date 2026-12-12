@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from remote_playback_fixture import Fixture, LocalDrain, PASSWORD, WATCH
+from remote_playback_fixture import Fixture, LocalDrain, WATCH
 from remote_video_probe import companion_pid, dominant, video_probe
 
 HERE = Path(__file__).resolve().parent
@@ -114,6 +114,10 @@ def stage(binary, root, bundled=None):
     if WINDOWS:
         executable = root / "torrplay-desktop.exe"
         folder = root / "TorrPlayer"
+        guide = "<!doctype html><title>Help fixture</title><h1>TorrPlay offline Help smoke guide</h1>"
+        for path in (root / "help/index.html", root / "help/ru/index.html"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(guide, encoding="utf-8")
         if bundled is not None:
             shutil.copytree(bundled, folder)
             shutil.copy2(binary, executable)
@@ -184,17 +188,6 @@ def windows_menu(pid, action, owner):
     user = ctypes.WinDLL("user32", use_last_error=True)
     user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user.GetMenu.argtypes = [wintypes.HWND]
-    user.GetMenu.restype = wintypes.HMENU
-    user.GetSubMenu.argtypes = [wintypes.HMENU, ctypes.c_int]
-    user.GetSubMenu.restype = wintypes.HMENU
-    user.GetMenuItemCount.argtypes = [wintypes.HMENU]
-    user.GetMenuStringW.argtypes = [
-        wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR, ctypes.c_int, wintypes.UINT,
-    ]
-    user.GetMenuItemID.argtypes = [wintypes.HMENU, ctypes.c_int]
-    user.GetMenuState.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
-    user.GetMenuState.restype = wintypes.UINT
     user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user.GetForegroundWindow.restype = wintypes.HWND
     user.IsWindowEnabled.argtypes = [wintypes.HWND]
@@ -219,14 +212,6 @@ def windows_menu(pid, action, owner):
         user.EnumWindows(find, 0)
         return matches[0] if matches else None
 
-    def menu_named(menu, name):
-        for index in range(user.GetMenuItemCount(menu)):
-            text = ctypes.create_unicode_buffer(128)
-            user.GetMenuStringW(menu, index, text, len(text), 0x400)  # MF_BYPOSITION
-            if text.value.split("\t")[0].replace("&", "") == name:
-                return index
-        raise RuntimeError(f"missing Windows menu item {name!r}")
-
     if action == "window-exists":
         return "open" if native_window() is not None else ""
     if action == "window-focused":
@@ -236,32 +221,76 @@ def windows_menu(pid, action, owner):
         hwnd = wait_until(native_window, f"the Windows window {owner}")
         return "enabled" if user.IsWindowEnabled(hwnd) else "disabled"
     hwnd = wait_until(native_window, f"the Windows window {owner or '(remote)'}")
-    if action == "close":
-        message, value = 0x0010, 0  # WM_CLOSE
-    else:
-        menu = user.GetMenu(hwnd)
-        server = user.GetSubMenu(menu, menu_named(menu, "Server"))
-        message = 0x0111  # WM_COMMAND
-        index = menu_named(server, CONNECT if action == "connect-open" else "Play in TorrPlayer")
-        if action == "play-state":
-            state = user.GetMenuState(server, index, 0x400)
-            if state == 0xffffffff:
-                raise RuntimeError("could not read the native Play menu state")
-            return "disabled" if state & 3 else "enabled"
-        value = user.GetMenuItemID(server, index)
-    if not user.PostMessageW(hwnd, message, value, 0):
+    if action in ("system-caption-check", "system-caption-close"):
+        dwm = ctypes.WinDLL("dwmapi")
+        user.SetProcessDPIAware()
+        user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+        user.IsIconic.argtypes = [wintypes.HWND]
+        user.IsZoomed.argtypes = [wintypes.HWND]
+        user.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        user.WindowFromPoint.argtypes = [wintypes.POINT]
+        user.WindowFromPoint.restype = wintypes.HWND
+        user.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                     wintypes.DWORD, wintypes.WPARAM]
+        dwm.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        user.SendMessageTimeoutW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+            wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        user.SendMessageTimeoutW.restype = wintypes.LPARAM
+        def click(index, expected):
+            user.SetForegroundWindow(hwnd)
+            frame = wintypes.RECT()
+            bounds = wintypes.RECT()
+            assert user.GetWindowRect(hwnd, ctypes.byref(frame))
+            assert dwm.DwmGetWindowAttribute(hwnd, 5, ctypes.byref(bounds), ctypes.sizeof(bounds)) == 0
+            width = bounds.right - bounds.left
+            assert width > 0 and bounds.bottom > bounds.top, "DWM caption buttons must be visible"
+            x = frame.left + bounds.left + (2 * index + 1) * width // 6
+            y = frame.top + (bounds.top + bounds.bottom) // 2
+            point = ((y & 0xffff) << 16) | (x & 0xffff)
+            actual = ctypes.c_size_t()
+            assert user.SendMessageTimeoutW(hwnd, 0x0084, 0, point, 2, 2000, ctypes.byref(actual))
+            assert actual.value == expected, (expected, actual.value)
+            wait_until(lambda: user.WindowFromPoint(wintypes.POINT(x, y)) == hwnd,
+                       f"{owner}'s system button {expected} to be unobstructed", seconds=5)
+            if not user.SetCursorPos(x, y):
+                raise ctypes.WinError(ctypes.get_last_error())
+            user.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+            user.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+
+        if action == "system-caption-close":
+            click(2, 20)  # HTCLOSE
+            wait_until(lambda: native_window() is None, f"{owner} closing through its native button")
+            return
+
+        click(0, 8)  # HTMINBUTTON
+        wait_until(lambda: user.IsIconic(hwnd), f"{owner} minimizing through its native button")
+        assert user.ShowWindowAsync(hwnd, 9), "could not bring the minimized test window back"  # SW_RESTORE
+        wait_until(lambda: not user.IsIconic(hwnd), f"{owner} returning from the taskbar")
+        click(1, 9)  # HTMAXBUTTON
+        wait_until(lambda: user.IsZoomed(hwnd), f"{owner} maximizing through its native button")
+        click(1, 9)  # The same native button now restores the window.
+        wait_until(lambda: not user.IsZoomed(hwnd) and not user.IsIconic(hwnd),
+                   f"{owner} restoring through its native button")
+        return
+    if not user.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE
         raise ctypes.WinError(ctypes.get_last_error())
 
 
 def ui(pid, action, value="", *, owner=None):
-    if WINDOWS and action in ("play", "play-state", "close", "connect-open", "window-exists",
+    if WINDOWS and action in ("close", "system-caption-check", "system-caption-close", "window-exists",
                               "window-focused", "window-enabled"):
         return windows_menu(pid, action, owner)
     if WINDOWS:
         command = ["powershell.exe", "-NoProfile", "-File", str(HERE / "remote_native_ui.ps1")]
     else:
         command = ["osascript", str(HERE / "remote_native_ui.applescript")]
-    capture = action in ("find-warning", "find-load-error", "play-state", "window-exists", "window-focused",
+    capture = action in ("find-warning", "find-load-error", "page-play-state", "window-exists", "window-focused",
                          "connect-address", "connect-exists")
     arguments = [str(pid), action, value]
     if owner is not None:
@@ -305,19 +334,20 @@ def fixture_server(address, fixture, avoid=()):
 def check_later_navigation(pid, origin, fixture):
     owner = f"{origin} (Unencrypted connection)"
     message = "Could not load the server page."
-    wait_until(lambda: ui(pid, "play-state", owner=owner) == "enabled", "Play on the initial Watch page")
+    wait_until(fixture.play_control_ready.is_set, "Play on the initial Watch page")
     fixture.navigate_to_rejected_watch = True
     wait_until(lambda: f"GET {WATCH[1]}" in fixture.requests, "the later Watch navigation")
     fixture.navigate_to_rejected_watch = False
     wait_until(lambda: ui(pid, "find-load-error", message, owner=owner), "the owned load error")
-    assert ui(pid, "play-state", owner=owner) == "disabled", "Play stayed enabled on the rejected page"
+    assert ui(pid, "page-play-state", owner=owner) != "enabled", "Play stayed enabled on the rejected page"
+    fixture.play_control_ready.clear()
     ui(pid, "retry-load", message, owner=owner)
     wait_until(lambda: fixture.requests.count("GET /api/v1") == 2, "the second API probe")
-    wait_until(lambda: ui(pid, "play-state", owner=owner) == "enabled", "Play after Retry")
-    assert not fixture.requested_profiles, "the failed page started a playback handoff"
+    wait_until(fixture.play_control_ready.is_set, "Play after Retry")
+    assert fixture.exchanges == 0, "the failed page started a playback handoff"
 
 
-def check_connect_dialog(pid, origin, preferences, fixture, alternate, alternate_fixture):
+def check_connect_dialog(pid, owner, origin, preferences, fixture, alternate, alternate_fixture):
     def settings():
         return json.loads(preferences.read_text(encoding="utf-8"))
 
@@ -345,7 +375,7 @@ def check_connect_dialog(pid, origin, preferences, fixture, alternate, alternate
         wait_until(lambda: ui(pid, "connect-address") == "", "the server address field clearing")
 
     before = fixture.requests.count("GET /api/v1")
-    ui(pid, "connect-open")
+    ui(pid, "connect-open", owner=owner)
     assert settings()["last_connected"] == origin
     assert all(entry["origin"] != origin for entry in settings()["saved_servers"])
     ui(pid, "connect-select", f"Last connected ({origin})")
@@ -368,6 +398,7 @@ def check_connect_dialog(pid, origin, preferences, fixture, alternate, alternate
     servers((origin, "Selected smoke server"), (alternate, "Other smoke server"))
     ui(pid, "connect-click", "Forget HTTP approval")
     approval(False)
+    assert fixture.requests.count("GET /api/v1") == before, fixture.requests
 
     ui(pid, "connect-check-http")
     ui(pid, "connect-checked-http")
@@ -381,8 +412,10 @@ def check_connect_dialog(pid, origin, preferences, fixture, alternate, alternate
     ui(pid, "connect-enter")
     wait_until(lambda: not ui(pid, "connect-exists"), "the dialog closing after Enter")
     approval(True)
+    wait_until(lambda: fixture.requests.count("GET /api/v1") == before + 1,
+               "the new probe after renewing HTTP approval")
 
-    ui(pid, "connect-open")
+    ui(pid, "connect-open", owner=owner)
     ui(pid, "connect-select", f"Other smoke server ({alternate})")
     wait_until(lambda: ui(pid, "connect-address") == alternate, "the second saved address")
     ui(pid, "connect-click", "Remove saved server")
@@ -396,7 +429,7 @@ def check_connect_dialog(pid, origin, preferences, fixture, alternate, alternate
     approval(True)
     ui(pid, "connect-click", "Cancel")
     wait_until(lambda: not ui(pid, "connect-exists"), "the dialog closing after Cancel")
-    assert fixture.requests.count("GET /api/v1") == before, fixture.requests
+    assert fixture.requests.count("GET /api/v1") == before + 1, fixture.requests
     assert not alternate_fixture.requests, alternate_fixture.requests
     print("The native Connect dialog saved, selected, edited, and removed servers and reset HTTP consent.")
 
@@ -453,20 +486,16 @@ def check_rendered_playback(probe, fixture):
 
 def check_ipc(fixture, root):
     wait_until(lambda: fixture.frame_browser, "the remote subframe's IPC probe")
-    for page in (fixture.browser, fixture.frame_browser):
+    for page, bridge in ((fixture.browser, "true"), (fixture.frame_browser, "false")):
         transports = parse_qs(page)
-        assert all(transports[key] == ["false"] for key in ("tauri", "wry", "webkit")), transports
-        if not WINDOWS:
-            assert transports["webview2"] == ["false"], transports
+        assert all(transports[key] == ["false"] for key in ("tauri", "wry", "webkit", "privileged")), transports
+        assert transports["bridge"] == [bridge], transports
     if WINDOWS:
-        # The WebView2 function can exist even with native delivery disabled.
-        # Ensure the test binary observed both native receivers before using
-        # the absence of delivery as evidence.
         for frame in ("top", "frame"):
             assert (root / f"remote-ipc-{frame}-observed").exists(), (
                 f"missing {frame} receiver probe (build with remote-ipc-smoke)"
             )
-            assert not (root / f"remote-ipc-{frame}-received").exists(), frame
+        assert not (root / "remote-ipc-frame-received").exists()
 
 
 def check_conflict_close(app, probe, fixture, origin):
@@ -492,21 +521,9 @@ def check_conflict_close(app, probe, fixture, origin):
     probe.close()
     wait_until(lambda: not probe.visible(), "the bundled TorrPlayer window closing")
     wait_until(lambda: fixture.revoked, "the shell revoking TorrPlayer's credential")
-    requests = fixture.requests.count("GET /api/v1/profiles")
-
-    def play_after_finish():
-        if fixture.requests.count("GET /api/v1/profiles") > requests:
-            return True
-        check_no_warnings()
-        ui(app.pid, "play")
-        return False
-
-    # Play opens a new handoff only once the previous task has completed.
-    # A second sign-in request also proves the remote window remains usable.
-    wait_until(play_after_finish, "the shell finishing the previous TorrPlayer handoff")
-    ui(app.pid, "sign-in-visible")
-    check_no_warnings()
-    ui(app.pid, "cancel-sign-in")
+    # The page makes its Play control available again only after the
+    # native session releases its playback state.
+    wait_until(fixture.play_control_released.is_set, "the shell finishing the previous TorrPlayer handoff")
     assert app.poll() is None, "the remote desktop window must remain open"
     check_no_warnings()
     assert fixture.positions[0]["position_seconds"] == fixture.conflict_position
@@ -554,10 +571,6 @@ def check_storage_isolation(binary, address, preferences, *, remote_first):
         try:
             if remote_first:
                 observe(remote_title, "remote", "empty")
-                wait_until(lambda: ui(app.pid, "play-state", owner=remote_title) == "enabled",
-                           "the remote Play action becoming available")
-                ui(app.pid, "play", owner=remote_title)
-                ui(app.pid, "sign-in-visible")
                 if not WINDOWS:
                     # Replace the fixture listener with the embedded service
                     # on the same origin while keeping the remote window open.
@@ -565,27 +578,30 @@ def check_storage_isolation(binary, address, preferences, *, remote_first):
                 launch(local_args)
                 observe(local_title, "local", "empty")
                 ui(app.pid, "connect-open", owner=local_title)
-                wait_until(lambda: ui(app.pid, "connect-exists"),
-                           "the server picker opening independently of remote sign-in")
+                wait_until(lambda: ui(app.pid, "connect-exists"), "the local server picker opening")
+                if WINDOWS:
+                    assert ui(app.pid, "window-enabled", owner=local_title) == "disabled"
+                    assert ui(app.pid, "window-enabled", owner=remote_title) == "enabled"
                 if not WINDOWS:
                     wait_until(lambda: ui(app.pid, "window-focused", owner=CONNECT),
                                "the local server picker gaining focus")
                     launch(remote_args)
-                    wait_until(lambda: ui(app.pid, "window-focused", owner="Sign in to TorrPlay"),
-                               "the same-origin reconnect focusing the remote sign-in dialog")
+                    wait_until(lambda: ui(app.pid, "window-focused", owner=remote_title),
+                               "the same-origin reconnect focusing the remote window")
                     launch([])
                     wait_until(lambda: ui(app.pid, "window-focused", owner=CONNECT),
                                "a local launch restoring focus to its server picker")
                     launch(remote_args)
-                    wait_until(lambda: ui(app.pid, "window-focused", owner="Sign in to TorrPlay"),
-                               "the existing remote sign-in dialog gaining focus again")
+                    wait_until(lambda: ui(app.pid, "window-focused", owner=remote_title),
+                               "the existing remote window gaining focus again")
                     subprocess.run(["open", "-a", str(executable.parents[2])], check=True, timeout=10)
                     wait_until(lambda: ui(app.pid, "window-focused", owner=CONNECT),
                                "an app reopen restoring focus to its local server picker")
                 ui(app.pid, "close", owner=CONNECT)
                 wait_until(lambda: not ui(app.pid, "connect-exists"), "the server picker closing")
-                ui(app.pid, "sign-in-visible")
-                ui(app.pid, "cancel-sign-in")
+                if WINDOWS:
+                    wait_until(lambda: ui(app.pid, "window-enabled", owner=local_title) == "enabled",
+                               "the server picker releasing its owner")
             else:
                 observe(local_title, "local", "empty")
                 ui(app.pid, "connect-open", owner=local_title)
@@ -663,46 +679,14 @@ def check_windows_local_save_drain(binary, address, preferences):
                 app.wait(timeout=5)
 
 
-def check_windows_modal_ownership(binary, address, preferences):
-    fixture = Fixture(ENTRY)
-    fixture.profile_reply = threading.Event()
-    with (tempfile.TemporaryDirectory(prefix="torrplay-modal-") as directory,
-          fixture_server(address, fixture, known_origins(preferences)) as (origin, _)):
-        application = stage(binary, Path(directory))
-        owner = f"{origin} (Unencrypted connection)"
-        app = subprocess.Popen([str(application), "--server", origin, "--allow-lan-http"])
-        try:
-            wait_until(lambda: ui(app.pid, "play-state", owner=owner) == "enabled", "the remote Play action")
-            ui(app.pid, "play", owner=owner)
-            wait_until(lambda: fixture.requested_profiles, "the delayed sign-in response", seconds=3)
-            ui(app.pid, "connect-open", owner=owner)
-            wait_until(lambda: ui(app.pid, "window-exists", owner=CONNECT),
-                       "Connect to Server opening first", seconds=3)
-            assert ui(app.pid, "window-enabled", owner=owner) == "disabled"
-            fixture.profile_reply.set()
-            ui(app.pid, "sign-in-visible")
-            ui(app.pid, "close", owner=CONNECT)
-            wait_until(lambda: not ui(app.pid, "connect-exists"), "Connect to Server closing")
-            assert ui(app.pid, "window-enabled", owner=owner) == "disabled"
-            ui(app.pid, "cancel-sign-in")
-            wait_until(lambda: ui(app.pid, "window-enabled", owner=owner) == "enabled",
-                       "the last modal releasing its owner")
-            ui(app.pid, "close", owner=owner)
-            assert app.wait(timeout=15) == 0
-        finally:
-            fixture.profile_reply.set()
-            if app.poll() is None:
-                app.terminate()
-                app.wait(timeout=5)
-
-
 def main(binary, bundled=None, *, preferences, address, conflict=False):
-    with tempfile.TemporaryDirectory(prefix="torrplay-remote-") as directory:
+    with tempfile.TemporaryDirectory(prefix="torrplay-remote-") as directory, contextlib.ExitStack() as local_service:
         root = Path(directory)
         executable = stage(binary, root, bundled)
         media = [(HERE / f"fixtures/remote-episode-{index}.webm").read_bytes()
                  for index in (1, 2)] if bundled else None
-        fixture = Fixture(ENTRY, media, late_navigation=bundled is None)
+        caption_smoke = WINDOWS and bundled is None
+        fixture = Fixture(ENTRY, media, late_navigation=bundled is None, caption_keyboard=caption_smoke)
         fixture.drop_next_save_response = bundled is not None and not conflict
         probe = video_probe(root) if bundled else None
         try:
@@ -717,24 +701,51 @@ def main(binary, bundled=None, *, preferences, address, conflict=False):
                 env = dict(os.environ, TORRPLAY_FIXTURE_PYTHON=sys.executable,
                            TORRPLAY_FIXTURE_SCRIPT=str(HERE / "remote_playback_fixture.py"),
                            TORRPLAY_FIXTURE_ROOT=str(root))
+                if bundled is None:
+                    if WINDOWS:
+                        local_fixture = Fixture(ENTRY, caption_keyboard=True)
+                        listen, _ = local_service.enter_context(fixture_server("127.0.0.1", local_fixture))
+                        env.update(TORRPLAY_LISTEN=listen.removeprefix("http://"),
+                                   TORRPLAY_SMOKE_FIXTURE_PID=str(os.getpid()),
+                                   TORRPLAY_SETTINGS_FILE=str(root / "unused.env"))
+                        local_args = []
+                        local_title = "TorrPlay Client"
+                    else:
+                        local_args = ["--listen", "127.0.0.1:0", "--data-dir", str(root / "service"),
+                                      "--no-dht", "--peer-port", "0"]
+                        local_title = "TorrPlay"
                 app = subprocess.Popen([str(executable), "--server", origin, "--allow-lan-http"], env=env)
                 try:
                     wait_until(lambda: fixture.browser or app.poll() is not None, "the remote Watch route")
                     if app.poll() is not None:
                         raise RuntimeError(f"desktop exited with status {app.returncode}")
                     check_ipc(fixture, root)
+                    owner = f"{origin} (Unencrypted connection)"
+                    if WINDOWS:
+                        ui(app.pid, "caption-help" if caption_smoke else "caption-check", owner=owner)
+                        ui(app.pid, "system-caption-check", owner=owner)
                     if not bundled:
                         check_later_navigation(app.pid, origin, fixture)
+                        subprocess.run([str(executable), *local_args], env=env, check=True, timeout=20)
+                        wait_until(lambda: ui(app.pid, "window-exists", owner=local_title),
+                                   "the local window that owns the server picker")
+                        if WINDOWS:
+                            ui(app.pid, "caption-help", owner=local_title)
+                            ui(app.pid, "system-caption-check", owner=local_title)
                         with fixture_server(address, Fixture(ENTRY), known_origins(preferences)) as (alternate, alternate_fixture):
-                            check_connect_dialog(
-                                app.pid, origin, preferences, fixture, alternate, alternate_fixture,
-                            )
-                    ui(app.pid, "play")
-                    wait_until(lambda: fixture.requested_profiles, "a profile request from the native action")
-                    ui(app.pid, "password", PASSWORD)
-                    wait_until(lambda: fixture.signed_in or fixture.errors, "native sign-in")
+                            check_connect_dialog(app.pid, local_title, origin, preferences,
+                                                 fixture, alternate, alternate_fixture)
+                        ui(app.pid, "system-caption-close" if caption_smoke else "close", owner=local_title)
+                        wait_until(lambda: not ui(app.pid, "window-exists", owner=local_title),
+                                   "the local window closing before playback")
+                    wait_until(fixture.play_control_ready.is_set, "the in-page Play control")
+                    ui(app.pid, "page-play", owner=owner)
+                    wait_until(lambda: fixture.exchanges or fixture.errors, "the page's grant exchange")
                     assert not fixture.errors, fixture.errors
-                    ui(app.pid, "profile", "Selected")
+                    assert fixture.exchanges == 1
+                    assert not fixture.signed_in and not fixture.requested_profiles
+                    if WINDOWS:
+                        assert (root / "remote-ipc-top-received").exists()
                     try:
                         if probe is not None:
                             probe.owner_pid = wait_until(
@@ -752,7 +763,7 @@ def main(binary, bundled=None, *, preferences, address, conflict=False):
                                        "profile resume and both episode switches")
                             assert not player_log.exists() or not player_log.read_text(), player_log.read_text()
                         assert not fixture.errors, fixture.errors
-                        ui(app.pid, "close")
+                        ui(app.pid, "system-caption-close" if caption_smoke else "close", owner=owner)
                         wait_until(lambda: fixture.revoked, "native credential revocation")
                         assert app.wait(timeout=20) == 0
                         check_ipc(fixture, root)
@@ -808,4 +819,3 @@ if __name__ == "__main__":
             check_storage_isolation(binary, address, settings_path, remote_first=remote_first)
         if WINDOWS:
             check_windows_local_save_drain(binary, address, settings_path)
-            check_windows_modal_ownership(binary, address, settings_path)

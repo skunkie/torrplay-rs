@@ -23,12 +23,14 @@ connection** in the dialog. You can also grant approval from a terminal.
 The client remembers approval for that address and port. Choose **Forget
 HTTP approval** in the dialog to revoke it.
 
-When TorrPlayer is installed and X11 or XWayland is available, you can
-open a video from the remote window in TorrPlayer. Pause the built-in
-player and let it save your position. Click **Play in TorrPlayer** in the
-title bar and choose a person profile. TorrPlayer resumes from that
-profile's saved position and saves progress to the same server. It may
-ask you to sign in separately from the browser view.
+If TorrPlayer is installed, open a video on the remote server, choose
+**TorrPlayer** from **Choose player**, then select **Play** or **Resume**.
+TorrPlayer uses the profile and sign-in already active in the remote
+window. It resumes from that profile's saved position and saves progress
+to the same server. TorrPlayer requires X11 or XWayland.
+
+To open the remote service in your default browser, choose **Menu → Open
+in browser** in the remote window's title bar.
 
 <!-- include: remote-server-safety.md -->
 

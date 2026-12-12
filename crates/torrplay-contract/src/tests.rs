@@ -94,7 +94,7 @@ fn has_invalid_body(found: &[Violation], needle: &str) -> bool {
 #[test]
 fn the_contract_parses_with_every_operation() {
     let contract = fresh();
-    assert_eq!(contract.operations.len(), 75);
+    assert_eq!(contract.operations.len(), 79);
     let responses = contract.documented_responses();
     assert!(responses.contains(&("getTorrent".into(), 200)));
     assert!(responses.contains(&("getFileProgressSnapshot".into(), 200)));
@@ -102,6 +102,10 @@ fn the_contract_parses_with_every_operation() {
     assert!(responses.contains(&("getFileProgressSave".into(), 200)));
     assert!(responses.contains(&("getTitleEstimateState".into(), 200)));
     assert!(responses.contains(&("saveTitleEstimate".into(), 412)));
+    assert!(responses.contains(&("createNativePlaybackGrant".into(), 200)));
+    assert!(responses.contains(&("exchangeNativePlaybackGrant".into(), 201)));
+    assert!(responses.contains(&("checkNativePlaybackSession".into(), 204)));
+    assert!(responses.contains(&("endNativePlaybackSession".into(), 204)));
 }
 
 #[test]

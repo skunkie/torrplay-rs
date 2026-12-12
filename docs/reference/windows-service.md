@@ -8,9 +8,11 @@ SPDX-License-Identifier: MIT
 
 ## Connect to a remote server {#remote-server}
 
-In TorrPlay Client, choose **Server → Connect to Server…**. You can open
-a remote server while the service on this computer is stopped. From the
-installed program directory, you can also connect in PowerShell.
+In the TorrPlay Client title bar, choose **Menu → Connect to Server…**.
+The **Help** button opens the offline guide in both local and remote
+windows. You can open a remote server while the service on this computer
+is stopped. From the installed program directory, you can also connect
+in PowerShell.
 
     .\torrplay-client.exe --server https://torrplay.example
 
@@ -21,11 +23,11 @@ unencrypted connection**, then click **Connect** again. You can also pass
 remembers approval for that address and port. Use **Forget HTTP approval**
 in the dialog to revoke it.
 
-For a video on a remote server, pause the built-in player and let it save
-your position. If TorrPlayer is installed, choose **Server → Play in
-TorrPlayer** and select a person profile. TorrPlayer resumes from that
-profile's saved position and saves progress to the same server. It may
-ask you to sign in separately from the browser view.
+If TorrPlayer is installed, open a video on the remote server, choose
+**TorrPlayer** from **Choose player**, then select **Play** or **Resume**.
+TorrPlayer uses the profile and sign-in already active in the remote
+window. It resumes from that profile's saved position and saves progress
+to the same server.
 
 <!-- include: remote-server-safety.md -->
 

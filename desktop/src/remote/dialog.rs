@@ -36,7 +36,24 @@ pub fn add_connection_menu(
     app: &AppHandle,
     window: &gtk::ApplicationWindow,
     header: &gtk::HeaderBar,
-) {
+) -> anyhow::Result<()> {
+    let handle = app.clone();
+    let parent = window.downgrade();
+    add_menu(window, header, connect_label(), move || {
+        if let Some(parent) = parent.upgrade()
+            && show_dialog(&handle, Some(parent.upcast_ref())).is_err()
+        {
+            super::failure_dialog(&handle, Failure::Settings);
+        }
+    })
+}
+
+pub(super) fn add_menu(
+    window: &gtk::ApplicationWindow,
+    header: &gtk::HeaderBar,
+    label: &str,
+    activate: impl Fn() + 'static,
+) -> anyhow::Result<()> {
     let menu = gtk::MenuButton::new();
     menu.set_label(language("Menu", "Меню"));
     menu.style_context().add_class("action");
@@ -47,26 +64,26 @@ pub fn add_connection_menu(
     )));
     menu.set_image_position(gtk::PositionType::Right);
     let popover = gtk::Popover::new(Some(&menu));
+    crate::linux_title_bar::style_widget(
+        window.upcast_ref(),
+        popover.upcast_ref(),
+        "torrplay-connection-menu",
+    )?;
     popover.set_position(gtk::PositionType::Bottom);
-    let connect = gtk::Button::with_label(connect_label());
-    popover.add(&connect);
-    connect.show();
+    let item = gtk::Button::with_label(label);
+    popover.add(&item);
+    item.show();
     menu.set_popover(Some(&popover));
 
-    let handle = app.clone();
-    let parent = window.downgrade();
     let popover = popover.downgrade();
-    connect.connect_clicked(move |_| {
+    item.connect_clicked(move |_| {
         if let Some(popover) = popover.upgrade() {
             popover.popdown();
         }
-        if let Some(parent) = parent.upgrade()
-            && show_dialog(&handle, Some(parent.upcast_ref())).is_err()
-        {
-            super::failure_dialog(&handle, Failure::Settings);
-        }
+        activate();
     });
     header.pack_start(&menu);
+    Ok(())
 }
 
 pub(super) fn connect_dialog(app: &AppHandle) -> anyhow::Result<()> {
@@ -94,11 +111,13 @@ fn show_dialog(app: &AppHandle, parent: Option<&gtk::Window>) -> anyhow::Result<
         .default_width(470)
         .build();
     dialog.set_transient_for(parent);
+    crate::linux_title_bar::style_connection_dialog(&dialog, connect_label())?;
     dialog.add_button(language("Cancel", "Отмена"), gtk::ResponseType::Cancel);
-    dialog.add_button(
+    let connect_button = dialog.add_button(
         language("Connect", "Подключиться"),
         gtk::ResponseType::Accept,
     );
+    connect_button.style_context().add_class("suggested-action");
     dialog.set_default_response(gtk::ResponseType::Accept);
 
     let content = dialog.content_area();
@@ -248,7 +267,9 @@ fn show_dialog(app: &AppHandle, parent: Option<&gtk::Window>) -> anyhow::Result<
             .is_some_and(|url| known.borrow().approved(url));
         active.set_visible(http.is_some() && !approved);
         revoke.set_visible(approved);
-        hint.set_text(if http.is_some() {
+        hint.set_text(if approved {
+            super::approval_notice()
+        } else if http.is_some() {
             language(
                 "Others on the network can read or modify unencrypted traffic.",
                 "Другие участники сети могут читать и изменять данные без шифрования.",
@@ -263,6 +284,7 @@ fn show_dialog(app: &AppHandle, parent: Option<&gtk::Window>) -> anyhow::Result<
     let revoke_path = path.clone();
     let source = input.clone();
     let error = message.clone();
+    let handle = app.clone();
     forget.connect_clicked(move |_| {
         let Ok(url) = address(source.text().as_str()) else {
             return;
@@ -276,6 +298,7 @@ fn show_dialog(app: &AppHandle, parent: Option<&gtk::Window>) -> anyhow::Result<
         })();
         match result {
             Ok(next) => {
+                super::approval_removed(&handle, &url);
                 *state.borrow_mut() = next;
                 update_approval(&source);
             }
@@ -388,6 +411,8 @@ fn show_dialog(app: &AppHandle, parent: Option<&gtk::Window>) -> anyhow::Result<
     dialog.show_all();
     approval.hide();
     forget.hide();
+    let last_connected = preferences.borrow().last_connected.clone();
+    saved.set_active_id(last_connected.as_deref());
     input.grab_focus();
     Ok(())
 }

@@ -136,11 +136,17 @@ on run arguments
                                 end if
                                 return
                             end if
-                        else if taskName is "play" then
-                            click menu item "Play in TorrPlayer" of menu 1 of menu bar item "File" of menu bar 1
-                        else if taskName is "play-state" then
-                            if enabled of menu item "Play in TorrPlayer" of menu 1 of menu bar item "File" of menu bar 1 then return "enabled"
-                            return "disabled"
+                        else if taskName is "page-play" or taskName is "page-play-state" then
+                            set ownedWindow to first window whose name is ownerTitle
+                            repeat with buttonRef in entire contents of ownedWindow
+                                if role of buttonRef is "AXButton" and name of buttonRef is "Play in TorrPlayer" and enabled of buttonRef then
+                                    if taskName is "page-play-state" then return "enabled"
+                                    perform action "AXPress" of buttonRef
+                                    return
+                                end if
+                            end repeat
+                            if taskName is "page-play-state" then return ""
+                            error "In-page Play button is not enabled"
                         else if taskName is "close" then
                             if ownerTitle is "" then
                                 click first button of window 1 whose subrole is "AXCloseButton"
@@ -158,45 +164,7 @@ on run arguments
                             if exists (first window whose name is ownerTitle) then return "open"
                             return ""
                         else
-                            if taskName is "password" or taskName is "sign-in-visible" or taskName is "cancel-sign-in" then
-                                set promptName to "Sign in to TorrPlay"
-                            else
-                                set promptName to "Play in TorrPlayer"
-                            end if
-                            set promptWindow to first window whose name is promptName
-                            set controls to entire contents of promptWindow
-                            if taskName is "sign-in-visible" or taskName is "cancel-sign-in" then
-                                repeat with elementRef in controls
-                                    if role of elementRef is "AXButton" and name of elementRef is "Cancel" then
-                                        if taskName is "cancel-sign-in" then click elementRef
-                                        return
-                                    end if
-                                end repeat
-                                error "Cancel button missing from sign-in dialog"
-                            else if taskName is "password" then
-                                repeat with elementRef in controls
-                                    if role of elementRef is "AXTextField" then
-                                        set focused of elementRef to true
-                                        keystroke fieldValue
-                                        exit repeat
-                                    end if
-                                end repeat
-                            else
-                                repeat with elementRef in controls
-                                    if role of elementRef is "AXButton" and name of elementRef is fieldValue then
-                                        click elementRef
-                                        return
-                                    end if
-                                end repeat
-                                error "Profile button missing from " & promptName
-                            end if
-                            repeat with elementRef in controls
-                                if role of elementRef is "AXButton" and name of elementRef is "Continue" then
-                                    click elementRef
-                                    return
-                                end if
-                            end repeat
-                            error "Continue button missing from " & promptName
+                            error "Unknown native smoke action " & taskName
                         end if
                     end tell
                     return

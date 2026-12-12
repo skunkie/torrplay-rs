@@ -24,7 +24,7 @@ static LIGHT_TITLE_BAR: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static STYLE_INSTALLED: Cell<bool> = const { Cell::new(false) };
-    static TITLE_BARS: RefCell<Vec<gtk::glib::WeakRef<gtk::HeaderBar>>> = const { RefCell::new(Vec::new()) };
+    static THEMED_WIDGETS: RefCell<Vec<gtk::glib::WeakRef<gtk::Widget>>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(any(feature = "engine", feature = "service-player"))]
@@ -119,7 +119,7 @@ pub(crate) fn install(
         .build();
     style_title_bar(&native, &header)?;
     #[cfg(feature = "client")]
-    crate::remote::add_connection_menu(app, &native, &header);
+    crate::remote::add_connection_menu(app, &native, &header)?;
     add_help_button(app, &header);
     native.set_titlebar(Some(&header));
     header.show_all();
@@ -134,8 +134,46 @@ pub(crate) fn style_title_bar(
     use gtk::prelude::*;
 
     header.set_decoration_layout(Some(":minimize,maximize,close"));
-    let style = header.style_context();
-    style.add_class("torrplay-title-bar");
+    style_widget(
+        window.upcast_ref(),
+        header.upcast_ref(),
+        "torrplay-title-bar",
+    )
+}
+
+pub(crate) fn style_connection_dialog(dialog: &gtk::Dialog, title: &str) -> anyhow::Result<()> {
+    use gtk::prelude::*;
+
+    style_widget(
+        dialog.upcast_ref(),
+        dialog.upcast_ref(),
+        "torrplay-connection-dialog",
+    )?;
+    let header = gtk::HeaderBar::builder()
+        .title(title)
+        .has_subtitle(false)
+        .show_close_button(true)
+        .decoration_layout(":close")
+        .build();
+    style_widget(
+        dialog.upcast_ref(),
+        header.upcast_ref(),
+        "torrplay-title-bar",
+    )?;
+    dialog.set_titlebar(Some(&header));
+    header.show_all();
+    Ok(())
+}
+
+pub(crate) fn style_widget(
+    window: &gtk::Window,
+    widget: &gtk::Widget,
+    class: &str,
+) -> anyhow::Result<()> {
+    use gtk::prelude::*;
+
+    let style = widget.style_context();
+    style.add_class(class);
     if LIGHT_TITLE_BAR.load(Ordering::Relaxed) {
         style.add_class("light");
     }
@@ -151,9 +189,9 @@ pub(crate) fn style_title_bar(
         );
         STYLE_INSTALLED.set(true);
     }
-    TITLE_BARS.with_borrow_mut(|bars| {
-        bars.retain(|bar| bar.upgrade().is_some());
-        bars.push(header.downgrade());
+    THEMED_WIDGETS.with_borrow_mut(|widgets| {
+        widgets.retain(|widget| widget.upgrade().is_some());
+        widgets.push(widget.downgrade());
     });
     Ok(())
 }
@@ -198,9 +236,9 @@ fn follow_title_bar_theme(webview: &webkit2gtk::WebView, header: &gtk::HeaderBar
             {
                 return;
             }
-            TITLE_BARS.with_borrow(|bars| {
-                for bar in bars.iter().filter_map(gtk::glib::WeakRef::upgrade) {
-                    let style = bar.style_context();
+            THEMED_WIDGETS.with_borrow(|widgets| {
+                for widget in widgets.iter().filter_map(gtk::glib::WeakRef::upgrade) {
+                    let style = widget.style_context();
                     if light {
                         style.add_class("light");
                     } else {

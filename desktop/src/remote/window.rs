@@ -21,11 +21,14 @@ use webkit2gtk::{
 };
 
 use super::{
-    Failure, LABEL, TIMEOUT, WindowTarget, add_connection_menu, button, language, origin, probe,
-    require_approval,
+    Failure, LABEL, TIMEOUT, WindowTarget, button, language, origin, probe, require_approval,
 };
 
 fn open_browser(app: &AppHandle, url: &Url) {
+    if require_approval(app, url).is_err() {
+        super::show_connect(app);
+        return;
+    }
     if app.opener().open_url(url.as_str(), None::<&str>).is_err() {
         app.dialog()
             .message(language(
@@ -50,18 +53,51 @@ struct Loading {
 }
 
 thread_local! {
-    static RETRY_APPROVAL: RefCell<Option<Box<dyn Fn()>>> = RefCell::new(None);
+    static APPROVAL_ACTIONS: RefCell<Option<ApprovalActions>> = const { RefCell::new(None) };
+}
+
+struct ApprovalActions {
+    retry: Box<dyn Fn()>,
+    revoke: Box<dyn Fn()>,
 }
 
 pub(super) fn retry_after_approval() {
-    RETRY_APPROVAL.with_borrow(|retry| {
-        if let Some(retry) = retry {
-            retry();
+    APPROVAL_ACTIONS.with_borrow(|actions| {
+        if let Some(actions) = actions {
+            (actions.retry)();
         }
     });
 }
 
+pub(super) fn approval_removed(app: &AppHandle) {
+    if !app.state::<WindowTarget>().approval_revoked() {
+        return;
+    }
+    APPROVAL_ACTIONS.with_borrow(|actions| {
+        if let Some(actions) = actions {
+            (actions.revoke)();
+        }
+    });
+    if let Some(window) = app.get_window(LABEL)
+        && let Err(error) = window.destroy()
+    {
+        tracing::warn!(%error, "could not replace revoked remote window");
+    }
+}
+
 impl Loading {
+    fn revoke(&self, view: &WebView) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.failure(Failure::Approval);
+        view.stop_loading();
+        // This view has its own WebKit context. Terminate its process to
+        // stop subresources and scripts as well as the main navigation.
+        view.terminate_web_process();
+    }
+
     fn failure(&self, failure: Failure) {
         self.awaiting_approval.set(failure == Failure::Approval);
         self.waiting.set(false);
@@ -168,27 +204,31 @@ fn install_view(
     view: &WebView,
 ) -> anyhow::Result<()> {
     let native = window.gtk_window()?;
+    let address = origin(&own);
+    let title = if own.scheme() == "http" {
+        format!(
+            "{address} ({})",
+            language("Unencrypted connection", "Соединение без шифрования")
+        )
+    } else {
+        address
+    };
     let header = gtk::HeaderBar::builder()
-        .title(origin(&own))
+        .title(&title)
         .show_close_button(true)
-        .has_subtitle(own.scheme() == "http")
+        .has_subtitle(false)
         .build();
     crate::linux_title_bar::style_title_bar(&native, &header)?;
-    header.set_tooltip_text(Some(&origin(&own)));
-    if own.scheme() == "http" {
-        header.set_subtitle(Some(language(
-            "Unencrypted connection",
-            "Соединение без шифрования",
-        )));
-    }
-    let browser = button("Open in browser", "Открыть в браузере");
-    browser.style_context().add_class("action");
+    header.set_tooltip_text(Some(&title));
     let handle = app.clone();
     let url = own.clone();
-    browser.connect_clicked(move |_| open_browser(&handle, &url));
-    add_connection_menu(app, &native, &header);
+    super::dialog::add_menu(
+        &native,
+        &header,
+        language("Open in browser", "Открыть в браузере"),
+        move || open_browser(&handle, &url),
+    )?;
     crate::linux_title_bar::add_help_button(app, &header);
-    header.pack_start(&browser);
     native.set_titlebar(Some(&header));
     header.show_all();
 
@@ -298,10 +338,14 @@ fn install_view(
         true
     });
     #[cfg(feature = "service-player")]
-    let (player, refresh_play) = {
+    let (player, bridge, refresh_play) = {
         let player = super::playback::Player::new(window, own.clone());
+        let bridge = super::ipc_linux::install(view, app, own.clone(), player.clone());
+        if let Err(error) = &bridge {
+            tracing::warn!(%error, "the remote player bridge could not be installed");
+        }
         let mut refresh_play = None;
-        if crate::player_choice::configured_player().is_some() {
+        if bridge.is_err() && crate::player_choice::configured_player().is_some() {
             let play = gtk::Button::with_label(super::playback::play_label());
             play.style_context().add_class("action");
             play.set_sensitive(false);
@@ -343,7 +387,7 @@ fn install_view(
             header.pack_start(&play);
             play.show();
         }
-        (player, refresh_play)
+        (player, bridge.ok(), refresh_play)
     };
     let observer = Rc::clone(&loading);
     view.connect_load_failed(move |_, _, _, error| {
@@ -412,7 +456,11 @@ fn install_view(
         }
     });
     let observer = Rc::clone(&loading);
-    view.connect_web_process_terminated(move |_, _| observer.failure(Failure::Page));
+    view.connect_web_process_terminated(move |_, _| {
+        if !observer.awaiting_approval.get() {
+            observer.failure(Failure::Page);
+        }
+    });
     let observer = Rc::clone(&loading);
     view.connect_destroy(move |_| {
         if let Some(task) = observer.task.take() {
@@ -434,16 +482,37 @@ fn install_view(
     app.state::<WindowTarget>().opened(own.clone())?;
     let observer = Rc::downgrade(&loading);
     let weak_view = view.downgrade();
+    #[cfg(feature = "service-player")]
+    let revoke_player = std::sync::Arc::downgrade(&player);
+    let revoke_view = weak_view.clone();
+    let revoke_loading = observer.clone();
     let retry_url = own.clone();
-    RETRY_APPROVAL.with_borrow_mut(|retry| {
-        *retry = Some(Box::new(move || {
-            if let Some(observer) = observer.upgrade()
-                && observer.awaiting_approval.get()
-                && let Some(view) = weak_view.upgrade()
-            {
-                observer.begin(&view, &retry_url);
-            }
-        }));
+    APPROVAL_ACTIONS.with_borrow_mut(|actions| {
+        *actions = Some(ApprovalActions {
+            retry: Box::new(move || {
+                if let Some(observer) = observer.upgrade()
+                    && observer.awaiting_approval.get()
+                    && let Some(view) = weak_view.upgrade()
+                {
+                    observer.begin(&view, &retry_url);
+                }
+            }),
+            revoke: Box::new(move || {
+                #[cfg(feature = "service-player")]
+                if let Some(bridge) = &bridge {
+                    bridge.invalidate(true);
+                }
+                #[cfg(feature = "service-player")]
+                if let Some(player) = revoke_player.upgrade() {
+                    player.revoke_approval();
+                }
+                if let Some(loading) = revoke_loading.upgrade()
+                    && let Some(view) = revoke_view.upgrade()
+                {
+                    loading.revoke(&view);
+                }
+            }),
+        });
     });
     let handle = app.clone();
     window.on_window_event(move |event| {
@@ -455,7 +524,7 @@ fn install_view(
             }
         }
         if matches!(event, WindowEvent::Destroyed) {
-            RETRY_APPROVAL.with_borrow_mut(|retry| retry.take());
+            APPROVAL_ACTIONS.with_borrow_mut(|actions| actions.take());
             handle.state::<WindowTarget>().closed(&handle);
         }
     });

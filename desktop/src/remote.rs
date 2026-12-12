@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -22,6 +22,10 @@ use tauri_plugin_dialog::{DialogExt as TauriDialogExt, MessageDialogKind};
 mod desktop_window;
 #[cfg(target_os = "linux")]
 mod dialog;
+#[cfg(any(feature = "service-player", target_os = "macos"))]
+mod ipc;
+#[cfg(all(target_os = "linux", feature = "service-player"))]
+mod ipc_linux;
 #[cfg(target_os = "linux")]
 mod window;
 #[cfg(any(windows, target_os = "macos"))]
@@ -218,6 +222,39 @@ struct OpenTarget {
     url: Url,
     closing: bool,
     reopen: bool,
+    approval: ApprovalLease,
+}
+
+/// An active window's approval. Revocation stays in effect for work that
+/// started in this window, even if the user approves a replacement window.
+#[derive(Clone)]
+pub(crate) struct ApprovalLease(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Default for ApprovalLease {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::watch::channel(false).0))
+    }
+}
+
+impl ApprovalLease {
+    fn is_revoked(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    fn revoke(&self) {
+        self.0.send_replace(true);
+    }
+
+    #[cfg(any(feature = "service-player", target_os = "macos"))]
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.is_revoked(), Failure::Approval.message());
+        Ok(())
+    }
+
+    #[cfg(any(feature = "service-player", target_os = "macos"))]
+    pub(crate) async fn revoked(&self) {
+        let _ = self.0.subscribe().wait_for(|revoked| *revoked).await;
+    }
 }
 
 impl WindowTarget {
@@ -229,8 +266,33 @@ impl WindowTarget {
             url,
             closing: false,
             reopen: false,
+            approval: ApprovalLease::default(),
         });
         Ok(())
+    }
+
+    fn revoke_approval(&self, url: &Url) -> bool {
+        let Ok(mut current) = self.0.lock() else {
+            return false;
+        };
+        let Some(active) = current
+            .as_mut()
+            .filter(|active| url.scheme() == "http" && active.url.origin() == url.origin())
+        else {
+            return false;
+        };
+        active.approval.revoke();
+        active.closing = true;
+        active.reopen = true;
+        true
+    }
+
+    fn approval_revoked(&self) -> bool {
+        self.0.lock().is_ok_and(|target| {
+            target
+                .as_ref()
+                .is_some_and(|active| active.approval.is_revoked())
+        })
     }
 
     fn closing(&self) {
@@ -427,6 +489,38 @@ fn require_approval(app: &AppHandle, url: &Url) -> Result<(), Failure> {
     Ok(())
 }
 
+#[cfg(any(feature = "service-player", target_os = "macos"))]
+pub(crate) fn approval_lease(app: &AppHandle, own: &Url) -> Result<ApprovalLease, Failure> {
+    let lease = app
+        .state::<WindowTarget>()
+        .0
+        .lock()
+        .map_err(|_| Failure::Window)?
+        .as_ref()
+        .filter(|active| active.url.origin() == own.origin())
+        .map(|active| active.approval.clone())
+        .ok_or(Failure::Window)?;
+    require_approval(app, own)?;
+    if lease.is_revoked() {
+        return Err(Failure::Approval);
+    }
+    Ok(lease)
+}
+
+#[cfg(target_os = "linux")]
+fn approval_removed(app: &AppHandle, url: &Url) {
+    if app.state::<WindowTarget>().revoke_approval(url) {
+        window::approval_removed(app);
+    }
+}
+
+fn approval_notice() -> &'static str {
+    language(
+        "Forgetting approval disconnects TorrPlay from this server and stops its TorrPlayer playback.",
+        "Если отозвать разрешение, TorrPlay отключится от этого сервера и остановит воспроизведение в TorrPlayer.",
+    )
+}
+
 fn transport_error(error: reqwest::Error) -> Failure {
     if error.is_timeout() {
         return Failure::Timeout;
@@ -619,11 +713,13 @@ pub(crate) fn storage_smoke_script(own: &Url, view: &str) -> String {
 }
 
 #[cfg(windows)]
-pub(crate) use desktop_window::install_local_menu;
+pub(crate) use desktop_window::install_local_title_bar;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use desktop_window::menu_action;
 #[cfg(target_os = "macos")]
-pub(crate) use desktop_window::{begin_quit, finish_on_quit, install_app_menu};
+pub(crate) use desktop_window::{
+    begin_quit, finish_on_quit, install_app_menu, macos_connection_menu,
+};
 
 #[cfg(test)]
 mod tests {
@@ -747,6 +843,30 @@ mod tests {
         let settings = Preferences::load(&path)?;
         assert_eq!(settings.saved_servers[0].name, "Fixture");
         assert!(!settings.approved(&url));
+        Ok(())
+    }
+
+    #[test]
+    fn forgetting_approval_only_retires_the_matching_window_and_its_lease() -> anyhow::Result<()> {
+        let server = address("http://10.1.2.3:8642").expect("private fixture");
+        let other_port = address("http://10.1.2.3:8643").expect("private fixture");
+        let target = WindowTarget::default();
+        target.opened(server.clone())?;
+        let lease = target.0.lock().unwrap().as_ref().unwrap().approval.clone();
+
+        assert!(!target.revoke_approval(&other_port));
+        assert!(!lease.is_revoked());
+        assert!(target.revoke_approval(&server));
+        assert!(lease.is_revoked());
+        {
+            let window = target.0.lock().unwrap();
+            let active = window.as_ref().unwrap();
+            assert!(active.closing && active.reopen);
+        }
+
+        target.opened(server)?;
+        assert!(!target.approval_revoked());
+        assert!(lease.is_revoked());
         Ok(())
     }
 

@@ -1114,11 +1114,12 @@ peers can supply again.
   the same info hash appears in the backup under another ID. The backup's
   torrents, profiles, and settings replace the current ones. The restored
   records keep their IDs and creation times, so links, content URLs,
-  cursors, and the device profile's resume positions carry over. File progress
-  receives new revisions and outstanding write permits become invalid even
-  when the backup contains the same IDs and positions. A normal restart
-  preserves committed revisions. A failed write returns `internal-error`
-  and leaves the records intact.
+  cursors, and the device profile's resume positions carry over. File
+  progress receives new revisions, so pending saves using pre-restore
+  revisions cannot overwrite restored progress even when the backup has
+  the same IDs and positions. A normal restart preserves committed
+  revisions. A failed write returns `internal-error` and leaves the
+  records intact.
 - In the background, TorrPlay sweeps entries named like torrent IDs,
   including existing orphans. It attempts to remove directories and
   resume bitfields outside the set of torrent IDs the backup records in

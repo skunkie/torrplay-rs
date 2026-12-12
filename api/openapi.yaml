@@ -12,8 +12,8 @@ info:
     docs/api-conventions.md defines the naming, linking, pagination, and error
     conventions every operation follows, including the 401, 403, 405, 406,
     and 421 responses any operation may return. Authentication is off until
-    a password is set; then every operation needs an access token unless
-    its security requirements include the empty one. While it is off, those
+    a password is set. Protected operations accept the credentials declared
+    by their security requirements. While authentication is off, those
     operations answer only clients on a local network (loopback, private,
     and link-local addresses, and the shared address space 100.64.0.0/10),
     and others 403 forbidden, setting the password included.
@@ -4011,6 +4011,125 @@ paths:
         '503':
           $ref: '#/components/responses/EngineUnavailable'
 
+  /api/v1/native-playback-grants:
+    post:
+      operationId: createNativePlaybackGrant
+      summary: Issue a single-use grant for a desktop player handoff
+      description: >-
+        Authorizes one selected video and person profile for exchange with this
+        service. A browser with an API access token can request a grant without
+        resubmitting the password. A passwordless service uses its existing
+        local-network access policy. The grant expires after 30 seconds, can
+        only be exchanged once, and is invalidated when the issuing
+        authorization ends. Send it only to the desktop playback bridge.
+      tags: [Authentication]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NativePlaybackTarget'
+      responses:
+        '200':
+          description: The handoff grant. The response must not be cached.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativePlaybackGrant'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/LifecycleConflict'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
+
+  /api/v1/native-playback-sessions:
+    post:
+      operationId: exchangeNativePlaybackGrant
+      summary: Exchange a grant for a scoped desktop playback credential
+      description: >-
+        Consumes the grant after rechecking the issuing authorization. The
+        resulting bearer credential expires at the earlier of issuer expiry
+        and twelve hours after exchange. Its scope covers the authorized
+        torrent's metadata, video content, preloads, and the selected person
+        profile's progress snapshots and save receipts for that torrent.
+        It also authorizes checking or ending this session. It cannot be used
+        in URLs or to issue credentials. Issuer revocation, a password change,
+        or a restart invalidates the session. A canceled handoff must discard
+        the credential and attempt to end its session.
+      tags: [Authentication]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NativePlaybackExchange'
+      responses:
+        '201':
+          description: The desktop playback session and its scoped bearer credential.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativePlaybackSession'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
+
+  /api/v1/native-playback-sessions/current:
+    get:
+      operationId: checkNativePlaybackSession
+      summary: Check the desktop playback credential's authorization
+      description: >-
+        Requires the native playback bearer credential. This check is safe
+        and does not extend the credential's lifetime.
+      tags: [Authentication]
+      security:
+        - nativePlaybackToken: []
+      responses:
+        '204':
+          description: The desktop playback session is authorized.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    delete:
+      operationId: endNativePlaybackSession
+      summary: End the desktop playback session
+      description: Revokes the native playback bearer credential sent with this request.
+      tags: [Authentication]
+      security:
+        - nativePlaybackToken: []
+      responses:
+        '204':
+          description: The native playback credential was revoked.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
   /api/v1/playback-tokens:
     post:
       operationId: createPlaybackToken
@@ -4150,6 +4269,12 @@ paths:
 
 components:
   securitySchemes:
+    nativePlaybackToken:
+      type: http
+      scheme: bearer
+      description: >-
+        The scoped bearer credential from exchangeNativePlaybackGrant. Its
+        own session, authorized torrent, and person profile limit its scope.
     accessToken:
       type: http
       scheme: bearer
@@ -4747,6 +4872,18 @@ components:
       example: bytes */1073740800
 
   responses:
+    Unauthorized:
+      description: The required credential or single-use grant is missing, expired, consumed, or revoked.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: The caller is outside the service's access policy or the credential lacks the required scope.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
     NotModified:
       description: The representation matches the ETag the client holds.
       headers:
@@ -9155,6 +9292,47 @@ components:
               format: uri-reference
               description: The next page of access tokens, omitted on the last page.
               examples: ['/api/v1/access-tokens?cursor=aedohmgeikmpyhauaaaaaadk2ydeaaaaaaagc5dll42w26tcgzug4zbuojvha5bvpfrti5lmmezww4jxpb2q']
+
+    NativePlaybackTarget:
+      type: object
+      additionalProperties: false
+      required: [torrent_id, file_id, profile_id]
+      properties:
+        torrent_id:
+          type: string
+        file_id:
+          type: string
+        profile_id:
+          type: string
+
+    NativePlaybackGrant:
+      type: object
+      required: [grant]
+      properties:
+        grant:
+          description: Opaque single-use handoff secret.
+          type: string
+
+    NativePlaybackExchange:
+      type: object
+      additionalProperties: false
+      required: [grant]
+      properties:
+        grant:
+          type: string
+
+    NativePlaybackSession:
+      type: object
+      required: [token, target, expires_at]
+      properties:
+        token:
+          description: Bearer credential scoped to this desktop playback session.
+          type: string
+        target:
+          $ref: '#/components/schemas/NativePlaybackTarget'
+        expires_at:
+          type: string
+          format: date-time
 
     PlaybackTokenCreation:
       type: object

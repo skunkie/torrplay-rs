@@ -578,6 +578,13 @@ fn run(startup: Startup) -> anyhow::Result<()> {
                 remote::menu_action(app, event.id().as_ref());
             }
         })
+        .on_window_event(|window, event| {
+            if window.label() == crate::window::MAIN_WINDOW
+                && matches!(event, tauri::WindowEvent::Focused(true))
+            {
+                remote::macos_connection_menu(window.app_handle(), false);
+            }
+        })
         .setup(move |app| {
             let (launches, config, retained) = match startup {
                 Startup::Single(launch, config) => (vec![launch], config, None),

@@ -96,7 +96,7 @@ fn access_token(token: &AccessToken) -> api::AccessToken {
 }
 
 /// Reads a JSON body of at most the JSON limit as an object.
-async fn json_body<E: Engine>(
+pub(crate) async fn json_body<E: Engine>(
     app: &App<E>,
     headers: &HeaderMap,
     body: Body,
@@ -282,6 +282,10 @@ pub(crate) async fn set_password<E: Engine>(
         .await
         .map_err(store_failed)?;
     app.credentials().set_password(hash, now);
+    app.native_playback
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
     if revoke {
         app.credentials().remove_tokens();
     }
@@ -316,6 +320,10 @@ pub(crate) async fn delete_password<E: Engine>(
         .await
         .map_err(store_failed)?;
     app.credentials().remove_password(key);
+    app.native_playback
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
     tracing::info!("the password was removed; authentication is off");
     Ok(StatusCode::NO_CONTENT.into_response())
 }

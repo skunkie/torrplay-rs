@@ -103,6 +103,7 @@ pub struct App<E> {
     restoring: AtomicBool,
     shutting_down: AtomicBool,
     credentials: Credentials,
+    pub(crate) native_playback: Mutex<crate::native_playback::Sessions>,
     /// Serializes changes to the credentials and password checks, so one
     /// password is hashed at a time.
     credential_writes: tokio::sync::Mutex<()>,
@@ -226,6 +227,7 @@ impl<E: Engine> App<E> {
             restoring: AtomicBool::new(true),
             shutting_down: AtomicBool::new(false),
             credentials: Credentials::empty(),
+            native_playback: Mutex::default(),
             credential_writes: tokio::sync::Mutex::new(()),
             limiter: Mutex::new(AttemptLimiter::default()),
             allowed_hosts: AllowedHosts::default(),

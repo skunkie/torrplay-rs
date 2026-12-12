@@ -35,7 +35,8 @@ interface Options {
 }
 
 type Choice =
-  | { action: "options" | "pick_application" | "clear_application" | "invalidate" }
+  | { action: "options" | "pick_application" | "clear_application" }
+  | { action: "invalidate"; sign_out?: boolean }
   | { action: "set"; player: Player }
   | { action: "set_torrplayer_buffer"; preset: TorrPlayerBuffer }
   | { action: "stop"; stopped_installed: boolean }
@@ -65,6 +66,7 @@ interface PlayTarget {
 interface LaunchPreparation {
   begin: () => Promise<void>;
   finish: () => Promise<void>;
+  desktop?: { skip: () => void; cancel: () => void };
 }
 
 export type PlaybackHandoff = (
@@ -91,9 +93,111 @@ declare global {
 export interface ExternalPreparation {
   torrentId: string;
   fileId: string;
-  preload: PlaybackPreload;
+  preload: Pick<PlaybackPreload, "current" | "skip">;
   cancel: () => void;
 }
+
+function remoteChoice() {
+  let available = false;
+  const found = () => (available = true);
+  window.addEventListener("torrplay-remote-player-ready", found, { once: true });
+  window.dispatchEvent(new Event("torrplay-remote-player-discover"));
+  window.removeEventListener("torrplay-remote-player-ready", found);
+  if (!available) return;
+
+  let request = 0;
+  const send = <T>(command: Record<string, unknown>): Promise<T> => {
+    const id = ++request;
+    return new Promise((resolve, reject) => {
+      const stop = () => window.removeEventListener("torrplay-remote-player-response", receive);
+      const timer = setTimeout(
+        () => {
+          stop();
+          reject(new Error("Remote player request timed out"));
+        },
+        command.action === "stop" ? 23_000 : 12_000,
+      );
+      const receive = (event: Event) => {
+        const reply = JSON.parse((event as CustomEvent<string>).detail) as {
+          id: number;
+          ok: boolean;
+          value: T;
+        };
+        if (reply.id !== id) return;
+        clearTimeout(timer);
+        stop();
+        if (reply.ok) resolve(reply.value);
+        else reject(new Error("Remote player request was rejected"));
+      };
+      window.addEventListener("torrplay-remote-player-response", receive);
+      window.dispatchEvent(
+        new CustomEvent("torrplay-remote-player-request", {
+          detail: JSON.stringify({ id, ...command }),
+        }),
+      );
+    });
+  };
+  const invoke: InvokeChoice = async (choice, before) => {
+    if (choice.action === "options" || choice.action === "set" || choice.action === "stop") {
+      return send<Options>(choice);
+    }
+    if (choice.action === "invalidate") {
+      return send<Options>({ action: "invalidate", sign_out: choice.sign_out ?? false });
+    }
+    if (choice.action !== "launch") return send<Options>({ action: "options" });
+    if (choice.player === "built_in") {
+      await before?.();
+      await send({ action: "stop" });
+      return send<Options>({ action: "options" });
+    }
+    const { credential, ...target } = choice.target;
+    const http = createHttp({ token: () => credential, unauthorized: () => {} });
+    const { grant } = unwrap(await http.POST("/api/v1/native-playback-grants", { body: target }));
+    const { reservation } = await send<{ reservation: number }>({ action: "reserve", grant });
+    const operation = (action: string) => ({ action, reservation });
+    let canceled = false;
+    const cancel = () => {
+      canceled = true;
+      void send(operation("cancel")).catch(() => {});
+    };
+    const preparation: LaunchPreparation = {
+      begin: async () => {
+        await send(operation("prepare"));
+      },
+      finish: async () => {
+        const deadline = performance.now() + 135_000;
+        while (!canceled && performance.now() < deadline) {
+          const status = await send<{ active: boolean; started: boolean }>(operation("status"));
+          if (status.started) return;
+          if (!status.active) throw new Error("Remote playback stopped before launch");
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        throw new Error("Remote playback did not start");
+      },
+      desktop: {
+        skip: () => {
+          void send(operation("skip")).catch(() => {});
+        },
+        cancel,
+      },
+    };
+    try {
+      if (before) await before(false, preparation);
+      else {
+        await preparation.begin();
+        await preparation.finish();
+      }
+    } catch (error) {
+      cancel();
+      throw error;
+    }
+    return send<Options>({ action: "options" });
+  };
+  return Object.assign(invoke, { playbackAction: () => invoke });
+}
+
+const remotePlayback = !demo && !window.__TORRPLAY_PLAYER_CHOICE__ ? remoteChoice() : undefined;
+if (remotePlayback) window.__TORRPLAY_PLAYER_CHOICE__ = remotePlayback;
 
 export const playerChoice = $state({
   supported: !demo && typeof window.__TORRPLAY_PLAYER_CHOICE__ === "function",
@@ -254,6 +358,7 @@ export function saveBuiltIn(
   file_id: string,
   sample: Sample,
   visit: number,
+  progress?: { viewed: boolean },
 ): void {
   const profile_id = profiles.current?.id;
   const credential = session.token;
@@ -273,17 +378,29 @@ export function saveBuiltIn(
     )
       return;
     try {
-      await window.__TORRPLAY_PLAYER_CHOICE__?.({
-        action: "save_built_in",
-        visit,
-        target: { profile_id, torrent_id, file_id, credential },
-        terminal: sample.position >= sample.duration,
-        sample: {
-          position_seconds: sample.position,
-          duration_seconds: sample.duration,
-          viewed: false,
-        },
-      });
+      const target = { profile_id, torrent_id, file_id };
+      const update = {
+        position_seconds: sample.position,
+        duration_seconds: sample.duration,
+        viewed: progress?.viewed ?? false,
+      };
+      if (remotePlayback) {
+        const http = createHttp({
+          baseUrl: window.location.origin,
+          token: () => credential,
+          unauthorized: () => {},
+        });
+        const saved = await httpBackend(http).setProgress(profile_id, torrent_id, file_id, update);
+        if (progress) progress.viewed = saved.viewed;
+      } else {
+        await window.__TORRPLAY_PLAYER_CHOICE__?.({
+          action: "save_built_in",
+          visit,
+          target: { ...target, credential },
+          terminal: sample.position >= sample.duration,
+          sample: update,
+        });
+      }
       playerChoice.unconfirmed = false;
     } catch {
       playerChoice.unconfirmed = true;
@@ -456,6 +573,32 @@ export function explicitPlayback(
   ): Promise<void> {
     await preparation.begin();
     if (!sameAction()) throw new Error("Playback request changed");
+    if (preparation.desktop) {
+      const desktop = preparation.desktop;
+      const cancel = () => {
+        dismissed = true;
+        desktop.cancel();
+      };
+      cancelStalePreparation = () => {
+        if (!sameAction()) cancel();
+      };
+      window.addEventListener("pagehide", cancel);
+      playerChoice.preparing = {
+        torrentId: playTarget.torrent_id,
+        fileId: playTarget.file_id,
+        preload: { current: undefined, skip: desktop.skip },
+        cancel,
+      };
+      try {
+        await preparation.finish();
+        preparedForDispatch = true;
+      } finally {
+        window.removeEventListener("pagehide", cancel);
+        cancelStalePreparation = undefined;
+        playerChoice.preparing = undefined;
+      }
+      return;
+    }
     // Capture the original credential so even late cancellation goes to the same server and identity.
     const { torrent_id, file_id } = playTarget;
     const http = createHttp({
@@ -547,12 +690,15 @@ export function explicitPlayback(
 }
 
 /** Stop playback under the old identity before mutating credentials. */
-export async function changePlaybackIdentity<T>(change: () => Promise<T>): Promise<T> {
+export async function changePlaybackIdentity<T>(
+  change: () => Promise<T>,
+  signOut = false,
+): Promise<T> {
   if (!playerChoice.supported) return change();
   selection = undefined;
   playerChoice.changingIdentity = true;
   const next = identityChanges.then(async () => {
-    await updateChoice({ action: "invalidate" });
+    await updateChoice({ action: "invalidate", sign_out: signOut });
     return change();
   });
   const settled = next.then(

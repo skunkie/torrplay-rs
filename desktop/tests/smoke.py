@@ -309,7 +309,9 @@ for _ in range(30):
                 if len(sys.argv) == 2:
                     if find(window, lambda item: (item.get_name() or "").startswith(sys.argv[1]), 6):
                         raise SystemExit(0)
-                elif not sys.argv[1] or window.get_name() == sys.argv[1]:
+                elif (not sys.argv[1] or window.get_name() == sys.argv[1]
+                      or (sys.argv[1].startswith(("http://", "https://"))
+                          and (window.get_name() or "").startswith(sys.argv[1] + " ("))):
                     button = find(window, lambda item: item.get_role() in (
                                       Atspi.Role.PUSH_BUTTON, Atspi.Role.TOGGLE_BUTTON)
                                   and item.get_name() in sys.argv[2:]

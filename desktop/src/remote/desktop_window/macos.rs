@@ -19,14 +19,18 @@ use objc2_foundation::{
     NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSString, NSURL, NSURLRequest,
 };
 use objc2_web_kit::{
-    WKBackForwardListItem, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
-    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType,
-    WKWebView,
+    WKBackForwardListItem, WKContentWorld, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKScriptMessage, WKScriptMessageHandler,
+    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
 };
 use tauri::{Url, Window};
 use wry::WebViewExtMacOS;
 
 use super::{Failure, allowed_page, current, tell_browser};
+
+const PLAYER_WORLD: &str = "torrplay-remote-player";
+const PLAYER_HANDLER: &str = "torrplayRemotePlayer";
 
 pub(super) fn isolated_view() -> wry::WebViewBuilder<'static> {
     use wry::WebViewBuilderExtDarwin as _;
@@ -66,6 +70,24 @@ define_class!(
     struct RemoteDelegate;
 
     unsafe impl NSObjectProtocol for RemoteDelegate {}
+
+    unsafe impl WKScriptMessageHandler for RemoteDelegate {
+        unsafe fn userContentController_didReceiveScriptMessage(
+            &self,
+            _controller: &WKUserContentController,
+            message: &WKScriptMessage,
+        ) {
+            let frame = unsafe { message.frameInfo() };
+            if !unsafe { frame.isMainFrame() } {
+                return;
+            }
+            let Some(remote) = current().filter(|remote| remote.window.label() == self.ivars().window.label()) else { return };
+            let Some(url) = (unsafe { frame.request() }).URL().and_then(|url| url.absoluteString()) else { return };
+            if let Ok(body) = unsafe { message.body() }.downcast::<NSString>() {
+                remote.dispatch_ipc(&url.to_string(), &body.to_string());
+            }
+        }
+    }
 
     impl RemoteDelegate {
         #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
@@ -280,6 +302,21 @@ impl Observer {
         let object: &NSObject = view.as_ref();
         unsafe {
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            let controller = view.configuration().userContentController();
+            let world = WKContentWorld::worldWithName(&NSString::from_str(PLAYER_WORLD), mtm);
+            let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                mtm.alloc(),
+                &NSString::from_str(super::super::ipc::WEBKIT_SCRIPT),
+                WKUserScriptInjectionTime::AtDocumentStart,
+                true,
+                &world,
+            );
+            controller.addScriptMessageHandler_contentWorld_name(
+                ProtocolObject::from_ref(&*delegate),
+                &world,
+                &NSString::from_str(PLAYER_HANDLER),
+            );
+            controller.addUserScript(&script);
             object.addObserver_forKeyPath_options_context(
                 &delegate,
                 &NSString::from_str("URL"),
@@ -320,6 +357,16 @@ impl Drop for Observer {
         // This is the same live observer and key registered in install.
         unsafe {
             self.view.setNavigationDelegate(None);
+            self.view
+                .configuration()
+                .userContentController()
+                .removeScriptMessageHandlerForName_contentWorld(
+                    &NSString::from_str(PLAYER_HANDLER),
+                    &WKContentWorld::worldWithName(
+                        &NSString::from_str(PLAYER_WORLD),
+                        self.view.mtm(),
+                    ),
+                );
             object.removeObserver_forKeyPath(&self.delegate, &NSString::from_str("URL"));
         }
     }

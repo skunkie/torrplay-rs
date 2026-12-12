@@ -25,11 +25,11 @@ unencrypted connection**, then click **Connect** again. You can also pass
 remembers approval for that address and port. Use **Forget HTTP approval**
 in the dialog to revoke it.
 
-For a video on a remote server, pause the built-in player and let it save
-your position. If TorrPlayer is installed, choose **File → Play in
-TorrPlayer** and select a person profile. TorrPlayer resumes from that
-profile's saved position and saves progress to the same server. It may
-ask you to sign in separately from the browser view.
+If TorrPlayer is installed, open a video on the remote server, choose
+**TorrPlayer** from **Choose player**, then select **Play** or **Resume**.
+TorrPlayer uses the profile and sign-in already active in the remote
+window. It resumes from that profile's saved position and saves progress
+to the same server.
 
 <!-- include: remote-server-safety.md -->
 

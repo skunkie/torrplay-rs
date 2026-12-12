@@ -489,3 +489,22 @@ it("does not read the build on the sign-in page, which has no credential yet", a
   await tick();
   expect(getSystem).not.toHaveBeenCalled();
 });
+
+it("keeps language and theme available on sign-in and shows Settings after sign-in", async () => {
+  navigate("/sign-in");
+  render(App, { backend: backend() });
+
+  const popover = document.getElementById("app-menu");
+  if (!popover) throw new Error("Missing app menu");
+  const menu = within(popover);
+  expect(menu.getByRole("combobox", { name: en.nav.language, hidden: true })).toBeInTheDocument();
+  expect(menu.getByRole("combobox", { name: en.nav.theme, hidden: true })).toBeInTheDocument();
+  expect(menu.queryByRole("link", { name: en.settings.title, hidden: true })).toBeNull();
+
+  signIn({ secret: "tpa_secret", id: "tok_1" });
+  navigate(homePath);
+  expect(await menu.findByRole("link", { name: en.settings.title, hidden: true })).toHaveAttribute(
+    "href",
+    settingsPath(),
+  );
+});

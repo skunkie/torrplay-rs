@@ -1810,6 +1810,19 @@ pub struct PasswordLinks {
     #[serde(rename = "self")]
     pub self_field: String,
 }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NativePlaybackSession {
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub target: NativePlaybackTarget,
+    ///Bearer credential scoped to this desktop playback session.
+    pub token: String,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NativePlaybackTarget {
+    pub file_id: String,
+    pub profile_id: String,
+    pub torrent_id: String,
+}
 ///A page of log records, newest first.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LogRecordPage {
@@ -2734,6 +2747,15 @@ pub struct AccessTokenLinks {
     ///This access token.
     #[serde(rename = "self")]
     pub self_field: String,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NativePlaybackExchange {
+    pub grant: String,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NativePlaybackGrant {
+    ///Opaque single-use handoff secret.
+    pub grant: String,
 }
 ///A signed playback token, which the server does not store.
 #[derive(Debug, Clone, Deserialize, Serialize)]

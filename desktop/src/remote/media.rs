@@ -28,7 +28,13 @@ pub(crate) struct RemoteMedia {
 }
 
 impl RemoteMedia {
-    pub(crate) fn start(upstream: Url, client: Client, credential: Option<String>) -> Result<Self> {
+    pub(crate) fn start(
+        upstream: Url,
+        client: Client,
+        credential: Option<String>,
+        approval: super::ApprovalLease,
+    ) -> Result<Self> {
+        approval.check()?;
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
         #[cfg(windows)]
         crate::service_playback::exclusive_address(&socket)?;
@@ -47,8 +53,15 @@ impl RemoteMedia {
             credential,
             host,
             path,
+            approval: approval.clone(),
         });
-        let task = tokio::spawn(serve(listener, relay));
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = approval.revoked() => {},
+                () = serve(listener, relay) => {},
+            }
+        });
         Ok(Self { url, task })
     }
 
@@ -69,6 +82,7 @@ struct Relay {
     credential: Option<String>,
     host: String,
     path: String,
+    approval: super::ApprovalLease,
 }
 
 const REQUEST_HEADERS: &[header::HeaderName] = &[
@@ -116,6 +130,7 @@ impl Relay {
                 upstream = upstream.header(header, value);
             }
         }
+        self.approval.check()?;
         let response = upstream.send().await?;
         ensure!(
             matches!(

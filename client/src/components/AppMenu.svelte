@@ -19,9 +19,10 @@ SPDX-License-Identifier: MIT
   interface Props {
     /** Whether the button sits on a hero, which is dark in both themes. */
     overHero?: boolean;
+    showSettings?: boolean;
   }
 
-  let { overHero = false }: Props = $props();
+  let { overHero = false, showSettings = true }: Props = $props();
 
   /** How long signing out waits for the server to revoke the token. */
   const REVOKE_WAIT_MS = 3000;
@@ -63,7 +64,7 @@ SPDX-License-Identifier: MIT
       resetProfiles();
       navigate(signInPath);
     };
-    await changePlaybackIdentity(revoke).catch(revoke);
+    await changePlaybackIdentity(revoke, true).catch(revoke);
   }
 </script>
 
@@ -143,13 +144,15 @@ SPDX-License-Identifier: MIT
       class="field bg-surface font-normal"
     />
   </div>
-  <a
-    href={settingsPath()}
-    class="btn btn-secondary"
-    onclick={() => document.getElementById("app-menu")?.hidePopover()}
-  >
-    {t().settings.title}
-  </a>
+  {#if showSettings}
+    <a
+      href={settingsPath()}
+      class="btn btn-secondary"
+      onclick={() => document.getElementById("app-menu")?.hidePopover()}
+    >
+      {t().settings.title}
+    </a>
+  {/if}
   {#if demo}
     <button
       type="button"

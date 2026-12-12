@@ -311,8 +311,8 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
         Some(players) => builder.initialization_script(players.initialization_script()),
         None => builder,
     };
-    #[cfg(target_os = "linux")]
-    // GTK must attach the title bar before showing the native window.
+    #[cfg(any(target_os = "linux", all(windows, feature = "client")))]
+    // The shell attaches the title bar before showing the window.
     let builder = builder.visible(false);
     let window = builder.build().context("opening the window")?;
     let handle = app.clone();
@@ -322,8 +322,9 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
         }
     });
     #[cfg(all(windows, feature = "client"))]
-    if let Err(error) = crate::remote::install_local_menu(&window) {
-        tracing::warn!(%error, "could not install the server menu");
+    if let Err(error) = crate::remote::install_local_title_bar(&window) {
+        tracing::warn!(%error, "could not install the Windows title bar");
+        window.show()?;
     }
 
     let dragged = window.clone();

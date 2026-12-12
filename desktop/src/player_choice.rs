@@ -63,12 +63,15 @@ impl TorrPlayerBuffer {
 }
 
 const PREFERENCES_FORMAT: u32 = 1;
+static PREFERENCE_FILE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Preferences {
     format_version: u32,
     player: Player,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    remote_players: HashMap<String, Player>,
     application_id: Option<String>,
     #[serde(default)]
     torrplayer_buffer: TorrPlayerBuffer,
@@ -81,6 +84,7 @@ impl Default for Preferences {
         Self {
             format_version: PREFERENCES_FORMAT,
             player: Player::default(),
+            remote_players: HashMap::new(),
             application_id: None,
             torrplayer_buffer: TorrPlayerBuffer::default(),
             revision: 0,
@@ -105,6 +109,64 @@ impl Preferences {
         );
         Ok(preferences)
     }
+}
+
+#[cfg(any(feature = "service-player", target_os = "macos"))]
+pub(crate) fn remote_preference(
+    app: &AppHandle,
+    origin: &str,
+    player: Option<Player>,
+) -> Result<Player> {
+    let path = app.path().app_config_dir()?.join("player.json");
+    let _file = PREFERENCE_FILE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("player settings are unavailable"))?;
+    let mut preferences = Preferences::load(&path)?;
+    if let Some(player) = player {
+        ensure!(
+            player != Player::Installed,
+            "installed players are unavailable remotely"
+        );
+        preferences.remote_players.insert(origin.to_owned(), player);
+        write_preferences(
+            &path,
+            &preferences,
+            #[cfg(unix)]
+            File::sync_all,
+        )?;
+    }
+    Ok(
+        match preferences
+            .remote_players
+            .get(origin)
+            .copied()
+            .unwrap_or(preferences.player)
+        {
+            Player::Torrplay if configured_player().is_some() => Player::Torrplay,
+            _ => Player::BuiltIn,
+        },
+    )
+}
+
+fn write_preferences(
+    path: &Path,
+    preferences: &Preferences,
+    #[cfg(unix)] sync_directory: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<()> {
+    let directory = path.parent().context("locating player settings")?;
+    fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    let directory_handle =
+        File::open(directory).context("opening the player settings directory")?;
+    let file = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(file.as_file(), preferences)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    #[cfg(unix)]
+    if let Err(error) = sync_directory(&directory_handle) {
+        tracing::warn!(%error, "player settings were updated but their directory could not be synced");
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -897,22 +959,17 @@ impl NativePlayers {
         preferences: &Preferences,
         #[cfg(unix)] sync_directory: impl FnOnce(&File) -> std::io::Result<()>,
     ) -> Result<()> {
-        let directory = self.settings.parent().context("locating player settings")?;
-        fs::create_dir_all(directory)?;
-        #[cfg(unix)]
-        let directory_handle =
-            File::open(directory).context("opening the player settings directory")?;
-        let file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(file.as_file(), preferences)?;
-        file.as_file().sync_all()?;
-        file.persist(&self.settings)?;
-        // The new file is already visible. Publish the same preferences in
-        // memory even if the rename cannot be confirmed durable.
-        #[cfg(unix)]
-        if let Err(error) = sync_directory(&directory_handle) {
-            tracing::warn!(%error, "player settings were updated but their directory could not be synced");
-        }
-        Ok(())
+        let _file = PREFERENCE_FILE
+            .lock()
+            .map_err(|_| anyhow::anyhow!("player settings are unavailable"))?;
+        let mut next = preferences.clone();
+        next.remote_players = Preferences::load(&self.settings)?.remote_players;
+        write_preferences(
+            &self.settings,
+            &next,
+            #[cfg(unix)]
+            sync_directory,
+        )
     }
 
     fn preferences(&self) -> Result<MutexGuard<'_, Preferences>> {
@@ -1625,6 +1682,7 @@ impl NativePlayers {
                                 action: stop,
                                 focus: focus_requests,
                                 ready: report,
+                                allow_startup_recovery: true,
                                 unconfirmed,
                                 authority,
                             },

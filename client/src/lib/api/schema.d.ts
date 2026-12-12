@@ -1177,6 +1177,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/native-playback-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Issue a single-use grant for a desktop player handoff
+         * @description Authorizes one selected video and person profile for exchange with this service. A browser with an API access token can request a grant without resubmitting the password. A passwordless service uses its existing local-network access policy. The grant expires after 30 seconds, can only be exchanged once, and is invalidated when the issuing authorization ends. Send it only to the desktop playback bridge.
+         */
+        post: operations["createNativePlaybackGrant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-playback-sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange a grant for a scoped desktop playback credential
+         * @description Consumes the grant after rechecking the issuing authorization. The resulting bearer credential expires at the earlier of issuer expiry and twelve hours after exchange. Its scope covers the authorized torrent's metadata, video content, preloads, and the selected person profile's progress snapshots and save receipts for that torrent. It also authorizes checking or ending this session. It cannot be used in URLs or to issue credentials. Issuer revocation, a password change, or a restart invalidates the session. A canceled handoff must discard the credential and attempt to end its session.
+         */
+        post: operations["exchangeNativePlaybackGrant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-playback-sessions/current": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Check the desktop playback credential's authorization
+         * @description Requires the native playback bearer credential. This check is safe and does not extend the credential's lifetime.
+         */
+        get: operations["checkNativePlaybackSession"];
+        put?: never;
+        post?: never;
+        /**
+         * End the desktop playback session
+         * @description Revokes the native playback bearer credential sent with this request.
+         */
+        delete: operations["endNativePlaybackSession"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/playback-tokens": {
         parameters: {
             query?: never;
@@ -4202,6 +4266,25 @@ export interface components {
                 next?: string;
             };
         };
+        NativePlaybackTarget: {
+            torrent_id: string;
+            file_id: string;
+            profile_id: string;
+        };
+        NativePlaybackGrant: {
+            /** @description Opaque single-use handoff secret. */
+            grant: string;
+        };
+        NativePlaybackExchange: {
+            grant: string;
+        };
+        NativePlaybackSession: {
+            /** @description Bearer credential scoped to this desktop playback session. */
+            token: string;
+            target: components["schemas"]["NativePlaybackTarget"];
+            /** Format: date-time */
+            expires_at: string;
+        };
         /** @description The scope and lifetime of a playback token to issue. */
         PlaybackTokenCreation: {
             /**
@@ -4248,6 +4331,24 @@ export interface components {
         };
     };
     responses: {
+        /** @description The required credential or single-use grant is missing, expired, consumed, or revoked. */
+        Unauthorized: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description The caller is outside the service's access policy or the credential lacks the required scope. */
+        Forbidden: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
         /** @description The representation matches the ETag the client holds. */
         NotModified: {
             headers: {
@@ -7811,6 +7912,108 @@ export interface operations {
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    createNativePlaybackGrant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NativePlaybackTarget"];
+            };
+        };
+        responses: {
+            /** @description The handoff grant. The response must not be cached. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativePlaybackGrant"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["LifecycleConflict"];
+            503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    exchangeNativePlaybackGrant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NativePlaybackExchange"];
+            };
+        };
+        responses: {
+            /** @description The desktop playback session and its scoped bearer credential. */
+            201: {
+                headers: {
+                    Location: components["headers"]["Location"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativePlaybackSession"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    checkNativePlaybackSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The desktop playback session is authorized. */
+            204: {
+                headers: {
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    endNativePlaybackSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The native playback credential was revoked. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
         };
     };
     createPlaybackToken: {

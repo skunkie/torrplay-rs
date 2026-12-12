@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -27,6 +28,102 @@ TOK_ID = "atk_" + "f" * 26
 PRELOAD_ID = "prl_" + "h" * 26
 SECRET = "tpa_" + "g" * 52
 PASSWORD = "invented password"
+GRANTS = "/api/v1/native-playback-grants"
+SESSIONS = "/api/v1/native-playback-sessions"
+CURRENT_SESSION = SESSIONS + "/current"
+GRANT = "tpg_" + "j" * 52
+NATIVE_SECRET = "tpn_" + "k" * 52
+
+
+def remote_player_page(hold_final_save):
+    # The fixture represents a page that is already signed in with a person
+    # profile selected. Native calls must use the exchanged credential.
+    target = json.dumps(dict(profile_id=PROFILES[1], torrent_id=TORRENT, file_id=FILES[0]))
+    request_stop = """
+async function stopWhenRequested() {
+  const response = await fetch("/remote-play-should-stop");
+  if (await response.json()) {
+    await native({ action: "stop" });
+    await fetch("/remote-play-stop-ack");
+  } else setTimeout(() => stopWhenRequested().catch(error), 100);
+}
+stopWhenRequested().catch(error);
+""" if hold_final_save else ""
+    return f"""
+<button id="remote-play" disabled>Play in TorrPlayer</button>
+<script>
+const play = document.querySelector("#remote-play");
+let request = 0;
+function native(command) {{
+  return new Promise((resolve, reject) => {{
+    const id = ++request;
+    const stop = () => window.removeEventListener("torrplay-remote-player-response", receive);
+    const timer = setTimeout(() => {{
+      stop();
+      reject(new Error("native response timed out: " + command.action));
+    }}, 12000);
+    function receive(event) {{
+      const reply = JSON.parse(event.detail);
+      if (reply.id !== id) return;
+      clearTimeout(timer);
+      stop();
+      if (reply.ok) resolve(reply.value);
+      else reject(new Error("native action was rejected: " + command.action));
+    }}
+    window.addEventListener("torrplay-remote-player-response", receive);
+    window.dispatchEvent(new CustomEvent("torrplay-remote-player-request", {{
+      detail: JSON.stringify({{ id, ...command }}),
+    }}));
+  }});
+}}
+const error = (failure) => fetch("/remote-play-error?" + encodeURIComponent(failure.message));
+async function waitForClose() {{
+  const options = await native({{ action: "options" }});
+  if (options.external) setTimeout(() => waitForClose().catch(error), 250);
+  else {{
+    play.disabled = false;
+    await fetch("/remote-play-released");
+  }}
+}}
+if (bridge) {{
+  native({{ action: "options" }}).then(options => {{
+    if (options.torrplay) {{
+      play.disabled = false;
+      return fetch("/remote-play-ready");
+    }}
+  }}).catch(error);
+  play.onclick = async () => {{
+    play.disabled = true;
+    try {{
+      const response = await fetch({json.dumps(GRANTS)}, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json", Authorization: "Bearer {SECRET}" }},
+        body: JSON.stringify({target}),
+      }});
+      if (!response.ok) throw new Error("grant request returned " + response.status);
+      const {{ grant }} = await response.json();
+      const {{ reservation }} = await native({{ action: "reserve", grant }});
+      await native({{ action: "prepare", reservation }});
+      const deadline = performance.now() + 30000;
+      while (performance.now() < deadline) {{
+        const status = await native({{ action: "status", reservation }});
+        if (status.started) {{
+          await fetch("/remote-play-started");
+          await waitForClose();
+          return;
+        }}
+        if (!status.active) throw new Error("TorrPlayer stopped before launch");
+        await fetch("/remote-play-pending");
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }}
+      throw new Error("TorrPlayer did not become ready");
+    }} catch (failure) {{
+      await error(failure);
+    }}
+  }};
+}}
+{request_stop}
+</script>"""
 
 
 def links(*keys):
@@ -62,13 +159,22 @@ def save_receipt(path, parent, revision, sample, applied):
 
 class Fixture:
     def __init__(self, entry, media=None, cold_switch=False, page_status=200, late_navigation=False,
-                 blocked_frame=False, delayed_preload=False):
+                 blocked_frame=False, delayed_preload=False, hold_final_save=False,
+                 caption_keyboard=False):
         self.entry = entry
         self.probed = threading.Event()
         self.media = MEDIA if media is None else media
         self.extension = "mp4" if media is None else "webm"
         self.browser = None
         self.frame_browser = None
+        self.play_control_ready = threading.Event()
+        self.play_control_released = threading.Event()
+        self.play_control_started = threading.Event()
+        self.play_pending_polls = 0
+        self.stop_requested = False
+        self.stop_ack = threading.Event()
+        self.final_save_received = threading.Event()
+        self.final_save_release = threading.Event() if hold_final_save else None
         self.changes = []
         self.requests = []
         self.positions = [progress(0, 17, True), progress(1, 41)]
@@ -79,9 +185,11 @@ class Fixture:
         self.dropped_save_receipt_read = threading.Event()
         self.next_revision = 10
         self.requested_profiles = False
-        self.profile_reply = None
         self.signed_in = False
         self.revoked = False
+        self.pending_grant = False
+        self.native_session = False
+        self.exchanges = 0
         self.conflict_requested = False
         self.conflict_position = None
         self.refuse_progress = False
@@ -89,6 +197,7 @@ class Fixture:
         self.cold_switch = cold_switch
         self.waiting_for_preload = False
         self.page_status = page_status
+        self.caption_keyboard = caption_keyboard
         self.late_navigation = late_navigation
         self.navigate_to_rejected_watch = False
         self.block_completion_journal = None
@@ -145,8 +254,8 @@ class Fixture:
                     return self.send(b"<!doctype html><title>Unavailable</title>", 404, "text/html")
                 if path == "/smoke-navigation" and fixture.late_navigation:
                     return self.send(fixture.navigate_to_rejected_watch)
-                if path in ("/", "/ipc-frame"):
-                    top = path == "/"
+                if path in ("/", WATCH[0], "/ipc-frame"):
+                    top = path != "/ipc-frame"
                     frame = "top" if top else "frame"
                     watch = f'history.pushState(null, "", {json.dumps(WATCH[0])});' if top else ""
                     unavailable = f'<a href="{WATCH[1]}">Unavailable page</a>' if top and fixture.late_navigation else ""
@@ -167,33 +276,78 @@ setTimeout(poll, 100);
                     script = f"""<!doctype html><title>Playback fixture</title>
 <script>
 {watch}
-const probe = {json.dumps(f"remote playback smoke from {frame}")};
-function send(receiver) {{
-  try {{ receiver?.postMessage(probe); }} catch {{ /* The runtime can reject delivery. */ }}
-}}
-const wk = window.webkit?.messageHandlers?.ipc;
+let bridge = false;
+window.addEventListener("torrplay-remote-player-ready", () => bridge = true, {{ once: true }});
+window.dispatchEvent(new Event("torrplay-remote-player-discover"));
 const transports = {{
+  bridge,
   tauri: !!window.__TAURI_INTERNALS__,
   wry: !!window.ipc,
-  webkit: !!wk,
-  webview2: !!window.chrome?.webview?.postMessage,
+  webkit: !!window.webkit?.messageHandlers?.ipc,
+  privileged: !!window.webkit?.messageHandlers?.torrplayRemotePlayer,
 }};
-send(window.ipc);
-send(wk);
-send(window.chrome?.webview);
 fetch('/transport/{frame}?' + new URLSearchParams(transports));
 {frame_barrier}
 {navigation}
 </script>
+{'<button type="button">First caption keyboard test target</button>' if top and fixture.caption_keyboard else ''}
+{remote_player_page(fixture.final_save_release is not None) if top else ''}
 { '<iframe src="/ipc-frame" title="IPC isolation probe"></iframe>' if top else '' }
 { '<iframe src="/blocked-frame"></iframe>' if top and fixture.blocked_frame else '' }
-{unavailable}"""
+{unavailable}
+{'<button type="button">Last caption keyboard test target</button>' if top and fixture.caption_keyboard else ''}"""
                     return self.send(script.encode(), fixture.page_status if top else 200, "text/html")
                 if path == "/transport/top":
                     fixture.browser = urlsplit(self.path).query
                     return self.send(b"", 204)
                 if path == "/transport/frame":
                     fixture.frame_browser = urlsplit(self.path).query
+                    return self.send(b"", 204)
+                if path == "/remote-play-error":
+                    if not fixture.revoked:
+                        fixture.errors.append(f"remote page handoff failed: {urlsplit(self.path).query}")
+                    return self.send(b"", 204)
+                if path == "/remote-play-ready":
+                    fixture.play_control_ready.set()
+                    return self.send(b"", 204)
+                if path == "/remote-play-released":
+                    fixture.play_control_released.set()
+                    return self.send(b"", 204)
+                if path == "/remote-play-started":
+                    fixture.play_control_started.set()
+                    return self.send(b"", 204)
+                if path == "/remote-play-pending":
+                    fixture.play_pending_polls += 1
+                    return self.send(b"", 204)
+                if path == "/remote-play-should-stop":
+                    return self.send(fixture.stop_requested)
+                if path == "/remote-play-stop-ack":
+                    fixture.stop_ack.set()
+                    return self.send(b"", 204)
+                if path == GRANTS and method == "POST":
+                    assert auth == f"Bearer {SECRET}" and not fixture.pending_grant
+                    assert body == dict(profile_id=PROFILES[1], torrent_id=TORRENT, file_id=FILES[0])
+                    fixture.pending_grant = True
+                    return self.send(dict(grant=GRANT))
+                if path == SESSIONS and method == "POST":
+                    assert not auth and body == dict(grant=GRANT) and fixture.pending_grant
+                    fixture.pending_grant = False
+                    fixture.native_session = True
+                    fixture.revoked = False
+                    fixture.exchanges += 1
+                    return self.send(dict(
+                        token=NATIVE_SECRET, target=dict(
+                            profile_id=PROFILES[1], torrent_id=TORRENT, file_id=FILES[0],
+                        ),
+                        expires_at=(datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+                    ), 201)
+                if path == CURRENT_SESSION:
+                    assert auth == f"Bearer {NATIVE_SECRET}" and method in ("GET", "DELETE")
+                    if fixture.revoked:
+                        return self.send(b"", 401)
+                    assert fixture.native_session
+                    if method == "DELETE":
+                        fixture.revoked = True
                     return self.send(b"", 204)
                 if path == "/api/v1/access-tokens" and method == "POST":
                     assert body["password"] == PASSWORD and body["scope"] == "api"
@@ -203,12 +357,11 @@ fetch('/transport/{frame}?' + new URLSearchParams(transports));
                                           created_at=DATE, expires_at=DATE, links=links("self")), 201)
                 if path == "/api/v1/profiles" and not auth:
                     fixture.requested_profiles = True
-                    if fixture.profile_reply is not None:
-                        assert fixture.profile_reply.wait(4), "the test did not release the profile reply"
                     return self.send(b"", 401)
                 if path == "/favicon.ico":
                     return self.send(b"", 404)
-                assert auth == f"Bearer {SECRET}" and fixture.signed_in
+                expected = NATIVE_SECRET if fixture.native_session else SECRET
+                assert auth == f"Bearer {expected}" and (fixture.native_session or fixture.signed_in)
                 if fixture.revoked:
                     assert fixture.cold_switch and method == "DELETE"
                     assert path == f"{TORRENT_PATH}/files/{FILES[1]}/preloads/{PRELOAD_ID}"
@@ -320,6 +473,9 @@ fetch('/transport/{frame}?' + new URLSearchParams(transports));
                         if fixture.refuse_progress:
                             return self.send(dict(detail="The save is unavailable."), 503)
                         sample = body["progress"]
+                        if fixture.final_save_release is not None and index == 0 and sample["position_seconds"] == 29:
+                            fixture.final_save_received.set()
+                            assert fixture.final_save_release.wait(4), "the test did not release the final save"
                         fixture.revisions[index] = revision
                         fixture.changes.append((index, sample["position_seconds"], sample["viewed"]))
                         fixture.positions[index] = progress(index, sample["position_seconds"], sample["viewed"])
@@ -436,7 +592,7 @@ def companion(root):
     def check_media(url):
         parsed = urlsplit(url)
         assert parsed.hostname == "127.0.0.1" and parsed.path.startswith("/media/") and not parsed.query
-        assert SECRET not in url and TORRENT not in url
+        assert SECRET not in url and NATIVE_SECRET not in url and TORRENT not in url
         request = urllib.request.Request(url, headers={"Range": "bytes=0-6"})
         with urllib.request.urlopen(request, timeout=5) as response:
             assert response.status == 206 and response.read() == b"episode"

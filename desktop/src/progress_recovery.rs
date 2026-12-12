@@ -188,11 +188,17 @@ struct RemoteProgress {
     suspended: HashMap<ProgressKey, RemoteSuspension>,
     pending_this_session: HashSet<ProgressKey>,
     awaiting: Option<ResumeRecovery>,
+    authorized_torrent: Option<AuthorizedTorrent>,
     #[cfg(any(
         feature = "service-player",
         all(feature = "engine", target_os = "macos")
     ))]
     preloads: crate::remote::playback::Preloads,
+}
+
+struct AuthorizedTorrent {
+    id: String,
+    info_hash: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -385,11 +391,34 @@ impl ProgressRecovery {
         feature = "service-player",
         all(feature = "engine", target_os = "macos")
     ))]
+    pub(crate) fn authorize_remote_torrent(&mut self, id: &str, info_hash: &str) {
+        if let Some(remote) = &mut self.remote {
+            remote.authorized_torrent = Some(AuthorizedTorrent {
+                id: id.to_owned(),
+                info_hash: info_hash.to_owned(),
+            });
+        }
+    }
+
+    #[cfg(any(
+        feature = "service-player",
+        all(feature = "engine", target_os = "macos")
+    ))]
     pub(crate) fn remote_preloads(&self) -> Result<&crate::remote::playback::Preloads> {
         self.remote
             .as_ref()
             .map(|remote| &remote.preloads)
             .context("missing remote playback session")
+    }
+
+    #[cfg(any(
+        feature = "service-player",
+        all(feature = "engine", target_os = "macos")
+    ))]
+    pub(crate) fn bind_remote_approval(&mut self, approval: crate::remote::ApprovalLease) {
+        if let Some(remote) = &mut self.remote {
+            remote.preloads.bind_approval(approval);
+        }
     }
 
     pub(crate) fn begin_local_playback(&mut self) {
@@ -882,6 +911,15 @@ impl ProgressRecovery {
         url: Url,
         credential: Option<&str>,
     ) -> Result<RequestBuilder> {
+        #[cfg(any(
+            feature = "service-player",
+            all(feature = "engine", target_os = "macos")
+        ))]
+        if let Some(remote) = &self.remote
+            && let Ok(approval) = remote.preloads.approval()
+        {
+            approval.check()?;
+        }
         #[cfg(feature = "service-player")]
         let url = match &self.service {
             Some((_, relay)) => relay.api_url(&url),
@@ -1016,18 +1054,22 @@ impl ProgressRecovery {
 
     /// Seed the native session's bounded retry loop from this origin's journal.
     pub async fn remote_retries(&self, profile_id: &str) -> Result<VecDeque<ProgressRetry>> {
-        if !self.is_remote() {
+        let Some(remote) = &self.remote else {
             return Ok(VecDeque::new());
-        }
+        };
+        let authorized = remote.authorized_torrent.as_ref();
         Ok(self
             .read()
             .await?
             .pending
             .into_iter()
-            .filter(|entry| entry.key.profile_id == profile_id)
+            .filter(|entry| {
+                entry.key.profile_id == profile_id
+                    && authorized.is_none_or(|torrent| torrent.info_hash == entry.key.info_hash)
+            })
             .map(|entry| ProgressRetry {
                 key: entry.key,
-                torrent_id: entry.torrent_id,
+                torrent_id: authorized.map_or(entry.torrent_id, |torrent| torrent.id.clone()),
                 terminal: entry.terminal || entry.following_completion.is_some(),
             })
             .collect())
@@ -1054,10 +1096,27 @@ impl ProgressRecovery {
         ))]
         let torrent_id = if self.is_remote() {
             ensure!(may_submit(), "progress recovery was canceled");
-            resolved = crate::remote::playback::resolve_progress_torrent(
-                self, key, torrent_id, credential,
-            )
-            .await?;
+            resolved = if let Some(torrent) = self
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.authorized_torrent.as_ref())
+            {
+                ensure!(
+                    torrent.info_hash == key.info_hash,
+                    "progress recovery is outside the authorized torrent"
+                );
+                crate::remote::playback::validate_torrent_identity(
+                    self,
+                    key,
+                    &torrent.id,
+                    credential,
+                )
+                .await?;
+                torrent.id.clone()
+            } else {
+                crate::remote::playback::resolve_progress_torrent(self, key, torrent_id, credential)
+                    .await?
+            };
             resolved.as_str()
         } else {
             torrent_id
@@ -1298,6 +1357,43 @@ mod tests {
         all(feature = "engine", target_os = "macos")
     ))]
     #[tokio::test]
+    async fn scoped_remote_retries_use_the_current_registration_and_leave_other_torrents()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut recovery = ProgressRecovery::for_remote(
+            "https://remote.example".parse()?,
+            Client::new(),
+            directory.path(),
+            || false,
+        )
+        .await;
+        let episode = pending(true);
+        let mut other = pending(false);
+        other.key.info_hash = "b".repeat(40);
+        let mut other_profile = episode.clone();
+        other_profile.key.profile_id = "another-person".into();
+        recovery
+            .persist(&Journal {
+                format_version: JOURNAL_FORMAT,
+                pending: vec![episode.clone(), other, other_profile],
+            })
+            .await?;
+        recovery.authorize_remote_torrent("current-torrent", &episode.key.info_hash);
+
+        let retries = recovery.remote_retries(&episode.key.profile_id).await?;
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].key, episode.key);
+        assert_eq!(retries[0].torrent_id, "current-torrent");
+        assert!(retries[0].terminal);
+        assert_eq!(recovery.read().await?.pending.len(), 3);
+        Ok(())
+    }
+
+    #[cfg(any(
+        feature = "service-player",
+        all(feature = "engine", target_os = "macos")
+    ))]
+    #[tokio::test]
     async fn reopening_a_remote_journal_waits_for_a_detached_write() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let origin: Url = "https://remote.example".parse()?;
@@ -1455,6 +1551,7 @@ mod tests {
                         action: stop,
                         focus,
                         ready,
+                        allow_startup_recovery: true,
                         unconfirmed: unconfirmed.clone(),
                         authority: ProgressIdentity::default().authority(),
                     },
@@ -1730,6 +1827,7 @@ mod tests {
                         action,
                         focus,
                         ready,
+                        allow_startup_recovery: true,
                         unconfirmed: Arc::clone(&unconfirmed),
                         authority: ProgressIdentity::default().authority(),
                     },

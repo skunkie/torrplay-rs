@@ -49,6 +49,7 @@ mod inference;
 mod library;
 pub mod log_files;
 mod metainfo;
+mod native_playback;
 mod playable;
 mod posters;
 mod preloads;
@@ -243,6 +244,18 @@ pub fn router<E: Engine>(app: Arc<App<E>>) -> Router {
         .route(
             "/api/v1/playback-tokens",
             post(credentials::create_playback_token::<E>),
+        )
+        .route(
+            "/api/v1/native-playback-grants",
+            post(native_playback::issue::<E>),
+        )
+        .route(
+            "/api/v1/native-playback-sessions",
+            post(native_playback::exchange::<E>),
+        )
+        .route(
+            "/api/v1/native-playback-sessions/current",
+            get(native_playback::check).delete(native_playback::end::<E>),
         )
         .route("/stremio/manifest.json", get(stremio::manifest::<E>))
         .route(

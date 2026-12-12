@@ -70,6 +70,8 @@ struct RemoteWindow {
     #[cfg(any(feature = "service-player", target_os = "macos"))]
     player: Arc<super::playback::Player>,
     #[cfg(any(feature = "service-player", target_os = "macos"))]
+    bridge: Arc<super::ipc::Bridge>,
+    #[cfg(any(feature = "service-player", target_os = "macos"))]
     play_item: Option<MenuItem<tauri::Wry>>,
 }
 
@@ -80,6 +82,37 @@ fn current() -> Option<Rc<RemoteWindow>> {
 pub(super) fn retry_after_approval() {
     if let Some(remote) = current().filter(|remote| remote.awaiting_approval.get()) {
         remote.begin();
+    }
+}
+
+pub(super) fn approval_removed(app: &AppHandle) {
+    if !app.state::<WindowTarget>().approval_revoked() {
+        return;
+    }
+    let Some(remote) = current() else { return };
+    remote.attempt.store(false, Ordering::Release);
+    remote
+        .generation
+        .set(remote.generation.get().wrapping_add(1));
+    if let Some(task) = remote.probing.borrow_mut().take() {
+        task.abort();
+    }
+    #[cfg(any(feature = "service-player", target_os = "macos"))]
+    {
+        remote.bridge.invalidate(true);
+        remote.player.revoke_approval();
+    }
+    #[cfg(target_os = "macos")]
+    remote.observer.stop();
+    if let Some(view) = remote.view.take() {
+        #[cfg(windows)]
+        windows::stop(&view);
+        drop(view);
+    }
+    let window = remote.window.clone();
+    drop(remote);
+    if let Err(error) = window.destroy() {
+        tracing::warn!(%error, "could not replace revoked remote window");
     }
 }
 
@@ -121,7 +154,7 @@ pub(crate) fn connection_menu(
     remote_controls: bool,
 ) -> tauri::Result<Option<MenuItem<tauri::Wry>>> {
     #[cfg(windows)]
-    let submenu = Submenu::new(app, language("Server", "Сервер"), true)?;
+    let submenu = Submenu::new(app, language("Menu", "Меню"), true)?;
     #[cfg(target_os = "macos")]
     let submenu = match menu.items()?.into_iter().find_map(|entry| {
         entry
@@ -136,12 +169,25 @@ pub(crate) fn connection_menu(
             submenu
         }
     };
-    submenu.append(&menu_item(app, CONNECT, connect_label(), true)?)?;
+    #[cfg(windows)]
+    if !remote_controls {
+        submenu.append(&menu_item(app, CONNECT, connect_label(), true)?)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let item = menu_item(app, CONNECT, connect_label(), true)?;
+        submenu.append(&item)?;
+        app.manage(MacConnectionItem {
+            item,
+            remote: AtomicBool::new(false),
+        });
+    }
     #[cfg(any(feature = "service-player", target_os = "macos"))]
     let mut play = None;
     #[cfg(not(any(feature = "service-player", target_os = "macos")))]
     let play = None;
     if remote_controls {
+        #[cfg(windows)]
         submenu.append(&menu_item(
             app,
             BROWSER,
@@ -160,20 +206,32 @@ pub(crate) fn connection_menu(
             submenu.append(&item)?;
             play = Some(item);
         }
-        #[cfg(windows)]
-        submenu.append(&menu_item(
-            app,
-            HELP,
-            language("TorrPlay Help", "Справка TorrPlay"),
-            true,
-        )?)?;
     }
     #[cfg(windows)]
-    menu.append(&submenu)?;
+    {
+        menu.append(&submenu)?;
+        menu.append(&menu_item(app, HELP, language("Help", "Справка"), true)?)?;
+    }
     Ok(play)
 }
 
 pub(crate) fn menu_action(app: &AppHandle, id: &str) {
+    #[cfg(windows)]
+    if id == HELP {
+        crate::help::open_help(app);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let id = if id == CONNECT
+        && app
+            .state::<MacConnectionItem>()
+            .remote
+            .load(Ordering::Acquire)
+    {
+        BROWSER
+    } else {
+        id
+    };
     if id == CONNECT {
         super::show_connect(app);
         return;
@@ -189,7 +247,9 @@ pub(crate) fn menu_action(app: &AppHandle, id: &str) {
     }
     match id {
         BROWSER => {
-            if app
+            if require_approval(app, &remote.own).is_err() {
+                super::show_connect(app);
+            } else if app
                 .opener()
                 .open_url(remote.own.as_str(), None::<&str>)
                 .is_err()
@@ -207,23 +267,36 @@ pub(crate) fn menu_action(app: &AppHandle, id: &str) {
             remote.update_page();
             remote.player.play();
         }
-        #[cfg(windows)]
-        HELP => crate::help::open_help(app),
         _ => {}
     }
 }
 
 #[cfg(windows)]
-pub(crate) fn install_local_menu(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+pub(crate) fn install_local_title_bar(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     let app = window.app_handle();
-    let existing = window.menu();
-    let menu = match existing {
-        Some(menu) => menu,
-        None => Menu::new(app)?,
-    };
+    let menu = Menu::new(app)?;
     connection_menu(app, &menu, false)?;
-    window.set_menu(menu)?;
-    Ok(())
+    let owner = window.as_ref().window();
+    window.with_webview(move |view| {
+        install_windows_title_bar(&owner, menu, view.controller());
+        if let Err(error) = owner.show() {
+            tracing::warn!(%error, "could not show the Windows client");
+        }
+    })
+}
+
+#[cfg(windows)]
+fn install_windows_title_bar(
+    window: &Window,
+    menu: Menu<tauri::Wry>,
+    controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+) {
+    if let Err(error) = crate::windows_title_bar::install(window, &menu, controller) {
+        tracing::warn!(%error, "could not install the Windows title bar");
+        if let Err(error) = window.set_menu(menu) {
+            tracing::warn!(%error, "could not install the Windows menu");
+        }
+    }
 }
 
 pub(super) fn open_window(app: &AppHandle, own: Url) -> Result<()> {
@@ -242,15 +315,22 @@ pub(super) fn open_window(app: &AppHandle, own: Url) -> Result<()> {
         .min_inner_size(360.0, 480.0)
         .visible(false);
     #[cfg(windows)]
-    let (builder, play_item) = {
+    let (menu, play_item) = {
         let menu = Menu::new(app)?;
         let play_item = connection_menu(app, &menu, true)?;
-        (builder.menu(menu), play_item)
+        (menu, play_item)
     };
     #[cfg(target_os = "macos")]
     let play_item = app.state::<RemotePlayItem>().0.clone();
     let window = builder.build()?;
-    let result = install(app, &window, own, play_item);
+    let result = install(
+        app,
+        &window,
+        own,
+        play_item,
+        #[cfg(windows)]
+        menu,
+    );
     if result.is_err() {
         let _ = window.destroy();
     }
@@ -259,6 +339,27 @@ pub(super) fn open_window(app: &AppHandle, own: Url) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 struct RemotePlayItem(Option<MenuItem<tauri::Wry>>);
+
+#[cfg(target_os = "macos")]
+struct MacConnectionItem {
+    item: MenuItem<tauri::Wry>,
+    remote: AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_connection_menu(app: &AppHandle, remote: bool) {
+    let Some(menu) = app.try_state::<MacConnectionItem>() else {
+        return;
+    };
+    let text = if remote {
+        language("Open in browser", "Открыть в браузере")
+    } else {
+        connect_label()
+    };
+    if menu.item.set_text(text).is_ok() {
+        menu.remote.store(remote, Ordering::Release);
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn install_app_menu(app: &AppHandle, menu: &Menu<tauri::Wry>) -> tauri::Result<()> {
@@ -311,6 +412,8 @@ fn build_view(window: &Window, own: &Url) -> Result<WebView> {
     };
     #[cfg(feature = "remote-ipc-smoke")]
     let builder = builder.with_initialization_script(super::storage_smoke_script(own, "remote"));
+    #[cfg(all(windows, feature = "service-player"))]
+    let builder = builder.with_initialization_script(windows::PLAYER_SCRIPT);
     let view = builder.build(window)?;
     #[cfg(windows)]
     windows::observe(&view, window)?;
@@ -322,13 +425,23 @@ fn install(
     window: &Window,
     own: Url,
     play_item: Option<MenuItem<tauri::Wry>>,
+    #[cfg(windows)] menu: Menu<tauri::Wry>,
 ) -> Result<()> {
     let view = build_view(window, &own)?;
+    #[cfg(windows)]
+    {
+        use wry::WebViewExtWindows;
+        install_windows_title_bar(window, menu, view.controller());
+    }
     #[cfg(target_os = "macos")]
     let observer = macos::Observer::install(&view, window, own.clone())?;
+    #[cfg(any(feature = "service-player", target_os = "macos"))]
+    let player = super::playback::Player::new(window, own.clone());
     let active = Rc::new(RemoteWindow {
         #[cfg(any(feature = "service-player", target_os = "macos"))]
-        player: super::playback::Player::new(window, own.clone()),
+        bridge: super::ipc::Bridge::new(app, own.clone(), player.clone()),
+        #[cfg(any(feature = "service-player", target_os = "macos"))]
+        player,
         window: window.clone(),
         view: RefCell::new(Some(view)),
         own: own.clone(),
@@ -360,6 +473,7 @@ fn install(
             && let Some(remote) = current()
         {
             if *focused {
+                macos_connection_menu(&handle, true);
                 remote.update_page();
             } else if let Some(item) = &remote.play_item {
                 let _ = item.set_enabled(false);
@@ -374,6 +488,8 @@ fn install(
         }
         if matches!(event, WindowEvent::Destroyed) {
             let remote = REMOTE.with_borrow_mut(|slot| slot.take());
+            #[cfg(target_os = "macos")]
+            macos_connection_menu(&handle, false);
             #[cfg(target_os = "macos")]
             if let Some(item) = remote.as_ref().and_then(|remote| remote.play_item.as_ref()) {
                 let _ = item.set_enabled(false);
@@ -398,6 +514,42 @@ fn allowed_page(own: &Url, uri: &str) -> bool {
 }
 
 impl RemoteWindow {
+    #[cfg(any(feature = "service-player", target_os = "macos"))]
+    fn dispatch_ipc(&self, source: &str, raw: &str) {
+        use super::ipc::{Message, response_script};
+
+        if raw.len() > 4096
+            || !allowed_page(&self.own, source)
+            || self.with_view(|view| view.url().is_ok_and(|url| url == source)) != Some(true)
+        {
+            return;
+        }
+        let Ok(message) = serde_json::from_str::<Message>(raw) else {
+            return;
+        };
+        let bridge = self.bridge.clone();
+        let generation = bridge.generation.load(Ordering::Acquire);
+        let source = source.to_owned();
+        let window = self.window.clone();
+        tauri::async_runtime::spawn(async move {
+            let result = bridge.command(message.command, generation).await;
+            let Ok(script) = response_script(message.id, result) else {
+                return;
+            };
+            let _ = window.run_on_main_thread(move || {
+                if let Some(remote) =
+                    current().filter(|remote| Arc::ptr_eq(&remote.bridge, &bridge))
+                {
+                    let _ = remote.with_view(|view| {
+                        if view.url().is_ok_and(|url| url == source) {
+                            let _ = view.evaluate_script(&script);
+                        }
+                    });
+                }
+            });
+        });
+    }
+
     fn with_view<T>(&self, visit: impl FnOnce(&WebView) -> T) -> Option<T> {
         self.view.borrow().as_ref().map(visit)
     }
@@ -410,6 +562,12 @@ impl RemoteWindow {
             let Ok(view) = build_view(&self.window, &self.own) else {
                 return false;
             };
+            use wry::WebViewExtWindows;
+            if let Err(error) =
+                crate::windows_title_bar::replace_controller(&self.window, view.controller())
+            {
+                tracing::warn!(%error, "could not resize the recreated Windows view");
+            }
             self.view.replace(Some(view));
             self.recreate_view.set(false);
         }
@@ -486,6 +644,8 @@ impl RemoteWindow {
             return false;
         }
         self.navigating.set(true);
+        #[cfg(any(feature = "service-player", target_os = "macos"))]
+        self.bridge.invalidate(false);
         self.update_page();
         true
     }

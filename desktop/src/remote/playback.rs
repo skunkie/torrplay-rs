@@ -21,7 +21,7 @@ use torrplay_api::{
     TorrentConfiguration, TorrentFile, TorrentKind, TorrentPage,
 };
 
-use super::{dialog, language, origin, require_approval};
+use super::{ApprovalLease, approval_lease, dialog, language, origin};
 use crate::player_choice::{configured_player, valid_id};
 use crate::player_session::{
     Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
@@ -85,6 +85,8 @@ struct Active {
     action: watch::Sender<SessionAction>,
     focus: mpsc::Sender<()>,
     started: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    settled: watch::Receiver<bool>,
     torrent_id: String,
     current_file: watch::Receiver<String>,
     requested: WatchSelection,
@@ -92,6 +94,7 @@ struct Active {
     notice: watch::Receiver<NoticeState>,
     task: tauri::async_runtime::JoinHandle<Option<PlaybackWarning>>,
     revoked: watch::Receiver<()>,
+    skip_preload: watch::Sender<bool>,
 }
 
 type WatchSelection = watch::Receiver<Option<WatchFile>>;
@@ -100,25 +103,40 @@ struct PlaybackTarget {
     file: WatchFile,
     current: watch::Sender<String>,
     revocation: CredentialRevocation,
+    delegated: Option<torrplay_api::NativePlaybackSession>,
+    selection_owner: Option<watch::Sender<Option<WatchFile>>>,
+    skip_preload: watch::Receiver<bool>,
+    ready: Arc<AtomicBool>,
 }
 
 // Closing or aborting playback drops the release sender. The revocation task
 // then owns the request even if media cleanup or a final save never returned.
 struct CredentialRevocation {
-    request: oneshot::Sender<reqwest::RequestBuilder>,
+    request: oneshot::Sender<(reqwest::RequestBuilder, Option<ApprovalLease>)>,
     release: oneshot::Sender<()>,
     finished: watch::Receiver<()>,
 }
 
 impl CredentialRevocation {
     fn new() -> Self {
-        let (request, registered) = oneshot::channel::<reqwest::RequestBuilder>();
+        let (request, registered) =
+            oneshot::channel::<(reqwest::RequestBuilder, Option<ApprovalLease>)>();
         let (release, released) = oneshot::channel();
         let (done, finished) = watch::channel(());
         tauri::async_runtime::spawn(async move {
-            if let Ok(request) = registered.await {
+            if let Ok((request, approval)) = registered.await {
                 let _ = released.await;
-                let _ = request.send().await;
+                if let Some(approval) = approval {
+                    if approval.check().is_ok() {
+                        tokio::select! {
+                            biased;
+                            () = approval.revoked() => {},
+                            _ = request.send() => {},
+                        }
+                    }
+                } else {
+                    let _ = request.send().await;
+                }
             }
             drop(done);
         });
@@ -250,7 +268,105 @@ impl Player {
             previous.request_play(selection);
             return;
         }
-        self.start(&mut tasks.active, path, selection);
+        self.start(&mut tasks.active, path, selection, None, None);
+    }
+
+    pub(super) fn play_delegated(
+        self: &Arc<Self>,
+        session: torrplay_api::NativePlaybackSession,
+    ) -> Result<()> {
+        let path = configured_player().context("TorrPlayer is unavailable")?;
+        let mut tasks = self
+            .tasks
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the player session is unavailable"))?;
+        ensure!(
+            !self.closing.load(Ordering::Acquire),
+            "the remote window is closing"
+        );
+        ensure!(
+            tasks.active.is_none(),
+            "a native playback session is active"
+        );
+        let file = WatchFile {
+            torrent_id: session.target.torrent_id.clone(),
+            file_id: session.target.file_id.clone(),
+        };
+        let (owner, selection) = watch::channel(Some(file));
+        self.start(
+            &mut tasks.active,
+            path,
+            selection,
+            Some(session),
+            Some(owner),
+        );
+        Ok(())
+    }
+
+    pub(super) fn delegated_state(&self) -> (bool, bool) {
+        self.tasks
+            .lock()
+            .ok()
+            .and_then(|tasks| {
+                tasks
+                    .active
+                    .as_ref()
+                    .filter(|active| !*active.settled.borrow())
+                    .map(|active| (true, active.ready.load(Ordering::Acquire)))
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn stop_delegated(&self, finish: bool) -> Option<watch::Receiver<bool>> {
+        if let Ok(mut tasks) = self.tasks.lock()
+            && let Some(active) = &mut tasks.active
+        {
+            active.queued = None;
+            active.action.send_replace(if finish {
+                SessionAction::Finish
+            } else {
+                SessionAction::Cancel
+            });
+            return Some(active.settled.clone());
+        }
+        None
+    }
+
+    pub(super) async fn finish_delegated(&self) -> Result<()> {
+        if let Some(mut settled) = self.stop_delegated(true) {
+            // GTK dispatches the bridge on its own event loop.
+            tauri::async_runtime::spawn(async move {
+                tokio::time::timeout(
+                    FINISH_TIMEOUT.saturating_add(REVOCATION_GRACE),
+                    settled.wait_for(|settled| *settled),
+                )
+                .await
+                .context("waiting for TorrPlayer to finish")?
+                .context("TorrPlayer stopped before finishing")?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    pub(super) fn revoke_approval(&self) {
+        self.closing.store(true, Ordering::Release);
+        if let Ok(mut tasks) = self.tasks.lock()
+            && let Some(mut active) = tasks.active.take()
+        {
+            active.queued = None;
+            active.action.send_replace(SessionAction::Cancel);
+            active.task.inner().abort();
+        }
+    }
+
+    pub(super) fn skip_delegated_preload(&self) {
+        if let Ok(tasks) = self.tasks.lock()
+            && let Some(active) = &tasks.active
+        {
+            active.skip_preload.send_replace(true);
+        }
     }
 
     fn start(
@@ -258,6 +374,8 @@ impl Player {
         active: &mut Option<Active>,
         path: std::path::PathBuf,
         selection: WatchSelection,
+        delegated: Option<torrplay_api::NativePlaybackSession>,
+        selection_owner: Option<watch::Sender<Option<WatchFile>>>,
     ) {
         let file = {
             let selected = selection.borrow();
@@ -270,6 +388,8 @@ impl Player {
         let (action, lifecycle) = watch::channel(SessionAction::Play);
         let (focus, focus_requests) = mpsc::channel(1);
         let started = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let (mark_settled, settled) = watch::channel(false);
         let launched = started.clone();
         let player = self.clone();
         let requested = selection.clone();
@@ -277,10 +397,15 @@ impl Player {
         let (current, current_file) = watch::channel(file.file_id.clone());
         let revocation = CredentialRevocation::new();
         let revoked = revocation.finished.clone();
+        let (skip_preload, skip_requested) = watch::channel(false);
         let target = PlaybackTarget {
             file,
             current,
             revocation,
+            delegated,
+            selection_owner,
+            skip_preload: skip_requested,
+            ready: ready.clone(),
         };
         let warning_selection = requested.clone();
         let mut finishing = action.subscribe();
@@ -298,6 +423,7 @@ impl Player {
                 )
                 .await
                 .unwrap_or(Some(PlaybackWarning::Playback));
+            mark_settled.send_replace(true);
             let warning = warning.and_then(|warning| {
                 // Closing claims the final outcome under the same lock as launch.
                 let _tasks = player.tasks.lock().ok()?;
@@ -345,7 +471,7 @@ impl Player {
                 if !player.closing.load(Ordering::Acquire)
                     && let Some(request) = queued
                 {
-                    player.start(active, path, request);
+                    player.start(active, path, request, None, None);
                 }
             }
             warning
@@ -354,6 +480,8 @@ impl Player {
             action,
             focus,
             started,
+            ready,
+            settled,
             torrent_id,
             current_file,
             requested,
@@ -361,6 +489,7 @@ impl Player {
             notice,
             task,
             revoked,
+            skip_preload,
         });
     }
 
@@ -505,6 +634,10 @@ impl Player {
             file,
             current,
             revocation,
+            delegated,
+            selection_owner: _selection_owner,
+            mut skip_preload,
+            ready: playback_ready,
         } = target;
         let CredentialRevocation {
             request,
@@ -512,96 +645,193 @@ impl Player {
             mut finished,
         } = revocation;
         let app = self.window.app_handle();
-        require_approval(app, &self.own).map_err(|failure| anyhow::anyhow!(failure.message()))?;
+        let approval =
+            approval_lease(app, &self.own).map_err(|failure| anyhow::anyhow!(failure.message()))?;
         let client = api_client()?;
-        let mut token = None;
+        let mut revocation_request = Some(request);
         let mut preloads = None;
         let requested_selection = selection.clone();
         let requested_action = action.clone();
         let mut progress_unconfirmed = false;
-        let result = async {
-            let profiles = "/api/v1/profiles?page_size=200";
-            let first_url = self.own.join(profiles)?;
-            let first = tokio::select! {
-                biased;
-                _ = selection.changed() => return Ok(()),
-                _ = action.changed() => return Ok(()),
-                response = client.get(first_url.clone()).send() => response?,
-            };
-            if first.status() == StatusCode::UNAUTHORIZED {
-                let password = tokio::select! {
+        let playback = async {
+            let delegated_token = delegated.as_ref().map(|session| session.token.as_str());
+            let mut legacy_revocation = None;
+            let mut owned_token = None;
+            if let Some(token) = delegated_token
+                && let Some(request) = revocation_request.take()
+            {
+                let _ = request.send((
+                    client
+                        .delete(self.own.join("/api/v1/native-playback-sessions/current")?)
+                        .bearer_auth(token),
+                    Some(approval.clone()),
+                ));
+            }
+            let mut profile = delegated
+                .as_ref()
+                .map(|session| session.target.profile_id.clone());
+            if profile.is_none() {
+                // The legacy shell action remains separate from delegated launch.
+                let mut token = None;
+                let profiles = "/api/v1/profiles?page_size=200";
+                let first_url = self.own.join(profiles)?;
+                let first = tokio::select! {
                     biased;
                     _ = selection.changed() => return Ok(()),
                     _ = action.changed() => return Ok(()),
-                    password = dialog::password(&self.window, origin(&self.own)) => password?,
+                    response = client.get(first_url.clone()).send() => response?,
                 };
-                let Some(password) = password else { return Ok(()) };
-                let issued: CreatedAccessToken = json(client.post(self.own.join("/api/v1/access-tokens")?)
-                    .json(&AccessTokenCreation {
-                        name: "TorrPlayer".into(), password, expires_in_seconds: Some(Some(86_400)),
-                        scope: Some(AccessTokenCreationScope::Api),
-                    }).send().await?).await?;
-                ensure!(valid_id(&issued.id, "atk_"), "invalid token identity");
-                let endpoint = format!("/api/v1/access-tokens/{}", issued.id);
-                let _ = request.send(client.delete(self.own.join(&endpoint)?).bearer_auth(&issued.secret));
-                token = Some(issued);
-            }
-            let credential = token.as_ref().map(|token| token.secret.as_str());
-            let file_path = format!("/api/v1/torrents/{}/files/{}", file.torrent_id, file.file_id);
-            let torrent_path = format!("/api/v1/torrents/{}", file.torrent_id);
-            let details = async { tokio::try_join!(
-                async { json::<TorrentFile>(authorized(client.get(self.own.join(&file_path)?), token.as_ref()).send().await?).await },
-                async { json::<Torrent>(authorized(client.get(self.own.join(&torrent_path)?), token.as_ref()).send().await?).await },
-                async {
-                    let first = if token.is_some() {
-                        authorized(client.get(first_url), token.as_ref()).send().await?
-                    } else {
-                        first
+                if first.status() == StatusCode::UNAUTHORIZED {
+                    let password = tokio::select! {
+                        biased;
+                        _ = selection.changed() => return Ok(()),
+                        _ = action.changed() => return Ok(()),
+                        password = dialog::password(&self.window, origin(&self.own)) => password?,
                     };
-                    self.profiles(&client, first, token.as_ref()).await
-                },
-            ) };
-            let (metadata, torrent, people) = tokio::select! {
+                    let Some(password) = password else {
+                        return Ok(());
+                    };
+                    let issued: CreatedAccessToken = json(
+                        client
+                            .post(self.own.join("/api/v1/access-tokens")?)
+                            .json(&AccessTokenCreation {
+                                name: "TorrPlayer".into(),
+                                password,
+                                expires_in_seconds: Some(Some(86_400)),
+                                scope: Some(AccessTokenCreationScope::Api),
+                            })
+                            .send()
+                            .await?,
+                    )
+                    .await?;
+                    ensure!(valid_id(&issued.id, "atk_"), "invalid token identity");
+                    let endpoint = format!("/api/v1/access-tokens/{}", issued.id);
+                    legacy_revocation = Some(
+                        client
+                            .delete(self.own.join(&endpoint)?)
+                            .bearer_auth(&issued.secret),
+                    );
+                    token = Some(issued);
+                }
+
+                if let Some(revoke) = legacy_revocation.take()
+                    && let Some(request) = revocation_request.take()
+                {
+                    let _ = request.send((revoke, Some(approval.clone())));
+                }
+                owned_token = token;
+            }
+            let credential =
+                delegated_token.or_else(|| owned_token.as_ref().map(|token| token.secret.as_str()));
+            let file_path = format!(
+                "/api/v1/torrents/{}/files/{}",
+                file.torrent_id, file.file_id
+            );
+            let torrent_path = format!("/api/v1/torrents/{}", file.torrent_id);
+            let details = async {
+                tokio::try_join!(
+                    async {
+                        json::<TorrentFile>(
+                            authorize_secret(client.get(self.own.join(&file_path)?), credential)
+                                .send()
+                                .await?,
+                        )
+                        .await
+                    },
+                    async {
+                        json::<Torrent>(
+                            authorize_secret(client.get(self.own.join(&torrent_path)?), credential)
+                                .send()
+                                .await?,
+                        )
+                        .await
+                    },
+                )
+            };
+            let (metadata, torrent) = tokio::select! {
                 biased;
                 _ = selection.changed() => return Ok(()),
                 _ = action.changed() => return Ok(()),
                 details = details => details?,
             };
-            ensure!(metadata.id == file.file_id && metadata.media_type.starts_with("video/")
-                && torrent.id == file.torrent_id, "the selected file is not a video");
-            let filename: String = metadata.path.last().context("video name is missing")?
-                .chars().filter(|c| !c.is_control()).take(512).collect();
-            ensure!(!people.is_empty(), "no person profiles are available");
-            if selection.has_changed()? || *action.borrow() != SessionAction::Play {
-                return Ok(());
+            ensure!(
+                metadata.id == file.file_id
+                    && metadata.media_type.starts_with("video/")
+                    && torrent.id == file.torrent_id,
+                "the selected file is not a video"
+            );
+            let filename: String = metadata
+                .path
+                .last()
+                .context("video name is missing")?
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(512)
+                .collect();
+            if profile.is_none() {
+                let first = authorize_secret(
+                    client.get(self.own.join("/api/v1/profiles?page_size=200")?),
+                    credential,
+                )
+                .send()
+                .await?;
+                let people = self.profiles(&client, first, owned_token.as_ref()).await?;
+                ensure!(!people.is_empty(), "no person profiles are available");
+                if selection.has_changed()? || *action.borrow() != SessionAction::Play {
+                    return Ok(());
+                }
+                profile = tokio::select! {
+                    biased;
+                    _ = selection.changed() => return Ok(()),
+                    _ = action.changed() => return Ok(()),
+                    profile = dialog::pick_profile(&self.window, origin(&self.own), filename.clone(), people) => profile?,
+                };
             }
-            let profile = tokio::select! {
-                biased;
-                _ = selection.changed() => return Ok(()),
-                _ = action.changed() => return Ok(()),
-                profile = dialog::pick_profile(&self.window, origin(&self.own), filename.clone(), people) => profile?,
+            let Some(profile_id) = profile else {
+                return Ok(());
             };
-            let Some(profile_id) = profile else { return Ok(()) };
             let player = Arc::downgrade(self);
             let data_dir = app.path().app_local_data_dir()?;
-            let recovery = ProgressRecovery::for_remote(self.own.clone(), client.clone(), &data_dir, move || {
-                let Some(player) = player.upgrade().filter(|player| !player.closing.load(Ordering::Acquire)) else {
-                    return false;
-                };
-                Self::notice(&player.window, language(
-                    "Another player updated the saved position. You can keep watching, but TorrPlayer will stop saving your position for this video.",
-                    "Другой плеер обновил позицию просмотра. Вы можете продолжать просмотр, но TorrPlayer больше не будет сохранять позицию для этого видео.",
-                ), || {})
-            });
+            let recovery = ProgressRecovery::for_remote(
+                self.own.clone(),
+                client.clone(),
+                &data_dir,
+                move || {
+                    let Some(player) = player
+                        .upgrade()
+                        .filter(|player| !player.closing.load(Ordering::Acquire))
+                    else {
+                        return false;
+                    };
+                    Self::notice(
+                        &player.window,
+                        language(
+                            "Another player updated the saved position. You can keep watching, but TorrPlayer will stop saving your position for this video.",
+                            "Другой плеер обновил позицию просмотра. Вы можете продолжать просмотр, но TorrPlayer больше не будет сохранять позицию для этого видео.",
+                        ),
+                        || {},
+                    )
+                },
+            );
             let mut recovery = tokio::select! {
                 biased;
                 _ = selection.changed() => return Ok(()),
                 _ = action.changed() => return Ok(()),
                 recovery = tokio::time::timeout(super::TIMEOUT, recovery) => recovery?,
             };
+            recovery.bind_remote_approval(approval.clone());
             preloads = Some(recovery.remote_preloads()?.clone());
             let mut playback = FilePlayback {
-                key: ProgressKey { profile_id, info_hash: torrent.info_hashes.first().context("torrent has no info hash")?.value.clone(), file_id: file.file_id },
+                key: ProgressKey {
+                    profile_id,
+                    info_hash: torrent
+                        .info_hashes
+                        .first()
+                        .context("torrent has no info hash")?
+                        .value
+                        .clone(),
+                    file_id: file.file_id,
+                },
                 torrent_id: file.torrent_id,
                 credential: credential.map(ToOwned::to_owned),
                 start_at: None,
@@ -614,8 +844,16 @@ impl Player {
                 _ = action.changed() => return Ok(()),
                 identity = validate_torrent_identity(&recovery, &playback.key, &playback.torrent_id, credential) => identity?,
             }
-            let eligible = || matches!(selection.has_changed(), Ok(false)) && *action.borrow() == SessionAction::Play;
-            let resumed = recovery.remote_resume(&playback.key, &playback.torrent_id, credential, eligible).await;
+            if delegated.is_some() {
+                recovery.authorize_remote_torrent(&playback.torrent_id, &playback.key.info_hash);
+            }
+            let eligible = || {
+                matches!(selection.has_changed(), Ok(false))
+                    && *action.borrow() == SessionAction::Play
+            };
+            let resumed = recovery
+                .remote_resume(&playback.key, &playback.torrent_id, credential, eligible)
+                .await;
             if !eligible() {
                 return Ok(());
             }
@@ -631,37 +869,74 @@ impl Player {
                     } else {
                         EpisodeOrder::default()
                     };
-                    episode_media(&recovery, &self.own, &playback).await.map(|media| (episodes, media))
+                    let media = tokio::select! {
+                        biased;
+                        () = async { let _ = skip_preload.wait_for(|skip| *skip).await; } => retry_media(&recovery, &self.own, &playback).await,
+                        media = episode_media(&recovery, &self.own, &playback) => media,
+                    }?;
+                    Ok::<_, anyhow::Error>((episodes, media))
                 } => prepared?,
             };
-            if !matches!(selection.has_changed(), Ok(false)) || *action.borrow() != SessionAction::Play {
+            if !matches!(selection.has_changed(), Ok(false))
+                || *action.borrow() != SessionAction::Play
+            {
                 return Ok(());
             }
             #[cfg(windows)]
             let _lease = crate::player_choice::windows_player_lease(path)?;
-            let companion = Companion::start(path, media.as_str(), start_at, playback.title.as_deref(), |command| {
-                require_approval(app, &self.own).map_err(|failure| anyhow::anyhow!(failure.message()))?;
-                // Serialize the process admission with native Play/Close and
-                // hold the selected Watch route stable until the child exists.
-                let _tasks = self.tasks.lock().map_err(|_| anyhow::anyhow!("the player session is unavailable"))?;
-                let _selected = selection.borrow();
-                ensure!(!self.closing.load(Ordering::Acquire) && matches!(selection.has_changed(), Ok(false)),
-                    "the selected video changed");
-                let child = command.spawn()?;
-                started.store(true, Ordering::Release);
-                Ok(child)
-            }).await?;
+            let companion = Companion::start(
+                path,
+                media.as_str(),
+                start_at,
+                playback.title.as_deref(),
+                |command| {
+                    approval.check()?;
+                    // Serialize the process admission with native Play/Close and
+                    // hold the selected Watch route stable until the child exists.
+                    let _tasks = self
+                        .tasks
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("the player session is unavailable"))?;
+                    let _selected = selection.borrow();
+                    ensure!(
+                        !self.closing.load(Ordering::Acquire)
+                            && matches!(selection.has_changed(), Ok(false))
+                            && *action.borrow() == SessionAction::Play,
+                        "the selected video changed"
+                    );
+                    let child = command.spawn()?;
+                    started.store(true, Ordering::Release);
+                    Ok(child)
+                },
+            )
+            .await?;
             media.dispatched();
             let unconfirmed = Arc::new(AtomicBool::new(recovery.resume_unconfirmed(&playback.key)));
             let (ready, receive) = oneshot::channel();
             let identity = ProgressIdentity::default();
-            let (result, ready) = tokio::join!(companion.run(
-                &mut recovery,
-                playback,
-                media,
-                EpisodeNavigation::new(episodes, self.own.clone(), current),
-                SessionControl { action, focus, ready, unconfirmed: unconfirmed.clone(), authority: identity.authority() },
-            ), receive);
+            let (result, ready) = tokio::join!(
+                companion.run(
+                    &mut recovery,
+                    playback,
+                    media,
+                    EpisodeNavigation::new(episodes, self.own.clone(), current),
+                    SessionControl {
+                        action,
+                        focus,
+                        ready,
+                        allow_startup_recovery: delegated.is_none(),
+                        unconfirmed: unconfirmed.clone(),
+                        authority: identity.authority()
+                    },
+                ),
+                async {
+                    let outcome = receive.await;
+                    if matches!(outcome, Ok(Ok(()))) {
+                        playback_ready.store(true, Ordering::Release);
+                    }
+                    outcome
+                }
+            );
             progress_unconfirmed = unconfirmed.load(Ordering::Acquire);
             result?;
             match ready? {
@@ -673,10 +948,25 @@ impl Player {
                 }
                 readiness => readiness,
             }
-        }.await;
+        };
+        let result = tokio::select! {
+            biased;
+            () = approval.revoked() => Ok(()),
+            () = async {
+                if let Some(session) = &delegated {
+                    delegated_deadline(&approval, &self.own, &client, session).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                Err(anyhow::anyhow!("remote playback authorization expired"))
+            }
+            result = playback => result,
+        };
         if let Some(preloads) = preloads {
             preloads.settle().await;
         }
+        drop(revocation_request);
         drop(release);
         let _ = finished.changed().await;
         if !started.load(Ordering::Acquire)
@@ -722,6 +1012,58 @@ impl Player {
     }
 }
 
+fn authorize_secret(
+    request: reqwest::RequestBuilder,
+    secret: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match secret {
+        Some(secret) => request.bearer_auth(secret),
+        None => request,
+    }
+}
+
+async fn delegated_deadline(
+    approval: &ApprovalLease,
+    own: &Url,
+    client: &Client,
+    session: &torrplay_api::NativePlaybackSession,
+) {
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    let Ok(endpoint) = own.join("/api/v1/native-playback-sessions/current") else {
+        return;
+    };
+    let remaining = std::time::SystemTime::from(session.expires_at)
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default();
+    let expires = Instant::now() + remaining;
+    let mut last_checked = Instant::now();
+    loop {
+        let deadline = expires.min(last_checked + Duration::from_secs(15));
+        sleep_until(deadline.min(Instant::now() + Duration::from_secs(5))).await;
+        if Instant::now() >= deadline || approval.check().is_err() {
+            return;
+        }
+        let started = Instant::now();
+        match timeout_at(
+            deadline,
+            client
+                .get(endpoint.clone())
+                .bearer_auth(&session.token)
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(response)) if response.status() == StatusCode::NO_CONTENT => {
+                last_checked = started
+            }
+            Ok(Ok(response)) if response.status().is_client_error() => return,
+            Err(_) => return,
+            _ => {}
+        }
+    }
+}
+
 fn authorized(
     request: reqwest::RequestBuilder,
     token: Option<&CreatedAccessToken>,
@@ -732,7 +1074,7 @@ fn authorized(
     }
 }
 
-fn api_client() -> Result<Client> {
+pub(super) fn api_client() -> Result<Client> {
     Ok(Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -934,6 +1276,7 @@ async fn media_for(
         origin.join(&format!("{path}/content"))?,
         client(Duration::from_secs(45))?,
         playback.credential.clone(),
+        recovery.remote_preloads()?.approval()?.clone(),
     )?;
     Ok(NativeMediaUrl::remote(relay, title))
 }
@@ -947,22 +1290,37 @@ impl NativePreload {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Preloads(Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>);
+pub(crate) struct Preloads {
+    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    approval: Option<ApprovalLease>,
+}
 
 impl Preloads {
+    pub(crate) fn bind_approval(&mut self, approval: ApprovalLease) {
+        self.approval = Some(approval);
+    }
+
+    pub(crate) fn approval(&self) -> Result<&ApprovalLease> {
+        self.approval
+            .as_ref()
+            .context("missing remote playback approval")
+    }
+
     fn create(
         &self,
         create: reqwest::RequestBuilder,
         cancel: impl FnOnce(&str) -> Result<reqwest::RequestBuilder> + Send + 'static,
     ) -> Result<(NativePreload, oneshot::Receiver<Result<Preload>>)> {
         let mut tasks = self
-            .0
+            .tasks
             .lock()
             .map_err(|_| anyhow::anyhow!("remote preload tasks are unavailable"))?;
         tasks.retain(|task| !task.is_finished());
         let (send, receive) = oneshot::channel();
         let (keep, decision) = oneshot::channel();
-        tasks.push(tokio::spawn(async move {
+        let approval = self.approval()?.clone();
+        approval.check()?;
+        let work = async move {
             let created = async {
                 let preload: Preload = json(create.send().await?).await?;
                 ensure!(valid_id(&preload.id, "prl_"), "invalid preload identity");
@@ -982,12 +1340,20 @@ impl Preloads {
                     let _ = send.send(Err(error));
                 }
             }
+        };
+        tasks.push(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = approval.revoked() => {},
+                () = work => {},
+            }
         }));
         Ok((NativePreload(keep), receive))
     }
 
     async fn settle(&self) {
-        let tasks = std::mem::take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()));
+        let tasks =
+            std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|error| error.into_inner()));
         for task in tasks {
             if let Err(error) = task.await {
                 tracing::warn!(%error, "remote preload cleanup task failed");
@@ -1103,7 +1469,7 @@ mod tests {
         let delete = api_client()?.delete(url).bearer_auth("invented-token");
         let (registered, issued) = oneshot::channel();
         let task = tauri::async_runtime::spawn(async move {
-            assert!(request.send(delete).is_ok());
+            assert!(request.send((delete, None)).is_ok());
             let _ = registered.send(());
             std::future::pending::<()>().await;
             drop(release);
@@ -1113,6 +1479,8 @@ mod tests {
             action: watch::channel(SessionAction::Play).0,
             focus: mpsc::channel(1).0,
             started: Arc::new(AtomicBool::new(true)),
+            ready: Arc::new(AtomicBool::new(true)),
+            settled: watch::channel(false).1,
             torrent_id: "torrent".to_owned(),
             current_file: watch::channel("file".to_owned()).1,
             requested: watch::channel(None).1,
@@ -1120,6 +1488,7 @@ mod tests {
             notice: watch::channel(NoticeState::Pending).1,
             task,
             revoked,
+            skip_preload: watch::channel(false).0,
         };
         issued.await?;
         assert_eq!(
@@ -1165,6 +1534,8 @@ mod tests {
             action,
             focus,
             started: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(false)),
+            settled: watch::channel(false).1,
             torrent_id: "torrent".to_owned(),
             current_file,
             requested,
@@ -1172,6 +1543,7 @@ mod tests {
             notice: watch::channel(NoticeState::Pending).1,
             task: tauri::async_runtime::spawn(async { None }),
             revoked: watch::channel(()).1,
+            skip_preload: watch::channel(false).0,
         };
         selected.send_replace(Some(watch_file("second")));
         active.request_play(selected.subscribe());
