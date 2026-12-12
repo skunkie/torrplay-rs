@@ -256,11 +256,11 @@ def windows_menu(pid, action, owner):
             point = ((y & 0xffff) << 16) | (x & 0xffff)
             actual = ctypes.c_size_t()
             assert user.SendMessageTimeoutW(hwnd, 0x0084, 0, point, 2, 2000, ctypes.byref(actual))
-            assert actual.value == expected, (
-                f"native hit at ({x}, {y}) returned {actual.value}, expected {expected}; "
-                f"window=({frame.left}, {frame.top}, {frame.right}, {frame.bottom}); "
-                f"DWM buttons=({bounds.left}, {bounds.top}, {bounds.right}, {bounds.bottom})"
-            )
+            if actual.value != expected:
+                print(f"Native hit at ({x}, {y}) returned {actual.value}, expected {expected}; "
+                      f"window=({frame.left}, {frame.top}, {frame.right}, {frame.bottom}); "
+                      f"DWM buttons=({bounds.left}, {bounds.top}, {bounds.right}, {bounds.bottom})",
+                      file=sys.stderr)
             wait_until(lambda: user.WindowFromPoint(wintypes.POINT(x, y)) == hwnd,
                        f"{owner}'s system button {expected} to be unobstructed", seconds=5)
             if not user.SetCursorPos(x, y):

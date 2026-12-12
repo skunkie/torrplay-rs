@@ -104,6 +104,7 @@ impl Drop for CaptionView {
 struct Layout {
     height: i32,
     system_buttons_left: i32,
+    system_buttons: Option<RECT>,
     menu: RECT,
     help: RECT,
     title: RECT,
@@ -133,6 +134,7 @@ impl Layout {
         Self {
             height,
             system_buttons_left: right,
+            system_buttons: None,
             menu,
             help,
             title: RECT {
@@ -166,15 +168,33 @@ impl Layout {
             .is_ok()
                 && buttons.right > buttons.left;
             let fallback = 3 * GetSystemMetricsForDpi(SM_CXSIZE, dpi);
-            let inset = if has_bounds {
+            let mut inset = fallback;
+            if has_bounds {
                 let mut outer = RECT::default();
                 GetWindowRect(hwnd, &mut outer)?;
-                (outer.right - outer.left - buttons.left).max(fallback)
-            } else {
-                fallback
-            };
-            Ok(Self::new(client.right, client.bottom, dpi, inset))
+                inset = (outer.right - outer.left - buttons.left).max(fallback);
+                buttons.left += outer.left;
+                buttons.right += outer.left;
+                buttons.top += outer.top;
+                buttons.bottom += outer.top;
+            }
+            let mut layout = Self::new(client.right, client.bottom, dpi, inset);
+            layout.system_buttons = has_bounds.then_some(buttons);
+            Ok(layout)
         }
+    }
+
+    fn system_button_hit(&self, point: POINT) -> Option<LRESULT> {
+        let bounds = self.system_buttons?;
+        if !(bounds.left..bounds.right).contains(&point.x)
+            || !(bounds.top..bounds.bottom).contains(&point.y)
+        {
+            return None;
+        }
+        // DWM supplies the combined bounds of the three standard caption buttons.
+        let index = 3 * (point.x - bounds.left) / (bounds.right - bounds.left);
+        let hit = [HTMINBUTTON, HTMAXBUTTON, HTCLOSE][index as usize];
+        Some(LRESULT(hit as isize))
     }
 }
 
@@ -509,20 +529,26 @@ unsafe extern "system" fn caption_proc(
             }
             WM_NCHITTEST | WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP => {
                 let mut result = LRESULT(0);
-                if DwmDefWindowProc(hwnd, message, wparam, lparam, &mut result).as_bool() {
-                    return result;
+                if !DwmDefWindowProc(hwnd, message, wparam, lparam, &mut result).as_bool() {
+                    result = DefSubclassProc(hwnd, message, wparam, lparam);
                 }
-                let result = DefSubclassProc(hwnd, message, wparam, lparam);
                 if message == WM_NCHITTEST
-                    && result.0 == HTCLIENT as isize
+                    && (result.0 == HTCLIENT as isize || result.0 == HTCAPTION as isize)
                     && let Ok(layout) = Layout::for_window(hwnd)
                 {
                     let mut point = POINT {
                         x: lparam.0 as i16 as i32,
                         y: (lparam.0 >> 16) as i16 as i32,
                     };
-                    if ScreenToClient(hwnd, &mut point).as_bool()
+                    // Keep standard Windows button handling when the extended frame
+                    // is classified as ordinary caption or client area by DWM.
+                    if let Some(hit) = layout.system_button_hit(point) {
+                        return hit;
+                    }
+                    if result.0 == HTCLIENT as isize
+                        && ScreenToClient(hwnd, &mut point).as_bool()
                         && (0..layout.height).contains(&point.y)
+                        && (0..layout.system_buttons_left).contains(&point.x)
                         && ![layout.menu, layout.help].iter().any(|bounds| {
                             (bounds.left..bounds.right).contains(&point.x)
                                 && (bounds.top..bounds.bottom).contains(&point.y)
