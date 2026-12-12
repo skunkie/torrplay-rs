@@ -138,9 +138,10 @@ function remoteChoice() {
     });
   };
   const invoke: InvokeChoice = async (choice, before) => {
-    if (choice.action === "options" || choice.action === "set" || choice.action === "stop") {
+    if (choice.action === "options" || choice.action === "set") {
       return send<Options>(choice);
     }
+    if (choice.action === "stop") return send<Options>({ action: "stop" });
     if (choice.action === "invalidate") {
       return send<Options>({ action: "invalidate", sign_out: choice.sign_out ?? false });
     }
@@ -201,6 +202,7 @@ if (remotePlayback) window.__TORRPLAY_PLAYER_CHOICE__ = remotePlayback;
 
 export const playerChoice = $state({
   supported: !demo && typeof window.__TORRPLAY_PLAYER_CHOICE__ === "function",
+  remote: remotePlayback !== undefined,
   options: undefined as Options | undefined,
   pending: false,
   preparing: undefined as ExternalPreparation | undefined,

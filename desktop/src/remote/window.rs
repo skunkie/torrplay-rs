@@ -338,56 +338,13 @@ fn install_view(
         true
     });
     #[cfg(feature = "service-player")]
-    let (player, bridge, refresh_play) = {
+    let (player, bridge) = {
         let player = super::playback::Player::new(window, own.clone());
         let bridge = super::ipc_linux::install(view, app, own.clone(), player.clone());
         if let Err(error) = &bridge {
             tracing::warn!(%error, "the remote player bridge could not be installed");
         }
-        let mut refresh_play = None;
-        if bridge.is_err() && crate::player_choice::configured_player().is_some() {
-            let play = gtk::Button::with_label(super::playback::play_label());
-            play.style_context().add_class("action");
-            play.set_sensitive(false);
-            let stack = panel.downgrade();
-            let webview = view.downgrade();
-            let loading = Rc::downgrade(&loading);
-            let available_page = move || {
-                if stack.upgrade()?.visible_child_name().as_deref() != Some("page") {
-                    return None;
-                }
-                let view = webview.upgrade()?;
-                if view.is_loading() || loading.upgrade()?.navigating.get() {
-                    return None;
-                }
-                Url::parse(&view.uri()?).ok()
-            };
-            let update = player.clone();
-            let button = play.downgrade();
-            let visible_page = available_page.clone();
-            let refresh = Rc::new(move || {
-                let available = update.observe(visible_page().as_ref());
-                if let Some(button) = button.upgrade() {
-                    button.set_sensitive(available);
-                }
-            });
-            let uri_changed = refresh.clone();
-            view.connect_uri_notify(move |_| uri_changed());
-            let load_changed = refresh.clone();
-            view.connect_is_loading_notify(move |_| load_changed());
-            let page_changed = refresh.clone();
-            panel.connect_visible_child_name_notify(move |_| page_changed());
-            refresh_play = Some(refresh);
-            let launch = player.clone();
-            play.connect_clicked(move |_| {
-                if launch.observe(available_page().as_ref()) {
-                    launch.play();
-                }
-            });
-            header.pack_start(&play);
-            play.show();
-        }
-        (player, bridge.ok(), refresh_play)
+        (player, bridge.ok())
     };
     let observer = Rc::clone(&loading);
     view.connect_load_failed(move |_, _, _, error| {
@@ -422,10 +379,6 @@ fn install_view(
                         .upgrade()
                         .is_some_and(|panel| panel.visible_child_name().as_deref() == Some("page")),
             );
-            #[cfg(feature = "service-player")]
-            if let Some(refresh) = &refresh_play {
-                refresh();
-            }
             return;
         }
         if event != LoadEvent::Finished || !observer.navigating.replace(false) {
@@ -446,10 +399,6 @@ fn install_view(
             }
             if let Some(panel) = observer.panel.upgrade() {
                 panel.set_visible_child_name("page");
-            }
-            #[cfg(feature = "service-player")]
-            if let Some(refresh) = &refresh_play {
-                refresh();
             }
         } else {
             observer.failure(Failure::Page);

@@ -22,7 +22,6 @@ use crate::remote::{
 const SCHEME: &str = "torrplay-dialog";
 const BASE: &str = "torrplay-dialog://local/";
 const LABEL_CONNECT: &str = "remote-connect";
-const LABEL_PLAYBACK: &str = "remote-playback-prompt";
 // Keep the CSP hash in sync with the exact script bytes.
 const CONNECT_SCRIPT_POLICY: &str =
     "; script-src 'sha256-fRxpD+iIkS2tFcRaRTm5SQQQcqkbQwagZeixdQnetFs='";
@@ -123,8 +122,6 @@ fn html_page(fields: &str, script_policy: &str, script: &str) -> String {
     :focus-visible {{ outline: 2px solid var(--focus); outline-offset: 2px; }}
     p {{ margin: 0; overflow-wrap: anywhere; }}
     .buttons {{ display: flex; flex-wrap: wrap; gap: 8px; }}
-    .profiles {{ display: grid; gap: 6px; max-height: 180px; overflow: auto; }}
-    .profiles button {{ text-align: start; overflow-wrap: anywhere; }}
     </style></head><body><form method="post">{fields}</form>{script}</body></html>"#,
         language("en", "ru")
     )
@@ -166,11 +163,7 @@ fn show(
     server_settings: Option<std::path::PathBuf>,
     accept: impl FnMut(Fields) -> After + Send + 'static,
 ) -> Result<Window> {
-    let label = if server_settings.is_some() {
-        LABEL_CONNECT
-    } else {
-        LABEL_PLAYBACK
-    };
+    let label = LABEL_CONNECT;
     let mut builder = WindowBuilder::new(app, label)
         .title(title)
         .inner_size(520.0, height)
@@ -313,15 +306,7 @@ fn show(
                 if last_modal {
                     set_parent_enabled(parent, true);
                 }
-                let another_form_focused = [LABEL_CONNECT, LABEL_PLAYBACK]
-                    .into_iter()
-                    .filter(|other| *other != label)
-                    .any(|other| {
-                        handle
-                            .get_window(other)
-                            .is_some_and(|window| window.is_focused().unwrap_or(false))
-                    });
-                if last_modal && target.is_none() && !another_form_focused {
+                if last_modal && target.is_none() {
                     let _ = parent.set_focus();
                 }
             }
@@ -347,15 +332,10 @@ fn set_parent_enabled(parent: &Window, enabled: bool) {
 #[cfg(target_os = "macos")]
 pub(in crate::remote) fn focus_owned_form(app: &AppHandle, owner: &str) -> bool {
     let form = FORMS.with_borrow(|forms| {
-        [LABEL_CONNECT, LABEL_PLAYBACK]
-            .into_iter()
-            .filter(|label| {
-                forms
-                    .get(label)
-                    .is_some_and(|form| form.owner.as_deref() == Some(owner))
-            })
-            .filter_map(|label| app.get_window(label))
-            .max_by_key(|form| form.is_focused().unwrap_or(false))
+        forms
+            .get(LABEL_CONNECT)
+            .filter(|form| form.owner.as_deref() == Some(owner))
+            .and_then(|_| app.get_window(LABEL_CONNECT))
     });
     if let Some(form) = form {
         let _ = form.unminimize();
@@ -376,9 +356,7 @@ pub(in crate::remote) fn connect_dialog(app: &AppHandle) -> Result<()> {
     let prefs = Preferences::load(&path)?;
     let parent = app
         .get_window(LABEL)
-        .filter(|window| {
-            app.get_window(LABEL_PLAYBACK).is_none() && window.is_focused().unwrap_or(false)
-        })
+        .filter(|window| window.is_focused().unwrap_or(false))
         .or_else(|| app.get_window(crate::window::MAIN_WINDOW));
     let last_connected = prefs.last_connected.as_deref();
     let name = last_connected
@@ -667,159 +645,4 @@ pub(in crate::remote) fn refresh_server_choices(prefs: &Preferences) {
             ));
         }
     });
-}
-
-#[cfg(any(feature = "service-player", target_os = "macos"))]
-pub(in crate::remote) async fn password(window: &Window, server: String) -> Result<Option<String>> {
-    let fields = format!(
-        r#"<p>{}</p><label>{}<input type="password" name="value" maxlength="256" required autofocus autocomplete="off"></label>"#,
-        escape(&server),
-        language("Password", "Пароль")
-    );
-    prompt(
-        window,
-        language("Sign in to TorrPlay", "Вход в TorrPlay"),
-        210.0,
-        fields,
-        true,
-        |value| !value.is_empty(),
-    )
-    .await
-}
-
-#[cfg(any(feature = "service-player", target_os = "macos"))]
-pub(in crate::remote) async fn pick_profile(
-    window: &Window,
-    server: String,
-    filename: String,
-    profiles: Vec<(String, String)>,
-) -> Result<Option<String>> {
-    let mut options = String::new();
-    for (id, name) in &profiles {
-        #[cfg(windows)]
-        let entry = format!(
-            r#"<option value="{}">{}</option>"#,
-            escape(id),
-            escape(name)
-        );
-        #[cfg(target_os = "macos")]
-        let entry = format!(
-            r#"<button name="value" value="{}">{}</button>"#,
-            escape(id),
-            escape(name)
-        );
-        options.push_str(&entry);
-    }
-    let choose = language("Choose a profile", "Выберите профиль");
-    #[cfg(windows)]
-    let controls = format!(
-        r#"<label>{}<select name="value" required autofocus><option value="">{choose}</option>{options}</select></label>"#,
-        language("Profile", "Профиль")
-    );
-    #[cfg(target_os = "macos")]
-    let controls = format!(
-        r#"<input type="hidden" name="action" value="submit"><p>{choose}</p><div class="profiles">{options}</div>"#,
-    );
-    let fields = format!(
-        "<p>{}</p><p>{}</p><p>{}</p>{controls}",
-        escape(&server),
-        escape(&filename),
-        language(
-            "Pause playback in the web interface and let it save progress before continuing.",
-            "Перед запуском поставьте видео в веб-интерфейсе на паузу и дождитесь сохранения позиции."
-        ),
-    );
-    prompt(
-        window,
-        crate::remote::playback::play_label(),
-        if cfg!(windows) { 310.0 } else { 420.0 },
-        fields,
-        cfg!(windows),
-        move |value| profiles.iter().any(|(id, _)| id == value),
-    )
-    .await
-}
-
-#[cfg(any(feature = "service-player", target_os = "macos"))]
-async fn prompt(
-    parent: &Window,
-    title: &'static str,
-    height: f64,
-    fields: String,
-    continue_button: bool,
-    validate: impl Fn(&str) -> bool + Send + 'static,
-) -> Result<Option<String>> {
-    use tokio::sync::oneshot;
-    let (answer, wait) = oneshot::channel();
-    let (opened, opened_wait) = oneshot::channel();
-    let parent_window = parent.clone();
-    parent.run_on_main_thread(move || {
-        if answer.is_closed() {
-            return;
-        }
-        let submitted = Arc::new(Mutex::new(None));
-        let submit = Arc::clone(&submitted);
-        let next = if continue_button {
-            format!(
-                r#"<button name="action" value="submit">{}</button>"#,
-                language("Continue", "Продолжить")
-            )
-        } else {
-            String::new()
-        };
-        let fields = html(&format!(
-            r#"{fields}<div class="buttons">{next}
-            <button name="action" value="cancel" formnovalidate>{}</button></div>"#,
-            language("Cancel", "Отмена")
-        ));
-        let result = show(
-            parent_window.app_handle(),
-            Some(parent_window.clone()),
-            title,
-            height,
-            fields.clone(),
-            None,
-            move |mut values| {
-                let value = if values.get("action").is_some_and(|v| v == "submit") {
-                    let Some(value) = values.remove("value").filter(|value| validate(value)) else {
-                        return After::Stay(fields.clone());
-                    };
-                    Some(value)
-                } else {
-                    None
-                };
-                if let Ok(mut submitted) = submit.lock() {
-                    *submitted = value;
-                }
-                After::Close
-            },
-        );
-        if let Ok(window) = &result {
-            let answer = Mutex::new(Some(answer));
-            window.on_window_event(move |event| {
-                // The next playback prompt may reuse this label immediately.
-                if matches!(event, WindowEvent::Destroyed)
-                    && let Ok(mut answer) = answer.lock()
-                    && let Some(answer) = answer.take()
-                {
-                    let _ = answer.send(submitted.lock().ok().and_then(|mut value| value.take()));
-                }
-            });
-        }
-        // If cancellation won before the dispatch returned, close this form.
-        if let Err(Ok(window)) = opened.send(result) {
-            let _ = window.destroy();
-        }
-    })?;
-    struct CloseForm(Window);
-    impl Drop for CloseForm {
-        fn drop(&mut self) {
-            let window = self.0.clone();
-            let _ = self.0.run_on_main_thread(move || {
-                let _ = window.destroy();
-            });
-        }
-    }
-    let _form = CloseForm(opened_wait.await??);
-    Ok(wait.await.unwrap_or(None))
 }

@@ -106,6 +106,8 @@ paths:
                       password: /api/v1/password
                       access_tokens: /api/v1/access-tokens
                       playback_tokens: /api/v1/playback-tokens
+                      native_playback_grants: /api/v1/native-playback-grants
+                      native_playback_sessions: /api/v1/native-playback-sessions
                       service-desc: /api/v1/openapi.yaml
                       service-doc: /api/v1/reference
                       api-catalog: /.well-known/api-catalog
@@ -5576,7 +5578,7 @@ components:
         links:
           type: object
           description: Links to the top-level resources, the OpenAPI document, and the API reference.
-          required: [self, torrents, torrent_previews, profiles, cache_statistics, statistics, system, log_records, metrics, settings, backup, password, access_tokens, playback_tokens, service-desc, service-doc, api-catalog]
+          required: [self, torrents, torrent_previews, profiles, cache_statistics, statistics, system, log_records, metrics, settings, backup, password, access_tokens, playback_tokens, native_playback_grants, native_playback_sessions, service-desc, service-doc, api-catalog]
           properties:
             self:
               type: string
@@ -5648,6 +5650,16 @@ components:
               format: uri-reference
               description: Where clients get playback tokens.
               examples: [/api/v1/playback-tokens]
+            native_playback_grants:
+              type: string
+              format: uri-reference
+              description: Where the web client requests a native playback grant.
+              examples: [/api/v1/native-playback-grants]
+            native_playback_sessions:
+              type: string
+              format: uri-reference
+              description: Where the desktop exchanges a grant for a native playback session.
+              examples: [/api/v1/native-playback-sessions]
             service-desc:
               type: string
               format: uri-reference

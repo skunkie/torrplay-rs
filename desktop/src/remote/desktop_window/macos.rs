@@ -105,7 +105,6 @@ define_class!(
                 if remote.page_ready.get() && !remote.navigating.get() && !unsafe { view.isLoading() } {
                     self.remember_history(view);
                 }
-                remote.update_page();
             }
         }
     }

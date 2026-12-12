@@ -99,6 +99,10 @@ impl Bridge {
     }
 
     pub(super) fn invalidate(&self, sign_out: bool) {
+        self.invalidate_playback(sign_out);
+    }
+
+    fn invalidate_playback(&self, sign_out: bool) -> Option<tokio::sync::watch::Receiver<bool>> {
         self.generation.fetch_add(1, Ordering::AcqRel);
         let (_, started) = self.player.delegated_state();
         let reservation = self.pending().take();
@@ -111,8 +115,9 @@ impl Bridge {
             self.revoke(session, approval);
         }
         if sign_out || !started {
-            let _ = self.player.stop_delegated(false);
+            return self.player.stop_delegated(false);
         }
+        None
     }
 
     fn revoke(&self, session: NativePlaybackSession, approval: ApprovalLease) {
@@ -157,7 +162,21 @@ impl Bridge {
                 self.options(Some(player))
             }
             Command::Invalidate { sign_out } => {
-                self.invalidate(sign_out);
+                if let Some(mut stopped) = self.invalidate_playback(sign_out)
+                    && sign_out
+                {
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::timeout(
+                            Duration::from_secs(10),
+                            stopped.wait_for(|stopped| *stopped),
+                        )
+                        .await
+                        .context("waiting for TorrPlayer to stop")?
+                        .context("TorrPlayer stopped without confirming shutdown")?;
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await??;
+                }
                 self.options(None)
             }
             Command::Stop => {

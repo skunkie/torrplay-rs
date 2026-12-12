@@ -82,61 +82,63 @@ SPDX-License-Identifier: MIT
         onchange={(player) => update({ action: "set", player })}
       />
     </div>
-    <div class="flex flex-wrap items-center gap-2">
-      <button
-        type="button"
-        class="btn btn-secondary"
-        bind:this={chooseApplication}
-        disabled={busy}
-        onclick={() => update({ action: "pick_application" })}
-      >
-        {t().playerChoice.chooseApplication}
-      </button>
-      {#if options.installed}
-        <span class="min-w-0 text-meta wrap-break-word text-text-muted">{options.installed}</span>
-      {/if}
-      {#if options.installed_configured}
+    {#if !playerChoice.remote}
+      <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
           class="btn btn-secondary"
+          bind:this={chooseApplication}
           disabled={busy}
-          onclick={() => update({ action: "clear_application" })}
+          onclick={() => update({ action: "pick_application" })}
         >
-          {t().playerChoice.removeApplication}
+          {t().playerChoice.chooseApplication}
         </button>
-      {/if}
-    </div>
-    {#if options.torrplay}
-      <details>
-        <summary class="w-fit cursor-pointer py-2 text-sm font-semibold">
-          {t().playerChoice.advanced}
-        </summary>
-        <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
-          <div class="flex min-w-0 flex-col gap-1">
-            <label for="torrplayer-buffer" class="font-semibold">{t().playerChoice.buffer}</label>
-            <p id="torrplayer-buffer-hint" class="text-meta text-text-muted">
-              {t().playerChoice.bufferHint}
-            </p>
-          </div>
-          <SelectField
-            id="torrplayer-buffer"
-            label={t().playerChoice.buffer}
-            describedBy="torrplayer-buffer-hint"
-            class="field max-w-full self-start"
-            value={options.torrplayer_buffer}
-            options={bufferPresets.map(({ value, seconds, mebibytes }) => ({
-              value,
-              label: t().playerChoice.bufferPreset(
-                t().playerChoice.bufferPresets[value],
-                formatDuration(seconds),
-                formatBytes(mebibytes * 1024 ** 2),
-              ),
-            }))}
+        {#if options.installed}
+          <span class="min-w-0 text-meta wrap-break-word text-text-muted">{options.installed}</span>
+        {/if}
+        {#if options.installed_configured}
+          <button
+            type="button"
+            class="btn btn-secondary"
             disabled={busy}
-            onchange={(preset) => update({ action: "set_torrplayer_buffer", preset })}
-          />
-        </div>
-      </details>
+            onclick={() => update({ action: "clear_application" })}
+          >
+            {t().playerChoice.removeApplication}
+          </button>
+        {/if}
+      </div>
+      {#if options.torrplay}
+        <details>
+          <summary class="w-fit cursor-pointer py-2 text-sm font-semibold">
+            {t().playerChoice.advanced}
+          </summary>
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
+            <div class="flex min-w-0 flex-col gap-1">
+              <label for="torrplayer-buffer" class="font-semibold">{t().playerChoice.buffer}</label>
+              <p id="torrplayer-buffer-hint" class="text-meta text-text-muted">
+                {t().playerChoice.bufferHint}
+              </p>
+            </div>
+            <SelectField
+              id="torrplayer-buffer"
+              label={t().playerChoice.buffer}
+              describedBy="torrplayer-buffer-hint"
+              class="field max-w-full self-start"
+              value={options.torrplayer_buffer}
+              options={bufferPresets.map(({ value, seconds, mebibytes }) => ({
+                value,
+                label: t().playerChoice.bufferPreset(
+                  t().playerChoice.bufferPresets[value],
+                  formatDuration(seconds),
+                  formatBytes(mebibytes * 1024 ** 2),
+                ),
+              }))}
+              disabled={busy}
+              onchange={(preset) => update({ action: "set_torrplayer_buffer", preset })}
+            />
+          </div>
+        </details>
+      {/if}
     {/if}
     {#if failed}
       <p role="alert" class="alert text-arriving-text">{t().playerChoice.settingsFailed}</p>

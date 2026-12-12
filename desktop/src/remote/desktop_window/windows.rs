@@ -99,9 +99,7 @@ pub(super) fn observe(view: &wry::WebView, window: &tauri::Window) -> Result<()>
             )?;
         native.add_SourceChanged(
             &SourceChangedEventHandler::create(Box::new(|sender, _| {
-                if let Some(remote) = current_controller(sender) {
-                    remote.update_page();
-                }
+                if let Some(remote) = current_controller(sender) {}
                 Ok(())
             })),
             &mut 0,
@@ -201,7 +199,6 @@ pub(super) fn observe(view: &wry::WebView, window: &tauri::Window) -> Result<()>
                 {
                     remote.page_ready.set(false);
                     remote.navigation.set(None);
-                    remote.update_page();
                     let generation = remote.generation.get();
                     let attempt = remote.attempt.clone();
                     let window = remote.window.clone();

@@ -9,7 +9,7 @@ SPDX-License-Identifier: MIT
   import { location, navigate } from "../lib/navigation.svelte";
   import { resetProfiles } from "../lib/profile.svelte";
   import { returnPath } from "../lib/routes";
-  import { signIn } from "../lib/session.svelte";
+  import { session, signIn } from "../lib/session.svelte";
   import SignInView from "./SignInView.svelte";
 
   const backend = useBackend();
@@ -33,4 +33,12 @@ SPDX-License-Identifier: MIT
   }
 </script>
 
-<SignInView {busy} {error} onsubmit={submit} />
+<SignInView
+  {busy}
+  {error}
+  warnings={[
+    ...(session.signOutWarnings?.revocationUnconfirmed ? [t().signIn.revocationUnconfirmed] : []),
+    ...(session.signOutWarnings?.playbackUnconfirmed ? [t().signIn.playbackUnconfirmed] : []),
+  ]}
+  onsubmit={submit}
+/>

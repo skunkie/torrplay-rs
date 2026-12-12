@@ -8675,16 +8675,34 @@ mod scenario {
             } else {
                 None
             };
+            let entry = server.get("/api/v1").await;
+            assert_eq!(entry.status, StatusCode::OK);
+            let discovery: torrplay_api::EntryPoint = serde_json::from_value(entry.json()).unwrap();
+            assert_eq!(discovery.links.native_playback_grants, GRANTS);
+            assert_eq!(discovery.links.native_playback_sessions, SESSIONS);
             let request = if let Some((_, secret)) = &issuer {
-                bearer_json(Method::POST, GRANTS, secret, &target)
+                bearer_json(
+                    Method::POST,
+                    &discovery.links.native_playback_grants,
+                    secret,
+                    &target,
+                )
             } else {
-                json_request(Method::POST, GRANTS, &target)
+                json_request(
+                    Method::POST,
+                    &discovery.links.native_playback_grants,
+                    &target,
+                )
             };
             let grant = server.send(request).await;
             assert_eq!(grant.status, StatusCode::OK, "{grant:?}");
             let exchange = json!({ "grant": grant.json()["grant"] });
             let session = server
-                .send(json_request(Method::POST, SESSIONS, &exchange))
+                .send(json_request(
+                    Method::POST,
+                    &discovery.links.native_playback_sessions,
+                    &exchange,
+                ))
                 .await;
             assert_eq!(session.status, StatusCode::CREATED, "{session:?}");
             let body = session.json();

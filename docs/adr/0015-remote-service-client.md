@@ -430,8 +430,8 @@ Native playback requires the service to support these operations.
 - Migrate the existing server database from schema 20 or 21 to 22 in
   place. Preserve committed progress and its revisions, discard
   outstanding write permits, and initialize receipt storage. Keep a
-  usable copy of the starting database for rollback. Include the final
-  receipt schema and migration are described in
+  usable copy of the starting database for rollback. The receipt schema and
+  migration are described in
   [ADR 8](0008-database.md#schema-initialization-and-migration).
 
 ### Local integration

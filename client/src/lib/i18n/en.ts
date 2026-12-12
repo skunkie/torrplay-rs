@@ -548,6 +548,10 @@ export const en = {
     submit: "Sign in",
     busy: "Signing in…",
     tokenName: "Web browser",
+    revocationUnconfirmed:
+      "TorrPlay could not confirm that the server revoked this device’s access token.",
+    playbackUnconfirmed:
+      "TorrPlay could not confirm that TorrPlayer stopped. Close this window to stop playback.",
   },
   notFound: {
     title: "Page not found",

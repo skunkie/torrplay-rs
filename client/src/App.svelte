@@ -81,6 +81,7 @@ SPDX-License-Identifier: MIT
 
   /** Signs out and asks for the password, coming back here after. */
   function unauthorized(): void {
+    if (match(pagePath(location.path))?.name === "signIn" && !session.token) return;
     signOut();
     resetProfiles();
     if (match(pagePath(location.path))?.name !== "signIn") {

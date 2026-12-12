@@ -20,13 +20,6 @@ function Find-ByName($Parent, $Name) {
 function Find-ByType($Parent, $ControlType) {
     Find-Control $Parent ([Windows.Automation.AutomationElement]::ControlTypeProperty) $ControlType
 }
-function Find-CaptionButton($Parent, [string]$Name) {
-    $parentHandle = [IntPtr]$Parent.Current.NativeWindowHandle
-    $nativeHandle = [CaptionNative]::FindWindowEx($parentHandle, [IntPtr]::Zero, 'Button', $Name)
-    if ($nativeHandle -ne [IntPtr]::Zero -and [CaptionNative]::IsWindowVisible($nativeHandle)) {
-        return [Windows.Automation.AutomationElement]::FromHandle($nativeHandle)
-    }
-}
 function Wait-Control([string]$Description, [scriptblock]$Find) {
     do {
         try {
@@ -170,21 +163,62 @@ $owner = Wait-Control 'remote window' {
 if ($Action -in 'connect-open', 'caption-check', 'caption-help') {
     Add-Type @'
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 public static class CaptionNative {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo {
+        public int Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public Rect CaretRect;
+    }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string name);
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern bool GetGUIThreadInfo(uint id, ref GuiThreadInfo info);
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPhysicalPoint(Point point);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetPhysicalCursorPos(int x, int y);
+    [DllImport("user32.dll")]
+    private static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+    public static IntPtr FocusedWindow() {
+        var info = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+        return GetGUIThreadInfo(0, ref info) ? info.Focus : IntPtr.Zero;
+    }
+    public static void Click(IntPtr owner, int x, int y) {
+        if (GetAncestor(WindowFromPhysicalPoint(new Point { X = x, Y = y }), 2) != owner)
+            throw new InvalidOperationException("The click target is obscured");
+        if (!SetPhysicalCursorPos(x, y)) throw new Win32Exception();
+        mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+        mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+    }
 }
 '@
-    foreach ($label in @('Menu', 'Help')) {
-        $parentHandle = [IntPtr]$owner.Current.NativeWindowHandle
-        $child = [CaptionNative]::FindWindowEx($parentHandle, [IntPtr]::Zero, 'Button', $label)
-        Write-Output "Caption $label HWND=$child visible=$([CaptionNative]::IsWindowVisible($child))"
+    $ownerHandle = [IntPtr]$owner.Current.NativeWindowHandle
+    function Find-CaptionButton([string]$Name) {
+        $handle = [CaptionNative]::FindWindowEx($ownerHandle, [IntPtr]::Zero, 'Button', $Name)
+        if ($handle -ne [IntPtr]::Zero -and [CaptionNative]::IsWindowVisible($handle)) {
+            return [Windows.Automation.AutomationElement]::FromHandle($handle)
+        }
     }
-    $menu = Wait-Control 'caption Menu button' { Find-CaptionButton $owner 'Menu' }
-    $help = Wait-Control 'caption Help button' { Find-CaptionButton $owner 'Help' }
+    function Click-Control($Control) {
+        $bounds = $Control.Current.BoundingRectangle
+        [CaptionNative]::Click($ownerHandle, [int]($bounds.X + $bounds.Width / 2),
+            [int]($bounds.Y + $bounds.Height / 2))
+    }
+    $menu = Wait-Control 'caption Menu button' { Find-CaptionButton 'Menu' }
+    $help = Wait-Control 'caption Help button' { Find-CaptionButton 'Help' }
+    $menuHandle = [CaptionNative]::FindWindowEx($ownerHandle, [IntPtr]::Zero, 'Button', 'Menu')
+    $helpHandle = [CaptionNative]::FindWindowEx($ownerHandle, [IntPtr]::Zero, 'Button', 'Help')
     if ($menu.Current.BoundingRectangle.Right -gt $help.Current.BoundingRectangle.Left) {
         throw 'Help must follow Menu in the caption'
     }
@@ -199,6 +233,11 @@ public static class CaptionNative {
                 if ($Control.Current.HasKeyboardFocus) { return $Control }
             }
         }
+        function Wait-CaptionFocus([IntPtr]$Handle, [string]$Name) {
+            $null = Wait-Control "$Name to receive native keyboard focus" {
+                if ([CaptionNative]::FocusedWindow() -eq $Handle) { return $true }
+            }
+        }
         function Find-HelpProcess {
             Get-CimInstance Win32_Process -Filter "ParentProcessId = $ProcessId AND Name = 'torrplay-desktop.exe'" |
                 Where-Object { $_.CommandLine -match '\s--offline-help$' }
@@ -209,22 +248,22 @@ public static class CaptionNative {
         $lastPageTarget = Wait-Control 'last focusable control in the fixture' {
             Find-ByName $owner 'Last caption keyboard test target'
         }
-        $menu.SetFocus()
-        Wait-Focus $menu
-        [Windows.Forms.SendKeys]::SendWait('{TAB}')
-        Wait-Focus $help
-        [Windows.Forms.SendKeys]::SendWait('{TAB}')
+        Click-Control $firstPageTarget
         Wait-Focus $firstPageTarget
         [Windows.Forms.SendKeys]::SendWait('+{TAB}')
-        Wait-Focus $help
+        Wait-CaptionFocus $helpHandle 'Help'
         [Windows.Forms.SendKeys]::SendWait('+{TAB}')
-        Wait-Focus $menu
+        Wait-CaptionFocus $menuHandle 'Menu'
         [Windows.Forms.SendKeys]::SendWait('+{TAB}')
         Wait-Focus $lastPageTarget
         [Windows.Forms.SendKeys]::SendWait('{TAB}')
-        Wait-Focus $menu
+        Wait-CaptionFocus $menuHandle 'Menu'
         [Windows.Forms.SendKeys]::SendWait('{TAB}')
-        Wait-Focus $help
+        Wait-CaptionFocus $helpHandle 'Help'
+        [Windows.Forms.SendKeys]::SendWait('{TAB}')
+        Wait-Focus $firstPageTarget
+        [Windows.Forms.SendKeys]::SendWait('+{TAB}')
+        Wait-CaptionFocus $helpHandle 'Help'
 
         try {
             [Windows.Forms.SendKeys]::SendWait(' ')
@@ -252,7 +291,7 @@ public static class CaptionNative {
         }
         Write-Output "Verified keyboard traversal and opened offline Help from $OwnerTitle."
     } elseif ($Action -eq 'connect-open') {
-        Invoke-Control $menu
+        Click-Control $menu
         $connect = Wait-Control 'Connect to Server menu item' {
             $label = 'Connect to Server' + [char]0x2026
             foreach ($parent in @($owner) + @($root.FindAll($top, $process))) {

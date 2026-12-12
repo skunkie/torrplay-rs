@@ -46,6 +46,7 @@ ENTRY = json.dumps({"links": {
     **{key.replace("-", "_"): f"/api/v1/{key}" for key in (
         "access-tokens", "backup", "cache-statistics", "log-records", "password",
         "playback-tokens", "profiles", "settings", "statistics", "system",
+        "native-playback-grants", "native-playback-sessions",
         "torrent-previews", "torrents",
     )},
 }}).encode()
@@ -266,6 +267,7 @@ def windows_menu(pid, action, owner):
         if action == "system-caption-close":
             click(2, 20)  # HTCLOSE
             wait_until(lambda: native_window() is None, f"{owner} closing through its native button")
+            print(f"Verified native Close for {owner}.")
             return
 
         click(0, 8)  # HTMINBUTTON
@@ -277,6 +279,7 @@ def windows_menu(pid, action, owner):
         click(1, 9)  # The same native button now restores the window.
         wait_until(lambda: not user.IsZoomed(hwnd) and not user.IsIconic(hwnd),
                    f"{owner} restoring through its native button")
+        print(f"Verified native Minimize, Maximize, and Restore for {owner}.")
         return
     if not user.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE
         raise ctypes.WinError(ctypes.get_last_error())
@@ -295,17 +298,8 @@ def ui(pid, action, value="", *, owner=None):
     arguments = [str(pid), action, value]
     if owner is not None:
         arguments.append(owner)
-    try:
-        result = subprocess.run([*command, *arguments], check=True, timeout=35,
-                                stdout=subprocess.PIPE if capture else None, text=True)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        if WINDOWS and action.startswith("caption-"):
-            log = Path(os.environ["LOCALAPPDATA"]) / "org.torrplay.client/logs/client.log"
-            if log.is_file():
-                for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if "title bar" in line or "Windows menu" in line:
-                        print(line, file=sys.stderr)
-        raise
+    result = subprocess.run([*command, *arguments], check=True, timeout=35,
+                            stdout=subprocess.PIPE if capture else None, text=True)
     return result.stdout.strip() if result.stdout is not None else None
 
 

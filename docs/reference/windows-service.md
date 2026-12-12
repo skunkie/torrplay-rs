@@ -148,8 +148,9 @@ Microsoft's WebView2 Runtime download page
 version for your Windows device (**x64** or **ARM64**), copy the installer
 to that device, and run it as an administrator.
 
-If you installed TorrPlay Client, open it from Start. Press **F1** while the
-client is focused to open this guide. The client checks
+If you installed TorrPlay Client, open it from Start. Use **Help** in the
+title bar to open this guide. In the local window, you can also press **F1**.
+The client checks
 that the listener at the selected address and port belongs to the running
 TorrPlay service process. If it cannot connect, check the service status
 and the address in `%ProgramData%\TorrPlay\torrplay.env` or the file

@@ -17,13 +17,24 @@ function stored(key: string): string | undefined {
 
 /** The signed-in access token, if any. Without a password the API needs
  * none, so a session without one is normal. */
-export const session = $state<{ token: string | undefined; tokenId: string | undefined }>({
+interface SignOutWarnings {
+  revocationUnconfirmed: boolean;
+  playbackUnconfirmed: boolean;
+}
+
+export const session = $state<{
+  token: string | undefined;
+  tokenId: string | undefined;
+  signOutWarnings: SignOutWarnings | undefined;
+}>({
   token: stored(KEY),
   tokenId: stored(ID_KEY),
+  signOutWarnings: undefined,
 });
 
 /** Keeps an access token, by its secret and ID, for this device. */
 export function signIn(token: { secret: string; id: string }): void {
+  session.signOutWarnings = undefined;
   session.token = token.secret;
   session.tokenId = token.id;
   if (demo) return;
@@ -32,9 +43,10 @@ export function signIn(token: { secret: string; id: string }): void {
 }
 
 /** Forgets the access token, as when the API no longer accepts it. */
-export function signOut(): void {
+export function signOut(warnings?: SignOutWarnings): void {
   session.token = undefined;
   session.tokenId = undefined;
+  session.signOutWarnings = warnings;
   if (demo) return;
   removeStored(KEY);
   removeStored(ID_KEY);

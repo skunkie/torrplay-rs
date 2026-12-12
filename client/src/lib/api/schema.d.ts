@@ -1415,6 +1415,18 @@ export interface components {
                 playback_tokens: string;
                 /**
                  * Format: uri-reference
+                 * @description Where the web client requests a native playback grant.
+                 * @example /api/v1/native-playback-grants
+                 */
+                native_playback_grants: string;
+                /**
+                 * Format: uri-reference
+                 * @description Where the desktop exchanges a grant for a native playback session.
+                 * @example /api/v1/native-playback-sessions
+                 */
+                native_playback_sessions: string;
+                /**
+                 * Format: uri-reference
                  * @description The OpenAPI document, under its RFC 8631 relation name.
                  * @example /api/v1/openapi.yaml
                  */

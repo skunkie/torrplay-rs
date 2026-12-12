@@ -65,6 +65,7 @@ afterEach(() => {
   clearAddition();
   delete window.__TORRPLAY_PLAYER_CHOICE__;
   playerChoice.supported = false;
+  playerChoice.remote = false;
   playerChoice.options = undefined;
   signOut();
   vi.restoreAllMocks();
@@ -138,6 +139,33 @@ it("offers the application picker without bundled TorrPlayer", async () => {
   expect(picker).toBeEnabled();
   await fireEvent.click(picker);
   expect(invoke).toHaveBeenCalledWith({ action: "pick_application" }, undefined);
+});
+
+it("shows only the default player setting in a remote session", async () => {
+  const invoke = vi.fn(async () => ({
+    player: "torrplay" as const,
+    torrplay: true,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
+    installed: null,
+    installed_configured: false,
+    generation: 0,
+    installed_active: false,
+    launch_pending: false,
+    torrplay_starting: false,
+    installed_starting: false,
+    external: false,
+    unconfirmed: false,
+  }));
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  playerChoice.remote = true;
+  navigate(settingsPath("playback"));
+  render(App, { backend: backend() });
+
+  expect(await screen.findByLabelText(en.playerChoice.defaultPlayer)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: en.playerChoice.chooseApplication })).toBeNull();
+  expect(screen.queryByText(en.playerChoice.advanced)).toBeNull();
 });
 
 it("keeps TorrPlayer buffer presets under a collapsed disclosure and saves a selection", async () => {
@@ -466,6 +494,28 @@ it("revokes this device's token on signing out, and signs out even if that fails
   await fireEvent.click(await screen.findByRole("button", { name: "Sign out", hidden: true }));
 
   await waitFor(() => expect(location.path).toBe("/sign-in"));
+  expect(deleteAccessToken).toHaveBeenCalledWith("tok_1");
+});
+
+it("reports an unconfirmed remote shutdown and server revocation after signing out", async () => {
+  const invoke = vi.fn(async (choice: { action: string }) => {
+    if (choice.action === "invalidate") throw new Error("Remote bridge unavailable");
+    return null;
+  });
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  playerChoice.remote = true;
+  signIn({ secret: "tpa_secret", id: "tok_1" });
+  navigate(homePath);
+  const deleteAccessToken = vi.fn(async () => {
+    throw new TypeError("offline");
+  });
+  render(App, { backend: backend({ deleteAccessToken }) });
+
+  await fireEvent.click(await screen.findByRole("button", { name: "Sign out", hidden: true }));
+  expect(await screen.findByText(en.signIn.revocationUnconfirmed)).toBeInTheDocument();
+  expect(screen.getByText(en.signIn.playbackUnconfirmed)).toBeInTheDocument();
+  expect(location.path).toBe("/sign-in");
   expect(deleteAccessToken).toHaveBeenCalledWith("tok_1");
 });
 

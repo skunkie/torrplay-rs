@@ -558,6 +558,10 @@ export const ru: Messages = {
     submit: "Войти",
     busy: "Вход…",
     tokenName: "Веб-браузер",
+    revocationUnconfirmed:
+      "Не удалось подтвердить, что сервер отозвал токен доступа этого устройства.",
+    playbackUnconfirmed:
+      "Не удалось подтвердить остановку TorrPlayer. Чтобы остановить воспроизведение, закройте это окно.",
   },
   notFound: {
     title: "Страница не найдена",

@@ -69,6 +69,7 @@ ENTRY_POINT = json.dumps({
             for key in (
                 "access-tokens", "backup", "cache-statistics", "log-records",
                 "password", "playback-tokens", "profiles", "settings", "statistics",
+                "native-playback-grants", "native-playback-sessions",
                 "system", "torrent-previews", "torrents",
             )
         },

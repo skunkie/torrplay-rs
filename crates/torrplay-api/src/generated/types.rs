@@ -1990,6 +1990,10 @@ pub struct EntryPointLinks {
     pub log_records: String,
     ///The metrics for Prometheus, outside the versioned API.
     pub metrics: String,
+    ///Where the web client requests a native playback grant.
+    pub native_playback_grants: String,
+    ///Where the desktop exchanges a grant for a native playback session.
+    pub native_playback_sessions: String,
     ///The password, not-found while authentication is off.
     pub password: String,
     ///Where clients get playback tokens.
