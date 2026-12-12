@@ -80,7 +80,9 @@ snapshot or copy the data volume and any separate downloads before upgrading.
 Retain the Compose configuration and previous image digest. Restore the
 pre-upgrade volume state before restarting the previous image. Describe
 the [portable backup](../lifecycle.md#backup-and-restore) for exporting the
-library and settings. It omits downloads, credentials, and the DLNA identity.
+library and settings. It omits downloads, TorrPlay credentials, and the
+DLNA identity. Saved tracker URLs and torrent sources can contain
+tracker credentials.
 
 ### Networking
 

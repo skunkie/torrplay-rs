@@ -15,8 +15,9 @@ SPDX-License-Identifier: MIT
 **torrplay backup create**
 :   Writes the archive that *GET /api/v1/backup* returns. It contains
     library records and settings. Downloaded media stays in the download
-    directory. The application must be stopped. Keep the archive private
-    because its torrent metadata can contain private tracker passkeys.
+    directory. The application must be stopped. Keep the archive private.
+    Tracker URLs in saved settings and torrent sources can contain
+    passwords or access tokens.
 
 **\--output** *FILE*
 :   The output file for **torrplay backup create**. The default is

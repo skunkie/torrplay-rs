@@ -194,6 +194,36 @@ pub const ALL: [Bounds; 11] = [
     TEMPORARY_PROGRESS_SECONDS,
 ];
 
+/// The setting's API member name.
+pub const ADDITIONAL_TRACKERS: &str = "additional_trackers";
+/// The maximum number of configured extra tracker URLs.
+pub const ADDITIONAL_TRACKER_LIMIT: usize = 8;
+
+/// Validates an operator-configured announce URL without exposing it in errors.
+pub fn parse_additional_tracker(value: &str) -> Option<url::Url> {
+    if value.chars().count() > 1024 || value.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https" | "udp")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && (url.scheme() != "udp" || url.port().is_some_and(|port| port != 0)))
+    .then_some(url)
+}
+
+/// The identity of a validated additional tracker for duplicate detection.
+/// UDP announces use only the host and port.
+pub fn additional_tracker_key(url: &url::Url) -> String {
+    if url.scheme() == "udp" {
+        url[..url::Position::BeforePath].to_ascii_lowercase()
+    } else {
+        url.as_str().to_owned()
+    }
+}
+
 /// The effective settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -273,6 +303,8 @@ impl Settings {
 pub struct Overrides {
     /// `false` while `--no-dht` is given.
     pub dht_enabled: Option<bool>,
+    /// Whether `--additional-tracker` replaces the saved list.
+    pub additional_trackers: bool,
     /// What `--log-level` or `--log-filter` sets.
     pub log_level: Option<LogOverride>,
 }
@@ -319,6 +351,8 @@ pub struct Explicit {
     pub dlna_name: Option<String>,
     /// [`DHT_ENABLED`].
     pub dht_enabled: Option<bool>,
+    /// [`ADDITIONAL_TRACKERS`].
+    pub additional_trackers: Vec<String>,
     /// [`LOG_LEVEL`].
     pub log_level: Option<LogLevel>,
 }
@@ -401,7 +435,27 @@ impl Explicit {
                 detail,
             });
         }
-        if invalid.iter().all(|invalid| invalid.name == DLNA_NAME) && per_torrent > total {
+        let mut urls = std::collections::HashSet::new();
+        if self.additional_trackers.len() > ADDITIONAL_TRACKER_LIMIT
+            || self.additional_trackers.iter().any(|value| {
+                parse_additional_tracker(value)
+                    .is_none_or(|url| !urls.insert(additional_tracker_key(&url)))
+            })
+        {
+            invalid.push(InvalidSetting {
+                name: ADDITIONAL_TRACKERS,
+                detail: "Must contain at most eight distinct HTTP, HTTPS, or UDP tracker URLs, \
+                         each up to 1,024 characters. URLs cannot contain whitespace, usernames, \
+                         passwords, or fragments. UDP URLs require a nonzero port and must \
+                         differ by host or port."
+                    .to_owned(),
+            });
+        }
+        if invalid
+            .iter()
+            .all(|invalid| matches!(invalid.name, DLNA_NAME | ADDITIONAL_TRACKERS))
+            && per_torrent > total
+        {
             invalid.push(InvalidSetting {
                 name: IDLE_READER_LIMIT_PER_TORRENT.name,
                 detail: format!("Must not exceed idle_reader_limit, {total}."),
@@ -593,12 +647,14 @@ mod tests {
         assert_eq!(stored.overridden(&Overrides::default()), stored);
         let overridden = stored.overridden(&Overrides {
             dht_enabled: Some(false),
+            additional_trackers: false,
             log_level: Some(LogOverride::Level(LogLevel::Trace)),
         });
         assert!(!overridden.dht_enabled);
         assert_eq!(overridden.log_level, LogLevel::Trace);
         let custom = stored.overridden(&Overrides {
             dht_enabled: None,
+            additional_trackers: false,
             log_level: Some(LogOverride::Custom),
         });
         assert_eq!(

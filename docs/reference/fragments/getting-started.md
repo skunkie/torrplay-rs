@@ -92,11 +92,16 @@ password.
 
 - If a magnet link is still waiting for files, check whether its torrent has
   peers. If playback stalls, check the **Download** panel for incoming data.
+- To add tracker URLs, open **Settings → Network and DLNA → Peers** and
+  use **Additional trackers**. TorrPlay uses them once verified metadata
+  identifies a torrent as public. Until a magnet has metadata, TorrPlay
+  looks for peers through the trackers in the link and through DHT if enabled.
 - If the video is silent, check player volume and try another track under
   **Audio**, if available.
 - If a TV cannot find TorrPlay, check that the server is running, that DLNA
   is enabled, and that both devices are on the same local network.
 - To save your library, profiles, progress, and settings, use **Settings →
   Backup**. The archive excludes downloaded media and the password.
+  Keep the archive private. Tracker URLs can contain passwords or access tokens.
   Restoring replaces the library. TorrPlay deletes downloaded files for
   torrents the restored library does not keep in disk storage.

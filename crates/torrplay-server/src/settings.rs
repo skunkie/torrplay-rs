@@ -18,13 +18,16 @@ use torrplay_core::lifecycle::EntityTag;
 use torrplay_core::settings::{self, Explicit, LogLevel, LogOverride, Overrides, Stored};
 
 use crate::app::{App, store_failed};
-use crate::body::{JSON_MAX_BYTES, read_limited};
+use crate::body::read_limited;
 use crate::headers::{EntityTags, MediaType, negotiate};
 use crate::problem::{InvalidValue, Problem, ProblemType};
-use crate::representation::{BASE, JSON, NO_CACHE, json};
+use crate::representation::{BASE, JSON, NO_STORE, json};
 use crate::torrents::{
     MERGE_PATCH, not_modified, object, parse_json, pointer, unknown_member, with_etag,
 };
+
+// Eight 1,024-character URLs can take 96 KiB with JSON surrogate escapes.
+const SETTINGS_PATCH_MAX_BYTES: usize = 128 * 1024;
 
 pub(crate) fn settings_path() -> String {
     format!("{BASE}/settings")
@@ -36,6 +39,9 @@ fn settings_etag(stored: &Stored, overrides: &Overrides) -> EntityTag {
     let mut tag = format!("set-{}", stored.etag().opaque());
     if overrides.dht_enabled == Some(false) {
         tag.push_str("-nodht");
+    }
+    if overrides.additional_trackers {
+        tag.push_str("-tracker-override");
     }
     match overrides.log_level {
         Some(LogOverride::Level(level)) => {
@@ -102,9 +108,11 @@ fn representation(stored: &Stored, overrides: &Overrides) -> api::Settings {
         dlna_enabled: stored.explicit.effective().dlna_enabled,
         dlna_name: stored.explicit.dlna_name().to_owned(),
         dht_enabled: stored.explicit.effective().dht_enabled,
+        additional_trackers: stored.explicit.additional_trackers.clone(),
         log_level: log_level(stored.explicit.effective().log_level),
         overrides: api::SettingsOverrides {
             dht_enabled: overrides.dht_enabled,
+            additional_trackers: overrides.additional_trackers.then_some(true),
             log_level: overrides.log_level.map(log_override),
         },
         links: api::SettingsLinks {
@@ -120,17 +128,15 @@ pub(crate) async fn get<E: Engine>(
     negotiate(&headers, JSON)?;
     let stored = app.settings();
     let etag = settings_etag(&stored, app.overrides());
-    if let Some(response) = not_modified(&headers, &etag) {
-        return Ok(response);
-    }
-    let mut response = with_etag(
-        json(StatusCode::OK, &representation(&stored, app.overrides()))?,
-        &etag,
-    )?;
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, NO_CACHE);
-    Ok(response)
+    let response = if let Some(response) = not_modified(&headers, &etag) {
+        response
+    } else {
+        with_etag(
+            json(StatusCode::OK, &representation(&stored, app.overrides()))?,
+            &etag,
+        )?
+    };
+    Ok(no_store(response))
 }
 
 pub(crate) async fn update<E: Engine>(
@@ -159,8 +165,8 @@ pub(crate) async fn update<E: Engine>(
     let bytes = read_limited(
         &headers,
         body,
-        JSON_MAX_BYTES,
-        JSON_MAX_BYTES as u64,
+        SETTINGS_PATCH_MAX_BYTES,
+        SETTINGS_PATCH_MAX_BYTES as u64,
         app.body_timeout(),
     )
     .await?;
@@ -193,6 +199,7 @@ pub(crate) async fn update<E: Engine>(
                 _ => explicit.background_downloads_enabled = value,
             },
             Change::Name(value) => explicit.dlna_name = value,
+            Change::AdditionalTrackers(value) => explicit.additional_trackers = value,
             Change::LogLevel(value) => explicit.log_level = value,
         }
     }
@@ -243,6 +250,7 @@ pub(crate) async fn update<E: Engine>(
             return Err(store_failed(error));
         }
         app.set_settings(stored.clone());
+        app.apply_additional_trackers();
         if !shrinks {
             apply(&app, &effective)?;
         }
@@ -252,6 +260,15 @@ pub(crate) async fn update<E: Engine>(
         json(StatusCode::OK, &representation(&stored, &overrides))?,
         &settings_etag(&stored, &overrides),
     )
+    .map(no_store)
+}
+
+// Saved tracker URLs can contain credentials in their paths or queries.
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, NO_STORE);
+    response
 }
 
 fn on_off(on: bool) -> &'static str {
@@ -292,6 +309,8 @@ enum Change {
     Name(Option<String>),
     /// The log level.
     LogLevel(Option<LogLevel>),
+    /// A replacement extra tracker list.
+    AdditionalTrackers(Vec<String>),
 }
 
 /// Reads a merge patch of the settings. The patch must set at least one
@@ -333,6 +352,19 @@ fn parse_patch(value: Value) -> Result<Vec<Change>, Problem> {
                         settings::DLNA_NAME_DEFAULT
                     ),
                 )),
+            }
+            continue;
+        }
+        if member == settings::ADDITIONAL_TRACKERS {
+            if value.is_null() {
+                patch.push(Change::AdditionalTrackers(Vec::new()));
+            } else if let Ok(urls) = serde_json::from_value(value.clone()) {
+                patch.push(Change::AdditionalTrackers(urls));
+            } else {
+                errors.push(InvalidValue::pointer(
+                    pointer(member),
+                    "Must be a list of tracker URLs or null.",
+                ));
             }
             continue;
         }
@@ -387,6 +419,8 @@ pub(crate) fn usable(explicit: Explicit) -> Explicit {
     for invalid in invalid {
         if invalid.name == settings::DLNA_NAME {
             usable.dlna_name = None;
+        } else if invalid.name == settings::ADDITIONAL_TRACKERS {
+            usable.additional_trackers.clear();
         } else if let Some(slot) = usable.slot(invalid.name) {
             *slot = None;
         }

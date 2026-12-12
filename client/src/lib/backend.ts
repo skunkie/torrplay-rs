@@ -176,8 +176,9 @@ export interface Backend {
   getCacheStatistics(): Promise<CacheStatistics>;
   /** A page of log records, newest first. */
   listLogRecords(query: LogQuery, page: PageRequest): Promise<LogRecordPage>;
-  /** The application's settings and the ETag changing them needs. */
-  getSettings(): Promise<{ data: Settings; etag: string }>;
+  /** The application's settings and the ETag changing them needs.
+   * Retry can bypass the browser's HTTP cache. */
+  getSettings(options?: { bypassCache?: boolean }): Promise<{ data: Settings; etag: string }>;
   /** Changes the settings, if `etag` is still their ETag. */
   updateSettings(patch: SettingsPatch, etag: string): Promise<void>;
   /** Signs in with the password, returning the new access token. */
@@ -622,8 +623,10 @@ export function httpBackend(http: Http): Backend {
       );
     },
 
-    async getSettings() {
-      const read = await http.GET("/api/v1/settings");
+    async getSettings({ bypassCache } = {}) {
+      const read = await http.GET("/api/v1/settings", {
+        cache: bypassCache ? "no-store" : "default",
+      });
       return { data: unwrap(read), etag: etagOf(read.response) };
     },
 

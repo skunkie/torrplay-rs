@@ -3310,7 +3310,7 @@ paths:
             ETag:
               $ref: '#/components/headers/SettingsETag'
             Cache-Control:
-              $ref: '#/components/headers/CacheControl'
+              $ref: '#/components/headers/NoStore'
           content:
             application/json:
               schema:
@@ -3334,6 +3334,7 @@ paths:
                     dlna_enabled: false
                     dlna_name: TorrPlay
                     dht_enabled: true
+                    additional_trackers: []
                     log_level: info
                     overrides: {}
                     links:
@@ -3356,6 +3357,7 @@ paths:
                     dlna_enabled: true
                     dlna_name: Living room
                     dht_enabled: true
+                    additional_trackers: []
                     log_level: info
                     overrides:
                       dht_enabled: false
@@ -3363,7 +3365,12 @@ paths:
                     links:
                       self: /api/v1/settings
         '304':
-          $ref: '#/components/responses/NotModified'
+          description: The settings match the ETag the client holds.
+          headers:
+            ETag:
+              $ref: '#/components/headers/SettingsETag'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
         '500':
           $ref: '#/components/responses/InternalError'
     patch:
@@ -3383,7 +3390,7 @@ paths:
         - $ref: '#/components/parameters/SettingsIfMatch'
       requestBody:
         description: >-
-          The settings to change, in a body of at most 16384 bytes. Larger
+          The settings to change, in a body of at most 131072 bytes. Larger
           bodies are content-too-large, and a body that does not arrive within
           30 seconds is request-timeout.
         required: true
@@ -3403,6 +3410,8 @@ paths:
           headers:
             ETag:
               $ref: '#/components/headers/SettingsETag'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
           content:
             application/json:
               schema:
@@ -3426,6 +3435,7 @@ paths:
                     dlna_enabled: false
                     dlna_name: TorrPlay
                     dht_enabled: true
+                    additional_trackers: []
                     log_level: info
                     overrides: {}
                     links:
@@ -3458,16 +3468,18 @@ paths:
         persisted torrents with their configurations, sources, and posters;
         its profiles with their avatars, progress, title progress, temporary
         torrents' progress, and dismissals; and the settings set explicitly.
-        It holds no torrent data, credentials, logs, temporary torrents,
-        preloads, viewings, or the DLNA media server's device UUID. The
-        archive's backup.json is a Backup, and docs/lifecycle.md describes
-        the archive's other files. It is written from one consistent view of
+        It holds no downloaded torrent data, TorrPlay credentials, logs,
+        temporary torrents, preloads, viewings, or the DLNA media server's
+        device UUID. The archive's backup.json is a Backup.
+        docs/lifecycle.md describes the archive's other files.
+        The archive is written from one consistent view of
         the database to a temporary file in the data directory, then sent,
         and needs no engine; one backup is written at a time, and another
         download waits for it. A HEAD request answers the headers without
-        writing the archive, and so without Content-Length. Torrent files
-        may carry private trackers' credentials, so a backup is a secret,
-        which a playback token cannot read and caches do not store.
+        writing the archive, and so without Content-Length. Saved tracker
+        URLs appear in full, and torrent sources can also carry tracker
+        credentials. Treat a backup as a secret. Playback tokens cannot read
+        it, and caches do not store it.
       tags: [Backup]
       responses:
         '200':
@@ -4380,13 +4392,12 @@ components:
       example: '"cfg-3"'
     SettingsETag:
       description: >-
-        A strong validator that changes only when a setting or the
-        command-line options that override settings change; with overrides,
-        it ends with them, such as "set-2-nodht-log.debug".
+        A strong validator for the saved settings and the overrides reported
+        in this run, such as "set-2-nodht-tracker-override-log.debug".
       required: true
       schema:
         type: string
-        pattern: '^"set-[0-9]+(-nodht)?(-log\.(error|warn|info|debug|trace|custom))?"$'
+        pattern: '^"set-[0-9]+(-nodht)?(-tracker-override)?(-log\.(error|warn|info|debug|trace|custom))?"$'
       example: '"set-2"'
     ListingETag:
       description: >-
@@ -6197,7 +6208,7 @@ components:
         The application's settings. Each value is the one set, or its default
         while it is unset. Command-line options may override some of them for
         one run, which overrides lists.
-      required: [piece_wait_seconds, idle_reader_timeout_seconds, idle_reader_limit_per_torrent, idle_reader_limit, drain_period_seconds, peer_limit, cache_capacity_bytes, temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit, temporary_progress_seconds, background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, log_level, overrides, links]
+      required: [piece_wait_seconds, idle_reader_timeout_seconds, idle_reader_limit_per_torrent, idle_reader_limit, drain_period_seconds, peer_limit, cache_capacity_bytes, temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit, temporary_progress_seconds, background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, additional_trackers, log_level, overrides, links]
       properties:
         piece_wait_seconds:
           type: integer
@@ -6366,13 +6377,33 @@ components:
           type: boolean
           default: true
           description: >-
-            Whether torrents find peers through the BitTorrent DHT; private
-            torrents never do. Turning it off applies at once: every torrent's
-            DHT search ends, while its trackers and connected peers remain.
-            Turning it on applies to torrents as they start: when created,
-            started, or restored after a restart. The --no-dht option
-            overrides it.
+            Whether torrents find peers through the BitTorrent DHT. A magnet
+            may use it to find peers while retrieving metadata. DHT discovery
+            ends once verified metadata identifies the torrent as private.
+            Turning it off ends every torrent's DHT search at once, while
+            its trackers and connected peers remain. Turning it on applies to
+            torrents as they start: when created, started, or restored after
+            a restart. The --no-dht option overrides it.
           examples: [true]
+        additional_trackers:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            type: string
+            maxLength: 1024
+          default: []
+          description: >-
+            Additional HTTP, HTTPS, and UDP announce URLs for torrents with
+            verified public metadata. URLs require a host. UDP URLs require
+            a nonzero port and use only the host and port when announcing.
+            URLs cannot contain whitespace, usernames, passwords, or
+            fragments.
+            Settings responses and backups contain the full saved URLs, so
+            use URLs without secrets in their path or query. Changes apply
+            to running public torrents. The --additional-tracker option
+            overrides the stored list for the run.
+          examples: [['udp://tracker.example:6969/announce']]
         log_level:
           type: string
           $ref: '#/components/schemas/LogLevel'
@@ -6387,8 +6418,8 @@ components:
           readOnly: true
           additionalProperties: false
           description: >-
-            The settings that command-line options override in this run, each
-            with the value in effect; empty when none are. The members above
+            The settings that command-line options override in this run,
+            empty when none are. The members above
             keep the stored values, which a PATCH still changes and which
             apply once the application runs without those options.
           properties:
@@ -6397,6 +6428,13 @@ components:
               const: false
               description: Present while --no-dht keeps the DHT off.
               examples: [false]
+            additional_trackers:
+              type: boolean
+              const: true
+              description: >-
+                Present while --additional-tracker replaces the saved list.
+                The command-line URLs are kept out of the response.
+              examples: [true]
             log_level:
               type: string
               enum: [error, warn, info, debug, trace, custom]
@@ -6522,6 +6560,21 @@ components:
           type: [boolean, 'null']
           description: The new value, or null for the default, true, which turns the DHT on.
           examples: [false, null]
+        additional_trackers:
+          type: [array, 'null']
+          maxItems: 8
+          uniqueItems: true
+          items:
+            type: string
+            maxLength: 1024
+          description: >-
+            The replacement list, or null to clear it. The URL requirements for
+            Settings.additional_trackers apply. URLs must be distinct after
+            normalization. HTTPS URLs that differ only in host capitalization
+            or an explicit default port are duplicates. Additional UDP URLs
+            with the same host and port are duplicates regardless of path or
+            query.
+          examples: [['https://tracker.example/announce'], [], null]
         log_level:
           anyOf:
             - $ref: '#/components/schemas/LogLevel'
@@ -6657,6 +6710,16 @@ components:
               type: boolean
               examples: [false]
               description: The dht_enabled value set explicitly, as Settings names it.
+            additional_trackers:
+              type: array
+              maxItems: 8
+              uniqueItems: true
+              items:
+                type: string
+                maxLength: 1024
+              description: >-
+                The configured additional tracker URLs, subject to the same URL
+                requirements as SettingsPatch.additional_trackers.
             log_level:
               $ref: '#/components/schemas/LogLevel'
         torrents:

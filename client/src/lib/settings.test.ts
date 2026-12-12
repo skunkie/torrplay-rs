@@ -52,6 +52,27 @@ it("finds nothing wrong with the defaults", () => {
   expect(problemsOf(settings(), draftOf(settings()))).toEqual({});
 });
 
+it("uses the API's Unicode whitespace rules for tracker URLs", () => {
+  const held = settings();
+  const draft = draftOf(held);
+  draft.additional_trackers = "https://tracker.example/an\u0085nounce";
+  expect(problemsOf(held, draft).additional_trackers).toEqual({ kind: "trackers" });
+
+  draft.additional_trackers = "https://tracker.example/an\uFEFFnounce";
+  expect(problemsOf(held, draft).additional_trackers).toBeUndefined();
+});
+
+it("requires distinct hosts or ports for UDP trackers", () => {
+  const held = settings();
+  const draft = draftOf(held);
+  const first = "udp://tracker.example:6969/announce";
+  draft.additional_trackers = `${first}\nudp://TRACKER.example:6969/other?x=1`;
+  expect(problemsOf(held, draft).additional_trackers).toEqual({ kind: "trackers" });
+
+  draft.additional_trackers = `${first}\nudp://tracker.example:6970/other?x=1`;
+  expect(problemsOf(held, draft).additional_trackers).toBeUndefined();
+});
+
 it.each([
   ["empty", ""],
   ["spaces", "  "],

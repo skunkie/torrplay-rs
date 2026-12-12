@@ -38,13 +38,28 @@ impl Process {
         format: LogFormat,
         level: &str,
     ) -> Result<Self> {
+        Self::start_with_args(data, host, peer_port, format, level, &[]).await
+    }
+
+    pub async fn start_with_args(
+        data: &Path,
+        host: Ipv4Addr,
+        peer_port: u16,
+        format: LogFormat,
+        level: &str,
+        extra_args: &[&str],
+    ) -> Result<Self> {
         let format_arg = match format {
             LogFormat::Json => "json",
             LogFormat::Text => "text",
         };
         let stderr = NamedTempFile::new()?;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_torrplay"))
-            .args(["--no-dht", "--log-format", format_arg, "--log-level", level])
+        let mut command = Command::new(env!("CARGO_BIN_EXE_torrplay"));
+        command.args(["--no-dht", "--log-format", format_arg]);
+        if !extra_args.contains(&"--log-filter") {
+            command.args(["--log-level", level]);
+        }
+        let mut child = command
             .args([
                 "--listen",
                 &format!("{host}:0"),
@@ -53,6 +68,7 @@ impl Process {
             ])
             .arg("--data-dir")
             .arg(data)
+            .args(extra_args)
             .env_remove(ALLOWED_HOSTS_VARIABLE)
             .env_remove(torrplay::DOWNLOAD_DIR_VARIABLE)
             .env("NO_COLOR", "1")

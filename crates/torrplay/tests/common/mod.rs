@@ -77,6 +77,7 @@ fn settings_of(config: &EngineConfig) -> torrplay_core::settings::Explicit {
         dlna_name: None,
         // An isolated network has no DHT, and serve applies the setting.
         dht_enabled: Some(config.network.dht),
+        additional_trackers: Vec::new(),
         log_level: None,
     }
 }

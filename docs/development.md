@@ -627,14 +627,24 @@ name and names below a DNS suffix. Each option adds to the comma-separated
 `TORRPLAY_ALLOWED_HOSTS` list. Use wildcards for DNS zones you control.
 `--peer-port` sets the BitTorrent peer port, 4240 by default. Use
 `--peer-port 0` to let the operating system assign it for this run.
+Use `--additional-tracker URL` to replace the saved additional tracker list
+for one run. Repeat the option for up to eight distinct HTTP, HTTPS, or UDP
+URLs. The list is empty by default. TorrPlay contacts these trackers after
+it verifies public metadata, including for torrents whose metadata came
+from a magnet URI. The Network settings page edits the saved list and
+applies it to running public torrents when the command-line option is
+absent. Settings and backups contain the full saved URLs, so leave out
+URLs containing passwords or access tokens. UDP announces use only the
+host and port. Include a nonzero port for a UDP tracker.
 `--download-dir` or `TORRPLAY_DOWNLOAD_DIR` sets the download directory of
 torrents in disk storage, `downloads` in the data directory by default.
 The command-line option takes precedence. Other options override
-settings for one run, as [the lifecycle](lifecycle.md#settings) describes:
-`--no-dht` turns the DHT off, and `--log-level` and `--log-filter` set the
-level of TorrPlay's own logs, which go to standard error; other crates log
-warnings and errors only. `--log-format text|json` chooses their format, JSON
-when standard error is not a terminal
+settings for one run, as [the lifecycle](lifecycle.md#settings) describes.
+`--no-dht` turns the DHT off. `--log-level` sets the level of TorrPlay's own
+logs. Other crates log warnings and errors by default. Use `--log-filter`
+to set levels by target, for example `--log-filter librqbit=trace` to trace
+the torrent engine. `--log-format text|json` chooses the standard error
+format. It defaults to JSON when standard error is not a terminal
 ([observability](observability.md#log-records)). The DLNA media server, its
 name, and the DHT are settings ([the DLNA contract](dlna.md)).
 
@@ -2095,10 +2105,9 @@ The workspace has thirteen members:
 
 ### Updating the librqbit fork
 
-librqbit is a git dependency on a commit of the `torrplay/patches` branch of
-the [skunkie/rqbit](https://github.com/skunkie/rqbit) fork, which ADR 2
-describes. With `rust-tls` it builds aws-lc-sys, which needs CMake and a C
-compiler.
+TorrPlay pins a commit of the [skunkie/rqbit](https://github.com/skunkie/rqbit)
+fork. [ADR 2](adr/0002-engine-selection.md#patch-set) describes the patches.
+With `rust-tls`, librqbit builds aws-lc-sys, which needs CMake and a C compiler.
 
 Work on `torrplay/patches` in a checkout of the fork and follow TorrPlay's
 development rules there. Keep one commit per patch. Once TorrPlay's
@@ -2115,12 +2124,13 @@ cargo test -p librqbit --lib --no-default-features --features rust-tls
 ```
 
 While iterating, point this workspace at the checkout with a
-`[patch."https://github.com/skunkie/rqbit"]` section in `Cargo.toml` that
-lists `librqbit` and `librqbit-core` by path; never commit it. Push the
-branch and set each librqbit `rev` in the root `Cargo.toml` to the new full
-commit hash, including the `bencode` alias. Refresh both lockfiles. The desktop
-application uses `torrplay-engine` as a path dependency and resolves the fork
-through its own workspace and lockfile.
+`[patch."https://github.com/skunkie/rqbit"]` section in `Cargo.toml`. Add
+path overrides for `librqbit`, `librqbit-core`, and `librqbit-bencode`, using
+the package names from the fork. Keep these overrides local. When publishing
+the patch, push the branch and set each librqbit `rev` in the root
+`Cargo.toml` to the new full commit hash, including the `bencode` alias.
+Refresh both lockfiles. The desktop application uses `torrplay-engine` as a
+path dependency and resolves the fork through its own workspace and lockfile.
 
 ```sh
 cargo update --workspace

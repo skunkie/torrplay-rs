@@ -48,7 +48,7 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "pass
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "matched-path", "tokio"] }
 # librqbit's bencode, from the same fork commit, to recognize v2-only
 # torrents librqbit cannot parse.
-bencode = { package = "librqbit-bencode", git = "https://github.com/skunkie/rqbit", rev = "64fb1c38a4bb6740120d6cb6e33d7fa5c2f71e00" }
+bencode = { package = "librqbit-bencode", git = "https://github.com/skunkie/rqbit", rev = "d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1" }
 bytes = "1"
 # Without default features it does not read the system clock or time zone.
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
@@ -87,13 +87,12 @@ icu_properties = { version = "2.3", default-features = false, features = ["compi
 jsonschema = { version = "0.59", default-features = false }
 # Process memory and heap pressure relief on glibc Linux and macOS.
 libc = "0.2"
-# librqbit from the torrplay/patches branch of the skunkie/rqbit fork: the
-# unreleased upstream revision 57e95d16 plus TorrPlay's patches, one commit
-# each. docs/adr/0002-engine-selection.md records why, and
+# librqbit from the skunkie/rqbit fork with TorrPlay's engine patches.
+# docs/adr/0002-engine-selection.md records why, and
 # docs/development.md how to update it. TLS uses rustls so builds do not
 # depend on a system OpenSSL.
-librqbit = { git = "https://github.com/skunkie/rqbit", rev = "64fb1c38a4bb6740120d6cb6e33d7fa5c2f71e00", default-features = false, features = ["rust-tls"] }
-librqbit-core = { git = "https://github.com/skunkie/rqbit", rev = "64fb1c38a4bb6740120d6cb6e33d7fa5c2f71e00", default-features = false }
+librqbit = { git = "https://github.com/skunkie/rqbit", rev = "d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1", default-features = false, features = ["rust-tls"] }
+librqbit-core = { git = "https://github.com/skunkie/rqbit", rev = "d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1", default-features = false }
 memchr = "2"
 # Listing the addresses the application may be reached at; librqbit already uses it.
 network-interface = "2"

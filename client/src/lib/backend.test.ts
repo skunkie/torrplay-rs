@@ -31,6 +31,26 @@ function replying(replies: Response[]) {
 
 const image = new File(["x"], "poster.png", { type: "image/png" });
 
+it("can bypass the Settings cache and still save with the response ETag", async () => {
+  const tag = '"settings"';
+  const { backend, fetch } = replying([
+    Response.json({ peer_limit: 45 }, { headers: { ETag: '"old-settings"' } }),
+    Response.json({ peer_limit: 50 }, { headers: { ETag: tag } }),
+    Response.json({ peer_limit: 51 }, { headers: { ETag: '"updated-settings"' } }),
+  ]);
+
+  await backend.getSettings();
+  const read = await backend.getSettings({ bypassCache: true });
+  await backend.updateSettings({ peer_limit: 51 }, read.etag);
+
+  expect(fetch.mock.calls.map(([request]) => [request.method, request.cache])).toEqual([
+    ["GET", "default"],
+    ["GET", "no-store"],
+    ["PATCH", "default"],
+  ]);
+  expect(fetch.mock.lastCall?.[0].headers.get("If-Match")).toBe(tag);
+});
+
 it("rereads configuration and keeps the torrent after metadata makes its ETag stale", async () => {
   const configuration = (tag: string) =>
     Response.json({ retention: "temporary" }, { headers: { ETag: tag } });

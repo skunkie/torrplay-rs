@@ -1035,7 +1035,7 @@ export interface paths {
         };
         /**
          * Download a backup
-         * @description Returns a backup of the application's records as a zip archive: its persisted torrents with their configurations, sources, and posters; its profiles with their avatars, progress, title progress, temporary torrents' progress, and dismissals; and the settings set explicitly. It holds no torrent data, credentials, logs, temporary torrents, preloads, viewings, or the DLNA media server's device UUID. The archive's backup.json is a Backup, and docs/lifecycle.md describes the archive's other files. It is written from one consistent view of the database to a temporary file in the data directory, then sent, and needs no engine; one backup is written at a time, and another download waits for it. A HEAD request answers the headers without writing the archive, and so without Content-Length. Torrent files may carry private trackers' credentials, so a backup is a secret, which a playback token cannot read and caches do not store.
+         * @description Returns a backup of the application's records as a zip archive: its persisted torrents with their configurations, sources, and posters; its profiles with their avatars, progress, title progress, temporary torrents' progress, and dismissals; and the settings set explicitly. It holds no downloaded torrent data, TorrPlay credentials, logs, temporary torrents, preloads, viewings, or the DLNA media server's device UUID. The archive's backup.json is a Backup. docs/lifecycle.md describes the archive's other files. The archive is written from one consistent view of the database to a temporary file in the data directory, then sent, and needs no engine; one backup is written at a time, and another download waits for it. A HEAD request answers the headers without writing the archive, and so without Content-Length. Saved tracker URLs appear in full, and torrent sources can also carry tracker credentials. Treat a backup as a secret. Playback tokens cannot read it, and caches do not store it.
          */
         get: operations["getBackup"];
         /**
@@ -2075,18 +2075,26 @@ export interface components {
              */
             dlna_name: string;
             /**
-             * @description Whether torrents find peers through the BitTorrent DHT; private torrents never do. Turning it off applies at once: every torrent's DHT search ends, while its trackers and connected peers remain. Turning it on applies to torrents as they start: when created, started, or restored after a restart. The --no-dht option overrides it.
+             * @description Whether torrents find peers through the BitTorrent DHT. A magnet may use it to find peers while retrieving metadata. DHT discovery ends once verified metadata identifies the torrent as private. Turning it off ends every torrent's DHT search at once, while its trackers and connected peers remain. Turning it on applies to torrents as they start: when created, started, or restored after a restart. The --no-dht option overrides it.
              * @default true
              * @example true
              */
             dht_enabled: boolean;
+            /**
+             * @description Additional HTTP, HTTPS, and UDP announce URLs for torrents with verified public metadata. URLs require a host. UDP URLs require a nonzero port and use only the host and port when announcing. URLs cannot contain whitespace, usernames, passwords, or fragments. Settings responses and backups contain the full saved URLs, so use URLs without secrets in their path or query. Changes apply to running public torrents. The --additional-tracker option overrides the stored list for the run.
+             * @default []
+             * @example [
+             *       "udp://tracker.example:6969/announce"
+             *     ]
+             */
+            additional_trackers: string[];
             /**
              * @description The least severe level of TorrPlay's own log messages; other components log only warnings and errors. Applies at once. The --log-level and --log-filter options override it.
              * @default info
              * @example info
              */
             log_level: components["schemas"]["LogLevel"];
-            /** @description The settings that command-line options override in this run, each with the value in effect; empty when none are. The members above keep the stored values, which a PATCH still changes and which apply once the application runs without those options. */
+            /** @description The settings that command-line options override in this run, empty when none are. The members above keep the stored values, which a PATCH still changes and which apply once the application runs without those options. */
             readonly overrides: {
                 /**
                  * @description Present while --no-dht keeps the DHT off.
@@ -2094,6 +2102,12 @@ export interface components {
                  * @constant
                  */
                 dht_enabled?: false;
+                /**
+                 * @description Present while --additional-tracker replaces the saved list. The command-line URLs are kept out of the response.
+                 * @example true
+                 * @constant
+                 */
+                additional_trackers?: true;
                 /**
                  * @description The level --log-level sets, or custom while --log-filter sets levels per component.
                  * @example debug
@@ -2215,6 +2229,15 @@ export interface components {
              * @example null
              */
             dht_enabled?: boolean | null;
+            /**
+             * @description The replacement list, or null to clear it. The URL requirements for Settings.additional_trackers apply. URLs must be distinct after normalization. HTTPS URLs that differ only in host capitalization or an explicit default port are duplicates. Additional UDP URLs with the same host and port are duplicates regardless of path or query.
+             * @example [
+             *       "https://tracker.example/announce"
+             *     ]
+             * @example []
+             * @example null
+             */
+            additional_trackers?: string[] | null;
             /**
              * @description The new value, or null for the default, info.
              * @example debug
@@ -2415,6 +2438,8 @@ export interface components {
                  * @example false
                  */
                 dht_enabled?: boolean;
+                /** @description The configured additional tracker URLs, subject to the same URL requirements as SettingsPatch.additional_trackers. */
+                additional_trackers?: string[];
                 log_level?: components["schemas"]["LogLevel"];
             };
             /** @description The persisted torrents, in creation order. */
@@ -4631,7 +4656,7 @@ export interface components {
          */
         ConfigurationETag: string;
         /**
-         * @description A strong validator that changes only when a setting or the command-line options that override settings change; with overrides, it ends with them, such as "set-2-nodht-log.debug".
+         * @description A strong validator for the saved settings and the overrides reported in this run, such as "set-2-nodht-tracker-override-log.debug".
          * @example "set-2"
          */
         SettingsETag: string;
@@ -7206,14 +7231,22 @@ export interface operations {
             200: {
                 headers: {
                     ETag: components["headers"]["SettingsETag"];
-                    "Cache-Control": components["headers"]["CacheControl"];
+                    "Cache-Control": components["headers"]["NoStore"];
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["Settings"];
                 };
             };
-            304: components["responses"]["NotModified"];
+            /** @description The settings match the ETag the client holds. */
+            304: {
+                headers: {
+                    ETag: components["headers"]["SettingsETag"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             500: components["responses"]["InternalError"];
         };
     };
@@ -7230,7 +7263,7 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        /** @description The settings to change, in a body of at most 16384 bytes. Larger bodies are content-too-large, and a body that does not arrive within 30 seconds is request-timeout. */
+        /** @description The settings to change, in a body of at most 131072 bytes. Larger bodies are content-too-large, and a body that does not arrive within 30 seconds is request-timeout. */
         requestBody: {
             content: {
                 "application/merge-patch+json": components["schemas"]["SettingsPatch"];
@@ -7241,6 +7274,7 @@ export interface operations {
             200: {
                 headers: {
                     ETag: components["headers"]["SettingsETag"];
+                    "Cache-Control": components["headers"]["NoStore"];
                     [name: string]: unknown;
                 };
                 content: {

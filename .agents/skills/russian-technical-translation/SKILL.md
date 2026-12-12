@@ -119,6 +119,7 @@ English message.
 | Recently added | Недавно добавленные | |
 | Home | Главная | The page, in navigation |
 | Menu | Меню | The button holding profile, language, and sign-out |
+| Settings | Настройки | The page and the values managed there |
 | Help | Справка | `Справка TorrPlay` for the macOS menu item and Windows application shortcut, `Справка по клиенту TorrPlay` for the Linux client launcher |
 | Open in browser / Cancel | Открыть в браузере / Отмена | Help recovery dialog when a readable guide is available |
 | WebView2 Runtime | Среда выполнения WebView2 | Windows component used by the Help viewer |
@@ -166,6 +167,9 @@ English message.
 | Upload | Отдача / отдано | `Отдача 1 МиБ/с`, `Отдано 2 ГиБ` |
 | Stream / streaming | Поток / потоковая передача | |
 | Tracker | Трекер | |
+| Additional trackers | Дополнительные трекеры | Network settings. Use «публичные торренты» and «метаданные» in the description. |
+| Whitespace | Пробельные символы | Includes spaces and tabs within an address. |
+| Host (in a tracker URL) | Хост | In copy with «порт», the hostname or IP address portion of a URL. |
 | Remove (a poster, an avatar, a value) | Убрать | `Убрать` for what is attached to something else; `Удалить` for what stands alone: a torrent, a profile, a password |
 | Applies at once | Действует сразу | Not `Применяется сразу` |
 | Preload | Предзагрузка | |

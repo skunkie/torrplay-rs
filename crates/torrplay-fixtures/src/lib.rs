@@ -119,17 +119,22 @@ impl FixtureSpec {
 
     /// Builds the bencoded v1 torrent file and its info hash.
     pub fn metainfo(&self) -> Metainfo {
-        self.build_metainfo(None)
+        self.build_metainfo(None, false)
     }
 
     /// Like [`metainfo`](Self::metainfo), announcing to the tracker at
     /// `announce`. The announce URL lies outside the info dictionary, so the
     /// info hash is the same.
     pub fn metainfo_announcing(&self, announce: &str) -> Metainfo {
-        self.build_metainfo(Some(announce))
+        self.build_metainfo(Some(announce), false)
     }
 
-    fn build_metainfo(&self, announce: Option<&str>) -> Metainfo {
+    /// Builds a fixture with the private flag set and one source tracker.
+    pub fn private_metainfo_announcing(&self, announce: &str) -> Metainfo {
+        self.build_metainfo(Some(announce), true)
+    }
+
+    fn build_metainfo(&self, announce: Option<&str>, private: bool) -> Metainfo {
         let hashes = self.piece_hashes();
         let mut info = vec![
             ("name", Value::text(&self.torrent_name)),
@@ -157,6 +162,9 @@ impl FixtureSpec {
                     .collect();
                 info.push(("files", Value::List(files)));
             }
+        }
+        if private {
+            info.push(("private", Value::Integer(1)));
         }
         let info = Value::Dictionary(
             info.into_iter()

@@ -654,6 +654,33 @@ pub async fn invalid_backups_change_nothing() {
             ),
             at("/profiles"),
         ),
+        (
+            "more than eight tracker URLs",
+            archive_of(
+                &with_document(&backup, |doc| {
+                    doc["settings"]["additional_trackers"] = json!(
+                        (0..9)
+                            .map(|i| format!("udp://tracker.example:6969/{i}"))
+                            .collect::<Vec<_>>()
+                    );
+                }),
+                false,
+            ),
+            at("/settings/additional_trackers"),
+        ),
+        (
+            "duplicate UDP tracker endpoints",
+            archive_of(
+                &with_document(&backup, |doc| {
+                    doc["settings"]["additional_trackers"] = json!([
+                        "udp://tracker.example:6969/announce",
+                        "udp://TRACKER.example:6969/other?x=1"
+                    ]);
+                }),
+                false,
+            ),
+            at("/settings/additional_trackers"),
+        ),
         ("an extra entry", archive_of(&with_extra, false), None),
     ];
     for (case, archive, pointer) in cases {
@@ -794,12 +821,14 @@ pub async fn restored_settings_apply_at_once() {
             ..Overrides::default()
         })
         .await;
+    let trackers = json!(["https://tracker.example/announce"]);
     let changed = with_document(&backup, |doc| {
         doc["settings"] = json!({
             "dlna_enabled": true,
             "cache_capacity_bytes": 134_217_728,
             "log_level": "warn",
             "temporary_grace_seconds": 0,
+            "additional_trackers": trackers,
         });
     });
     let done = server.send(put_backup(archive_of(&changed, false))).await;
@@ -811,17 +840,28 @@ pub async fn restored_settings_apply_at_once() {
     assert_eq!(settings["dlna_enabled"], true);
     assert_eq!(settings["log_level"], "warn");
     assert_eq!(settings["temporary_grace_seconds"], 0);
+    assert_eq!(settings["additional_trackers"], trackers);
+    assert_eq!(server.engine.trackers_at_remove_all(), Some(vec![]));
+    assert_eq!(
+        server.engine.additional_trackers(),
+        ["https://tracker.example/announce"]
+    );
     let exported = download(&server).await;
     let document: Value = serde_json::from_slice(&exported["backup.json"]).unwrap();
     assert_eq!(document["settings"]["temporary_grace_seconds"], 0);
+    assert_eq!(document["settings"]["additional_trackers"], trackers);
 
     let reset = server.send(put_backup(archive_of(&backup, false))).await;
     assert_eq!(reset.status, StatusCode::NO_CONTENT);
     restored(&server).await;
+    let reset_settings = server.get("/api/v1/settings").await.json();
+    assert_eq!(reset_settings["temporary_grace_seconds"], 1800);
+    assert_eq!(reset_settings["additional_trackers"], json!([]));
     assert_eq!(
-        server.get("/api/v1/settings").await.json()["temporary_grace_seconds"],
-        1800
+        server.engine.trackers_at_remove_all(),
+        Some(vec!["https://tracker.example/announce".to_owned()])
     );
+    assert!(server.engine.additional_trackers().is_empty());
     assert_eq!(settings["overrides"]["log_level"], "debug");
     server.stop().await;
 }

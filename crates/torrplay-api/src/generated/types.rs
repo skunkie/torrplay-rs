@@ -1160,6 +1160,14 @@ pub struct StatisticsLinks {
 ///A JSON merge patch of the settings. Omitted members keep their values; a member set to null returns to its default.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct SettingsPatch {
+    ///The replacement list, or null to clear it. The URL requirements for Settings.additional_trackers apply. URLs must be distinct after normalization. HTTPS URLs that differ only in host capitalization or an explicit default port are duplicates. Additional UDP URLs with the same host and port are duplicates regardless of path or query.
+    ///Constraint: maxItems=8, uniqueItems=true
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub additional_trackers: Option<Option<Vec<String>>>,
     ///The new value, or null for the default, true.
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -1288,6 +1296,10 @@ pub struct SettingsPatch {
 ///The application's settings. Each value is the one set, or its default while it is unset. Command-line options may override some of them for one run, which overrides lists.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Settings {
+    ///Additional HTTP, HTTPS, and UDP announce URLs for torrents with verified public metadata. URLs require a host. UDP URLs require a nonzero port and use only the host and port when announcing. URLs cannot contain whitespace, usernames, passwords, or fragments. Settings responses and backups contain the full saved URLs, so use URLs without secrets in their path or query. Changes apply to running public torrents. The --additional-tracker option overrides the stored list for the run.
+    ///Constraint: maxItems=8, uniqueItems=true
+    #[serde(default)]
+    pub additional_trackers: Vec<String>,
     ///Whether started torrents in disk storage download the pieces they lack while no reader exists. Applies at once: turned off, torrents request only the pieces readers need, and requests already sent finish; turned on, background downloads resume unless playback is active.
     #[serde(default)]
     pub background_downloads_enabled: bool,
@@ -1295,7 +1307,7 @@ pub struct Settings {
     ///Constraint: minimum=4194304, maximum=68719476736
     #[serde(default)]
     pub cache_capacity_bytes: i64,
-    ///Whether torrents find peers through the BitTorrent DHT; private torrents never do. Turning it off applies at once: every torrent's DHT search ends, while its trackers and connected peers remain. Turning it on applies to torrents as they start: when created, started, or restored after a restart. The --no-dht option overrides it.
+    ///Whether torrents find peers through the BitTorrent DHT. A magnet may use it to find peers while retrieving metadata. DHT discovery ends once verified metadata identifies the torrent as private. Turning it off ends every torrent's DHT search at once, while its trackers and connected peers remain. Turning it on applies to torrents as they start: when created, started, or restored after a restart. The --no-dht option overrides it.
     #[serde(default)]
     pub dht_enabled: bool,
     ///Whether the DLNA media server announces the library to the local network, as docs/dlna.md describes. Turning it on grants every client with a private address read-only access to torrents' playable files and posters without a token, even while a password is set. Applies at once.
@@ -1324,7 +1336,7 @@ pub struct Settings {
     ///Links from the settings.
     pub links: SettingsLinks,
     pub log_level: LogLevel,
-    ///The settings that command-line options override in this run, each with the value in effect; empty when none are. The members above keep the stored values, which a PATCH still changes and which apply once the application runs without those options.
+    ///The settings that command-line options override in this run, empty when none are. The members above keep the stored values, which a PATCH still changes and which apply once the application runs without those options.
     pub overrides: SettingsOverrides,
     ///The most peers one torrent connects to at a time, connecting ones included. Applies to torrents as they start: when created, started, or restored after a restart.
     ///Constraint: minimum=1, maximum=500
@@ -1351,9 +1363,12 @@ pub struct Settings {
     #[serde(default)]
     pub temporary_torrent_limit: i32,
 }
-///The settings that command-line options override in this run, each with the value in effect; empty when none are. The members above keep the stored values, which a PATCH still changes and which apply once the application runs without those options.
+///The settings that command-line options override in this run, empty when none are. The members above keep the stored values, which a PATCH still changes and which apply once the application runs without those options.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct SettingsOverrides {
+    ///Present while --additional-tracker replaces the saved list. The command-line URLs are kept out of the response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additional_trackers: Option<bool>,
     ///Present while --no-dht keeps the DHT off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dht_enabled: Option<bool>,
@@ -2158,6 +2173,10 @@ pub type Category = String;
 ///The settings set explicitly. An omitted member is unset and takes its default; none is null.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct BackupSettings {
+    ///The configured additional tracker URLs, subject to the same URL requirements as SettingsPatch.additional_trackers.
+    ///Constraint: maxItems=8, uniqueItems=true
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additional_trackers: Option<Vec<String>>,
     ///The background_downloads_enabled value set explicitly, as Settings names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_downloads_enabled: Option<bool>,

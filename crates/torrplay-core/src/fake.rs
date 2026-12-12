@@ -59,6 +59,8 @@ struct State {
     fault: Option<String>,
     /// The settings last applied.
     settings: Settings,
+    additional_trackers: Vec<String>,
+    trackers_at_remove_all: Option<Vec<String>>,
     /// Whether the DHT is on, as last set.
     dht_enabled: bool,
     /// The piece length a smaller cache capacity is refused below.
@@ -146,6 +148,8 @@ impl FakeEngine {
                 cache_statistics: CacheStatistics::default(),
                 engine_statistics: EngineStatistics::default(),
                 kept_disk_data: None,
+                additional_trackers: Vec::new(),
+                trackers_at_remove_all: None,
             }),
         }
     }
@@ -319,6 +323,16 @@ impl FakeEngine {
     /// The settings last applied, or the defaults.
     pub fn settings(&self) -> Settings {
         self.lock().settings
+    }
+
+    /// The last additional tracker list applied to the engine.
+    pub fn additional_trackers(&self) -> Vec<String> {
+        self.lock().additional_trackers.clone()
+    }
+
+    /// The additional tracker list in use at the last library teardown.
+    pub fn trackers_at_remove_all(&self) -> Option<Vec<String>> {
+        self.lock().trackers_at_remove_all.clone()
     }
 
     /// Sets the free space torrent files added in disk storage may use;
@@ -545,6 +559,10 @@ impl Engine for FakeEngine {
         self.lock().readiness
     }
 
+    fn set_additional_trackers(&self, trackers: &[String]) {
+        self.lock().additional_trackers = trackers.to_vec();
+    }
+
     fn apply_settings(&self, settings: &Settings) -> Result<(), EngineError> {
         let mut state = self.lock();
         let piece_length_bytes = state
@@ -746,6 +764,7 @@ impl Engine for FakeEngine {
 
     async fn remove_all(&self, keep: &HashSet<TorrentId>) -> Result<(), EngineError> {
         let mut state = self.ready()?;
+        state.trackers_at_remove_all = Some(state.additional_trackers.clone());
         state.torrents.clear();
         state.kept_disk_data = Some(keep.clone());
         Ok(())

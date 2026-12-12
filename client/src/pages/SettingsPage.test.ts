@@ -110,6 +110,48 @@ it("toggles a switch", async () => {
   });
 });
 
+it("saves additional trackers from the Network settings", async () => {
+  const backend = fakeBackend();
+  show(backend, "network");
+
+  const first = "https://one.example/announce";
+  const second = "udp://two.example:6969/announce";
+  const field = await screen.findByLabelText("Additional trackers");
+  expect(field).toHaveAccessibleDescription(/apply to running public torrents when you save/);
+  await type("Additional trackers", `${first}\nhttps://ONE.example:443/announce`);
+  expect(field).toHaveAttribute("aria-invalid", "true");
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+  await type("Additional trackers", ` ${first}\n\n${second} `);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => {
+    expect(backend.updateSettings).toHaveBeenCalledWith(
+      { additional_trackers: [first, second] },
+      '"s"',
+    );
+  });
+});
+
+it("shows when the command-line tracker list is active and keeps the saved list editable", async () => {
+  const backend = fakeBackend({
+    getSettings: vi.fn(async () => ({
+      data: settings({
+        additional_trackers: ["https://one.example/announce"],
+        overrides: { additional_trackers: true },
+      }),
+      etag: '"s"',
+    })),
+  });
+  show(backend, "network");
+
+  const field = await screen.findByLabelText("Additional trackers");
+  expect(field).toHaveAccessibleDescription(/using the command-line list for this run/);
+  expect(field).not.toHaveAccessibleDescription(/apply to running public torrents when you save/);
+  expect(field).toHaveValue("https://one.example/announce");
+  expect(field).toBeEnabled();
+});
+
 it("names a field's unit inside it, for those who cannot see it too", async () => {
   show(fakeBackend());
 
@@ -220,6 +262,28 @@ it("reports a failed save and keeps what was typed", async () => {
   expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
 });
 
+it("keeps unsaved edits when retrying a failed refresh after a conflict", async () => {
+  const getSettings = vi
+    .fn<Backend["getSettings"]>()
+    .mockResolvedValueOnce({ data: settings(), etag: '"s"' })
+    .mockRejectedValueOnce(new TypeError("offline"))
+    .mockResolvedValue({ data: settings({ idle_reader_limit: 20 }), etag: '"s2"' });
+  const updateSettings = vi.fn<Backend["updateSettings"]>().mockRejectedValueOnce(refusal(412, {}));
+  show(fakeBackend({ getSettings, updateSettings }));
+
+  await type("Memory for pieces", "512");
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+
+  expect(await screen.findByLabelText("Memory for pieces")).toHaveValue("512");
+  expect(screen.getByLabelText("Idle readers in all")).toHaveValue("20");
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(updateSettings).toHaveBeenLastCalledWith(
+    { cache_capacity_bytes: 512 * 1024 * 1024 },
+    '"s2"',
+  );
+});
+
 it("offers to read again when the settings could not be read", async () => {
   const getSettings = vi
     .fn<Backend["getSettings"]>()
@@ -227,11 +291,31 @@ it("offers to read again when the settings could not be read", async () => {
     .mockResolvedValue({ data: settings(), etag: '"s"' });
   show(fakeBackend({ getSettings }));
 
-  expect(await screen.findByRole("alert")).toHaveTextContent("TorrPlay could not be reached.");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Settings could not be loaded.");
   await fireEvent.click(screen.getByRole("button", { name: "Try again" }));
 
   expect(await screen.findByLabelText("Memory for pieces")).toHaveValue("256");
 });
+
+it.each(["additional_trackers", "overrides"])(
+  "offers to retry when Settings lack %s",
+  async (key) => {
+    const incomplete = settings();
+    Reflect.deleteProperty(incomplete, key);
+    const getSettings = vi
+      .fn<Backend["getSettings"]>()
+      .mockResolvedValueOnce({ data: incomplete, etag: '"old"' })
+      .mockResolvedValue({ data: settings(), etag: '"s"' });
+    show(fakeBackend({ getSettings }), "network");
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Settings could not be loaded.");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    expect(await screen.findByLabelText("Additional trackers")).toHaveValue("");
+    expect(getSettings.mock.calls).toEqual([[{ bypassCache: false }], [{ bypassCache: true }]]);
+  },
+);
 
 it("disables DHT while a command-line option keeps it off, saying so", async () => {
   show(
@@ -361,34 +445,40 @@ it("forgets a refusal once the value changes", async () => {
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
-it("keeps what is typed while a save is running", async () => {
-  let finish = () => {};
-  let stored = settings();
-  const backend = fakeBackend({
-    getSettings: vi.fn(async () => ({ data: stored, etag: '"s"' })),
-    updateSettings: vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          finish = () => {
-            stored = settings({ cache_capacity_bytes: 512 * 1024 * 1024 });
-            resolve();
-          };
-        }),
-    ),
-  });
-  show(backend);
+it.each(["automatic refresh", "retry after a failed refresh"])(
+  "keeps what is typed while a save is running through %s",
+  async (refresh) => {
+    let finishUpdate = () => {};
+    const update = new Promise<void>((resolve) => {
+      finishUpdate = resolve;
+    });
+    const getSettings = vi
+      .fn<Backend["getSettings"]>()
+      .mockResolvedValueOnce({ data: settings(), etag: '"s"' });
+    if (refresh === "retry after a failed refresh") {
+      getSettings.mockRejectedValueOnce(new TypeError("offline"));
+    }
+    getSettings.mockResolvedValue({
+      data: settings({ cache_capacity_bytes: 512 * 1024 * 1024 }),
+      etag: '"s2"',
+    });
+    show(fakeBackend({ getSettings, updateSettings: () => update }));
 
-  await type("Memory for pieces", "512");
-  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
-  await type("Wait for a missing piece", "90");
-  finish();
+    await type("Memory for pieces", "512");
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await type("Wait for a missing piece", "90");
+    finishUpdate();
+    if (refresh === "retry after a failed refresh") {
+      await fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    }
 
-  await waitFor(() => {
-    expect(screen.getByLabelText("Memory for pieces")).toHaveValue("512");
-    expect(screen.getByText(/1\s*change/)).toBeInTheDocument();
-  });
-  expect(screen.getByLabelText("Wait for a missing piece")).toHaveValue("90");
-});
+    await waitFor(() => {
+      expect(screen.getByLabelText("Memory for pieces")).toHaveValue("512");
+      expect(screen.getByText(/1\s*change/)).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText("Wait for a missing piece")).toHaveValue("90");
+  },
+);
 
 it("ties an error to its field, for those who cannot see it", async () => {
   show(fakeBackend());
@@ -456,6 +546,70 @@ describe("with unsaved changes", () => {
     expect(confirmation.prompt).toBeDefined();
     expect(location.path).toBe("/settings/playback");
     stop();
+  });
+
+  it("guards a change back to the original value while a save is pending", async () => {
+    const stop = startNavigation();
+    try {
+      navigate("/settings/playback");
+      let finishUpdate = () => {};
+      const update = new Promise<void>((resolve) => {
+        finishUpdate = resolve;
+      });
+      const getSettings = vi
+        .fn<Backend["getSettings"]>()
+        .mockResolvedValueOnce({ data: settings(), etag: '"s"' })
+        .mockResolvedValue({
+          data: settings({ cache_capacity_bytes: 512 * 1024 * 1024 }),
+          etag: '"s2"',
+        });
+      show(fakeBackend({ getSettings, updateSettings: () => update }));
+
+      await type("Memory for pieces", "512");
+      await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await type("Memory for pieces", "256");
+
+      await fireEvent.click(link("/library"));
+      expect(confirmation.prompt?.title).toBe("Leave without saving your changes?");
+      finishConfirmation(false);
+      expect(location.path).toBe("/settings/playback");
+
+      finishUpdate();
+      expect(await screen.findByRole("button", { name: "Save" })).toBeEnabled();
+      expect(screen.getByLabelText("Memory for pieces")).toHaveValue("256");
+    } finally {
+      stop();
+    }
+  });
+
+  it("guards a change back to the original value after a save refresh fails", async () => {
+    const stop = startNavigation();
+    try {
+      navigate("/settings/playback");
+      let finishUpdate = () => {};
+      const update = new Promise<void>((resolve) => {
+        finishUpdate = resolve;
+      });
+      const getSettings = vi
+        .fn<Backend["getSettings"]>()
+        .mockResolvedValueOnce({ data: settings(), etag: '"s"' })
+        .mockRejectedValueOnce(new TypeError("offline"));
+      show(fakeBackend({ getSettings, updateSettings: () => update }));
+
+      await type("Memory for pieces", "512");
+      await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await type("Memory for pieces", "256");
+      finishUpdate();
+
+      await screen.findByRole("button", { name: "Try again" });
+      expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+      await fireEvent.click(link("/library"));
+      expect(confirmation.prompt?.title).toBe("Leave without saving your changes?");
+      finishConfirmation(false);
+      expect(location.path).toBe("/settings/playback");
+    } finally {
+      stop();
+    }
   });
 
   it("allows page unload without a browser prompt even with unsaved changes", async () => {

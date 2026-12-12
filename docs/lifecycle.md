@@ -1063,8 +1063,8 @@ peers can supply again.
   takes another installation's media server identity; televisions see a
   restored installation on another computer as a new media server. It
   leaves out temporary torrents, preloads, viewings, observed state, and the
-  log files too. Torrent files may hold private trackers' passkeys, so a
-  client keeps a backup as a secret.
+  log files too. Saved tracker URLs appear in full, and torrent sources
+  can also contain tracker credentials. Keep the backup private.
 - The download is written from one short read transaction to a temporary
   file in the data directory, so it is consistent even while the records
   change, and the file is then sent with its length and deleted. One
@@ -1149,9 +1149,12 @@ peers can supply again.
 the idle timeout, the idle reader limits per torrent and in total, the drain
 period, the peer limit per torrent, the cache capacity, whether
 background downloads run, whether the DLNA media server is on and its name,
-whether torrents use the DHT, the log level, and the
-[temporary torrents'](#retention) idle time, grace duration, torrent limit,
-and progress retention. The contract gives each setting's bounds and default.
+whether torrents use the DHT, the additional tracker URLs, the log level,
+and the [temporary torrents'](#retention) idle time, grace duration,
+torrent limit, and progress retention. The contract gives each setting's
+bounds and default. Settings send `Cache-Control: no-store` on `200`
+and `304` responses because saved tracker URLs can contain credentials.
+The ETag still supports conditional reads and protects updates.
 
 Startup configuration includes the listen address, allowed hosts, peer port,
 data directory, download directory, and log format. The
@@ -1164,16 +1167,19 @@ on an installed Linux service for the complete settings reference.
 
 A few command-line options override a stored setting for one run:
 `--no-dht` turns the DHT off, and `--log-level` and `--log-filter` set the
-log level. Overrides follow one rule:
+log level. A list supplied through `--additional-tracker` replaces the
+stored tracker list for the run. Overrides follow one rule:
 
 - A command-line option wins for the run it is given in. It is never
   stored, so the next run without it uses the stored value, and without a
   stored value the default.
 - `GET` reports the stored values as usual and lists each overridden
-  setting in `overrides` with the value in effect. A `PATCH` still changes
+  setting in `overrides`. For additional trackers, it reports whether the
+  command line has replaced the list. A `PATCH` still changes
   the stored value, which applies once the application runs without the
-  option. The settings' ETag covers the overrides, so a restart with
-  different options changes it.
+  option. The settings' ETag covers the override information in the
+  response. Replacing one command-line tracker list with another keeps
+  the same override flag.
 
 - A `PATCH` is an RFC 7396 merge patch with `If-Match`. A member set to
   `null` returns to its default; an omitted member keeps its value; explicit
@@ -1221,20 +1227,38 @@ log level. Overrides follow one rule:
   as [the DLNA contract](dlna.md#enabling-it) describes.
 - Turning the DHT off applies at once: the DHT stops, and every torrent's
   DHT search ends while its trackers and connected peers remain. Turning
-  it on starts the DHT, which serves torrents as they start, as the peer
-  limit does. Private torrents never use the DHT. While `--no-dht` is
-  given, the stored value changes but the DHT stays off. Starting the DHT
-  is applied before it is stored, since binding its socket can fail; a
-  failure is an `internal-error` that leaves the settings as they were.
+  it on starts the DHT, which serves torrents as they start. A magnet may
+  use DHT to find peers before its metadata arrives. DHT discovery ends
+  once verified metadata identifies the torrent as private. Private
+  playback uses the first supported source tracker, skipping URLs that
+  cannot be used for announces. TorrPlay does not switch to a second
+  supported tracker when the first is unreachable. While
+  `--no-dht` is given, the stored value changes but the DHT stays off.
+  TorrPlay starts the DHT before saving the setting because binding its
+  socket can fail. A failure returns `internal-error` and leaves the saved
+  settings as they were.
+- Additional trackers apply when the setting is saved. Running public
+  torrents announce to new URLs and stop announcing to removed URLs.
+  Trackers from the torrent source and connected peers stay active.
+  Between regular announces, an HTTP tracker worker waits for the longest
+  of five seconds, the tracker's regular interval, and its optional minimum
+  interval. A new worker announces immediately.
+  Magnets wait for verified public metadata before using additional
+  trackers. Private torrents never announce to them. For a run started
+  with `--additional-tracker`, the command-line list takes precedence over
+  the stored list. UDP tracker workers share an endpoint when their host
+  and port match, including when a source URL matches a configured one.
+  Editing only a UDP URL's path or query keeps its worker running.
 - On macOS, if the DHT UDP socket returns `EADDRNOTAVAIL` while receiving,
   the DHT rebinds its socket on the same port with a capped retry delay.
   Active torrents keep their DHT searches while the socket recovers. The
   receive error is logged at debug level. Recovery warns once if the retry
   delay reaches two seconds before a successful receive.
-- The log level applies at once to TorrPlay's own log messages; other
-  components log only warnings and errors. While `--log-level` or
-  `--log-filter` is given, the stored value changes but the option's level
-  stays in effect.
+- Changes to `log_level` apply immediately to TorrPlay's own logs. Other
+  components log warnings and errors by default. `--log-filter` sets levels
+  by target and can enable debug or trace output for dependencies. When
+  `--log-level` or `--log-filter` is given, saving `log_level` updates the
+  stored value for the next run without an override.
 - Changing settings returns `engine-unavailable` while the engine is
   unavailable, while stored torrents are being restored, and while the
   application shuts down; reading them is always served.

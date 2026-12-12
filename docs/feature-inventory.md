@@ -51,7 +51,7 @@ document that schedules it.
 | Posters uploaded and served by the server | `poster` URL or data URI | Verified | LIB-07 to LIB-10 |
 | Preview a torrent file without adding it | `POST /api/v1/torrent-previews` | Verified | API-24, `torrent_previews` |
 | Preview a torrent from a URL or a magnet URI | `POST /api/v1/torrent-resolutions` | Deferred | A URL needs an outbound request policy first; a magnet URI's metadata comes from peers |
-| Back up and restore the library, profiles, and settings | `/api/v1/torrents/backup`, `/restore` | Verified | `GET` and `PUT /api/v1/backup`, a zip archive without credentials or torrent data, restored in place of the records, or on a stopped application's command line with `torrplay backup create` and `restore`; BAK-01 to BAK-14 |
+| Back up and restore the library, profiles, and settings | `/api/v1/torrents/backup`, `/restore` | Verified | `GET` and `PUT /api/v1/backup`, a zip archive without TorrPlay credentials or downloaded torrent data, restored in place of the records, or on a stopped application's command line with `torrplay backup create` and `restore`; BAK-01 to BAK-14 |
 | Posters and metadata from TheTVDB | `internal/metadata` | Deferred | The server stays out of it: an agent fills a title from a source of its choice through MCP, as [MCP](mcp.md#posters) describes |
 | A poster set through MCP | Not present | Verified | `set_torrent_poster`, as [MCP](mcp.md#posters) describes; MCP-11 |
 
@@ -91,7 +91,7 @@ document that schedules it.
 | Command-line overrides of settings | `--port` over `http_server_port` | Verified | SET-12; `overrides` reports them, which Go TorrPlay does not |
 | Peer port, listen address, data and download directories | Settings and flags | Implemented | Command-line flags of `torrplay` |
 | Transfer rate limits, connection limits, uTP, PEX, seeding switches | `torrent_client` | Deferred | With the global peer budget |
-| Default trackers for magnet URIs | `torrent_trackers` | Deferred | After the global peer budget |
+| Opt-in additional trackers | `torrent_trackers` | Verified | Network settings, `--additional-tracker`, and the [public and private torrent paths](#opt-in-additional-trackers) |
 | CORS origins | `cors_allowed_origins` | Planned | With the Tauri clients; the web client shares the server's origin |
 | Health checks | `GET /api/system/health` | Verified | `/livez`, `/readyz`, `service_endpoints` |
 | API discovery from the host | None | Verified | `/.well-known/api-catalog` (RFC 9727), API-27, `api_catalog` |
@@ -104,6 +104,24 @@ document that schedules it.
 | Structured logs and request IDs | Text logs | Verified | `--log-format json`, `X-Request-Id`, OBS-04, OBS-06 |
 | Recent logs | `/api/system/logs` | Verified | Rotating log files and `/api/v1/log-records`, OBS-08, OBS-09 |
 | Update checks | Client and release feed | Deferred | With release automation |
+
+### Opt-in additional trackers
+
+An operator can save up to eight distinct HTTP, HTTPS, or UDP tracker
+URLs under Network settings. Changes apply to running public torrents.
+The repeatable `--additional-tracker URL` option overrides that list for
+one run. Peer connections discovered through those trackers count toward
+the existing per-torrent `peer_limit`.
+
+The list applies once librqbit verifies public metadata. An announce
+discloses the info hash, so a magnet awaiting metadata uses its original
+discovery sources. Once metadata verifies that a torrent is private,
+playback uses the first supported source tracker and does not fall back
+to another tracker if it is unreachable. See
+[BEP 27](https://www.bittorrent.org/beps/bep_0027.html). The
+`additional_trackers` executable tests exercise public and private magnets
+and uploaded torrent files, verify the bytes returned by the content
+endpoint, and check live tracker updates and settings persistence.
 
 ## Access
 

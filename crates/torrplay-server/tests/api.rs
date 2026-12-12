@@ -3930,12 +3930,13 @@ mod scenario {
             .restart_overriding(Overrides {
                 dht_enabled: Some(false),
                 log_level: Some(LogOverride::Level(LogLevel::Trace)),
+                additional_trackers: true,
             })
             .await;
         let read = server.get(path).await;
         assert_eq!(
             read.json()["overrides"],
-            json!({ "dht_enabled": false, "log_level": "trace" })
+            json!({ "dht_enabled": false, "log_level": "trace", "additional_trackers": true })
         );
         assert_eq!(read.json()["dht_enabled"], true, "the stored value");
         assert_eq!(read.json()["dlna_name"], "Кино: living room");
@@ -3952,7 +3953,7 @@ mod scenario {
         assert_eq!(patched.json()["log_level"], "warn");
         assert_eq!(
             patched.json()["overrides"],
-            json!({ "dht_enabled": false, "log_level": "trace" })
+            json!({ "dht_enabled": false, "log_level": "trace", "additional_trackers": true })
         );
         assert!(!server.engine.dht_enabled());
 
@@ -3994,6 +3995,7 @@ mod scenario {
                 "dlna_enabled": false,
                 "dlna_name": "TorrPlay",
                 "dht_enabled": true,
+                "additional_trackers": [],
                 "log_level": "info",
                 "overrides": {},
                 "links": { "self": path },
@@ -4054,7 +4056,7 @@ mod scenario {
                 .send_unchecked(patch(
                     path,
                     Some(&tag),
-                    &vec![b' '; 20_000],
+                    &vec![b' '; 128 * 1024 + 1],
                     "application/merge-patch+json",
                 ))
                 .await,
@@ -4221,6 +4223,132 @@ mod scenario {
         assert_eq!(reset.json()["background_downloads_enabled"], true);
         assert!(server.engine.settings().background_downloads_enabled);
         assert_eq!(reset.json()["idle_reader_timeout_seconds"], 0);
+        server.stop().await;
+    }
+
+    pub async fn settings_responses_are_not_cacheable() {
+        let server = TestServer::start().await;
+        let path = "/api/v1/settings";
+        let tag = |exchange: &Exchange| exchange.header(header::ETAG).unwrap().to_owned();
+        let initial = server.get(path).await;
+        assert_eq!(initial.header(header::CACHE_CONTROL), Some("no-store"));
+
+        let trackers = json!(["https://tracker.example/announce?passkey=fixture-token"]);
+        let updated = server
+            .send(merge_patch(
+                path,
+                &tag(&initial),
+                &json!({ "additional_trackers": trackers }),
+            ))
+            .await;
+        assert_eq!(updated.status, StatusCode::OK);
+        assert_eq!(updated.json()["additional_trackers"], trackers);
+        assert_eq!(updated.header(header::CACHE_CONTROL), Some("no-store"));
+        let saved_tag = tag(&updated);
+
+        let saved = server.get(path).await;
+        assert_eq!(saved.json()["additional_trackers"], trackers);
+        assert_eq!(saved.header(header::CACHE_CONTROL), Some("no-store"));
+        assert_eq!(tag(&saved), saved_tag);
+
+        // Settings HEAD is implicit and has no separate OpenAPI operation.
+        let head = server.send_raw(empty(Method::HEAD, path)).await;
+        assert_eq!(head.status, StatusCode::OK);
+        assert_eq!(head.header(header::CACHE_CONTROL), Some("no-store"));
+        assert_eq!(tag(&head), saved_tag);
+
+        let conditional_get = server
+            .send(with_header(
+                Method::GET,
+                path,
+                header::IF_NONE_MATCH,
+                &saved_tag,
+            ))
+            .await;
+        let conditional_head = server
+            .send_raw(with_header(
+                Method::HEAD,
+                path,
+                header::IF_NONE_MATCH,
+                &saved_tag,
+            ))
+            .await;
+        for response in [conditional_get, conditional_head] {
+            assert_eq!(response.status, StatusCode::NOT_MODIFIED);
+            assert!(response.body.is_empty());
+            assert_eq!(response.header(header::CACHE_CONTROL), Some("no-store"));
+            assert_eq!(tag(&response), saved_tag);
+        }
+        server.stop().await;
+    }
+
+    pub async fn settings_accept_eight_long_unicode_tracker_urls() {
+        let server = TestServer::start().await;
+        let path = "/api/v1/settings";
+        let mut tag = server
+            .get(path)
+            .await
+            .header(header::ETAG)
+            .unwrap()
+            .to_owned();
+        let trackers: Vec<_> = (0..8)
+            .map(|index| {
+                let prefix = format!("https://tracker.example/{index}/");
+                format!("{prefix}{}", "😀".repeat(1024 - prefix.len()))
+            })
+            .collect();
+        let patch = json!({ "additional_trackers": trackers });
+        let utf8 = patch.to_string();
+        let escaped = utf8.replace('😀', r"\ud83d\ude00");
+        let request = |body, tag: &str| {
+            http::Request::builder()
+                .method(Method::PATCH)
+                .uri(path)
+                .header(header::IF_MATCH, tag)
+                .header(header::CONTENT_TYPE, "application/merge-patch+json")
+                .body(body)
+                .unwrap()
+        };
+        for body in [utf8, escaped] {
+            assert!(body.len() > 16 * 1024);
+            let updated = server.send(request(body.into_bytes(), &tag)).await;
+            assert_eq!(updated.status, StatusCode::OK);
+            assert_eq!(
+                updated.json()["additional_trackers"],
+                patch["additional_trackers"]
+            );
+            tag = updated.header(header::ETAG).unwrap().to_owned();
+        }
+        assert_eq!(
+            server.get(path).await.json()["additional_trackers"],
+            patch["additional_trackers"]
+        );
+        server.stop().await;
+    }
+
+    pub async fn settings_reject_duplicate_udp_tracker_endpoints() {
+        let server = TestServer::start().await;
+        let path = "/api/v1/settings";
+        let initial = server.get(path).await;
+        let tag = initial.header(header::ETAG).unwrap();
+        let trackers = json!([
+            "udp://tracker.example:6969/announce",
+            "udp://TRACKER.example:6969/other?x=1"
+        ]);
+        let refused = server
+            .send(merge_patch(
+                path,
+                tag,
+                &json!({ "additional_trackers": trackers }),
+            ))
+            .await;
+        assert_problem(
+            &refused,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation-failed",
+        );
+        assert_eq!(errors(&refused, "pointer"), ["/additional_trackers"]);
+        assert_eq!(server.get(path).await.header(header::ETAG), Some(tag));
         server.stop().await;
     }
 
@@ -9439,6 +9567,9 @@ scenarios!(
     restoring,
     refused_on_restore,
     settings,
+    settings_responses_are_not_cacheable,
+    settings_accept_eight_long_unicode_tracker_urls,
+    settings_reject_duplicate_udp_tracker_endpoints,
     stored_settings,
     disk_creation,
     storage_transitions,

@@ -110,6 +110,10 @@ of each.
   link, the torrent file the engine builds from the retrieved metadata and
   the link's trackers.
 
+**Additional trackers**
+: Tracker URLs that an operator configures for peer discovery on torrents
+  with verified public metadata.
+
 **Torrent preview**
 : What adding a torrent file would create, computed without adding it: its
   info hash, name, files with the IDs the torrent would give them, and its
@@ -297,12 +301,15 @@ of each.
 
 **Override**
 : A command-line option that sets a setting's value for one run without
-  storing it. The settings report each override with the value in effect.
+  storing it. Settings report which overrides are active. They report the
+  effective value for DHT and log level, and only the presence of an
+  additional tracker override.
 
 **Backup**
-: A zip archive of the application's records, without torrent data or
-  credentials, that `/api/v1/backup` downloads. Restoring one replaces the
-  application's records with its own.
+: A zip archive of the application's records from `/api/v1/backup`.
+  It leaves out downloaded data and TorrPlay credentials. Tracker URLs
+  in the archive can contain tracker credentials. Restoring a backup
+  replaces the application's records with the archive's records.
 
 **Restore**
 : Adding the stored torrents to the engine again, at startup or after a

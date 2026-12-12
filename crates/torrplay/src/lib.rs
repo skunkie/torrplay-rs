@@ -44,6 +44,9 @@ mod media_server;
 use connections::ClosableListener;
 use torrplay_core::id::TorrentId;
 use torrplay_core::lifecycle::StorageMode;
+use torrplay_core::settings::{
+    ADDITIONAL_TRACKER_LIMIT, additional_tracker_key, parse_additional_tracker,
+};
 pub use torrplay_core::settings::{LogLevel, LogOverride, Overrides};
 use torrplay_engine::{EngineConfig, LibrqbitEngine, NetworkConfig, PEER_PORT_DEFAULT};
 pub use torrplay_server::BackupCounts;
@@ -149,13 +152,15 @@ Options:
                              when standard error is a terminal, else json]
 
 These options override a setting for this run only, without storing it:
+  --additional-tracker <URL> Replace the saved additional tracker list for this
+                             run. Repeat for up to eight distinct URLs. Torrents
+                             use them after their metadata verifies they are public.
   --log-level <LEVEL>        error, warn, info, debug, or trace, instead of the
                              log_level setting
   --log-filter <TARGETS>     Per-target levels, as in librqbit=debug,torrplay=info,
                              instead of the log_level setting, for diagnosing the
                              engine
-  --no-dht                   Find peers through trackers only, whatever the
-                             dht_enabled setting says, as benchmarks do
+  --no-dht                   Turn DHT off for this run, overriding dht_enabled
 
 The DLNA media server, its name, and the DHT are settings of the API.
   -h, --help                 Print this help
@@ -218,6 +223,8 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
     /// The peer listener's port, on every interface, or zero for an OS-assigned port.
     pub peer_port: u16,
+    /// Extra announce URLs used for torrents with verified public metadata.
+    pub additional_trackers: HashSet<Url>,
     /// The most verbose level TorrPlay's own logs record, overriding the
     /// `log_level` setting; other crates log warnings and errors only.
     pub log_level: Option<LogLevel>,
@@ -245,6 +252,7 @@ impl Default for Config {
             listen: None,
             allowed_hosts: Vec::new(),
             peer_port: PEER_PORT_DEFAULT,
+            additional_trackers: HashSet::new(),
             log_level: None,
             log_filter: None,
             log_format: None,
@@ -338,6 +346,7 @@ impl Config {
     pub fn overrides(&self) -> Overrides {
         Overrides {
             dht_enabled: (!self.dht).then_some(false),
+            additional_trackers: !self.additional_trackers.is_empty(),
             log_level: if self.log_filter.is_some() {
                 Some(LogOverride::Custom)
             } else {
@@ -353,6 +362,9 @@ impl Config {
         let mut network = NetworkConfig::public();
         network.listen.set_port(self.peer_port);
         network.dht = self.dht;
+        network
+            .additional_trackers
+            .clone_from(&self.additional_trackers);
         let mut config = EngineConfig::new(folder.to_path_buf(), network);
         config.download_dir = download_dir.to_path_buf();
         config
@@ -623,6 +635,16 @@ pub enum ArgsError {
     /// An option without its value.
     #[error("{0} needs a value")]
     MissingValue(String),
+    /// An unsupported URL in the operator's tracker list.
+    #[error(
+        "--additional-tracker needs an HTTP, HTTPS, or UDP tracker URL with at most 1,024 \
+         characters. URLs cannot contain whitespace, usernames, passwords, or fragments. \
+         UDP URLs require a nonzero port."
+    )]
+    AdditionalTrackerUrl,
+    /// More distinct tracker URLs than the command accepts.
+    #[error("--additional-tracker accepts at most {ADDITIONAL_TRACKER_LIMIT} distinct URLs")]
+    AdditionalTrackerLimit,
     /// A value the option cannot take.
     #[error("invalid value {value:?} for {option}: {reason}")]
     InvalidValue {
@@ -710,6 +732,21 @@ pub fn parse_args(
                 let name = AllowedHosts::normalize(&value)
                     .ok_or_else(|| invalid(value, ALLOWED_HOST_EXPECTED))?;
                 config.allowed_hosts.push(name);
+            }
+            "--additional-tracker" => {
+                let url =
+                    parse_additional_tracker(&value()?).ok_or(ArgsError::AdditionalTrackerUrl)?;
+                let key = additional_tracker_key(&url);
+                if !config
+                    .additional_trackers
+                    .iter()
+                    .any(|tracker| additional_tracker_key(tracker) == key)
+                {
+                    config.additional_trackers.insert(url);
+                }
+                if config.additional_trackers.len() > ADDITIONAL_TRACKER_LIMIT {
+                    return Err(ArgsError::AdditionalTrackerLimit);
+                }
             }
             "--peer-port" => {
                 let value = value()?;
@@ -1847,6 +1884,7 @@ mod tests {
                 listen: Some("[::1]:9000".parse().unwrap()),
                 allowed_hosts: Vec::new(),
                 peer_port: 6881,
+                additional_trackers: HashSet::new(),
                 log_level: Some(LogLevel::Debug),
                 log_filter: Some("librqbit=debug,torrplay_engine=trace".into()),
                 log_format: Some(LogFormat::Json),
@@ -1863,6 +1901,60 @@ mod tests {
         assert_eq!(parse(&["--version"]), Ok(Command::Version));
         assert_eq!(parse(&["--listen=x", "-h"]).ok(), None);
         assert_eq!(parse(&["-h", "--listen=x"]), Ok(Command::Help));
+    }
+
+    #[test]
+    fn additional_trackers_are_opt_in_and_bounded() {
+        let Ok(Command::Run(config)) = parse(&[]) else {
+            panic!("default run configuration");
+        };
+        assert!(config.additional_trackers.is_empty());
+
+        let Ok(Command::Run(config)) = parse(&[
+            "--additional-tracker",
+            "http://tracker.test/announce",
+            "--additional-tracker=http://TRACKER.TEST:80/announce",
+            "--additional-tracker",
+            "udp://tracker.test:6969/announce",
+            "--additional-tracker=udp://TRACKER.TEST:6969/other?x=1",
+        ]) else {
+            panic!("additional tracker configuration");
+        };
+        assert_eq!(config.additional_trackers.len(), 2);
+        let engine = config.engine_config(Path::new("/session"), Path::new("/downloads"));
+        assert_eq!(
+            engine.network.additional_trackers,
+            config.additional_trackers
+        );
+
+        let args = (0..=ADDITIONAL_TRACKER_LIMIT)
+            .map(|index| format!("--additional-tracker=http://tracker-{index}.test/announce"));
+        assert_eq!(
+            parse_args(args, None),
+            Err(ArgsError::AdditionalTrackerLimit)
+        );
+    }
+
+    #[test]
+    fn additional_tracker_errors_keep_the_url_out_of_diagnostics() {
+        for url in [
+            "ftp://tracker.test/announce",
+            "udp://tracker.test/announce",
+            "udp://tracker.test:0/announce",
+            "http://user:secret@tracker.test/announce",
+            "https://tracker.test/announce#secret",
+            "not-a-url?secret",
+        ] {
+            assert_eq!(
+                parse(&["--additional-tracker", url]),
+                Err(ArgsError::AdditionalTrackerUrl),
+            );
+        }
+        assert!(
+            !ArgsError::AdditionalTrackerUrl
+                .to_string()
+                .contains("secret")
+        );
     }
 
     #[test]
@@ -1979,6 +2071,7 @@ mod tests {
             config.overrides(),
             Overrides {
                 dht_enabled: Some(false),
+                additional_trackers: false,
                 log_level: Some(LogOverride::Level(LogLevel::Trace)),
             }
         );
