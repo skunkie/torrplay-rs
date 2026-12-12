@@ -74,10 +74,6 @@ fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn html(fields: &str) -> String {
-    html_page(fields, "", "")
-}
-
 fn html_page(fields: &str, script_policy: &str, script: &str) -> String {
     format!(
         r#"<!doctype html><html lang="{}"><head><meta charset="utf-8">

@@ -23,10 +23,10 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_BTNFACE, COLOR_BTNTEXT, DEFAULT_GUI_FONT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, EndPaint, FillRect, GetStockObject,
-    GetSysColor, GetSysColorBrush, InvalidateRect, PAINTSTRUCT, ScreenToClient, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    BLACK_BRUSH, BeginPaint, COLOR_BTNFACE, COLOR_BTNTEXT, DEFAULT_GUI_FONT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, EndPaint, FillRect,
+    GetStockObject, GetSysColor, GetSysColorBrush, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -103,6 +103,7 @@ impl Drop for CaptionView {
 #[derive(Debug)]
 struct Layout {
     height: i32,
+    system_buttons_left: i32,
     menu: RECT,
     help: RECT,
     title: RECT,
@@ -131,6 +132,7 @@ impl Layout {
         let left = (left + padding).min(right);
         Self {
             height,
+            system_buttons_left: right,
             menu,
             help,
             title: RECT {
@@ -369,13 +371,12 @@ impl Caption {
                 let visible = bounds.right > bounds.left && bounds.bottom > bounds.top;
                 let _ = SetWindowPos(
                     button,
-                    None,
+                    Some(HWND_TOP),
                     bounds.left,
                     bounds.top,
                     bounds.right - bounds.left,
                     bounds.bottom - bounds.top,
                     SWP_NOACTIVATE
-                        | SWP_NOZORDER
                         | if visible {
                             SWP_SHOWWINDOW
                         } else {
@@ -398,10 +399,21 @@ impl Caption {
                 FillRect(
                     dc,
                     &RECT {
+                        right: layout.system_buttons_left,
                         bottom: layout.height,
                         ..client
                     },
                     GetSysColorBrush(COLOR_BTNFACE),
+                );
+                // Black leaves the extended DWM frame visible under the system buttons.
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: layout.system_buttons_left,
+                        bottom: layout.height,
+                        ..client
+                    },
+                    windows::Win32::Graphics::Gdi::HBRUSH(GetStockObject(BLACK_BRUSH).0),
                 );
                 let font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
                 SetBkMode(dc, TRANSPARENT);
@@ -542,7 +554,7 @@ unsafe extern "system" fn caption_proc(
         let result = DefSubclassProc(hwnd, message, wparam, lparam);
         match message {
             WM_SIZE => caption.layout(hwnd),
-            WM_DPICHANGED | WM_STYLECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            WM_ACTIVATE | WM_DPICHANGED | WM_STYLECHANGED | WM_DWMCOMPOSITIONCHANGED => {
                 let _ = extend_frame(hwnd);
                 caption.layout(hwnd);
             }

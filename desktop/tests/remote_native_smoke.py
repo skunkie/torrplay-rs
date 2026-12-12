@@ -256,7 +256,11 @@ def windows_menu(pid, action, owner):
             point = ((y & 0xffff) << 16) | (x & 0xffff)
             actual = ctypes.c_size_t()
             assert user.SendMessageTimeoutW(hwnd, 0x0084, 0, point, 2, 2000, ctypes.byref(actual))
-            assert actual.value == expected, (expected, actual.value)
+            assert actual.value == expected, (
+                f"native hit at ({x}, {y}) returned {actual.value}, expected {expected}; "
+                f"window=({frame.left}, {frame.top}, {frame.right}, {frame.bottom}); "
+                f"DWM buttons=({bounds.left}, {bounds.top}, {bounds.right}, {bounds.bottom})"
+            )
             wait_until(lambda: user.WindowFromPoint(wintypes.POINT(x, y)) == hwnd,
                        f"{owner}'s system button {expected} to be unobstructed", seconds=5)
             if not user.SetCursorPos(x, y):
@@ -682,14 +686,15 @@ def check_windows_local_save_drain(binary, address, preferences):
                 app.wait(timeout=5)
 
 
-def main(binary, bundled=None, *, preferences, address, conflict=False):
+def main(binary, bundled=None, *, preferences, address, conflict=False, caption_only=False):
     with tempfile.TemporaryDirectory(prefix="torrplay-remote-") as directory, contextlib.ExitStack() as local_service:
         root = Path(directory)
         executable = stage(binary, root, bundled)
         media = [(HERE / f"fixtures/remote-episode-{index}.webm").read_bytes()
                  for index in (1, 2)] if bundled else None
         caption_smoke = WINDOWS and bundled is None
-        fixture = Fixture(ENTRY, media, late_navigation=bundled is None, caption_keyboard=caption_smoke)
+        fixture = Fixture(ENTRY, media, late_navigation=bundled is None and not caption_only,
+                          caption_keyboard=caption_smoke)
         fixture.drop_next_save_response = bundled is not None and not conflict
         probe = video_probe(root) if bundled else None
         try:
@@ -743,18 +748,37 @@ def main(binary, bundled=None, *, preferences, address, conflict=False):
                     if WINDOWS:
                         check_caption(owner, origin)
                     if not bundled:
-                        check_later_navigation(app.pid, origin, fixture)
+                        if not caption_only:
+                            check_later_navigation(app.pid, origin, fixture)
                         subprocess.run([str(executable), *local_args], env=env, check=True, timeout=20)
                         wait_until(lambda: ui(app.pid, "window-exists", owner=local_title),
                                    "the local window that owns the server picker")
                         if WINDOWS:
                             check_caption(local_title, listen)
-                        with fixture_server(address, Fixture(ENTRY), known_origins(preferences)) as (alternate, alternate_fixture):
-                            check_connect_dialog(app.pid, local_title, origin, preferences,
-                                                 fixture, alternate, alternate_fixture)
-                        ui(app.pid, "system-caption-close" if caption_smoke else "close", owner=local_title)
+                        if not caption_only:
+                            with fixture_server(address, Fixture(ENTRY), known_origins(preferences)) as (alternate, alternate_fixture):
+                                check_connect_dialog(app.pid, local_title, origin, preferences,
+                                                     fixture, alternate, alternate_fixture)
+                        if caption_smoke:
+                            try:
+                                ui(app.pid, "system-caption-close", owner=local_title)
+                            except (AssertionError, OSError, RuntimeError) as error:
+                                caption_failures.append(f"{local_title} system-caption-close: {error}")
+                                print(caption_failures[-1], file=sys.stderr)
+                                ui(app.pid, "close", owner=local_title)
+                        else:
+                            ui(app.pid, "close", owner=local_title)
                         wait_until(lambda: not ui(app.pid, "window-exists", owner=local_title),
                                    "the local window closing before playback")
+                    if caption_only:
+                        try:
+                            ui(app.pid, "system-caption-close", owner=owner)
+                            assert app.wait(timeout=20) == 0
+                        except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+                            caption_failures.append(f"{owner} system-caption-close: {error}")
+                        if caption_failures:
+                            raise RuntimeError("; ".join(caption_failures))
+                        return
                     wait_until(fixture.play_control_ready.is_set, "the in-page Play control")
                     ui(app.pid, "page-play", owner=owner)
                     wait_until(lambda: fixture.exchanges or fixture.errors, "the page's grant exchange")
@@ -815,6 +839,7 @@ if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("desktop", type=Path)
     args.add_argument("--bundled", type=Path, help="Windows TorrPlayer runtime directory or macOS TorrPlayer.app")
+    args.add_argument("--caption-only", action="store_true", help="Run just the Windows caption checks")
     args.add_argument(
         "--fixture-ipv4", type=private_ipv4, metavar="ADDRESS",
         help="Bind the fixture to this local RFC 1918 IPv4 address instead of detecting one from the route.",
@@ -826,15 +851,18 @@ if __name__ == "__main__":
     options = args.parse_args()
     if sys.platform not in ("win32", "darwin"):
         args.error("This smoke test requires Windows or macOS.")
+    if options.caption_only and (not WINDOWS or options.bundled):
+        args.error("--caption-only requires Windows and runs without --bundled.")
     settings_path = disposable_account_settings()
     binary = options.desktop.resolve()
     bundled = options.bundled.resolve() if options.bundled else None
     address = options.fixture_ipv4 or private_address()
-    main(binary, bundled, preferences=settings_path, address=address)
-    if bundled:
-        main(binary, bundled, preferences=settings_path, address=address, conflict=True)
-    else:
-        for remote_first in (False, True):
-            check_storage_isolation(binary, address, settings_path, remote_first=remote_first)
-        if WINDOWS:
-            check_windows_local_save_drain(binary, address, settings_path)
+    main(binary, bundled, preferences=settings_path, address=address, caption_only=options.caption_only)
+    if not options.caption_only:
+        if bundled:
+            main(binary, bundled, preferences=settings_path, address=address, conflict=True)
+        else:
+            for remote_first in (False, True):
+                check_storage_isolation(binary, address, settings_path, remote_first=remote_first)
+            if WINDOWS:
+                check_windows_local_save_drain(binary, address, settings_path)

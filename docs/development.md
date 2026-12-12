@@ -1257,6 +1257,7 @@ between the caption and the WebView, opens the offline Help viewer from
 the title bar, and clicks the native minimize, maximize, restore, and
 close buttons in both the local and remote windows. The Windows test
 build verifies that the fixture's process owns the local listener.
+Pass `--caption-only` on Windows to run the caption checks by themselves.
 On macOS, the storage check starts the embedded engine with a temporary
 data directory. The macOS automation requires permission to control the
 test app with System Events.

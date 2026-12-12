@@ -38,4 +38,4 @@ jobs:
       - name: Build the native desktop test client
         run: cargo build --locked --no-default-features --features windows-client-player,remote-ipc-smoke
       - name: Exercise both Windows sessions
-        run: python -u tests/remote_native_smoke.py --disposable-account target/debug/torrplay-desktop.exe
+        run: python -u tests/remote_native_smoke.py --disposable-account --caption-only target/debug/torrplay-desktop.exe

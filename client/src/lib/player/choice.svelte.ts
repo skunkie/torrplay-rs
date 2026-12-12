@@ -153,19 +153,24 @@ function remoteChoice() {
     }
     const { credential, ...target } = choice.target;
     const visit = location.visit;
+    const checkCurrent = () => {
+      if (
+        location.visit !== visit ||
+        playerChoice.changingIdentity ||
+        profiles.current?.id !== target.profile_id ||
+        session.token !== credential
+      )
+        throw new Error("Playback request changed");
+    };
+    const { generation } = await send<Pick<Options, "generation">>({ action: "options" });
+    checkCurrent();
     const http = createHttp({ token: () => credential, unauthorized: () => {} });
     const { grant } = unwrap(await http.POST("/api/v1/native-playback-grants", { body: target }));
-    if (
-      location.visit !== visit ||
-      playerChoice.changingIdentity ||
-      profiles.current?.id !== target.profile_id ||
-      session.token !== credential
-    )
-      throw new Error("Playback request changed");
+    checkCurrent();
     const reserved = await send<{ focused: true } | { reservation: number }>({
       action: "reserve",
       grant,
-      generation: choice.generation,
+      generation,
     });
     if ("focused" in reserved) {
       await before?.(true);
@@ -600,15 +605,15 @@ export function explicitPlayback(
         if (!sameAction()) cancel();
       };
       window.addEventListener("pagehide", cancel);
-      playerChoice.preparing = {
-        torrentId: playTarget.torrent_id,
-        fileId: playTarget.file_id,
-        preload: { current: undefined, skip: desktop.skip },
-        cancel,
-      };
       try {
         await preparation.begin();
         if (!sameAction()) throw new Error("Playback request changed");
+        playerChoice.preparing = {
+          torrentId: playTarget.torrent_id,
+          fileId: playTarget.file_id,
+          preload: { current: undefined, skip: desktop.skip },
+          cancel,
+        };
         await preparation.finish();
         preparedForDispatch = true;
       } finally {
