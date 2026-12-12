@@ -227,6 +227,8 @@ def windows_menu(pid, action, owner):
         user.SetProcessDPIAware()
         user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         user.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, wintypes.UINT]
         user.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
         user.IsIconic.argtypes = [wintypes.HWND]
         user.IsZoomed.argtypes = [wintypes.HWND]
@@ -244,6 +246,9 @@ def windows_menu(pid, action, owner):
         ]
         user.SendMessageTimeoutW.restype = wintypes.LPARAM
         def click(index, expected):
+            # Both sessions can occupy the same rectangle on the test desktop.
+            if not user.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0013):  # HWND_TOP, no move/size/activate
+                raise ctypes.WinError(ctypes.get_last_error())
             user.SetForegroundWindow(hwnd)
             frame = wintypes.RECT()
             bounds = wintypes.RECT()
@@ -266,6 +271,7 @@ def windows_menu(pid, action, owner):
             if not user.SetCursorPos(x, y):
                 raise ctypes.WinError(ctypes.get_last_error())
             user.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+            time.sleep(0.05)
             user.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
 
         if action == "system-caption-close":

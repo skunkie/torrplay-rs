@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_SHIFT, VK_TAB,
+    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
@@ -45,6 +45,7 @@ struct Caption {
     view: RefCell<CaptionView>,
     menu: HWND,
     help: HWND,
+    pressed_system_button: Cell<Option<u32>>,
     open_menu: Box<dyn Fn(i32, i32)>,
     open_help: Box<dyn Fn()>,
 }
@@ -231,6 +232,7 @@ pub(crate) fn install(
             view: RefCell::new(view),
             menu,
             help,
+            pressed_system_button: Cell::new(None),
             open_menu: Box::new(move |x, y| {
                 if let Err(error) = popup.popup_at(owner.clone(), PhysicalPosition::new(x, y)) {
                     tracing::warn!(%error, "could not open the Windows caption menu");
@@ -527,6 +529,56 @@ unsafe extern "system" fn caption_proc(
                 }
                 return LRESULT(0);
             }
+            WM_NCLBUTTONDOWN if matches!(wparam.0 as u32, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) => {
+                let mut native = LRESULT(0);
+                let native_hit =
+                    DwmDefWindowProc(hwnd, WM_NCHITTEST, WPARAM(0), lparam, &mut native);
+                if (!native_hit.as_bool() || native.0 != wparam.0 as isize)
+                    && let Ok(layout) = Layout::for_window(hwnd)
+                    && layout.system_button_hit(screen_point(lparam))
+                        == Some(LRESULT(wparam.0 as isize))
+                {
+                    // Windows cannot start its standard button tracking for an
+                    // extended frame hit it still classifies as client or caption.
+                    SetCapture(hwnd);
+                    if GetCapture() == hwnd {
+                        caption.pressed_system_button.set(Some(wparam.0 as u32));
+                        return LRESULT(0);
+                    }
+                }
+                let mut result = LRESULT(0);
+                if DwmDefWindowProc(hwnd, message, wparam, lparam, &mut result).as_bool() {
+                    return result;
+                }
+            }
+            WM_LBUTTONUP | WM_NCLBUTTONUP if caption.pressed_system_button.get().is_some() => {
+                let pressed = caption.pressed_system_button.take();
+                let _ = ReleaseCapture();
+                let mut point = POINT::default();
+                if GetCursorPos(&mut point).is_ok()
+                    && let Ok(layout) = Layout::for_window(hwnd)
+                    && let Some(pressed) = pressed
+                    && layout.system_button_hit(point) == Some(LRESULT(pressed as isize))
+                {
+                    let command = match pressed {
+                        HTMINBUTTON => SC_MINIMIZE,
+                        HTMAXBUTTON if IsZoomed(hwnd).as_bool() => SC_RESTORE,
+                        HTMAXBUTTON => SC_MAXIMIZE,
+                        _ => SC_CLOSE,
+                    };
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_SYSCOMMAND,
+                        WPARAM(command as usize),
+                        LPARAM(0),
+                    );
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => caption.pressed_system_button.set(None),
+            WM_CANCELMODE if caption.pressed_system_button.take().is_some() => {
+                let _ = ReleaseCapture();
+            }
             WM_NCHITTEST | WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP => {
                 let mut result = LRESULT(0);
                 if !DwmDefWindowProc(hwnd, message, wparam, lparam, &mut result).as_bool() {
@@ -536,10 +588,7 @@ unsafe extern "system" fn caption_proc(
                     && (result.0 == HTCLIENT as isize || result.0 == HTCAPTION as isize)
                     && let Ok(layout) = Layout::for_window(hwnd)
                 {
-                    let mut point = POINT {
-                        x: lparam.0 as i16 as i32,
-                        y: (lparam.0 >> 16) as i16 as i32,
-                    };
+                    let mut point = screen_point(lparam);
                     // Keep standard Windows button handling when the extended frame
                     // is classified as ordinary caption or client area by DWM.
                     if let Some(hit) = layout.system_button_hit(point) {
@@ -590,5 +639,12 @@ unsafe extern "system" fn caption_proc(
             _ => {}
         }
         result
+    }
+}
+
+fn screen_point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: lparam.0 as i16 as i32,
+        y: (lparam.0 >> 16) as i16 as i32,
     }
 }
