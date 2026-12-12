@@ -196,7 +196,7 @@ def fixture_player_environment(work, result):
     settings = config / "org.torrplay.client" / "player.json"
     settings.parent.mkdir(parents=True)
     settings.write_text(
-        json.dumps({"player": "built_in", "application_id": application_id}),
+        json.dumps({"format_version": 1, "player": "built_in", "application_id": application_id}),
         encoding="utf-8",
     )
     data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"

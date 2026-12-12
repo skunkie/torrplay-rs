@@ -51,7 +51,19 @@ pub(crate) fn packaged_help_candidate() -> Option<PathBuf> {
 
 #[cfg(feature = "client")]
 pub(crate) fn packaged_help_candidate() -> Option<PathBuf> {
-    Some(PathBuf::from(CLIENT_HELP_PATH))
+    let executable = std::env::current_exe().ok();
+    Some(client_help_candidate(executable.as_deref()))
+}
+
+#[cfg(feature = "client")]
+fn client_help_candidate(executable: Option<&Path>) -> PathBuf {
+    executable
+        .and_then(Path::parent)
+        .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
+        .and_then(Path::parent)
+        .map(|prefix| prefix.join("share/doc/torrplay-client/help/index.html"))
+        .filter(|path| path.parent().is_some_and(Path::is_dir))
+        .unwrap_or_else(|| PathBuf::from(CLIENT_HELP_PATH))
 }
 
 pub(crate) fn packaged_help() -> Option<PathBuf> {
@@ -112,21 +124,28 @@ pub(crate) fn install(
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
-    if let Some(path) = packaged_help() {
-        let locale = sys_locale::get_locale();
-        let (title, label) = help_labels(locale.as_deref());
-        let help = gtk::Button::with_label(title);
-        help.set_valign(gtk::Align::Center);
-        help.set_tooltip_text(Some(label));
-        help.style_context().add_class("help");
-        let app = app.clone();
-        help.connect_clicked(move |_| open_help(&app, path.clone()));
-        header.pack_start(&help);
-    }
+    #[cfg(feature = "client")]
+    crate::remote::add_connection_menu(app, &native, &header);
+    add_help_button(app, &header);
     native.set_titlebar(Some(&header));
     header.show_all();
     follow_title_bar_theme(webview, &header);
     Ok(())
+}
+
+pub(crate) fn add_help_button(app: &tauri::AppHandle, header: &gtk::HeaderBar) {
+    use gtk::prelude::*;
+
+    let Some(path) = packaged_help() else { return };
+    let locale = sys_locale::get_locale();
+    let (title, label) = help_labels(locale.as_deref());
+    let help = gtk::Button::with_label(title);
+    help.set_valign(gtk::Align::Center);
+    help.set_tooltip_text(Some(label));
+    help.style_context().add_class("help");
+    let app = app.clone();
+    help.connect_clicked(move |_| open_help(&app, path.clone()));
+    header.pack_start(&help);
 }
 
 fn follow_title_bar_theme(webview: &webkit2gtk::WebView, header: &gtk::HeaderBar) {
@@ -458,6 +477,25 @@ fn open_help(app: &AppHandle, path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_help_uses_the_guide_from_an_extracted_package() -> anyhow::Result<()> {
+        let package = tempfile::tempdir()?;
+        let usr = package.path().join("usr");
+        let executable = usr.join("bin/torrplay-client");
+        assert_eq!(
+            client_help_candidate(Some(&executable)),
+            Path::new(CLIENT_HELP_PATH)
+        );
+        let help = usr.join("share/doc/torrplay-client/help");
+        std::fs::create_dir_all(&help)?;
+        assert_eq!(
+            client_help_candidate(Some(&executable)),
+            help.join("index.html")
+        );
+        Ok(())
+    }
 
     #[cfg(feature = "engine")]
     #[test]

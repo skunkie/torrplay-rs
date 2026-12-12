@@ -710,6 +710,18 @@ impl<E: Engine> App<E> {
         Ok(playback)
     }
 
+    fn temporary_info_hashes(&self) -> HashSet<InfoHashV1> {
+        self.temporaries
+            .ids()
+            .into_iter()
+            .filter_map(|id| {
+                self.registry
+                    .get(id.as_str())
+                    .map(|record| record.info_hash)
+            })
+            .collect()
+    }
+
     /// Deletes the progress of temporary torrents' files last saved more
     /// than `retention` before `now`.
     async fn expire_temporary_progress(&self, now: SystemTime, retention: Duration) {
@@ -717,12 +729,27 @@ impl<E: Engine> App<E> {
             return;
         };
         if !self.viewing.has_temporary_progress_before(cutoff) {
-            return;
+            match self
+                .store
+                .has_prunable_progress_revisions(cutoff, now, self.temporary_info_hashes())
+                .await
+            {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "temporary progress revisions could not be checked");
+                    return;
+                }
+            }
         }
         let _lane = self.write_lane().await;
         // The store goes first, so a failed write leaves both as they were,
         // to try again on the next sweep.
-        match self.store.expire_temporary_progress(cutoff).await {
+        match self
+            .store
+            .expire_temporary_progress(cutoff, now, self.temporary_info_hashes())
+            .await
+        {
             Ok(()) => {
                 for (profile, hash, file) in self.viewing.expire_temporary_progress(cutoff) {
                     crate::titles::file_progress_changed(self, &profile, hash, &file);
@@ -1765,6 +1792,24 @@ mod tests {
     use torrplay_core::fake::FakeEngine;
 
     use super::*;
+
+    #[tokio::test]
+    async fn an_idle_temporary_progress_sweep_does_not_acquire_the_write_lane() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let app = App::new(Arc::new(FakeEngine::with_catalog()), store);
+        let lane = app.write_lane().await;
+        let retention = Duration::from_secs(60);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(120);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            app.expire_temporary_progress(now, retention),
+        )
+        .await
+        .expect("an idle check must finish while the write lane is held");
+        drop(lane);
+        app.close_store().await.unwrap();
+    }
 
     #[tokio::test]
     async fn canceled_queued_title_writes_release_the_restore_claim() {

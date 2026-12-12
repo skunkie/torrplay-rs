@@ -6,6 +6,33 @@ SPDX-License-Identifier: MIT
 
 <!-- include: getting-started.md -->
 
+## Connect to a remote server {#remote-server}
+
+In TorrPlay, choose **File → Connect to Server…**. You can also open the
+remote window from Terminal without starting the local engine.
+
+    /Applications/TorrPlay.app/Contents/MacOS/torrplay-desktop \
+      --server https://torrplay.example
+
+Open TorrPlay from Finder or the Dock to open the local library. Use
+**Help → TorrPlay Help** to open the offline guide even if the remote
+server is unavailable.
+
+Enter an HTTPS address such as `https://torrplay.example`. To connect over
+HTTP, enter a private IP address and click **Connect**. Select **Allow
+unencrypted connection**, then click **Connect** again. You can also pass
+`--allow-lan-http` with a private HTTP address in `--server`. TorrPlay
+remembers approval for that address and port. Use **Forget HTTP approval**
+in the dialog to revoke it.
+
+For a video on a remote server, pause the built-in player and let it save
+your position. If TorrPlayer is installed, choose **File → Play in
+TorrPlayer** and select a person profile. TorrPlayer resumes from that
+profile's saved position and saves progress to the same server. It may
+ask you to sign in separately from the browser view.
+
+<!-- include: remote-server-safety.md -->
+
 ## Choose a player {#player-choice}
 
 In **Settings → Playback and cache**, use **Default player** to choose

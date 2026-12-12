@@ -74,15 +74,17 @@ of the readiness probe. Give both examples 45 seconds after SIGTERM using
 the CLI. This lets the
 [service lifecycle](../development.md#running-torrplay) drain and close.
 
-Recreating the container with the same volumes preserves its state.
-Document updates by version or digest. For rollback, stop the service and
-snapshot or copy the data volume and any separate downloads before upgrading.
-Retain the Compose configuration and previous image digest. Restore the
-pre-upgrade volume state before restarting the previous image. Describe
-the [portable backup](../lifecycle.md#backup-and-restore) for exporting the
-library and settings. It omits downloads, TorrPlay credentials, and the
-DLNA identity. Saved tracker URLs and torrent sources can contain
-tracker credentials.
+Recreating the container with the same volumes preserves its state when
+the new image can open or migrate the existing database. For an
+unsupported schema, export a
+supported [portable backup](../lifecycle.md#backup-and-restore) with the old
+image and restore it with the new image on a fresh data volume. The archive
+omits downloads, TorrPlay credentials, and the DLNA identity. Saved
+tracker URLs and torrent sources can contain tracker credentials. Document updates by
+version or digest. Stop the service and snapshot or copy its data volume
+and any separate downloads before upgrading. Retain the Compose
+configuration and previous image digest. For rollback, restore the
+pre-upgrade volumes before restarting the previous image.
 
 ### Networking
 

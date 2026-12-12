@@ -415,8 +415,8 @@ Create one with `retention: temporary`. Torrents are persisted by default.
   progress again. Each file's progress is deleted
   `temporary_progress_seconds` after it was last saved, and the
   application looks for such progress every 10 seconds. Expiration also
-  invalidates any outstanding write permit and advances the progress
-  revision. Up next and the DLNA media server leave temporary torrents
+  advances the progress revision, preventing an older save from reviving
+  the expired progress. Up next and the DLNA media server leave temporary torrents
   out, and the device profile
   infers nothing for them. Background downloads, which apply to disk
   storage, never fetch its pieces.
@@ -666,16 +666,19 @@ reports it in seconds, with the file's duration and a viewed mark.
   `precondition-failed` if it fails. Positions and durations are rounded
   to the millisecond, and a position past the duration is
   `validation-failed`.
-- A person profile can issue a single-use permit with `POST` to the
-  file's progress `write-permit` subresource. The response includes
-  current progress and its revision. Supply the permit in
-  `Progress-Write-Permit` on the next `PUT`. A newer permit or a progress
-  change fences the earlier permit. A successful permitted save consumes
-  the permit and uses its ID as the new revision. After an uncertain
-  response, issue a new permit. The old permit ID confirms the save. The
-  original revision means the save can be retried with the new permit.
-  Any other revision supersedes it. Permit state follows the profile,
-  info hash, and file ID across a temporary re-add or promotion.
+- A person profile can read committed progress and its revision with
+  `GET` on the file's `snapshot` subresource. Native playback saves with
+  `PUT` on `saves/{save_id}`, sending the expected progress revision in
+  the body. The server checks it and stores a receipt in the same
+  transaction. Reusing the ID with the same payload returns the recorded
+  outcome even after newer progress is saved. A stale revision returns
+  `409 stale-progress-save` and preserves current progress.
+- After a disconnect, read the same receipt with `GET` or retry the
+  original `PUT` with the same ID and body. Save IDs remain usable for
+  24 hours from their creation time. Receipts and their revisions
+  survive restart and follow a temporary torrent across re-adds and
+  promotion. A fresh persisted registration has its own revision and
+  receipt scope. See [ADR 15](adr/0015-remote-service-client.md#progress-saves-and-recovery).
 - A file is in progress while its position is at least 1% of its
   duration. Reaching 90% marks it viewed and resets its position to 0, and
   so does marking a file viewed that was not. A viewed file keeps the
@@ -968,9 +971,13 @@ televisions, and other computers on the local network reach it:
 - `GET /api/v1/system` lists the URLs other devices may reach the application
   at, read from the network interfaces on each request, for a client to offer
   in a link. It cannot know a reverse proxy's name.
-- Behind a reverse proxy, the client's address is the proxy's, so a proxy
-  on this computer makes every client local: set a password before
-  exposing the application.
+- Behind a reverse proxy, TorrPlay sees the proxy's address. Set a TorrPlay
+  password before exposing a proxy that connects over loopback or from a
+  local network. For example, to serve `https://torrplay.example` through a
+  proxy forwarding to `127.0.0.1:8642`, set the password and add
+  `torrplay.example` to `TORRPLAY_ALLOWED_HOSTS` if the proxy forwards that
+  hostname. The remote desktop client uses the HTTPS origin and requires
+  TorrPlay at the origin root.
 - At startup it logs whether authentication is off and to which clients
   the API answers.
 
@@ -1006,9 +1013,10 @@ local filesystem, as [ADR 8](adr/0008-database.md) requires.
 
 ## Restarts
 
-- At startup the application opens its database, migrating it to the
-  current schema, and restores every stored torrent in creation order before
-  `/readyz` reports ready.
+- At startup the application opens its current database and restores every
+  stored torrent in creation order before `/readyz` reports ready. It creates
+  schema 22 if the database is empty and
+  [migrates schema 20 or 21 in place](adr/0008-database.md#schema-initialization-and-migration).
 - A restored torrent keeps its ID, creation time, configuration, and ETag,
   and its file IDs follow from its metadata, so links and content URLs saved
   before the restart keep working. Listing order and cursors stay valid.
@@ -1032,9 +1040,9 @@ local filesystem, as [ADR 8](adr/0008-database.md) requires.
 - A stored torrent the engine rejects is restored as `failed`, with a
   `failure` detail naming the cause. For example, a memory torrent may
   have pieces larger than the new cache capacity.
-- If the database cannot be opened, for example because it is damaged or
-  was written by a newer schema, the application stops with an error naming
-  the cause instead of starting without its torrents.
+- If the database is damaged or uses an unsupported schema version, the
+  application stops with an error naming the cause. An unsupported version
+  leaves the existing database untouched.
 
 ## Backup and restore
 
@@ -1106,8 +1114,11 @@ peers can supply again.
   the same info hash appears in the backup under another ID. The backup's
   torrents, profiles, and settings replace the current ones. The restored
   records keep their IDs and creation times, so links, content URLs,
-  cursors, and the device profile's resume positions carry over. A failed
-  write returns `internal-error` and leaves the records intact.
+  cursors, and the device profile's resume positions carry over. File progress
+  receives new revisions and outstanding write permits become invalid even
+  when the backup contains the same IDs and positions. A normal restart
+  preserves committed revisions. A failed write returns `internal-error`
+  and leaves the records intact.
 - In the background, TorrPlay sweeps entries named like torrent IDs,
   including existing orphans. It attempts to remove directories and
   resume bitfields outside the set of torrent IDs the backup records in
@@ -1132,13 +1143,18 @@ peers can supply again.
   during its write leaves either the records before it or the backup's.
 - Temporary files are named `backup-*.tmp` in the data directory, and those
   a crash leaves are deleted at the next startup.
-- A restore reads every earlier format version and refuses later ones, so a
-  newer release restores an older release's backup.
+- This build restores portable archives in format version 1. To move
+  records from an unsupported database schema, export a supported archive
+  with the build that can open the source database. Restore the archive
+  into a fresh data directory or a database with the current schema.
 - A stopped application backs up and restores on the command line, through
   its database alone. `torrplay backup create` writes the archive a
   download would to a file that must not exist yet, and refuses a data
-  directory without a database. `torrplay backup restore` checks an
-  archive as the API does, then replaces the records in one transaction.
+  directory without a database. `torrplay backup restore` checks an archive
+  as the API does and replaces the records in one transaction. Both
+  commands use the store's schema checks and can
+  [migrate schema 20 or 21](adr/0008-database.md#schema-initialization-and-migration).
+  Restore can also initialize a fresh data directory.
   On the next start, the startup sweep attempts to remove orphaned disk
   data before TorrPlay adds the restored torrents.
   Both fail while the application runs, since it holds the database.

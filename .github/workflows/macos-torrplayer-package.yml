@@ -295,6 +295,18 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/chooser-smoke" || status=1
           python3 scripts/check-torrplayer-playback.py "$player/MacOS/torrplayer" \
             client/e2e/fixtures/test-pattern.webm || status=1
+          if [[ "$PLAYER_ARCH" == arm64 && "$TORRPLAY_MACOS_MINIMUM" == 26.0 && "$VALIDATION" != true ]]; then
+            if cargo build --release --locked --manifest-path desktop/Cargo.toml \
+              --target-dir target --target "$PLAYER_TARGET" --features remote-ipc-smoke; then
+              python3 desktop/tests/remote_native_smoke.py --disposable-account \
+                "target/$PLAYER_TARGET/release/torrplay-desktop" || status=1
+            else
+              status=1
+            fi
+            python3 desktop/tests/remote_native_smoke.py --disposable-account \
+              "$installed/Contents/MacOS/torrplay-desktop" \
+              --bundled "$installed/Contents/Helpers/TorrPlayer.app" || status=1
+          fi
           exit "$status"
       - name: Upload the tested disk image
         if: ${{ !inputs.companion_only }}

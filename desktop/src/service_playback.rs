@@ -159,7 +159,7 @@ fn bind_loopback() -> io::Result<std::net::TcpListener> {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn exclusive_address(socket: &socket2::Socket) -> io::Result<()> {
+pub(crate) fn exclusive_address(socket: &socket2::Socket) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket as _;
     use windows_sys::Win32::Networking::WinSock::{
         SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,

@@ -348,13 +348,25 @@ mod windows {
             bail!("netstat returned too many socket entries");
         }
         let table = String::from_utf8_lossy(&table);
-        let owners = match socket {
-            SocketOwner::Listener(address) => netstat_listeners(&table, address),
+        let (owners, address) = match socket {
+            SocketOwner::Listener(address) => (netstat_listeners(&table, address), address),
             #[cfg(feature = "service-player")]
             SocketOwner::Connection { peer, local } => {
-                super::tables::netstat_connection(&table, peer, local)
+                (super::tables::netstat_connection(&table, peer, local), peer)
             }
         };
+        #[cfg(feature = "remote-ipc-smoke")]
+        if let Some(fixture) = std::env::var_os("TORRPLAY_SMOKE_FIXTURE_PID") {
+            let fixture = fixture.to_string_lossy().parse::<u32>()?;
+            anyhow::ensure!(
+                fixture != 0
+                    && matches!(address.ip(), std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback()),
+                "invalid desktop smoke fixture"
+            );
+            return super::judge(&owners, &[fixture]);
+        }
+        #[cfg(not(feature = "remote-ipc-smoke"))]
+        let _ = address;
         let service = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
             .and_then(|manager| manager.open_service(super::SERVICE, ServiceAccess::QUERY_STATUS))
             .and_then(|service| service.query_status())

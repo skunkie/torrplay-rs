@@ -49,9 +49,9 @@ The crate's `tests/cases.rs` runs nine cases against each backend, and
   `false` and zero survive a restart, a default added later applies to a
   value never set, a removed value returns to its default, and a change
   the validator refuses leaves the document unchanged.
-- **Migrations:** a schema version 1 database, without the storage mode,
-  opens migrated to version 2 with its torrents in memory, and a database
-  from a newer schema is refused rather than opened.
+- **Schema selection** creates schema 22 for a new database and migrates
+  schema 20 or 21 in place. Databases with unsupported versions keep their
+  contents.
 - **A killed write:** a child process stopped right before committing a
   100-torrent batch and killed leaves the five torrents it had committed,
   and the batch can be stored again. A child committing batches of ten
@@ -187,21 +187,30 @@ prevents reconsidering.
   progress, checkpoints the WAL, and joins the thread, surfacing its
   failure.
 
-## Migrations
+## Schema initialization and migration
 
-- `PRAGMA user_version` holds the schema version. Opening the database runs
-  each missing migration in its own transaction, numbered and forward only;
-  SQLite's DDL is transactional, so a failed migration leaves the previous
-  version.
-- A database from a newer schema is refused with an error naming both
-  versions, rather than opened, since an older build cannot know what a
-  newer schema means.
-- Before migrating an existing database, the store copies it with
-  `VACUUM INTO` beside the original, so a user can go back to the release
-  that wrote it. Schema version 1 has no earlier version to migrate from,
-  so the copy comes with the first migration.
-- Columns a migration adds carry defaults that describe existing rows, as
-  the storage mode's `memory` does for torrents stored before it.
+- `PRAGMA user_version` holds the schema version. The store creates the
+  current schema in an empty database and records its version in one
+  transaction.
+- The store opens schema 22 and migrates schema 20 or 21 in place. Before
+  migration it copies the SQLite database, including any committed WAL
+  data, to `torrplay.db.v20.bak` or `torrplay.db.v21.bak` beside the
+  original. It keeps the first usable copy on retry and stops if a
+  previous attempt left an invalid backup. The
+  migration and version change commit together. It preserves committed
+  progress and revisions, discards write permits, and creates empty save
+  receipt tables. Receipts are committed with the progress update and
+  retained through the save ID's 24-hour recovery window. Migration from
+  schema 20 adds
+  the empty default tracker list. Migration from schema 21 preserves the
+  configured trackers.
+- The store leaves an unsupported database untouched. It reports the
+  version found and the version it requires, or reports a layout mismatch
+  if the stored version is recognized. Schema validation preserves any
+  committed WAL frames.
+  If SQLite needs to replay a rollback journal to read the version, the
+  store reports that recovery is required and preserves both files.
+- The backup API is the portable format for restoring application records.
 
 ## Schema conventions
 

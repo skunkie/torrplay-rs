@@ -45,7 +45,7 @@ mod backup;
 mod credentials;
 mod images;
 mod profiles;
-mod progress_permits;
+mod progress_saves;
 mod schema;
 mod worker;
 
@@ -93,11 +93,42 @@ pub struct StoredProgress {
     pub progress: Progress,
 }
 
-/// The next single-use write permit and the latest committed progress revision.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProgressWritePermit {
-    pub permit: String,
-    pub revision: String,
+/// A durable result returned for one logical save.
+pub struct ProgressReceipt {
+    pub applied: bool,
+    pub body: Vec<u8>,
+}
+
+pub struct ProgressSave {
+    pub id: String,
+    pub input: Vec<u8>,
+    pub expected_revision: String,
+    pub new_revision: String,
+    pub temporary: bool,
+    pub progress: Progress,
+    pub applied_body: Vec<u8>,
+    pub stale_body: Vec<u8>,
+    pub now_ms: i64,
+    pub expires_at_ms: i64,
+    pub issued_in_future: bool,
+}
+
+pub enum ProgressSaveResult {
+    Recorded(ProgressReceipt),
+    Repeated(ProgressReceipt),
+    ReusedId,
+    FromFuture,
+    Expired,
+    Capacity,
+}
+
+/// Identifies a file's progress independently of torrent promotion and re-adds.
+pub struct ProgressRevisionKey {
+    pub profile: ProfileId,
+    pub info_hash: InfoHashV1,
+    pub file: FileId,
+    /// The current registration, used if the store has never tracked the file.
+    pub torrent: TorrentId,
 }
 
 /// A profile's stored progress of one title.
@@ -198,13 +229,33 @@ pub enum StoreError {
         /// The database file.
         path: PathBuf,
     },
-    /// The database was written by a newer schema than this build knows.
-    #[error("the database's schema version {found} is newer than this build's {supported}")]
-    TooNew {
+    /// SQLite cannot determine the committed schema without rolling back a journal.
+    #[error("{path} needs rollback journal recovery before its schema version can be checked")]
+    RollbackRecoveryRequired {
+        /// The database file.
+        path: PathBuf,
+    },
+    /// The database could not be backed up before migration.
+    #[error("saving the pre-migration database backup at {path}: {source}")]
+    MigrationBackup {
+        /// The backup file.
+        path: PathBuf,
+        /// Why the backup could not be saved.
+        source: std::io::Error,
+    },
+    /// The database does not use this build's schema.
+    #[error("the database uses schema version {found}; this build requires version {supported}")]
+    UnsupportedSchema {
         /// The version found.
-        found: u32,
-        /// The newest version this build knows.
-        supported: u32,
+        found: i32,
+        /// The version this build requires.
+        supported: i32,
+    },
+    /// The marked schema version does not match the database layout.
+    #[error("the database layout does not match schema version {version}")]
+    IncompatibleSchema {
+        /// The version recorded in the database.
+        version: i32,
     },
     /// Stored data cannot be read back.
     #[error("the database is inconsistent: {0}")]
@@ -238,6 +289,7 @@ type WritePause = oneshot::Sender<oneshot::Sender<()>>;
 /// A mutation the worker applies in one transaction.
 enum Command {
     Insert(StoredTorrent, Reply<()>),
+    RegisterTemporaryProgress(InfoHashV1, Reply<()>),
     SetConfiguration(TorrentId, Configuration, Reply<()>),
     SetStorageMode(TorrentId, StorageMode, Reply<()>),
     RecordCleanShutdown(Reply<()>),
@@ -253,20 +305,16 @@ enum Command {
     SetAvatar(ProfileId, ImageInfo, Vec<u8>, Reply<()>),
     DeleteAvatar(ProfileId, Reply<()>),
     Avatar(ProfileId, Reply<Option<(ImageInfo, Vec<u8>)>>),
-    IssueProgressWritePermit(
-        ProfileId,
-        InfoHashV1,
-        FileId,
-        SystemTime,
-        SystemTime,
-        Reply<ProgressWritePermit>,
-    ),
-    SetProgress(StoredProgress, Option<String>, Reply<bool>),
-    DeleteProgress(ProfileId, TorrentId, FileId, Reply<()>),
+    ProgressRevision(ProgressRevisionKey, Reply<String>),
+    ProgressReceipt(ProgressRevisionKey, String, Reply<Option<ProgressReceipt>>),
+    SaveProgress(ProgressRevisionKey, ProgressSave, Reply<ProgressSaveResult>),
+    SetProgress(StoredProgress, Reply<()>),
+    DeleteProgress(ProfileId, TorrentId, FileId, SystemTime, Reply<()>),
     SetTitleProgress(StoredTitleProgress, Option<TitleKey>, Reply<()>),
-    SetTemporaryProgress(StoredTemporaryProgress, Option<String>, Reply<bool>),
-    DeleteTemporaryProgress(ProfileId, InfoHashV1, FileId, Reply<()>),
-    ExpireTemporaryProgress(SystemTime, Reply<()>),
+    SetTemporaryProgress(StoredTemporaryProgress, Reply<()>),
+    DeleteTemporaryProgress(ProfileId, InfoHashV1, FileId, SystemTime, Reply<()>),
+    HasPrunableProgressRevisions(SystemTime, SystemTime, HashSet<InfoHashV1>, Reply<bool>),
+    ExpireTemporaryProgress(SystemTime, SystemTime, HashSet<InfoHashV1>, Reply<()>),
     Promote(StoredTorrent, Option<(ImageInfo, Vec<u8>)>, Reply<()>),
     DeleteTitleProgress(ProfileId, TitleKey, Reply<()>),
     SetDismissal(StoredDismissal, Reply<()>),
@@ -294,8 +342,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Lists torrents whose disk data startup keeps, without creating or
-    /// migrating a library. Used when setup checks an existing download folder.
+    /// Reads the disk torrent IDs setup should keep from a supported database.
     pub fn existing_disk_torrent_ids(directory: &Path) -> Result<HashSet<TorrentId>, StoreError> {
         let path = directory.join(FILE_NAME);
         if !path
@@ -310,10 +357,8 @@ impl Store {
         schema::existing_disk_torrent_ids(&path)
     }
 
-    /// Opens or creates the database in `directory`, migrating it to the
-    /// current schema after copying a database an earlier release wrote, and
-    /// returns it with what it holds. Blocks on disk I/O, so async callers run it on a blocking
-    /// thread.
+    /// Opens, creates, or migrates the database in `directory` and returns it
+    /// with what it holds. Async callers run this on a blocking thread.
     pub fn open(directory: &Path) -> Result<(Self, Contents), StoreError> {
         std::fs::create_dir_all(directory).map_err(|source| StoreError::DataDirectory {
             path: directory.to_owned(),
@@ -391,6 +436,12 @@ impl Store {
     /// Stores a new torrent. Its ID and info hash must be free.
     pub async fn insert(&self, torrent: StoredTorrent) -> Result<(), StoreError> {
         self.send(|reply| Command::Insert(torrent, reply)).await
+    }
+
+    /// Keeps the progress revision identity of a temporary torrent across re-adds.
+    pub async fn register_temporary_progress(&self, hash: InfoHashV1) -> Result<(), StoreError> {
+        self.send(|reply| Command::RegisterTemporaryProgress(hash, reply))
+            .await
     }
 
     /// Replaces a stored torrent's configuration.
@@ -517,35 +568,31 @@ impl Store {
 
     /// Stores a profile's progress of a file of a stored torrent.
     pub async fn set_progress(&self, progress: &StoredProgress) -> Result<(), StoreError> {
-        self.save_progress(progress, None).await.map(|_| ())
+        self.send(|reply| Command::SetProgress(progress.clone(), reply))
+            .await
     }
 
-    /// Issues a permit and returns the revision that it protects.
-    pub async fn issue_progress_write_permit(
-        &self,
-        profile: &ProfileId,
-        info_hash: InfoHashV1,
-        file: &FileId,
-        now: SystemTime,
-        cutoff: SystemTime,
-    ) -> Result<ProgressWritePermit, StoreError> {
-        let (profile, file) = (profile.clone(), file.clone());
-        self.send(|reply| {
-            Command::IssueProgressWritePermit(profile, info_hash, file, now, cutoff, reply)
-        })
-        .await
+    /// Reads the committed revision without changing progress.
+    pub async fn progress_revision(&self, key: ProgressRevisionKey) -> Result<String, StoreError> {
+        self.send(|reply| Command::ProgressRevision(key, reply))
+            .await
     }
 
-    /// Saves progress, atomically consuming the permit if one was supplied.
-    /// Returns false when the permit is no longer current.
-    pub async fn save_progress(
+    pub async fn progress_receipt(
         &self,
-        progress: &StoredProgress,
-        permit: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        let progress = progress.clone();
-        let permit = permit.map(str::to_owned);
-        self.send(|reply| Command::SetProgress(progress, permit, reply))
+        key: ProgressRevisionKey,
+        id: String,
+    ) -> Result<Option<ProgressReceipt>, StoreError> {
+        self.send(|reply| Command::ProgressReceipt(key, id, reply))
+            .await
+    }
+
+    pub async fn save_progress_once(
+        &self,
+        key: ProgressRevisionKey,
+        save: ProgressSave,
+    ) -> Result<ProgressSaveResult, StoreError> {
+        self.send(|reply| Command::SaveProgress(key, save, reply))
             .await
     }
 
@@ -555,9 +602,10 @@ impl Store {
         profile: &ProfileId,
         torrent: &TorrentId,
         file: &FileId,
+        now: SystemTime,
     ) -> Result<(), StoreError> {
         let (profile, torrent, file) = (profile.clone(), torrent.clone(), file.clone());
-        self.send(|reply| Command::DeleteProgress(profile, torrent, file, reply))
+        self.send(|reply| Command::DeleteProgress(profile, torrent, file, now, reply))
             .await
     }
 
@@ -566,20 +614,7 @@ impl Store {
         &self,
         progress: &StoredTemporaryProgress,
     ) -> Result<(), StoreError> {
-        self.save_temporary_progress(progress, None)
-            .await
-            .map(|_| ())
-    }
-
-    /// Saves temporary progress by info hash, consuming the permit in the same transaction.
-    pub async fn save_temporary_progress(
-        &self,
-        progress: &StoredTemporaryProgress,
-        permit: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        let progress = progress.clone();
-        let permit = permit.map(str::to_owned);
-        self.send(|reply| Command::SetTemporaryProgress(progress, permit, reply))
+        self.send(|reply| Command::SetTemporaryProgress(progress.clone(), reply))
             .await
     }
 
@@ -590,16 +625,32 @@ impl Store {
         profile: &ProfileId,
         info_hash: &InfoHashV1,
         file: &FileId,
+        now: SystemTime,
     ) -> Result<(), StoreError> {
         let (profile, info_hash, file) = (profile.clone(), *info_hash, file.clone());
-        self.send(|reply| Command::DeleteTemporaryProgress(profile, info_hash, file, reply))
+        self.send(|reply| Command::DeleteTemporaryProgress(profile, info_hash, file, now, reply))
             .await
     }
 
-    /// Deletes the progress of temporary torrents' files last saved before
-    /// `cutoff`.
-    pub async fn expire_temporary_progress(&self, cutoff: SystemTime) -> Result<(), StoreError> {
-        self.send(|reply| Command::ExpireTemporaryProgress(cutoff, reply))
+    /// Checks for temporary revision state whose absence must be recorded or pruned.
+    pub async fn has_prunable_progress_revisions(
+        &self,
+        cutoff: SystemTime,
+        now: SystemTime,
+        active: HashSet<InfoHashV1>,
+    ) -> Result<bool, StoreError> {
+        self.send(|reply| Command::HasPrunableProgressRevisions(cutoff, now, active, reply))
+            .await
+    }
+
+    /// Expires temporary progress and prunes revisions outside the retention window.
+    pub async fn expire_temporary_progress(
+        &self,
+        cutoff: SystemTime,
+        now: SystemTime,
+        active: HashSet<InfoHashV1>,
+    ) -> Result<(), StoreError> {
+        self.send(|reply| Command::ExpireTemporaryProgress(cutoff, now, active, reply))
             .await
     }
 

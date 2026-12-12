@@ -148,6 +148,11 @@ impl Temporaries {
         self.lock().len()
     }
 
+    /// Returns the IDs that still own their file progress revisions.
+    pub(crate) fn ids(&self) -> Vec<TorrentId> {
+        self.lock().keys().cloned().collect()
+    }
+
     /// Restarts a temporary torrent's idle time at `now`, as a preload does.
     pub(crate) fn touch(&self, id: &TorrentId, now: SystemTime) {
         if let Some(temporary) = self.lock().get_mut(id) {

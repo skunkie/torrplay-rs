@@ -128,6 +128,9 @@ class Windows:
             ctypes.c_ulong,
             ctypes.POINTER(XWindowAttributes),
         ]
+        x11.XGetInputFocus.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+        ]
         x11.XSendEvent.argtypes = [
             ctypes.c_void_p,
             ctypes.c_ulong,
@@ -172,6 +175,12 @@ class Windows:
             found.extend(self._children(children[index]))
         return found
 
+    def has_focus(self, window):
+        focused = ctypes.c_ulong()
+        revert = ctypes.c_int()
+        self.x11.XGetInputFocus(self.display, ctypes.byref(focused), ctypes.byref(revert))
+        return focused.value == window or focused.value in self._children(window)
+
     def closable(self):
         """The visible windows that take the close message."""
         self.x11.XSync(self.display, 0)
@@ -210,6 +219,23 @@ class Windows:
             raise AssertionError("could not open the virtual display to read the window PID")
         try:
             return library.xdo_get_pid_window(xdo, window)
+        finally:
+            library.xdo_free(xdo)
+
+    def press_key(self, key):
+        library = ctypes.CDLL("libxdo.so.3")
+        library.xdo_new.argtypes = [ctypes.c_char_p]
+        library.xdo_new.restype = ctypes.c_void_p
+        library.xdo_send_keysequence_window.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p, ctypes.c_ulong,
+        ]
+        library.xdo_free.argtypes = [ctypes.c_void_p]
+        xdo = library.xdo_new(DISPLAY.encode())
+        if not xdo:
+            raise AssertionError("could not open the virtual display to send a key")
+        try:
+            if library.xdo_send_keysequence_window(xdo, 0, key.encode(), 0):
+                raise AssertionError(f"could not send {key} to the focused window")
         finally:
             library.xdo_free(xdo)
 
@@ -284,8 +310,10 @@ for _ in range(30):
                     if find(window, lambda item: (item.get_name() or "").startswith(sys.argv[1]), 6):
                         raise SystemExit(0)
                 elif not sys.argv[1] or window.get_name() == sys.argv[1]:
-                    button = find(window, lambda item: item.get_role() == Atspi.Role.PUSH_BUTTON
-                                  and item.get_name() in sys.argv[2:], 6)
+                    button = find(window, lambda item: item.get_role() in (
+                                      Atspi.Role.PUSH_BUTTON, Atspi.Role.TOGGLE_BUTTON)
+                                  and item.get_name() in sys.argv[2:]
+                                  and item.get_state_set().contains(Atspi.StateType.SHOWING), 9)
                     if button is not None and button.get_action_iface().do_action(0):
                         raise SystemExit(0)
         except GLib.Error:
@@ -1814,7 +1842,7 @@ event('completed', 2, 100)
             settings = config / "org.torrplay.desktop" / "player.json"
             settings.parent.mkdir(parents=True)
             settings.write_text(
-                json.dumps({"player": "built_in", "application_id": application_id}),
+                json.dumps({"format_version": 1, "player": "built_in", "application_id": application_id}),
                 encoding="utf-8",
             )
 

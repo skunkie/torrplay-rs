@@ -226,6 +226,15 @@ impl TestServer {
         self.clock_offset.fetch_add(by.as_secs(), Ordering::SeqCst);
     }
 
+    /// Simulates a wall-clock correction after having advanced the clock.
+    pub fn rewind_clock(&self, by: Duration) {
+        self.clock_offset
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |offset| {
+                offset.checked_sub(by.as_secs())
+            })
+            .expect("the correction fits in the clock offset");
+    }
+
     /// Stops the server and starts another over the same data directory and
     /// a new engine with the catalog's fixtures, as a restarted application
     /// does.

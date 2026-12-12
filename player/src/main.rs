@@ -336,6 +336,7 @@ struct LoadEpisode {
     start_at: f64,
     sequence: u64,
     buttons: Option<EpisodeButtons>,
+    title: Option<String>,
 }
 
 enum OwnerCommand {
@@ -1084,6 +1085,9 @@ impl Player {
             ..PlaybackState::default()
         };
         self.episode_buttons = episode.buttons;
+        if let Some(title) = episode.title {
+            self.title = (!title.is_empty()).then_some(title);
+        }
         self.episode_error = false;
         self.resume_after_rejection = false;
         self.switching_episode = true;
