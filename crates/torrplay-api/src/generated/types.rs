@@ -815,14 +815,14 @@ pub struct TorrentConfigurationLinks {
     ///The torrent this configuration belongs to.
     pub torrent: String,
 }
-///A torrent the application tracks. Its storage_mode is the storage mode in effect, which changes when a transition to the configuration's storage_mode completes.
+///A torrent the application tracks. Its storage_mode is the storage mode in effect. It changes when a transition completes or immediately when switching an unopened disk torrent to memory after a disk space refusal. The latter has no storage_transition.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Torrent {
     pub categories: Categories,
     ///When the torrent was created, in UTC.
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub description: Option<Description>,
-    ///Why the torrent failed, or null unless its observed state is failed. Pausing and then starting the torrent clears it.
+    ///Why the torrent failed, or null unless its observed state is failed. Pausing and then starting retries a runtime failure. If insufficient disk space prevented the torrent from opening, switch storage_mode to memory or free disk space and restart the application. Pausing and starting alone cannot reopen it.
     pub failure: Option<TorrentFailure>,
     ///The number of files, or null until metadata is available.
     ///Constraint: minimum=0
@@ -924,7 +924,7 @@ impl AsRef<str> for TorrentKind {
         self.as_str()
     }
 }
-///Why the torrent failed, or null unless its observed state is failed. Pausing and then starting the torrent clears it.
+///Why the torrent failed, or null unless its observed state is failed. Pausing and then starting retries a runtime failure. If insufficient disk space prevented the torrent from opening, switch storage_mode to memory or free disk space and restart the application. Pausing and starting alone cannot reopen it.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TorrentFailure {
     ///An explanation of the failure.

@@ -392,9 +392,9 @@ pub trait Engine: Send + Sync + 'static {
     /// metadata as the engine would report it, or
     /// [`EngineError::Rejected`]: [`SourceRejection::Invalid`] for input
     /// that is not valid metainfo or a parsable magnet URI, and
-    /// [`SourceRejection::Unsupported`] for a v2-only torrent or one whose
-    /// piece length exceeds cache capacity, as ADR 5 decides. A hybrid
-    /// torrent is accepted as a v1 torrent.
+    /// [`SourceRejection::Unsupported`] for a v2-only torrent. A hybrid
+    /// torrent is accepted as a v1 torrent. Inspection reports the piece
+    /// length independently of the storage mode.
     fn inspect(
         &self,
         source: &Source,
@@ -418,10 +418,12 @@ pub trait Engine: Send + Sync + 'static {
     /// from shrinking below that size until the returned guard is dropped.
     fn reserve_memory(&self, piece_length: u32) -> Result<impl Send, EngineError>;
 
-    /// Adds a torrent as [`add`](Self::add) does, in `storage_mode`. A
-    /// torrent file in disk storage whose files the download directory
-    /// cannot hold is [`SourceRejection::Unsupported`], and one with too
-    /// little free space for them [`EngineError::InsufficientStorage`].
+    /// Adds a torrent as [`add`](Self::add) does, in `storage_mode`. Memory
+    /// storage rejects pieces larger than the cache capacity with
+    /// [`SourceRejection::Unsupported`]. A torrent file in disk storage
+    /// whose files the download directory cannot hold is
+    /// [`SourceRejection::Unsupported`], and one with too little free space
+    /// for them [`EngineError::InsufficientStorage`].
     /// A disk torrent can start from a resume bitfield when the engine
     /// accepts it and startup permits reuse. A magnet URI in disk storage
     /// is checked once its metadata arrives.

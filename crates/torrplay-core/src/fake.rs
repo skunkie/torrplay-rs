@@ -57,6 +57,7 @@ struct State {
     /// The detail of an unexpected failure every operation reports, while
     /// one is injected.
     fault: Option<String>,
+    fail_removal: bool,
     /// The settings last applied.
     settings: Settings,
     additional_trackers: Vec<String>,
@@ -137,6 +138,7 @@ impl FakeEngine {
                 retrievable: HashSet::new(),
                 readiness: Readiness::Ready,
                 fault: None,
+                fail_removal: false,
                 settings: Settings::DEFAULT,
                 dht_enabled: true,
                 longest_piece_bytes: 0,
@@ -335,10 +337,15 @@ impl FakeEngine {
         self.lock().trackers_at_remove_all.clone()
     }
 
-    /// Sets the free space torrent files added in disk storage may use;
-    /// larger ones are [`EngineError::InsufficientStorage`].
+    /// Sets the free space available for a new torrent directory.
+    /// An open disk torrent already has its directory.
     pub fn set_disk_free_bytes(&self, bytes: u64) {
         self.lock().disk_free_bytes = bytes;
+    }
+
+    /// Simulates unavailable teardown without affecting torrent admission.
+    pub fn fail_removal(&self, fail: bool) {
+        self.lock().fail_removal = fail;
     }
 
     /// Makes storage mode transitions fail with `detail`, or succeed again
@@ -472,6 +479,19 @@ impl FakeEngine {
 }
 
 impl State {
+    fn check_piece_length(&self, piece_length: u32) -> Result<(), EngineError> {
+        let capacity = self.settings.cache_capacity_bytes;
+        if u64::from(piece_length) > capacity {
+            return Err(SourceRejection::Unsupported {
+                detail: format!(
+                    "The torrent's {piece_length}-byte pieces exceed the {capacity}-byte cache capacity."
+                ),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     fn inspect(&self, source: &Source) -> Result<Inspection, SourceRejection> {
         match source {
             Source::Metainfo(bytes) => {
@@ -592,15 +612,7 @@ impl Engine for FakeEngine {
 
     fn reserve_memory(&self, piece_length: u32) -> Result<impl Send, EngineError> {
         let mut state = self.ready()?;
-        let capacity = state.settings.cache_capacity_bytes;
-        if u64::from(piece_length) > capacity {
-            return Err(SourceRejection::Unsupported {
-                detail: format!(
-                    "The torrent's {piece_length}-byte pieces exceed the {capacity}-byte cache capacity."
-                ),
-            }
-            .into());
-        }
+        state.check_piece_length(piece_length)?;
         *state.memory_admissions.entry(piece_length).or_default() += 1;
         Ok(MemoryAdmission {
             engine: self,
@@ -617,10 +629,15 @@ impl Engine for FakeEngine {
     ) -> Result<(), EngineError> {
         let mut state = self.ready()?;
         let inspection = state.inspect(source)?;
-        if state.torrents.contains_key(id) {
-            return Err(EngineError::DuplicateTorrent);
+        if storage_mode == StorageMode::Memory
+            && let Some(length) = inspection.piece_length
+        {
+            state.check_piece_length(length)?;
         }
         if storage_mode == StorageMode::Disk
+            && !state.torrents.get(id).is_some_and(|torrent| {
+                torrent.storage_mode == StorageMode::Disk && torrent.metadata.is_some()
+            })
             && let Some(metadata) = &inspection.metadata
         {
             let needed_bytes = metadata.files.iter().map(|file| file.size_bytes).sum();
@@ -630,6 +647,9 @@ impl Engine for FakeEngine {
                     available_bytes: state.disk_free_bytes,
                 });
             }
+        }
+        if state.torrents.contains_key(id) {
+            return Err(EngineError::DuplicateTorrent);
         }
         state.torrents.insert(
             id.clone(),
@@ -655,6 +675,7 @@ impl Engine for FakeEngine {
         let free = state.disk_free_bytes;
         let torrent = state.torrent(id)?;
         if storage_mode == StorageMode::Disk
+            && torrent.storage_mode != StorageMode::Disk
             && let Some(metadata) = &torrent.metadata
         {
             let needed_bytes = metadata.files.iter().map(|file| file.size_bytes).sum();
@@ -755,7 +776,11 @@ impl Engine for FakeEngine {
     }
 
     async fn remove(&self, id: &TorrentId) -> Result<(), EngineError> {
-        self.ready()?
+        let mut state = self.ready()?;
+        if state.fail_removal {
+            return Err(EngineError::Unavailable { retry_after: None });
+        }
+        state
             .torrents
             .remove(id)
             .map(drop)
@@ -1577,6 +1602,58 @@ mod tests {
         assert!(matches!(
             engine.set_torrent_statistics(&id(2), statistics),
             Err(EngineError::UnknownTorrent)
+        ));
+    }
+
+    #[tokio::test]
+    async fn storage_checks_precede_duplicate_id_detection() {
+        let engine = FakeEngine::with_catalog();
+        let spec = catalog::oversized_piece();
+        engine.add_fixture(&spec);
+        let source = file(&spec);
+        engine
+            .apply_settings(&Settings {
+                cache_capacity_bytes: 8 << 20,
+                ..Settings::DEFAULT
+            })
+            .unwrap();
+        assert_eq!(
+            engine.inspect(&source).await.unwrap().piece_length,
+            Some(spec.piece_length)
+        );
+        engine
+            .add_in(&id(1), &source, DesiredState::Paused, StorageMode::Disk)
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine.add(&id(1), &source, DesiredState::Started).await,
+            Err(EngineError::Rejected(SourceRejection::Unsupported { .. }))
+        ));
+        assert_eq!(engine.storage_mode(&id(1)), Some(StorageMode::Disk));
+
+        // Only the memory torrent still needs a new disk directory.
+        let small = file(&catalog::single_small());
+        engine
+            .add(&id(2), &small, DesiredState::Paused)
+            .await
+            .unwrap();
+        engine.set_disk_free_bytes(1);
+        engine
+            .check_storage_mode(&id(1), StorageMode::Disk)
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine
+                .add_in(&id(2), &small, DesiredState::Started, StorageMode::Disk)
+                .await,
+            Err(EngineError::InsufficientStorage { .. })
+        ));
+        assert_eq!(engine.storage_mode(&id(2)), Some(StorageMode::Memory));
+        assert!(matches!(
+            engine
+                .add_in(&id(1), &source, DesiredState::Started, StorageMode::Disk)
+                .await,
+            Err(EngineError::DuplicateTorrent)
         ));
     }
 

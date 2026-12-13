@@ -207,7 +207,7 @@ export interface paths {
         head?: never;
         /**
          * Change a torrent's configuration
-         * @description Applies a JSON merge patch to the configuration. The request must carry If-Match with the configuration's current ETag. If the resulting torrent is persisted, the change is stored before this returns, and the configuration and its ETag survive restarts. A temporary torrent's configuration and ETag are kept in memory and discarded with the torrent. Once the server begins storing the change, it can finish even if the client disconnects. Pausing closes the torrent's peer connections and cancels its streams; pausing and then starting a failed torrent restarts it. The observed state follows once the engine applies the change. A change of storage_mode starts a storage mode transition, which the torrent resource's storage_transition shows. Streams continue after a successful transition or rollback. If adding the replacement fails and rollback also fails, the torrent fails and its streams are canceled. For a reported transition failure, the torrent resource's storage_failure gives the target and cause. TorrPlay attempts to revert the configured storage_mode, with a new ETag when that write succeeds. Changing storage_mode during a transition is lifecycle-conflict. The library members, title through genres, need no engine and change only the configuration and the torrent's representation; docs/lifecycle.md describes how they are normalized.
+         * @description Applies a JSON merge patch to the configuration. The request must carry If-Match with the configuration's current ETag. If the resulting torrent is persisted, the change is stored before this returns, and the configuration and its ETag survive restarts. A temporary torrent's configuration and ETag are kept in memory and discarded with the torrent. Once the server begins storing the change, it can finish even if the client disconnects. Pausing closes the torrent's peer connections and cancels its streams. Pausing and then starting retries a torrent that failed at runtime. If the engine could not open a stored torrent, changing desired_state or storage_mode returns lifecycle-conflict with one exception. When disk space was insufficient, a patch setting storage_mode to memory opens the torrent in memory and applies any accompanying changes before returning. Other storage mode changes start a transition shown by the torrent's storage_transition. Streams continue after a successful transition or rollback. If adding the replacement fails and rollback also fails, the torrent fails and its streams are canceled. For a reported transition failure, the torrent resource's storage_failure gives the target and cause. TorrPlay attempts to revert the configured storage_mode, with a new ETag when that write succeeds. Changing storage_mode during a transition is lifecycle-conflict. The library members, title through genres, need no engine and change only the configuration and the torrent's representation; docs/lifecycle.md describes how they are normalized.
          */
         patch: operations["updateTorrentConfiguration"];
         trace?: never;
@@ -1681,7 +1681,7 @@ export interface components {
          * @enum {string}
          */
         StorageMode: "memory" | "disk";
-        /** @description A torrent the application tracks. Its storage_mode is the storage mode in effect, which changes when a transition to the configuration's storage_mode completes. */
+        /** @description A torrent the application tracks. Its storage_mode is the storage mode in effect. It changes when a transition completes or immediately when switching an unopened disk torrent to memory after a disk space refusal. The latter has no storage_transition. */
         Torrent: {
             /**
              * @description The torrent's opaque, stable ID.
@@ -1725,7 +1725,7 @@ export interface components {
              */
             readonly created_at: string;
             /**
-             * @description Why the torrent failed, or null unless its observed state is failed. Pausing and then starting the torrent clears it.
+             * @description Why the torrent failed, or null unless its observed state is failed. Pausing and then starting retries a runtime failure. If insufficient disk space prevented the torrent from opening, switch storage_mode to memory or free disk space and restart the application. Pausing and starting alone cannot reopen it.
              * @example null
              */
             readonly failure: {

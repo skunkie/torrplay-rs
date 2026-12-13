@@ -212,12 +212,16 @@ configuration changes are:
   records the mode immediately and checks disk storage when metadata
   arrives. The torrent keeps its selected mode if those checks fail.
 
-A change of storage mode is stored with the configuration and answered at
-once, like a change of desired state. The transition runs afterward, and
-the torrent resource shows it: `storage_transition` names the target
-storage mode while one is in progress. A change of storage mode while
-another transition is in progress is `lifecycle-conflict`; other
-configuration changes and deletion are not refused.
+When disk space prevented the engine from opening a stored torrent,
+[switching to memory](../lifecycle.md#storage-mode-transitions) opens it
+directly in memory and saves both modes before answering. There is no
+existing engine session entry to replace.
+
+For an open torrent, TorrPlay saves the configuration and responds
+immediately. The transition runs afterward. While it runs, the torrent
+resource's `storage_transition` names the target mode. Another storage
+mode change returns `lifecycle-conflict`. Other configuration changes
+and deletion remain available.
 
 ### Transitions
 

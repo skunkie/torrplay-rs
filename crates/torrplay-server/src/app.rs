@@ -32,7 +32,7 @@ use torrplay_core::profiles::{
     self, DEVICE_PROFILE_NAME, DURATION_MAX_MS, PROFILE_NAME_DEFAULT, Profile, ProfileKind,
     ProgressUpdate, Viewing,
 };
-use torrplay_core::registry::{Registry, TorrentRecord};
+use torrplay_core::registry::{Registry, RestoreFailure, TorrentRecord};
 use torrplay_core::settings::{LogLevel, Overrides, Settings};
 use torrplay_dlna::description::Device;
 use torrplay_media::SeekIndex;
@@ -46,7 +46,7 @@ use crate::inference::{Due, EngineSource, INDEX_TIMEOUT, Inference, PendingIndex
 use crate::problem::Problem;
 use crate::retention::{Activity, Grace, Lanes};
 
-/// How often unwatched temporary torrents are looked for.
+/// Interval between retention sweeps and cleanup retries.
 const RETENTION_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) const LIFECYCLE_WAIT: Duration = Duration::from_secs(5);
 
@@ -150,6 +150,8 @@ pub struct MediaServerSetting {
 /// unavailable.
 #[derive(Default)]
 struct Observations {
+    /// Memory registrations awaiting removal after an uncommitted switch.
+    pending_rollbacks: HashSet<TorrentId>,
     torrents: HashMap<TorrentId, Observation>,
     cache_statistics: CacheStatistics,
 }
@@ -163,9 +165,6 @@ struct Observation {
     metadata_failure: Option<Failure>,
     /// The desired state failed to apply after a promotion was committed.
     promotion_failure: Option<Failure>,
-    /// Why the engine refused the stored torrent at startup; only deletion
-    /// clears it.
-    restore_failure: Option<Failure>,
     /// The target of the storage mode transition in progress.
     transition: Option<StorageMode>,
     /// The target of the last failed transition and why it failed, until
@@ -734,7 +733,52 @@ impl<E: Engine> App<E> {
         }
     }
 
-    /// Starts the temporary torrent retention sweep. The caller keeps its
+    /// The caller holds the torrent lane. Mark the registration before
+    /// removal so a failed attempt can be retried without another request.
+    pub(crate) async fn undo_memory_switch(&self, id: &TorrentId) {
+        self.observations().pending_rollbacks.insert(id.clone());
+        if self.finish_memory_rollback(id).await.is_err()
+            && let Err(error) = self
+                .engine
+                .set_desired_state(id, DesiredState::Paused)
+                .await
+        {
+            tracing::warn!(%error, torrent_id = %id, "could not pause the uncommitted memory torrent");
+        }
+    }
+
+    /// Recheck under the torrent lane. A new PATCH may already have
+    /// completed cleanup and registered the replacement since the sweep.
+    pub(crate) async fn finish_memory_rollback(&self, id: &TorrentId) -> Result<(), EngineError> {
+        if !self.observations().pending_rollbacks.contains(id) {
+            return Ok(());
+        }
+        match self.engine.remove(id).await {
+            Ok(()) | Err(EngineError::UnknownTorrent) => {
+                self.observations().pending_rollbacks.remove(id);
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(%error, torrent_id = %id, "memory torrent cleanup remains pending");
+                Err(error)
+            }
+        }
+    }
+
+    async fn retry_memory_rollbacks(&self, pending: HashSet<TorrentId>) {
+        for id in pending {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            let Ok(_gate) = self.lifecycle() else { return };
+            let Some(_lane) = self.try_torrent_lane(&id) else {
+                continue;
+            };
+            let _ = self.finish_memory_rollback(&id).await;
+        }
+    }
+
+    /// Starts the retention and rollback sweep. The caller keeps its
     /// handle and aborts it at shutdown.
     pub fn spawn_retention(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let app = Arc::downgrade(self);
@@ -747,6 +791,8 @@ impl<E: Engine> App<E> {
                     return;
                 };
                 if app.engine.readiness().is_ready() {
+                    let pending = app.observations().pending_rollbacks.clone();
+                    app.retry_memory_rollbacks(pending).await;
                     app.expire_temporaries().await;
                 }
             }
@@ -1024,6 +1070,7 @@ impl<E: Engine> App<E> {
                 (None, None) => continue,
             };
             let mut refusal = None;
+            let mut insufficient_storage = false;
             let metadata = match self.engine.inspect(&source).await {
                 Ok(inspection) if inspection.info_hash != stored.info_hash => {
                     refusal = Some(
@@ -1056,6 +1103,7 @@ impl<E: Engine> App<E> {
                 created_at: stored.created_at,
                 configuration: stored.configuration,
                 storage_mode: stored.storage_mode,
+                restore_failure: None,
                 metadata,
                 poster: stored.poster,
             };
@@ -1075,6 +1123,7 @@ impl<E: Engine> App<E> {
                     Ok(()) => {}
                     Err(EngineError::Rejected(rejection)) => refusal = Some(rejection.to_string()),
                     Err(error @ EngineError::InsufficientStorage { .. }) => {
+                        insufficient_storage = true;
                         refusal = Some(error.to_string());
                     }
                     Err(error) => return Err(error),
@@ -1082,11 +1131,13 @@ impl<E: Engine> App<E> {
             }
             if let Some(detail) = refusal {
                 tracing::warn!(torrent_id = %stored.id, %detail, "a stored torrent could not be restored");
-                self.observations()
-                    .torrents
-                    .entry(stored.id)
-                    .or_default()
-                    .restore_failure = Some(Failure { detail });
+                let failure = RestoreFailure {
+                    failure: Failure { detail },
+                    insufficient_storage,
+                };
+                self.registry
+                    .record_restore_failure(stored.id.as_str(), failure)
+                    .map_err(|_| EngineError::UnknownTorrent)?;
             }
         }
         self.ensure_profiles().await;
@@ -1330,14 +1381,6 @@ impl<E: Engine> App<E> {
             .unwrap_or_else(PoisonError::into_inner) = free;
     }
 
-    /// Why the torrent could not be restored at startup, if it could not.
-    pub(crate) fn restore_failure(&self, id: &TorrentId) -> Option<Failure> {
-        self.observations()
-            .torrents
-            .get(id)
-            .and_then(|observation| observation.restore_failure.clone())
-    }
-
     /// Fails with `engine-unavailable` once shutdown began, for changes that
     /// need only the application's own records and the store.
     pub(crate) fn require_running(&self) -> Result<(), Problem> {
@@ -1452,8 +1495,10 @@ impl<E: Engine> App<E> {
             .get(&record.id)
             .cloned()
             .unwrap_or_default();
-        let failure = observation
+        let failure = record
             .restore_failure
+            .as_ref()
+            .map(|refusal| refusal.failure.clone())
             .or(observation.promotion_failure)
             .or(observation.metadata_failure)
             .or(observation.engine_failure);
@@ -1592,7 +1637,7 @@ impl<E: Engine> App<E> {
     pub fn resume_transitions(self: &Arc<Self>) {
         for record in self.registry.list() {
             let target = record.configuration.storage_mode();
-            if target != record.storage_mode && self.restore_failure(&record.id).is_none() {
+            if target != record.storage_mode && record.restore_failure.is_none() {
                 tracing::info!(torrent_id = %record.id, target = target.as_str(), "resuming a storage mode transition");
                 self.start_transition(record.id, target);
             }
@@ -1650,7 +1695,9 @@ impl<E: Engine> App<E> {
 
     /// Forgets a deleted torrent.
     pub(crate) fn forget(&self, id: &TorrentId) {
-        self.observations().torrents.remove(id);
+        let mut observations = self.observations();
+        observations.torrents.remove(id);
+        observations.pending_rollbacks.remove(id);
     }
 
     /// Returns the piece cache's statistics, or the last ones while the
@@ -1765,6 +1812,89 @@ mod tests {
     use torrplay_core::fake::FakeEngine;
 
     use super::*;
+
+    async fn unopened_disk_torrent() -> (tempfile::TempDir, Arc<App<FakeEngine>>, TorrentId) {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let engine = Arc::new(FakeEngine::with_catalog());
+        engine.set_disk_free_bytes(1);
+        let fixture = torrplay_fixtures::catalog::single_small().metainfo();
+        let id = TorrentId::from_random_bytes([7; 16]);
+        let disk = torrplay_store::StoredTorrent {
+            id: id.clone(),
+            info_hash: InfoHashV1::from_bytes(fixture.info_hash),
+            created_at: SystemTime::now(),
+            configuration: torrplay_core::lifecycle::Configuration::new(DesiredState::Started)
+                .with_storage_mode(StorageMode::Disk),
+            storage_mode: StorageMode::Disk,
+            metainfo: Some(fixture.bytes),
+            magnet_uri: None,
+            poster: None,
+        };
+        store.insert(disk.clone()).await.unwrap();
+        let app = Arc::new(App::new(engine, store));
+        app.restore(vec![disk]).await.unwrap();
+        (directory, app, id)
+    }
+
+    async fn switch_to_memory(
+        app: &Arc<App<FakeEngine>>,
+        id: &TorrentId,
+    ) -> Result<axum::response::Response, Problem> {
+        let record = app.registry().unwrap().get(id.as_str()).unwrap();
+        let tag = crate::representation::configuration_etag(&record.configuration);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/merge-patch+json"),
+        );
+        headers.insert(header::IF_MATCH, tag.to_string().parse().unwrap());
+        crate::torrents::update_configuration(
+            State(Arc::clone(app)),
+            Path(id.as_str().to_owned()),
+            headers,
+            Body::from(r#"{"storage_mode":"memory"}"#),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_stale_rollback_sweep_keeps_the_successful_replacement() {
+        let (_directory, app, id) = unopened_disk_torrent().await;
+        app.store().fail_writes(true);
+        app.engine().fail_removal(true);
+        assert!(switch_to_memory(&app, &id).await.is_err());
+
+        // The sweep collected its candidates but has not claimed the torrent lane.
+        let pending = app.observations().pending_rollbacks.clone();
+        assert!(pending.contains(&id));
+        app.store().fail_writes(false);
+        app.engine().fail_removal(false);
+        let response = switch_to_memory(&app, &id).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        app.retry_memory_rollbacks(pending).await;
+        app.close_store().await.unwrap();
+
+        assert_eq!(app.engine().storage_mode(&id), Some(StorageMode::Memory));
+        assert_eq!(app.engine().desired_state(&id), Some(DesiredState::Started));
+    }
+
+    #[tokio::test]
+    async fn a_read_spanning_recovery_keeps_the_disk_failure_with_its_snapshot() {
+        let (_directory, app, id) = unopened_disk_torrent().await;
+        let snapshot = app.registry().unwrap().get(id.as_str()).unwrap();
+        let _response = switch_to_memory(&app, &id).await.unwrap();
+        let before = app.observe(snapshot).await.unwrap();
+        let after = app
+            .observe(app.registry().unwrap().get(id.as_str()).unwrap())
+            .await
+            .unwrap();
+        app.close_store().await.unwrap();
+        assert_eq!(before.record.storage_mode, StorageMode::Disk);
+        assert_eq!(before.observed_state(), ObservedState::Failed);
+        assert_eq!(after.record.storage_mode, StorageMode::Memory);
+        assert!(after.failure.is_none());
+    }
 
     #[tokio::test]
     async fn canceled_queued_title_writes_release_the_restore_claim() {

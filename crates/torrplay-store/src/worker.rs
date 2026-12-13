@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use torrplay_core::id::TorrentId;
 use torrplay_core::library::Library;
-use torrplay_core::lifecycle::Configuration;
+use torrplay_core::lifecycle::{Configuration, StorageMode};
 
 #[cfg(feature = "test-support")]
 use crate::WritePause;
@@ -64,11 +64,10 @@ impl Worker {
                         )
                     }));
                 }
-                Command::SetConfiguration(id, configuration, reply) => {
-                    let _ =
-                        reply.send(self.write(|connection| {
-                            set_configuration(connection, &id, &configuration)
-                        }));
+                Command::SetConfiguration(id, configuration, applied, reply) => {
+                    let _ = reply.send(self.write(|connection| {
+                        set_configuration(connection, &id, &configuration, applied)
+                    }));
                 }
                 Command::SetStorageMode(id, storage_mode, reply) => {
                     let _ = reply.send(self.write(|connection| {
@@ -386,12 +385,14 @@ fn set_configuration(
     connection: &Connection,
     id: &TorrentId,
     configuration: &Configuration,
+    applied: Option<StorageMode>,
 ) -> Result<(), StoreError> {
     let library = configuration.library();
     let updated = connection.execute(
         "UPDATE torrents
          SET desired_state = ?2, desired_storage_mode = ?3, configuration_version = ?4,
-             title = ?5, kind = ?6, year = ?7, description = ?8, imdb_id = ?9
+             title = ?5, kind = ?6, year = ?7, description = ?8, imdb_id = ?9,
+             storage_mode = COALESCE(?10, storage_mode)
          WHERE id = ?1",
         params![
             id.as_str(),
@@ -403,6 +404,7 @@ fn set_configuration(
             library.year,
             library.description,
             library.imdb_id,
+            applied.map(|mode| mode.as_str()),
         ],
     )?;
     if updated == 0 {

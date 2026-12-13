@@ -26,7 +26,7 @@ use crate::id::{
 };
 use crate::image::ImageInfo;
 use crate::library::Library;
-use crate::lifecycle::{Configuration, DesiredState, EntityTag, Retention, StorageMode};
+use crate::lifecycle::{Configuration, DesiredState, EntityTag, Failure, Retention, StorageMode};
 use crate::metadata::Metadata;
 
 /// The number of torrent IDs drawn before registration gives up. A 128-bit
@@ -36,6 +36,15 @@ const ID_DRAWS: usize = 8;
 
 /// The source of torrent ID bytes.
 type IdSource = Box<dyn FnMut() -> Result<[u8; TORRENT_ID_RANDOM_BYTES], RandomnessError> + Send>;
+
+/// Why the engine could not open a stored torrent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreFailure {
+    /// The public failure shown until the torrent opens.
+    pub failure: Failure,
+    /// Only a disk space refusal permits a switch to memory.
+    pub insufficient_storage: bool,
+}
 
 /// A snapshot of a registered torrent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,9 +57,11 @@ pub struct TorrentRecord {
     pub created_at: SystemTime,
     /// The writable configuration.
     pub configuration: Configuration,
-    /// The storage mode in effect, which the configuration's becomes when a
-    /// transition to it completes.
+    /// The storage mode in effect.
     pub storage_mode: StorageMode,
+    /// Kept in the same snapshot as the mode so a read spanning recovery
+    /// cannot report a healthy disk torrent that never opened.
+    pub restore_failure: Option<RestoreFailure>,
     /// The metadata, once an upload supplied it or the server recorded it
     /// after retrieval.
     pub metadata: Option<Arc<Metadata>>,
@@ -229,6 +240,7 @@ impl Registry {
                 .with_retention(new.retention)
                 .with_library(new.library),
             storage_mode: new.storage_mode,
+            restore_failure: None,
             metadata: new.metadata,
             poster: None,
         }))
@@ -275,6 +287,7 @@ impl Registry {
                 .with_retention(new.retention)
                 .with_library(new.library),
             storage_mode: new.storage_mode,
+            restore_failure: None,
             metadata: new.metadata,
             poster: None,
         };
@@ -371,6 +384,32 @@ impl Registry {
         let mut state = self.lock();
         let entry = state.torrents.get_mut(id).ok_or(UnknownTorrent)?;
         entry.record.poster = poster;
+        Ok(())
+    }
+
+    /// Records a refusal while restoring the library.
+    pub fn record_restore_failure(
+        &self,
+        id: &str,
+        failure: RestoreFailure,
+    ) -> Result<(), UnknownTorrent> {
+        let mut state = self.lock();
+        let entry = state.torrents.get_mut(id).ok_or(UnknownTorrent)?;
+        entry.record.restore_failure = Some(failure);
+        Ok(())
+    }
+
+    /// Publishes a successful retry and its applied configuration together.
+    pub fn set_applied_configuration(
+        &self,
+        id: &str,
+        configuration: Configuration,
+    ) -> Result<(), UnknownTorrent> {
+        let mut state = self.lock();
+        let entry = state.torrents.get_mut(id).ok_or(UnknownTorrent)?;
+        entry.record.storage_mode = configuration.storage_mode();
+        entry.record.configuration = configuration;
+        entry.record.restore_failure = None;
         Ok(())
     }
 
@@ -661,6 +700,7 @@ mod tests {
                 created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(n)),
                 configuration: paused.clone(),
                 storage_mode: StorageMode::Memory,
+                restore_failure: None,
                 metadata: None,
                 poster: None,
             })
