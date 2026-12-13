@@ -1068,6 +1068,15 @@ desktop executable with `--offline-help`. It loads the bundled guides without
 launching the main window or starting its server. Test the language switcher
 and use **Ctrl+F** or **Command+F** to find text in Help.
 
+On Linux, open Help under both light and dark system themes. Check that the
+title bar uses the system theme from its first visible frame. Cycle through
+**System**, **Light**, and **Dark** in the viewer and check that the title
+bar follows each choice. Choose the opposite of the system theme, switch
+languages, then navigate back and forward. Check that the title bar matches
+each restored guide. The Linux packaging workflow runs the first-frame
+check against the extracted AppImage, selecting each GTK theme through
+`APPIMAGE_GTK_THEME`.
+
 On Wayland, the desktop shell looks up the Help icon using the package's
 Help desktop entry. Debian and Fedora install the matching entry and icon.
 The AppImage includes the application edition's Help entry and icon for

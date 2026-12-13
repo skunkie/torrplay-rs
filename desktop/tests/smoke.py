@@ -445,13 +445,13 @@ def press_native_key(window, key):
         library.xdo_free(xdo)
 
 
-def wait_until(check, seconds, what):
+def wait_until(check, seconds, what, *, interval=0.2):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         value = check()
         if value:
             return value
-        time.sleep(0.2)
+        time.sleep(interval)
     raise AssertionError(f"timed out waiting for {what}")
 
 
@@ -2284,6 +2284,60 @@ class LifecycleTests(unittest.TestCase):
         messages = self.environment.log_messages()
         self.assertIn("recording the clean shutdown", messages)
         self.assertEqual(messages[-1], "stopped")
+
+    @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
+    def test_offline_viewer_paints_the_system_theme_on_its_first_title_bar_frame(self):
+        import gi
+
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("GdkX11", "3.0")
+        from gi.repository import Gdk, GdkX11
+
+        display = GdkX11.X11Display.open(DISPLAY)
+        self.assertIsNotNone(display, "could not open the virtual display for pixel capture")
+        self.addCleanup(display.close)
+
+        # Background colors from desktop/src/linux-title-bar.css.
+        for theme, expected in (
+            ("Adwaita:light", (238, 242, 247)),
+            ("Adwaita:dark", (30, 41, 59)),
+        ):
+            for launch in range(1, 4):
+                with self.subTest(theme=theme, launch=launch):
+                    # The AppRun hook uses its override or the desktop preference.
+                    viewer = subprocess.Popen(
+                        ["dbus-run-session", "--", self.environment.binary, "--offline-help"],
+                        start_new_session=True,
+                        env={**self.environment.variables, "APPIMAGE_GTK_THEME": theme},
+                    )
+                    self.running.append(viewer)
+
+                    def first_title_bar_pixel():
+                        self.assertIsNone(viewer.poll(), "Help exited before its title bar was painted")
+                        windows = self.windows.closable()
+                        if not windows:
+                            return None
+                        [window] = windows
+                        native = GdkX11.X11Window.foreign_new_for_display(display, window)
+                        # Sample the empty left side of the header before driving the WebView.
+                        pixel = Gdk.pixbuf_get_from_window(native, 40, 15, 1, 1)
+                        if pixel is None:
+                            return None
+                        rgb = tuple(pixel.get_pixels()[:3])
+                        # Xvfb can expose an all-black buffer before GTK's first paint.
+                        return (window, rgb) if rgb != (0, 0, 0) else None
+
+                    try:
+                        window, actual = wait_until(
+                            first_title_bar_pixel, 15, "the first painted Help title bar", interval=0.003
+                        )
+                        self.windows.close(window)
+                        self.assertEqual(viewer.wait(STOP_SECONDS), 0, "closing Help should exit cleanly")
+                    finally:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(viewer.pid, signal.SIGKILL)
+                        viewer.wait(10)
+                    self.assertEqual(actual, expected, "the first painted Help title bar should match GTK's theme")
 
     @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
     def test_offline_viewer_keeps_find_visible_and_preserves_settings_anchors(self):

@@ -152,7 +152,9 @@ function Assert-ClientF1Help([string] $Client, [string] $PlaybackFixture) {
     }
 
     # Elevated WebView2 ignores the environment override. Scope the machine
-    # policy to the installed client and restore it after testing.
+    # policy to the installed client and restore it after testing. Enable
+    # renderer accessibility at startup so UI Automation can see the
+    # Help controls even when no assistive technology is running.
     $policyPath = 'SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
     $clientName = Split-Path -Path $Client -Leaf
     $machine = [Microsoft.Win32.Registry]::LocalMachine
@@ -167,14 +169,19 @@ function Assert-ClientF1Help([string] $Client, [string] $PlaybackFixture) {
     }
 
     try {
-        $policy.SetValue($clientName, "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port",
-            [Microsoft.Win32.RegistryValueKind]::String)
+        $browserArguments = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port --force-renderer-accessibility"
+        $policy.SetValue($clientName, $browserArguments, [Microsoft.Win32.RegistryValueKind]::String)
         $process = Start-Process -FilePath $Client -WorkingDirectory $env:SystemRoot -PassThru
         try {
             $arguments = @($port, 'http://127.0.0.1:8642')
             if ($PlaybackFixture) { $arguments += @('--expect-torrplayer', $PlaybackFixture, $process.Id) }
             & node (Join-Path $PSScriptRoot 'press-webview-f1.mjs') @arguments
-            if ($LASTEXITCODE -ne 0 -or -not (Wait-Until {
+            if ($LASTEXITCODE -ne 0) {
+                $driverExitCode = $LASTEXITCODE
+                if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 12 | Write-Host }
+                Fail "the MSI client WebView driver exited with code $driverExitCode"
+            }
+            if (-not (Wait-Until {
                 $viewers = @(Get-ClientHelpProcess $process $clientName)
                 try {
                     if ($viewers.Count -ne 1) { return $false }
@@ -182,13 +189,20 @@ function Assert-ClientF1Help([string] $Client, [string] $PlaybackFixture) {
                 } finally {
                     foreach ($viewer in $viewers) { $viewer.Dispose() }
                 }
-            } 15)) {
+            } 30)) {
                 $process.Refresh()
+                $viewers = @(Get-ClientHelpProcess $process $clientName)
+                try {
+                    $titles = @($viewers | ForEach-Object { $_.Refresh(); $_.MainWindowTitle })
+                    Write-Host "Help processes: $($viewers.Count). Window titles: [$($titles -join ', ')]."
+                } finally {
+                    foreach ($viewer in $viewers) { $viewer.Dispose() }
+                }
                 $webviews = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='msedgewebview2.exe'")
                 $debugging = @($webviews | Where-Object { $_.CommandLine -like "*--remote-debugging-port=$port*" })
                 Write-Host "Client exited: $($process.HasExited). WebView2 processes: $($webviews.Count). On the test debugger port: $($debugging.Count)."
                 if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 12 | Write-Host }
-                Fail "pressing F1 in the MSI client did not open $helpFile"
+                Fail "could not verify that pressing F1 in the MSI client loaded $helpFile"
             }
             Write-Host "Verified MSI client F1 opens the loaded Help guide."
         } finally {

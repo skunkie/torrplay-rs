@@ -2418,8 +2418,11 @@ test.describe("the demo", () => {
     await memory.fill(changed);
     const prompt = page.getByRole("dialog", { name: "Leave without saving your changes?" });
     const menu = page.getByRole("button", { name: /^(Menu|Profile)/ });
+    const profile = page.getByRole("combobox", { name: "Profile", exact: true });
     for (const action of ["Cancel", "Leave without saving"]) {
       await menu.press("Enter");
+      // The popover moves focus asynchronously when it opens.
+      await expect(profile).toBeFocused();
       await page.getByRole("link", { name: "Leave the demo" }).press("Enter");
       await prompt.getByRole("button", { name: action, exact: true }).press("Enter");
       if (action === "Cancel") {

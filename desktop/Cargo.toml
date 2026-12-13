@@ -30,12 +30,12 @@ macos-help = ["tauri/custom-protocol"]
 # this and `client`.
 engine = [
     "dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:plist",
-    "dep:getrandom", "dep:gtk", "dep:reqwest", "dep:serde", "dep:tauri-plugin-shell",
+    "dep:getrandom", "dep:gtk", "dep:javascriptcore-rs", "dep:reqwest", "dep:serde", "dep:tauri-plugin-shell",
     "dep:tokio", "dep:torrplay", "dep:torrplay-api", "dep:torrplay-engine", "dep:webkit2gtk",
 ]
 # The client connects to the local service and uses the service manager to find it on
 # Windows. Build with `--no-default-features --features client`.
-client = ["dep:gtk", "dep:tauri-plugin-shell", "dep:webkit2gtk", "dep:windows-service"]
+client = ["dep:gtk", "dep:javascriptcore-rs", "dep:tauri-plugin-shell", "dep:webkit2gtk", "dep:windows-service"]
 service-player = [
     "client", "dep:getrandom", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
     "dep:reqwest", "dep:serde", "dep:socket2", "dep:tokio", "dep:torrplay-api", "dep:tower-service", "tokio/net",
@@ -89,6 +89,7 @@ tower-service = { version = "0.3", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }
+javascriptcore-rs = { version = "1", optional = true }
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 tauri-plugin-shell = { version = "2.6", optional = true }
