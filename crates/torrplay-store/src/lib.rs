@@ -238,7 +238,7 @@ type WritePause = oneshot::Sender<oneshot::Sender<()>>;
 /// A mutation the worker applies in one transaction.
 enum Command {
     Insert(StoredTorrent, Reply<()>),
-    SetConfiguration(TorrentId, Configuration, Reply<()>),
+    SetConfiguration(TorrentId, Configuration, Option<StorageMode>, Reply<()>),
     SetStorageMode(TorrentId, StorageMode, Reply<()>),
     RecordCleanShutdown(Reply<()>),
     SetSettings(StoredSettings, Reply<()>),
@@ -399,8 +399,29 @@ impl Store {
         id: &TorrentId,
         configuration: &Configuration,
     ) -> Result<(), StoreError> {
+        self.set_configuration_and_mode(id, configuration, None)
+            .await
+    }
+
+    /// Saves an already applied configuration and its effective storage
+    /// mode in the same transaction.
+    pub async fn set_applied_configuration(
+        &self,
+        id: &TorrentId,
+        configuration: &Configuration,
+    ) -> Result<(), StoreError> {
+        self.set_configuration_and_mode(id, configuration, Some(configuration.storage_mode()))
+            .await
+    }
+
+    async fn set_configuration_and_mode(
+        &self,
+        id: &TorrentId,
+        configuration: &Configuration,
+        applied: Option<StorageMode>,
+    ) -> Result<(), StoreError> {
         let (id, configuration) = (id.clone(), configuration.clone());
-        self.send(|reply| Command::SetConfiguration(id, configuration, reply))
+        self.send(|reply| Command::SetConfiguration(id, configuration, applied, reply))
             .await
     }
 

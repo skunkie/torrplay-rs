@@ -126,7 +126,7 @@ milestones. Later milestones keep every scenario passing.
 | LIF-13 | Delete a torrent, then restart | The torrent stays `not-found`, and its info hash creates a new torrent (M6) |
 | LIF-14 | A database write fails during creation, a configuration change, and deletion | `500 internal-error`; the collection, the configuration, and its ETag are unchanged (M6) |
 | LIF-15 | Requests while stored torrents are being restored | `/readyz`, torrent, preview, and profile operations, the application statistics, and settings changes `503`, all but the first `engine-unavailable`; the entry point, cache statistics, the system resource, log records, settings reads, and credentials served (M6) |
-| LIF-16 | Restart with a stored torrent the engine refuses | Restored as `failed` with a failure detail; content and configuration changes `409 lifecycle-conflict`; deletion works (M6) |
+| LIF-16 | Restart with a stored torrent the engine refuses | Restored as `failed` with a failure detail. Content and engine changes return `409 lifecycle-conflict` except that a disk space refusal allows a switch to memory. Library edits and deletion work (M6) |
 | LIF-17 | A process writing torrents is killed at moments spread across its commits | The database opens with whole torrents only, keeping every insert reported before the kill (M6) |
 | LIF-18 | A second application opens the same data directory | It fails at startup, naming the database as in use (M6) |
 | LIF-19 | A database read fails for a poster, an avatar, and a torrent's metainfo, with GET and HEAD | `500 internal-error`, and `200` once reads work again |

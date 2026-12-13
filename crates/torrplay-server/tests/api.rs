@@ -3178,9 +3178,310 @@ mod scenario {
         server.stop().await;
     }
 
-    /// LIF-16: a stored torrent the engine refuses at startup is restored as
-    /// failed, refuses content and configuration changes, and can be
-    /// deleted.
+    async fn unopened_disk_torrent() -> (TestServer, String, torrplay_core::id::TorrentId) {
+        let engine = torrplay_core::fake::FakeEngine::with_catalog();
+        engine.set_disk_free_bytes(1);
+        refused_disk_torrent(catalog::single_small(), engine).await
+    }
+
+    async fn refused_disk_torrent(
+        spec: FixtureSpec,
+        engine: torrplay_core::fake::FakeEngine,
+    ) -> (TestServer, String, torrplay_core::id::TorrentId) {
+        let server = TestServer::start().await;
+        server.engine.add_fixture(&spec);
+        let created = server
+            .send(form(&[
+                (
+                    "metainfo",
+                    Some("application/x-bittorrent"),
+                    spec.metainfo().bytes,
+                ),
+                ("storage_mode", None, b"disk".to_vec()),
+            ]))
+            .await;
+        let id = server.id_of(&created);
+        let path = created.json()["links"]["self"].as_str().unwrap().to_owned();
+        let server = server.restart_with(engine, true).await;
+        assert_eq!(server.get(&path).await.json()["observed_state"], "failed");
+        assert_eq!(server.engine.storage_mode(&id), None);
+        (server, path, id)
+    }
+
+    pub async fn switch_disk_to_memory_without_free_space() {
+        let (server, path, id) = unopened_disk_torrent().await;
+        let configuration = format!("{path}/configuration");
+        let config = server.get(&configuration).await;
+        let tag = config.header(header::ETAG).unwrap();
+        let failure = server.get(&path).await.json()["failure"].clone();
+        for state in ["paused", "started"] {
+            assert_problem(
+                &server
+                    .send(merge_patch(
+                        &configuration,
+                        tag,
+                        &json!({ "desired_state": state }),
+                    ))
+                    .await,
+                StatusCode::CONFLICT,
+                "lifecycle-conflict",
+            );
+            assert_eq!(server.get(&path).await.json()["failure"], failure);
+            assert_eq!(
+                server.get(&configuration).await.header(header::ETAG),
+                Some(tag)
+            );
+        }
+        let response = server
+            .send(merge_patch(
+                &configuration,
+                tag,
+                &json!({ "storage_mode": "memory" }),
+            ))
+            .await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.json()["desired_state"], "started");
+        let torrent = server.get(&path).await.json();
+        assert_eq!(torrent["storage_mode"], "memory");
+        assert_eq!(torrent["failure"], Value::Null);
+        assert_eq!(torrent["storage_transition"], Value::Null);
+        assert_eq!(server.engine.storage_mode(&id), Some(StorageMode::Memory));
+        server.stop().await;
+    }
+
+    pub async fn disk_to_memory_requires_a_space_refusal() {
+        let spec = catalog::single_small();
+        let (server, path, id) =
+            refused_disk_torrent(spec.clone(), torrplay_core::fake::FakeEngine::new()).await;
+        // Even if the engine now accepts the source, this was not a disk space refusal.
+        server.engine.add_fixture(&spec);
+        let configuration = format!("{path}/configuration");
+        let config = server.get(&configuration).await;
+        let tag = config.header(header::ETAG).unwrap();
+        assert_problem(
+            &server
+                .send(merge_patch(
+                    &configuration,
+                    tag,
+                    &json!({ "storage_mode": "memory" }),
+                ))
+                .await,
+            StatusCode::CONFLICT,
+            "lifecycle-conflict",
+        );
+        assert_eq!(
+            server.get(&configuration).await.header(header::ETAG),
+            Some(tag)
+        );
+        assert_eq!(server.engine.storage_mode(&id), None);
+        server.stop().await;
+    }
+
+    pub async fn disk_to_memory_retries_after_growing_the_cache() {
+        let engine = torrplay_core::fake::FakeEngine::with_catalog();
+        let spec = catalog::oversized_piece();
+        engine.add_fixture(&spec);
+        engine.set_disk_free_bytes(1);
+        let (server, path, id) = refused_disk_torrent(spec, engine).await;
+        let configuration = format!("{path}/configuration");
+        let config = server.get(&configuration).await;
+        let tag = config.header(header::ETAG).unwrap();
+        let switch = || merge_patch(&configuration, tag, &json!({ "storage_mode": "memory" }));
+        let before = server.get(&path).await.json();
+        let resize = async |capacity: u64| {
+            let settings = server.get("/api/v1/settings").await;
+            let updated = server
+                .send(merge_patch(
+                    "/api/v1/settings",
+                    settings.header(header::ETAG).unwrap(),
+                    &json!({ "cache_capacity_bytes": capacity }),
+                ))
+                .await;
+            assert_eq!(updated.status, StatusCode::OK);
+        };
+        resize(8 << 20).await;
+        assert_problem(
+            &server.send(switch()).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported-torrent",
+        );
+        assert_eq!(server.engine.storage_mode(&id), None);
+        assert_eq!(
+            server.get(&configuration).await.header(header::ETAG),
+            Some(tag)
+        );
+        assert_eq!(server.get(&path).await.json(), before);
+
+        resize(64 << 20).await;
+        assert_eq!(server.send(switch()).await.status, StatusCode::OK);
+        assert_eq!(server.engine.storage_mode(&id), Some(StorageMode::Memory));
+        server.stop().await;
+    }
+
+    async fn failed_memory_rollback() -> (TestServer, String, torrplay_core::id::TorrentId) {
+        let (server, path, id) = unopened_disk_torrent().await;
+        let configuration = format!("{path}/configuration");
+        let config = server.get(&configuration).await;
+        server.app.store().fail_writes(true);
+        server.engine.fail_removal(true);
+        assert_problem(
+            &server
+                .send(merge_patch(
+                    &configuration,
+                    config.header(header::ETAG).unwrap(),
+                    &json!({ "storage_mode": "memory" }),
+                ))
+                .await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal-error",
+        );
+        server.app.store().fail_writes(false);
+        server.engine.fail_removal(false);
+        assert_eq!(
+            server.engine.desired_state(&id),
+            Some(torrplay_core::lifecycle::DesiredState::Paused)
+        );
+        assert_eq!(server.engine.storage_mode(&id), Some(StorageMode::Memory));
+        assert_eq!(server.get(&path).await.json()["observed_state"], "failed");
+        (server, path, id)
+    }
+
+    pub async fn disk_to_memory_cleanup_without_another_patch() {
+        let (server, path, id) = failed_memory_rollback().await;
+        // The first tick is immediate, as it is at application startup.
+        let sweep = server.app.spawn_retention();
+        let cleaned = tokio::time::timeout(Duration::from_secs(3), async {
+            while server.engine.storage_mode(&id).is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        sweep.abort();
+        assert!(sweep.await.unwrap_err().is_cancelled());
+        let torrent = server.get(&path).await.json();
+        server.stop().await;
+        cleaned.expect("cleanup must not require another PATCH");
+        assert_eq!(torrent["storage_mode"], "disk");
+        assert_eq!(torrent["observed_state"], "failed");
+    }
+
+    pub async fn retry_disk_to_memory_after_failed_cleanup() {
+        use torrplay_core::lifecycle::DesiredState;
+        let (server, path, id) = failed_memory_rollback().await;
+        let configuration = format!("{path}/configuration");
+        let config = server.get(&configuration).await;
+        let response = server
+            .send(merge_patch(
+                &configuration,
+                config.header(header::ETAG).unwrap(),
+                &json!({ "storage_mode": "memory" }),
+            ))
+            .await;
+        assert_eq!(response.status, StatusCode::OK);
+        let torrent = server.get(&path).await.json();
+        assert_eq!(torrent["storage_mode"], "memory");
+        assert_eq!(torrent["failure"], Value::Null);
+        assert_eq!(
+            server.engine.desired_state(&id),
+            Some(DesiredState::Started)
+        );
+        server.stop().await;
+    }
+
+    pub async fn retry_disk_to_memory_after_failed_read() {
+        let logs = LogCapture::start();
+        let (server, path, id) = unopened_disk_torrent().await;
+        let configuration = format!("{path}/configuration");
+        let config = server.get(&configuration).await;
+        let tag = config.header(header::ETAG).unwrap();
+        let before = server.get(&path).await.json();
+        let switch = || merge_patch(&configuration, tag, &json!({ "storage_mode": "memory" }));
+        server.app.store().fail_reads(true);
+        let failure = server.send(switch()).await;
+        server.app.store().fail_reads(false);
+        assert_problem(
+            &failure,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal-error",
+        );
+        assert_eq!(server.engine.storage_mode(&id), None);
+        assert_eq!(
+            server.get(&configuration).await.header(header::ETAG),
+            Some(tag)
+        );
+        assert_eq!(server.get(&path).await.json(), before);
+        assert_eq!(server.send(switch()).await.status, StatusCode::OK);
+        server.stop().await;
+        assert!(logs.text().contains("could not read stored metainfo"));
+    }
+
+    pub async fn retry_disk_to_memory_after_failed_write() {
+        let logs = LogCapture::start();
+        let (server, path, id) = unopened_disk_torrent().await;
+        let configuration = format!("{path}/configuration");
+        let config = server.get(&configuration).await;
+        let tag = config.header(header::ETAG).unwrap();
+        server.app.store().fail_writes(true);
+        assert_problem(
+            &server
+                .send(merge_patch(
+                    &configuration,
+                    tag,
+                    &json!({ "storage_mode": "memory" }),
+                ))
+                .await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal-error",
+        );
+        server.app.store().fail_writes(false);
+        assert!(logs.text().contains("a change could not be stored"));
+        assert!(!logs.text().contains("could not read stored metainfo"));
+        assert_eq!(server.engine.storage_mode(&id), None);
+        assert_eq!(
+            server
+                .get(&configuration)
+                .await
+                .header(header::ETAG)
+                .unwrap(),
+            tag
+        );
+        let recovered = server
+            .send(merge_patch(
+                &configuration,
+                tag,
+                &json!({ "storage_mode": "memory", "desired_state": "paused", "title": "Recovered" }),
+            ))
+            .await;
+        assert_eq!(recovered.status, StatusCode::OK);
+        let updated_tag = recovered.header(header::ETAG).unwrap();
+        assert_ne!(updated_tag, tag);
+        assert_eq!(server.engine.storage_mode(&id), Some(StorageMode::Memory));
+        assert_eq!(
+            server.engine.desired_state(&id),
+            Some(torrplay_core::lifecycle::DesiredState::Paused)
+        );
+        let torrent = server.get(&path).await.json();
+        assert_eq!(torrent["observed_state"], "paused");
+        assert_eq!(torrent["failure"], Value::Null);
+        assert_eq!(torrent["storage_mode"], "memory");
+        let server = server.restart().await;
+        let saved = server.get(&configuration).await;
+        assert_eq!(saved.header(header::ETAG), Some(updated_tag));
+        assert_eq!(saved.json(), recovered.json());
+        assert_eq!(saved.json()["storage_mode"], "memory");
+        let torrent = server.get(&path).await.json();
+        assert_eq!(torrent["storage_mode"], "memory");
+        assert_eq!(torrent["title"], "Recovered");
+        assert_eq!(torrent["observed_state"], "paused");
+        assert_eq!(
+            server.get(&format!("{path}/metainfo")).await.body,
+            catalog::single_small().metainfo().bytes
+        );
+        server.stop().await;
+    }
+
+    /// LIF-16: a rejected source blocks content and desired state changes
+    /// but still allows library edits and deletion.
     pub async fn refused_on_restore() {
         let server = TestServer::start().await;
         let small = catalog::single_small();
@@ -9565,6 +9866,13 @@ scenarios!(
     restart,
     store_failures,
     restoring,
+    switch_disk_to_memory_without_free_space,
+    disk_to_memory_requires_a_space_refusal,
+    disk_to_memory_retries_after_growing_the_cache,
+    disk_to_memory_cleanup_without_another_patch,
+    retry_disk_to_memory_after_failed_cleanup,
+    retry_disk_to_memory_after_failed_read,
+    retry_disk_to_memory_after_failed_write,
     refused_on_restore,
     settings,
     settings_responses_are_not_cacheable,

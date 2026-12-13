@@ -1073,12 +1073,23 @@ pub(crate) async fn update_configuration<E: Engine>(
         // state; the desired state and storage mode go through the engine.
         if patch.desired_state.is_some() || patch.storage_mode.is_some() {
             app.require_engine()?;
-            if let Some(failure) = app.restore_failure(&record.id) {
+            if let Some(refusal) = &record.restore_failure {
+                if refusal.insufficient_storage
+                    && record.storage_mode == StorageMode::Disk
+                    && patch.storage_mode == Some(StorageMode::Memory)
+                {
+                    return switch_unopened_disk_to_memory(&app, record, patch).await;
+                }
+                let advice = if refusal.insufficient_storage {
+                    "Switch to memory storage or free disk space and restart."
+                } else {
+                    "Delete it."
+                };
                 return Err(Problem::new(
                     ProblemType::LifecycleConflict,
                     format!(
-                        "The torrent could not be restored: {} Delete it.",
-                        failure.detail
+                        "The torrent could not be restored: {} {advice}",
+                        refusal.failure.detail
                     ),
                 ));
             }
@@ -1224,6 +1235,73 @@ pub(crate) async fn update_configuration<E: Engine>(
     })
     .await
     .map_err(|_| Problem::internal())?
+}
+
+/// A disk space refusal happens before the engine registers the torrent.
+/// There is no live handle to transition and no disk data to copy.
+async fn switch_unopened_disk_to_memory<E: Engine>(
+    app: &Arc<App<E>>,
+    record: TorrentRecord,
+    patch: ConfigurationPatch,
+) -> Result<Response, Problem> {
+    let id = record.id;
+    let bytes = app
+        .store()
+        .metainfo(&id)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, torrent_id = %id, "could not read stored metainfo");
+            Problem::internal()
+        })?
+        .ok_or_else(Problem::internal)?;
+    let mut configuration = record.configuration;
+    configuration.set_storage_mode(StorageMode::Memory);
+    if let Some(state) = patch.desired_state {
+        configuration.set_desired_state(state);
+    }
+    configuration.set_library(patch.library.apply(configuration.library()));
+    app.finish_memory_rollback(&id).await?;
+    app.engine()
+        .add_in(
+            &id,
+            &Source::Metainfo(bytes),
+            configuration.desired_state(),
+            StorageMode::Memory,
+        )
+        .await?;
+
+    // The caller holds the torrent lane. Keep engine work outside the
+    // global write lane and undo the addition if the write is refused.
+    let saved = app
+        .complete_write({
+            let id = id.clone();
+            move |app, _lane| async move {
+                let registry = app.registry()?;
+                app.store()
+                    .set_applied_configuration(&id, &configuration)
+                    .await
+                    .map_err(store_failed)?;
+                registry
+                    .set_applied_configuration(id.as_str(), configuration.clone())
+                    .map_err(|_| not_found())?;
+                Ok(configuration)
+            }
+        })
+        .await;
+    let configuration = match saved {
+        Ok(configuration) => configuration,
+        Err(problem) => {
+            app.undo_memory_switch(&id).await;
+            return Err(problem);
+        }
+    };
+    with_etag(
+        json(
+            StatusCode::OK,
+            &representation::configuration(&id, &configuration),
+        )?,
+        &configuration_etag(&configuration),
+    )
 }
 
 fn stale_configuration() -> Problem {

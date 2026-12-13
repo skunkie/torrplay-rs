@@ -128,10 +128,14 @@ peers never fails a torrent.
   releases its readers. A fatal memory storage failure releases that
   torrent's cached pieces when the engine drops its storage.
 - Content requests to a failed torrent return `lifecycle-conflict`.
-- To retry a failed torrent, set `desired_state` to `paused` and then
-  `started`. Starting clears the failure and restarts the torrent from
-  its metadata, or retrieves metadata again if it had none. A disk torrent
-  can also recover through a successful move to memory.
+- To retry a torrent that failed at runtime, set `desired_state` to `paused`
+  and then `started`. Starting clears the failure and restarts the torrent
+  from its metadata, or retrieves metadata again if it had none. A disk
+  torrent can also recover through a successful move to memory.
+- If the engine could not open a stored torrent, pausing and starting
+  alone return `lifecycle-conflict`. Library edits still work. For a disk
+  space refusal, [switch to memory](#storage-mode-transitions) or free
+  disk space and restart the application.
 - Deleting a failed torrent works as for any other torrent.
 
 ## Readers and streams
@@ -185,9 +189,17 @@ them is unsupported.
   for its files is `insufficient-storage`; and memory storage for pieces
   longer than cache capacity is `unsupported-torrent`. Nothing changes when
   a check fails.
-- The change is then stored and answered at once. The transition runs
-  afterward, and the torrent resource's `storage_transition` names its
-  target until it completes; then the torrent resource's `storage_mode`
+- If disk space prevented the engine from opening a stored disk torrent,
+  setting `storage_mode` to `memory` adds it directly from its stored
+  torrent file. There is no live torrent to migrate. The request succeeds
+  once both the configuration and effective mode are saved. A failed
+  memory check or database write leaves the switch retryable. On a failed
+  write, TorrPlay removes the new memory torrent. If removal fails, it
+  attempts to pause the torrent and retries cleanup during the retention
+  sweep or before another switch.
+- For a live torrent the change is stored and answered at once. The
+  transition runs afterward. The torrent resource's `storage_transition`
+  names the target until the transition completes and `storage_mode`
   changes. Another change of `storage_mode` meanwhile is
   `lifecycle-conflict`; other configuration changes and deletion are
   allowed.

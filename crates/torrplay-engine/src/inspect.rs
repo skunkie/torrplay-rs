@@ -8,8 +8,8 @@
 //! loads as a v1 torrent with its BEP 47 padding files, and a v2-only torrent
 //! does not parse at all. The inspection tells a v2-only torrent, which is
 //! unsupported, from input that is not metainfo, which is invalid, by its
-//! `meta version`. A piece longer than the cache capacity is unsupported, as
-//! ADR 5 decides.
+//! `meta version`. Inspection reports the piece length. The adapter checks
+//! it against cache capacity when opening the torrent in memory.
 
 use std::sync::Arc;
 
