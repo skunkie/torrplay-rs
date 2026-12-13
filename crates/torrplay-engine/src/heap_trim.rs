@@ -4,11 +4,11 @@
 
 //! Requests return of unused heap pages after piece cache churn.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::PieceCache;
@@ -113,41 +113,59 @@ pub(crate) async fn run(cache: Arc<PieceCache>, stop: CancellationToken) {
 async fn monitor(
     stop: CancellationToken,
     retry_delay: Duration,
-    mut sample: impl FnMut(&mut TrimPolicy) -> anyhow::Result<()> + Send + 'static,
+    sample: impl FnMut(&mut TrimPolicy) -> anyhow::Result<()> + Send + 'static,
 ) {
-    let mut timer = interval(SAMPLE_INTERVAL);
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Periodic spawn_blocking calls can wake a different idle worker each
+    // tick and keep an entire pool alive. Use the pool only to join at exit.
+    let (wake, shutdown) = mpsc::channel();
+    let (finished, exited) = tokio::sync::oneshot::channel();
+    let worker = thread::Builder::new()
+        .name("torrplay-trim".into())
+        .spawn(move || {
+            sample_until_stopped(shutdown, retry_delay, sample);
+            let _ = finished.send(());
+        });
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(error) => {
+            tracing::warn!(%error, "could not start the heap trim worker");
+            return;
+        }
+    };
+
+    tokio::select! {
+        () = stop.cancelled() => {}
+        _ = exited => {}
+    }
+    // Disconnecting also wakes the worker if this task is dropped.
+    drop(wake);
+    match tokio::task::spawn_blocking(move || worker.join()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => tracing::warn!("the heap trim worker panicked"),
+        Err(error) => tracing::warn!(%error, "could not join the heap trim worker"),
+    }
+}
+
+fn sample_until_stopped(
+    shutdown: mpsc::Receiver<()>,
+    retry_delay: Duration,
+    mut sample: impl FnMut(&mut TrimPolicy) -> anyhow::Result<()>,
+) {
     let mut policy = TrimPolicy::default();
     let mut retrying = false;
-    loop {
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => return,
-            _ = timer.tick() => {}
-        }
-        let result = tokio::task::spawn_blocking(move || {
-            let result = sample(&mut policy);
-            (sample, policy, result)
-        })
-        .await;
-        let (next_sample, next_policy, sample_result) = match result {
-            Ok(sample) => sample,
-            Err(error) => {
-                tracing::warn!(%error, "the heap trim worker panicked");
-                return;
-            }
-        };
-        sample = next_sample;
-        policy = next_policy;
-        if let Err(error) = sample_result {
+    let mut delay = Duration::ZERO;
+    while let Err(mpsc::RecvTimeoutError::Timeout) = shutdown.recv_timeout(delay) {
+        let started = Instant::now();
+        if let Err(error) = sample(&mut policy) {
             if !retrying {
                 tracing::warn!(%error, "heap trim sampling failed, retrying");
             }
             policy.high_samples = 0;
             retrying = true;
-            timer.reset_after(retry_delay);
+            delay = retry_delay;
         } else {
             retrying = false;
+            delay = SAMPLE_INTERVAL.saturating_sub(started.elapsed());
         }
     }
 }
@@ -246,6 +264,60 @@ mod tests {
             80 * MIB,
             second_release
         ));
+    }
+
+    #[test]
+    fn periodic_samples_allow_idle_blocking_threads_to_retire() {
+        let retired = Arc::new(tokio::sync::Notify::new());
+        let notify = retired.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .thread_keep_alive(SAMPLE_INTERVAL * 4)
+            .on_thread_stop(move || notify.notify_one())
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let stop = CancellationToken::new();
+            let sampled = Arc::new(tokio::sync::Notify::new());
+            let signal = sampled.clone();
+            let cache = PieceCache::new(1024);
+            let task = tokio::spawn(monitor(stop.clone(), SAMPLE_RETRY, move |policy| {
+                policy.sample(&cache)?;
+                signal.notify_waiters();
+                Ok(())
+            }));
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                sampled.notified().await;
+                // Only the blocking worker can retire on a current-thread runtime.
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                sampled.notified().await;
+                retired.notified().await;
+                // Require a fresh sample after retirement to rule out early exit.
+                sampled.notified().await;
+            })
+            .await;
+            stop.cancel();
+            task.await.unwrap();
+            result.expect("the blocking worker must retire while sampling continues");
+        });
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_long_sample_retry() {
+        let stop = CancellationToken::new();
+        let sample_stop = stop.clone();
+        let monitor = monitor(stop.clone(), Duration::from_secs(60), move |_| {
+            sample_stop.cancel();
+            Err(std::io::Error::other("temporary sampling error").into())
+        });
+        tokio::time::timeout(Duration::from_secs(2), monitor)
+            .await
+            .expect("shutdown waited for the next sample");
+        assert!(
+            stop.is_cancelled(),
+            "the failing sample must request shutdown"
+        );
     }
 
     #[tokio::test]

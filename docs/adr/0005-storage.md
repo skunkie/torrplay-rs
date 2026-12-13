@@ -67,9 +67,10 @@ piece's length, and is the storage that librqbit reads and writes through
 from the same piece buffers, so a piece is held in memory once however many
 readers need it.
 
-Piece buffers use the system heap. A background worker samples process
-memory and cache usage every 100 ms on Linux with glibc, macOS, and
-Windows. The baseline is the largest observed excess of process memory
+Piece buffers use the system heap. On Linux with glibc, macOS, and Windows,
+a dedicated thread samples process memory and cache usage every 100 ms.
+This lets idle Tokio blocking workers retire between bursts of work.
+The baseline is the largest observed excess of process memory
 over cache usage before the first completed buffer release. After a
 buffer is freed, including when a torrent is removed, it asks the system
 allocator to return free pages when the excess stays above that baseline

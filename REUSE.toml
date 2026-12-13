@@ -39,9 +39,12 @@ path = "bench/traces/*.jsonl"
 SPDX-FileCopyrightText = "2026 TorrPlay"
 SPDX-License-Identifier = "MIT"
 
-# Raw measurements generated from the synthetic Linux piece-buffer runs.
+# Synthetic Linux benchmark runs and their reproduction harnesses.
 [[annotations]]
-path = "bench/results/linux-piece-buffers-runs.zip"
+path = [
+    "bench/results/linux-piece-buffers-runs.zip",
+    "bench/results/linux-heap-trim-worker-runs.zip",
+]
 SPDX-FileCopyrightText = "2026 TorrPlay"
 SPDX-License-Identifier = "MIT"
 
