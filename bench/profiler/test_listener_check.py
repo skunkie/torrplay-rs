@@ -55,6 +55,48 @@ class ListenerCheckTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "unexpected listener"):
                 check_listener.launch(Path("desktop"), "target", "memory", "pprof", None, None)
 
+    def test_windows_archive_uses_launcher_token_and_checks_cleanup(self):
+        archive = Path("extracted")
+        with patch.dict("os.environ", {"TORRPLAY_PROFILER_TOKEN_FILE": "inherited"}), \
+                patch("check_listener.free_ports", return_value=(1234, 2345)), \
+                patch("check_listener.subprocess.Popen") as start, patch("check_listener.subprocess.run") as stop, \
+                patch("check_listener.wait_for") as ready, patch("check_listener.verify", return_value=99) as verify, \
+                patch("check_listener.assert_closed") as closed:
+            launcher = start.return_value.__enter__.return_value
+            launcher.pid = 88
+
+            def simulate_start(api, route):
+                self.assertEqual((api, route), (1234, "/readyz"))
+                env = start.call_args.kwargs["env"]
+                self.assertNotIn("TORRPLAY_PROFILER_TOKEN_FILE", env)
+                self.assertEqual(env["TORRPLAY_PROFILER_PORT"], "2345")
+                self.assertIn(str(archive / "start.ps1"), start.call_args.args[0])
+                self.token = Path(env["TMP"]) / "torrplay-profiler-fixture"
+                self.token.touch()
+                return 200, b""
+
+            def simulate_exit(timeout):
+                launcher.poll.return_value = 1
+                if cleanup:
+                    self.token.unlink()
+                return 1
+
+            ready.side_effect = simulate_start
+            launcher.wait.side_effect = simulate_exit
+            args = (archive, "target", "memory", "pprof", "llvm")
+            cleanup = True
+            launcher.poll.return_value = None
+            check_listener.windows_archive(*args)
+            verify.assert_called_once_with(1234, 2345, self.token, *args[1:3],
+                                           archive.resolve() / "torrplay.exe", *args[3:])
+            self.assertEqual(stop.call_args.kwargs["env"]["CAPTURE_PID"], "99")
+            self.assertEqual(stop.call_args.kwargs["env"]["LAUNCHER_PID"], "88")
+            self.assertEqual(closed.call_args_list, [call(2345), call(1234)])
+            cleanup = False
+            launcher.poll.return_value = None
+            with self.assertRaisesRegex(AssertionError, "left the token"):
+                check_listener.windows_archive(*args)
+
     def test_application_mapping_must_appear_in_a_live_stack(self):
         raw = """Samples:
           1    65536: 4

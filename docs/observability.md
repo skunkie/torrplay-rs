@@ -241,6 +241,51 @@ of series stays bounded.
 
 ## Heap profiling
 
+### Download a diagnostic build
+
+Run [Profiler validation](../.github/workflows/profiler-validation.yml)
+manually in GitHub Actions. Select the revision and choose whether to
+enable automatic startup (`auto_start`, off by default). Download the
+artifact and its SHA-256 file from the run within seven days. Keep the
+exact binary and its matching symbols (PDB on Windows or universal dSYM
+on macOS) to symbolize captures.
+
+| Platform | Diagnostic artifacts |
+| --- | --- |
+| Linux x86-64 and ARM64 | Service `.deb` and portable desktop binary |
+| Windows x64 and ARM64 | Portable server and desktop executables with PDBs |
+| macOS Intel and Apple Silicon | Universal desktop binary, ad hoc signed |
+| Android x64 and ARM64 | Experimental backends for the Android shell, tested in the x64 emulator only |
+
+The diagnostic `.deb` replaces the regular service. It satisfies the
+matching client's exact service dependency for the same base package
+version. Use `sudo apt-get --no-remove install ./<package>.deb` and review
+the proposed changes. If the installed client requires a different
+version, select a matching build. Restore the regular service package
+after diagnosis. APT may ask you to confirm the downgrade.
+
+With automatic startup selected, systemd generates a private token at
+`/run/torrplay-profiler/token` on each start and uses `127.0.0.1:8643`.
+The automatic package overrides the saved profiler token path and port
+without editing `/etc/torrplay/torrplay.env`. To use a different port,
+install the manual variant. It honors both saved settings, so check for
+a stale token path before switching back.
+
+For portable builds, extract the archive and run its automatic launcher
+from a terminal. Use `./start.sh` on Linux or macOS, `pwsh -File ./start.ps1`
+on Windows (PowerShell 7.2 or later), or `sh start.sh` in the Android
+shell with an executable backend and a writable `--data-dir`. The launcher
+prints the path to a fresh private token file and removes it on normal
+exit. The Windows server launcher starts a foreground process. For a
+Windows service installed separately, configure its service account and
+token file as described below.
+
+Starting a binary directly still requires explicit configuration. No
+credential ships in an artifact. Automatic startup enables sampling and
+the authenticated loopback listener. Captures require a separate request.
+
+### Configure profiling manually
+
 Build the standalone server with the `heap-profiling` Cargo feature, or
 add the same feature to the embedded desktop build. Create a separate
 profiler token before startup. On Unix, create its file with owner-only
@@ -248,7 +293,7 @@ permissions. On Windows, restrict the file ACL to the operator and
 the account that runs TorrPlay. The token file contains 64 lowercase hex
 digits with an optional line ending. In a Unix terminal, run this Bash
 example to create a fresh private directory and start TorrPlay in the
-foreground. Copy the printed directory path for the second terminal.
+foreground. Copy the printed token file path for the second terminal.
 
 ```bash
 (
@@ -256,7 +301,7 @@ foreground. Copy the printed directory path for the second terminal.
   umask 077
   profile_dir=$(mktemp -d "$HOME/torrplay-profiler.XXXXXXXX")
   openssl rand -hex 32 > "$profile_dir/token"
-  printf 'Profiler directory: %s\n' "$profile_dir"
+  printf 'Profiler token file: %s\n' "$profile_dir/token"
   CARGO_PROFILE_RELEASE_DEBUG=1 \
   TORRPLAY_PROFILER_TOKEN_FILE="$profile_dir/token" \
     cargo run --release -p torrplay --no-default-features --features heap-profiling
@@ -273,26 +318,38 @@ uses port 8643 by default.
 Setting a port alone fails startup in a profiling-enabled build. Port
 zero asks the OS to assign a port, which TorrPlay logs at startup.
 
-To rotate the token, replace the private file and restart TorrPlay.
+For manual configuration, rotate the token by replacing the private file
+and restarting TorrPlay.
 To disable profiling, remove both profiler settings and restart. Keep
 reports private. Module paths, addresses and process identifiers can
 reveal details of the host. Remove reports after diagnosis.
 
-Request `GET /debug/pprof/heap` on that listener with the profiler token
+### Capture a heap profile
+
+Request `GET /debug/pprof/heap` on the loopback listener with the profiler token
 in the Bearer authorization header. The profiler serves a gzip-compressed
 pprof file independently of the application password. Once TorrPlay is
-listening, run the following in a second Bash terminal as the same user.
-Paste the directory path at the prompt. Each run creates a private capture
-directory and passes the header through standard input so the token stays
-out of curl's command-line arguments.
+listening, run the following in a second Bash terminal. Enter the token
+file path printed at startup. For the automatic Debian service, enter
+`/run/torrplay-profiler/token`. The example uses sudo to read that file
+when needed and passes the header to curl through standard input.
+
+Save profiles and bundles in a separate private directory under your home
+directory. The Unix launcher removes its token directory on exit. Systemd
+clears the service's runtime directory on stop or restart.
 
 ```bash
 (
   set -eo pipefail
   umask 077
-  IFS= read -r -p 'Profiler directory: ' profile_dir
-  token=$(cat "${profile_dir:?}/token")
-  capture_dir=$(mktemp -d "$profile_dir/capture.XXXXXXXX")
+  IFS= read -r -p 'Profiler token file: ' token_file
+  if [[ $token_file == /run/torrplay-profiler/token && ! -r $token_file ]]; then
+    token=$(sudo cat /run/torrplay-profiler/token)
+  else
+    token=$(cat -- "${token_file:?}")
+  fi
+  capture_dir=$(mktemp -d "$HOME/torrplay-capture.XXXXXXXX")
+  printf 'Capture directory: %s\n' "$capture_dir"
   printf 'header = "Authorization: Bearer %s"\n' "$token" |
     curl --config - --noproxy 127.0.0.1 --fail --output "$capture_dir/heap.pb.gz" \
       http://127.0.0.1:8643/debug/pprof/heap
@@ -300,8 +357,9 @@ out of curl's command-line arguments.
 )
 ```
 
-After stopping this example server, delete the private directory, including
-its token and captures.
+If you created the token manually, delete it and its private directory
+after stopping the example server. Delete the separate capture directory
+when you finish analyzing the reports.
 
 The profile reports unscaled bytes from sampled live Rust allocations.
 Each thread samples when it crosses 64 KiB of allocations. Large allocations
