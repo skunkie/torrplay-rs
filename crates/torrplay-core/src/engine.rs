@@ -282,6 +282,8 @@ pub struct CacheStatistics {
     /// Cache usage includes pending allocations, resident piece buffers,
     /// retained reusable buffers, and detached buffers awaiting teardown.
     pub usage_bytes: u64,
+    /// Bytes in resident piece buffers.
+    pub resident_bytes: u64,
     /// The full length of each resident piece covered by at least one
     /// pinned range, counted once.
     pub pinned_bytes: u64,

@@ -98,6 +98,10 @@ fn context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
 
+#[cfg(feature = "heap-profiling")]
+#[global_allocator]
+static ALLOCATOR: torrplay::ProfilingAllocator = torrplay::ProfilingAllocator;
+
 #[cfg(feature = "macos-help")]
 fn main() -> ExitCode {
     help_viewer::main()

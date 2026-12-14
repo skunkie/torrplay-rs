@@ -116,8 +116,8 @@ itself.
 | GET | `/cache/statistics` | Read global cache capacity and usage. |
 
 Health and readiness endpoints remain outside the versioned application API,
-at the paths the conventions document defines. Debug profiling, when added,
-uses a dedicated loopback listener and never the application router.
+at the paths the conventions document defines. Debug profiling uses a
+dedicated loopback listener and never the application router.
 
 For creation, specify JSON magnet input and multipart torrent-file input as
 separate request media types on the same collection. Specify maximum request
