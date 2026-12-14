@@ -100,7 +100,14 @@ class ProfilerWorkflowTest(unittest.TestCase):
         self.assertIn("--manifest-path bench/profiler/Cargo.toml", build)
         self.assertIn("-p torrplay --no-default-features --features heap-profiling", build)
 
-    def test_artifact_upload_names_distinguish_run_attempts(self):
+    def test_windows_archive_uses_listener_verification_before_upload(self):
+        job = workflow_jobs()["windows"]
+        archive = job.split("Expand-Archive service.zip", 1)[1].split("uses: actions/upload-artifact@", 1)[0]
+        self.assertIn("check_listener.py", archive)
+        self.assertIn("windows-archive extracted", archive)
+        self.assertNotIn("--help", archive)
+
+    def test_artifact_upload_retention_and_attempt_names(self):
         steps = re.split(r"(?m)^      - ", WORKFLOW.read_text())
         uploads = [
             step for step in steps
@@ -111,6 +118,7 @@ class ProfilerWorkflowTest(unittest.TestCase):
             name = re.search(r"(?m)^          name: (.+)$", step)
             self.assertIsNotNone(name, step)
             with self.subTest(artifact=name[1]):
+                self.assertRegex(step, r"(?m)^          retention-days: 7$")
                 self.assertTrue(name[1].endswith("-attempt-${{ github.run_attempt }}"))
 
 

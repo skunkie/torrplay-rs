@@ -291,6 +291,50 @@ def launch_once(binary, target, memory, pprof, symbolizer, arch, enabled):
                     process.kill()
 
 
+def windows_archive(directory, target, memory, pprof, symbolizer):
+    binary = directory.resolve() / "torrplay.exe"
+    api, profiler = free_ports()
+    with tempfile.TemporaryDirectory(prefix="archive-check-") as temporary:
+        root = Path(temporary)
+        # Only the archived launcher may provision the credential.
+        env = dict(os.environ, TEMP=temporary, TMP=temporary, TORRPLAY_PROFILER_PORT=str(profiler))
+        env.pop("TORRPLAY_PROFILER_TOKEN_FILE", None)
+        command = ["pwsh", "-NoProfile", "-File", str(directory / "start.ps1"),
+                   *arguments(api, root / "data")]
+        with subprocess.Popen(command, env=env) as launcher:
+            try:
+                status, _ = wait_for(api, "/readyz")
+                assert status == 200 and launcher.poll() is None
+                tokens = list(root.glob("torrplay-profiler-*"))
+                assert len(tokens) == 1, "expected a single launcher token"
+                token = tokens[0]
+                pid = verify(api, profiler, token, target, memory, binary, pprof, symbolizer)
+                # Stop only the verified child. The launcher must observe its
+                # exit and remove the token itself. SCM tests cover graceful stop.
+                subprocess.run(["pwsh", "-NoProfile", "-Command", """
+                    $ErrorActionPreference = 'Stop'
+                    $child = Get-CimInstance Win32_Process -Filter "ProcessId = $env:CAPTURE_PID"
+                    if ($child.ParentProcessId -ne [int]$env:LAUNCHER_PID -or
+                        $child.ExecutablePath -ne $env:ARCHIVE_BINARY) {
+                        throw 'Capture did not come from the archived server'
+                    }
+                    Stop-Process -Id $child.ProcessId -Force
+                """], env=dict(os.environ, CAPTURE_PID=str(pid), LAUNCHER_PID=str(launcher.pid),
+                               ARCHIVE_BINARY=str(binary)), check=True, timeout=15)
+                launcher.wait(timeout=15)
+                assert not token.exists(), "launcher left the token behind"
+                assert_closed(profiler)
+                assert_closed(api)
+            finally:
+                if launcher.poll() is None:
+                    try:
+                        subprocess.run(["taskkill", "/PID", str(launcher.pid), "/T", "/F"],
+                                       check=True, timeout=15)
+                    finally:
+                        if launcher.poll() is None:
+                            launcher.kill()
+
+
 def adb(*args, **kwargs):
     return subprocess.run(["adb", *args], check=True, timeout=15, **kwargs)
 
@@ -344,6 +388,7 @@ def main():
         command.add_argument("binary", type=Path)
         if mode == "launch":
             command.add_argument("--arch", choices=("arm64", "x86_64"))
+    commands.add_parser("windows-archive").add_argument("directory", type=Path)
     check = commands.add_parser("verify")
     check.add_argument("api", type=int)
     check.add_argument("profiler", type=int)
@@ -353,6 +398,8 @@ def main():
     if args.mode == "verify":
         print(verify(args.api, args.profiler, args.token_file, args.target, args.memory,
                      args.binary, args.pprof, args.symbolizer))
+    elif args.mode == "windows-archive":
+        windows_archive(args.directory, args.target, args.memory, args.pprof, args.symbolizer)
     elif args.mode == "launch":
         launch(args.binary, args.target, args.memory, args.pprof, args.symbolizer, args.arch)
     else:
