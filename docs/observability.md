@@ -307,7 +307,12 @@ The profile reports unscaled bytes from sampled live Rust allocations.
 Each thread samples when it crosses 64 KiB of allocations. Large allocations
 are more likely to be sampled. The pprof comment and the bundle's
 `sampling` object distinguish cumulative drops from full stacks.
-`dropped_since_startup` counts samples rejected by a full bucket.
+`live_samples` counts occupied slots in this snapshot. `capacity` is
+4,096 slots divided into 256 buckets of 16. `dropped_since_startup`
+counts samples rejected by a full bucket, even if other buckets had room.
+Freeing a slot later cannot restore a lost sample. Compare drop deltas
+within one run. Occupancy alone cannot tell you what fraction of the heap
+was sampled.
 `possibly_truncated_live_stacks` counts live stacks reaching `max_frames`
 (16). Even with zero drops, an older caller may be missing.
 
@@ -318,7 +323,7 @@ symbols, such as the matching PDB on Windows or dSYM on macOS.
 
 For the accompanying diagnostics, request `GET /debug/pprof/bundle` with
 the same authorization header. Save the response as `profile.zip`. It
-contains `heap.pb.gz` and `metadata.json` and is capped at 393 KiB. The
+contains `heap.pb.gz` and `metadata.json` and is capped at 3,337 KiB. The
 metadata includes the process and run IDs, version, loaded build ID, build
 target, capture time, sampling period, cache charges, and platform memory
 measurements. An unavailable OS measurement is JSON null. A bundle
@@ -326,6 +331,26 @@ request returns HTTP 503 when the cache is starting or busy. Cache totals
 are capacity charges. They include reservations and heap buffers, with
 retained and teardown charges shown separately as subsets. The heap-backed
 piece cache reports zero mapped cache bytes.
+
+The bundle's `allocator` object reports glibc counters on GNU/Linux when
+`mallinfo2` is available (glibc 2.33 or newer). Other platforms and older
+glibc return `null`. The source is `glibc_mallinfo2`. These are process-wide
+allocator observations, including native code using glibc. Another
+allocator can bypass glibc entirely.
+
+| Field | Interpretation |
+| --- | --- |
+| `arena_bytes` | Total storage managed in all arenas, including arenas backed by mappings. |
+| `arena_in_use_bytes` | Arena storage outside free lists, including overhead and freed chunks still held in thread caches (tcache). |
+| `arena_free_bytes` | Space glibc counts as free in arenas. Fragmentation can prevent returning it to the OS. |
+| `mmap_bytes`, `mmap_count` | Bytes and count of allocations mapped directly by glibc outside arenas. Excludes unrelated file mappings and other direct users of mmap. |
+| `main_arena_top_bytes` | Size of the main arena's top free chunk (`keepcost`), an idealized release estimate before alignment and retention policies. It is already part of free arena space. |
+
+Arena totals equal in-use plus free arena bytes. These counters describe
+allocator space, including virtual pages that may never have been touched
+or may have been reclaimed. Compare them with RSS separately. Arenas are
+read sequentially, and samples, cache charges and OS counters are taken at
+slightly different times. Capture scratch allocations can be visible too.
 
 One request owns the capture slot through delivery. Another
 capture returns HTTP 503. The capture deadline is one second and the

@@ -49,7 +49,7 @@ type Observe = fn(&[u64], bool, &AtomicBool, Instant) -> io::Result<NativeObserv
 
 struct NativeObservation {
     mappings: Vec<Mapping>,
-    memory: serde_json::Value,
+    memory: platform::Memory,
 }
 
 fn observe(
@@ -64,7 +64,7 @@ fn observe(
     let memory = if bundle {
         platform::memory()
     } else {
-        serde_json::Value::Null
+        platform::Memory::default()
     };
     collector::check_capture(cancelled, deadline)?;
     Ok(NativeObservation { mappings, memory })
@@ -521,7 +521,7 @@ async fn capture_report(
             collector::without_sampling(|| {
                 collector::check_capture(&preparation_cancelled, deadline)?;
                 // Keep the bounded tracker copy off the async connection stack.
-                let snapshot = Box::new(collector::snapshot()?);
+                let snapshot = collector::snapshot()?;
                 let captured = SystemTime::now();
                 let cache = bundle
                     .then(|| {
@@ -693,6 +693,7 @@ mod tests {
         Ok(crate::profile::HeapCapture {
             bytes: vec![b'x'; REPORT],
             build_id: Some("test-id".to_owned()),
+            live: 3,
             dropped: 7,
             possibly_truncated: 2,
         })
@@ -706,7 +707,10 @@ mod tests {
     ) -> io::Result<NativeObservation> {
         Ok(NativeObservation {
             mappings: Vec::new(),
-            memory: serde_json::json!({}),
+            memory: platform::Memory {
+                os: serde_json::json!({}),
+                ..Default::default()
+            },
         })
     }
 
@@ -957,6 +961,9 @@ mod tests {
         assert_eq!(metadata["cache"]["usage_bytes"], 16384);
         assert!(metadata["captured_unix_ms"].is_u64());
         assert!(metadata["os_memory"].is_object());
+        assert_eq!(metadata.get("allocator"), Some(&serde_json::Value::Null));
+        assert_eq!(metadata["sampling"]["live_samples"], 3);
+        assert_eq!(metadata["sampling"]["capacity"], 4096);
         listener.close().await.unwrap();
     }
 

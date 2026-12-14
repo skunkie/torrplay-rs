@@ -127,11 +127,36 @@ Mappings
                         with self.assertRaises(AssertionError):
                             symbolize(*args)
 
+    def test_diagnostics_match_raw_samples_and_arena_totals(self):
+        heap = gzip.compress(bytes.fromhex("12 00 48 c0 84 3d"))
+        sampling = dict(capacity=4096, live_samples=1, dropped_since_startup=23,
+                        possibly_truncated_live_stacks=1)
+        allocator = dict(source="glibc_mallinfo2", arena_bytes=100, arena_in_use_bytes=80,
+                         arena_free_bytes=20, mmap_bytes=200, mmap_count=1, main_arena_top_bytes=10)
+        metadata = dict(target="aarch64-unknown-linux-gnu", captured_unix_ms=1,
+                        allocator=allocator, sampling=sampling)
+        check_listener.verify_diagnostics(metadata, heap)
+        for field, value in (("arena_bytes", 300), ("main_arena_top_bytes", 21)):
+            with patch.dict(allocator, {field: value}), self.assertRaises(AssertionError):
+                check_listener.verify_diagnostics(metadata, heap)
+        with patch.dict(sampling, live_samples=2), self.assertRaisesRegex(AssertionError, "occupancy"):
+            check_listener.verify_diagnostics(metadata, heap)
+        with patch.dict(metadata, allocator=None):
+            with patch("ctypes.CDLL", return_value=object()):
+                check_listener.verify_diagnostics(metadata, heap)
+            with patch("ctypes.CDLL"), self.assertRaisesRegex(AssertionError, "missing glibc"):
+                check_listener.verify_diagnostics(metadata, heap)
+        with patch.dict(metadata, target="aarch64-linux-android"), self.assertRaises(AssertionError):
+            check_listener.verify_diagnostics(metadata, heap)
+
     def test_bundle_rejects_a_different_heap_timestamp(self):
         # Field 9 (time_nanos), value 1,000,000.
         heap = gzip.compress(bytes.fromhex("48 c0 84 3d"))
         metadata = {
             "target": "test-target",
+            "sampling": dict(capacity=4096, live_samples=0, dropped_since_startup=0,
+                             possibly_truncated_live_stacks=0),
+            "allocator": None,
             "os_memory": {"rss_bytes": 1},
             "cache": {"capacity_bytes": 1},
             "process_id": 1,

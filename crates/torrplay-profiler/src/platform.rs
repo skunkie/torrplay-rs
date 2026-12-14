@@ -309,11 +309,14 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
 }
 
 pub(crate) fn sampled_addresses(snapshot: &Tracker) -> Vec<u64> {
-    let mut addresses: Vec<_> = snapshot
-        .live_samples()
-        .flat_map(|sample| sample.frames.into_iter().take_while(|frame| *frame != 0))
-        .map(|address| address.saturating_sub(1).max(1) as u64)
-        .collect();
+    let mut addresses =
+        Vec::with_capacity(crate::collector::CAPACITY * crate::collector::STACK_DEPTH + 1);
+    addresses.extend(
+        snapshot
+            .live_samples()
+            .flat_map(|sample| sample.frames.into_iter().take_while(|frame| *frame != 0))
+            .map(|address| address.saturating_sub(1).max(1) as u64),
+    );
     addresses.push(crate::profile::capture_pprof as *const () as u64);
     addresses.sort_unstable();
     addresses.dedup();
@@ -651,8 +654,87 @@ fn native_mappings(_: &[u64], _: &AtomicBool, _: Instant) -> io::Result<Vec<Mapp
     Ok(Vec::new())
 }
 
+#[cfg(feature = "listener")]
+#[derive(Default)]
+pub(crate) struct Memory {
+    pub os: serde_json::Value,
+    pub allocator: serde_json::Value,
+}
+
+// Only the single native observation worker calls this. mallinfo2 acquires
+// arena locks and can block, so never call it under the tracker lock.
+#[cfg(feature = "listener")]
+pub(crate) fn memory() -> Memory {
+    Memory {
+        os: os_memory(),
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        allocator: glibc::statistics(),
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        allocator: serde_json::Value::Null,
+    }
+}
+
+#[cfg(all(feature = "listener", target_os = "linux", target_env = "gnu"))]
+mod glibc {
+    use serde_json::{Value, json};
+
+    type Mallinfo2 = unsafe extern "C" fn() -> libc::mallinfo2;
+
+    pub(super) fn statistics() -> Value {
+        // Runtime lookup keeps mallinfo2 optional. Other symbols still
+        // determine the minimum glibc version required by the binary.
+        // SAFETY: the symbol name is NUL-terminated, RTLD_DEFAULT searches
+        // the process and glibc stays loaded for its entire lifetime.
+        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mallinfo2".as_ptr()) };
+        if symbol.is_null() {
+            return Value::Null;
+        }
+        // SAFETY: glibc exports mallinfo2 with no parameters and a struct
+        // of ten size_t fields returned by value, as declared by libc.
+        let info = unsafe { std::mem::transmute::<*mut libc::c_void, Mallinfo2>(symbol)() };
+        counters(info)
+    }
+
+    fn counters(info: libc::mallinfo2) -> Value {
+        json!({
+            "source": "glibc_mallinfo2",
+            "arena_bytes": info.arena,
+            "arena_in_use_bytes": info.uordblks,
+            "arena_free_bytes": info.fordblks,
+            "mmap_bytes": info.hblkhd,
+            "mmap_count": info.hblks,
+            "main_arena_top_bytes": info.keepcost,
+        })
+    }
+
+    #[test]
+    fn allocator_fields_preserve_size_t_and_separate_direct_mappings() {
+        let used = usize::MAX / 2;
+        let value = counters(libc::mallinfo2 {
+            arena: used + 42,
+            ordblks: 1,
+            smblks: 2,
+            hblks: 3,
+            hblkhd: 4000,
+            usmblks: 5,
+            fsmblks: 6,
+            uordblks: used,
+            fordblks: 42,
+            keepcost: 7,
+        });
+        assert_eq!(
+            value,
+            json!({
+                "source": "glibc_mallinfo2", "arena_bytes": used + 42,
+                "arena_in_use_bytes": used, "arena_free_bytes": 42,
+                "mmap_bytes": 4000, "mmap_count": 3, "main_arena_top_bytes": 7
+            })
+        );
+    }
+}
+
 #[cfg(all(feature = "listener", any(target_os = "linux", target_os = "android")))]
-pub(crate) fn memory() -> serde_json::Value {
+fn os_memory() -> serde_json::Value {
     use std::io::Read;
 
     fn read(path: &str) -> Option<String> {
@@ -687,7 +769,7 @@ pub(crate) fn memory() -> serde_json::Value {
 }
 
 #[cfg(all(feature = "listener", target_os = "macos"))]
-pub(crate) fn memory() -> serde_json::Value {
+fn os_memory() -> serde_json::Value {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
     // SAFETY: the selected flavor writes an rusage_info_v0 into this buffer.
     let result = unsafe {
@@ -708,7 +790,7 @@ pub(crate) fn memory() -> serde_json::Value {
 }
 
 #[cfg(all(feature = "listener", windows))]
-pub(crate) fn memory() -> serde_json::Value {
+fn os_memory() -> serde_json::Value {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
@@ -737,7 +819,7 @@ pub(crate) fn memory() -> serde_json::Value {
         windows
     ))
 ))]
-pub(crate) fn memory() -> serde_json::Value {
+fn os_memory() -> serde_json::Value {
     serde_json::Value::Null
 }
 

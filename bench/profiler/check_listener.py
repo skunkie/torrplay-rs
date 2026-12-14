@@ -24,7 +24,7 @@ import zipfile
 
 BUNDLE = "/debug/pprof/bundle"
 PROFILE = "/debug/pprof/heap"
-MAX_BUNDLE_BYTES = 393 * 1024
+MAX_BUNDLE_BYTES = 3337 * 1024
 
 
 def get(port, path, token=None):
@@ -55,7 +55,7 @@ def wait_for(port, path, token=None, retry=(503,)):
         time.sleep(0.1)
 
 
-def snapshot_millis(heap):
+def snapshot_millis(heap, sampling=None):
     def varint(data, offset):
         value = 0
         for shift in range(0, 70, 7):
@@ -67,6 +67,7 @@ def snapshot_millis(heap):
         raise ValueError("invalid pprof varint")
 
     data = gzip.decompress(heap)
+    samples = 0
     timestamp = None
     offset = 0
     while offset < len(data):
@@ -77,13 +78,40 @@ def snapshot_millis(heap):
             if field == 9:
                 timestamp = value
         elif wire == 2:
+            if field == 2:
+                samples += 1
             length, offset = varint(data, offset)
             offset += length
         else:
             raise ValueError(f"unexpected pprof wire type {wire}")
     if not timestamp or offset != len(data):
         raise ValueError("missing snapshot time or truncated profile")
+    if sampling is not None:
+        assert sampling["live_samples"] == samples, "pprof sample count differs from occupancy"
     return timestamp // 1_000_000
+
+
+def verify_diagnostics(metadata, heap):
+    sampling = metadata["sampling"]
+    assert sampling["capacity"] == 4096
+    assert 0 <= sampling["possibly_truncated_live_stacks"] <= sampling["live_samples"] <= sampling["capacity"]
+    assert sampling["dropped_since_startup"] >= 0
+    assert len(heap) <= 3328 * 1024
+    assert snapshot_millis(heap, sampling) == metadata["captured_unix_ms"]
+    allocator = metadata["allocator"]
+    if not metadata["target"].endswith("-linux-gnu"):
+        assert allocator is None
+    elif allocator is None:
+        # Local GNU/Linux runners with glibc 2.33+ must report counters.
+        import ctypes
+        assert not hasattr(ctypes.CDLL(None), "mallinfo2"), "missing glibc counters"
+    else:
+        assert allocator["source"] == "glibc_mallinfo2"
+        for key in ("arena_bytes", "arena_in_use_bytes", "arena_free_bytes",
+                    "mmap_bytes", "mmap_count", "main_arena_top_bytes"):
+            assert type(allocator[key]) is int and allocator[key] >= 0, key
+        assert allocator["arena_bytes"] == allocator["arena_in_use_bytes"] + allocator["arena_free_bytes"]
+        assert allocator["main_arena_top_bytes"] <= allocator["arena_free_bytes"]
 
 
 def verify_bundle(body, target, memory):
@@ -91,7 +119,7 @@ def verify_bundle(body, target, memory):
         assert set(bundle.namelist()) == {"heap.pb.gz", "metadata.json"}
         metadata = json.loads(bundle.read("metadata.json"))
         heap = bundle.read("heap.pb.gz")
-        assert snapshot_millis(heap) == metadata["captured_unix_ms"]
+        verify_diagnostics(metadata, heap)
     assert metadata["target"] == target, metadata["target"]
     assert metadata["os_memory"][memory] > 0, metadata["os_memory"]
     assert metadata["cache"]["capacity_bytes"] > 0

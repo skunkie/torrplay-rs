@@ -9,20 +9,26 @@ use std::io;
 use std::io::{Cursor, Write};
 #[cfg(feature = "probe")]
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(any(feature = "probe", test))]
 use std::time::Duration;
 use std::time::Instant;
 
-pub(super) const BUCKETS: usize = 64;
-pub(super) const BUCKET_SIZE: usize = 16;
+const BUCKETS: usize = 256;
+const BUCKET_SIZE: usize = 16;
+pub(super) const CAPACITY: usize = BUCKETS * BUCKET_SIZE;
 pub(super) const STACK_DEPTH: usize = 16;
 #[cfg(any(feature = "probe", test))]
-const REPORT_BYTES: usize = 384 * 1024;
+const REPORT_BYTES: usize = 1280 * 1024;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static TRACKED: Mutex<Tracker> = Mutex::new(Tracker::new());
+static TRACKED: LazyLock<Mutex<Tracker>> = LazyLock::new(|| Mutex::new(Tracker::new()));
+
+// Retain one owner so dropping a snapshot never calls the global allocator
+// and takes the tracker lock, even on a failed or canceled capture.
+static SNAPSHOT: LazyLock<Mutex<Arc<Tracker>>> =
+    LazyLock::new(|| Mutex::new(Arc::new(Tracker::new())));
 
 thread_local! {
     static BYTES_UNTIL_SAMPLE: Cell<usize> = const { Cell::new(crate::SAMPLE_BYTES) };
@@ -44,23 +50,27 @@ impl Sample {
     };
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Tracker {
-    samples: [[Sample; BUCKET_SIZE]; BUCKETS],
+    samples: Box<[[Sample; BUCKET_SIZE]]>,
     dropped: u64,
 }
 
 impl Tracker {
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            samples: [[Sample::EMPTY; BUCKET_SIZE]; BUCKETS],
+            samples: vec![[Sample::EMPTY; BUCKET_SIZE]; BUCKETS].into_boxed_slice(),
             dropped: 0,
         }
     }
 
-    fn bucket(&mut self, address: usize) -> &mut [Sample; BUCKET_SIZE] {
+    fn bucket_index(address: usize) -> usize {
         let hash = (address as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        &mut self.samples[(hash >> 58) as usize]
+        (hash >> (u64::BITS - BUCKETS.ilog2())) as usize
+    }
+
+    fn bucket(&mut self, address: usize) -> &mut [Sample; BUCKET_SIZE] {
+        &mut self.samples[Self::bucket_index(address)]
     }
 
     fn insert(&mut self, sample: Sample) {
@@ -129,6 +139,8 @@ pub struct Allocator;
 // only observes addresses and sizes and never dereferences them.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(all(test, feature = "listener"))]
+        budget::count(layout.size());
         // SAFETY: the caller satisfies GlobalAlloc's layout requirements.
         let pointer = unsafe { System.alloc(layout) };
         record(pointer, layout.size());
@@ -136,6 +148,8 @@ unsafe impl GlobalAlloc for Allocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        #[cfg(all(test, feature = "listener"))]
+        budget::count(layout.size());
         // SAFETY: the caller satisfies GlobalAlloc's layout requirements.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         record(pointer, layout.size());
@@ -151,6 +165,8 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // Remove before System can free and publish this address for reuse.
         let prior = forget(pointer);
+        #[cfg(all(test, feature = "listener"))]
+        budget::count(size);
         // SAFETY: the caller supplies the live allocation, its layout and the
         // requested size under GlobalAlloc's realloc contract.
         let replacement = unsafe { System.realloc(pointer, layout, size) };
@@ -166,6 +182,9 @@ unsafe impl GlobalAlloc for Allocator {
 }
 
 pub fn enable() {
+    // Initialize before activating hooks so the table cannot sample itself.
+    LazyLock::force(&TRACKED);
+    LazyLock::force(&SNAPSHOT);
     ENABLED.store(true, Ordering::Relaxed);
 }
 
@@ -229,7 +248,7 @@ fn record(pointer: *mut u8, bytes: usize) {
 pub fn save_text(path: &Path) -> io::Result<()> {
     without_sampling(|| {
         // File writes are outside the cancellable, memory-only capture step.
-        let mut bytes = [0; REPORT_BYTES];
+        let mut bytes = vec![0; REPORT_BYTES];
         let length = capture(
             &mut bytes,
             &AtomicBool::new(false),
@@ -264,14 +283,19 @@ fn capture(bytes: &mut [u8], cancelled: &AtomicBool, deadline: Instant) -> io::R
     Ok(output.position() as usize)
 }
 
-pub(super) fn snapshot() -> io::Result<Tracker> {
+pub(super) fn snapshot() -> io::Result<Arc<Tracker>> {
     if !enabled() {
-        return Ok(Tracker::new());
+        return Ok(Arc::new(Tracker::new()));
     }
-    TRACKED
-        .try_lock()
-        .map(|tracker| *tracker)
-        .map_err(|_| io::ErrorKind::WouldBlock.into())
+    let mut buffer = SNAPSHOT.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+    // A worker can still hold the previous snapshot after cancellation.
+    let snapshot = Arc::get_mut(&mut buffer).ok_or(io::ErrorKind::WouldBlock)?;
+    {
+        let tracker = TRACKED.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        snapshot.samples.copy_from_slice(&tracker.samples);
+        snapshot.dropped = tracker.dropped;
+    }
+    Ok(Arc::clone(&buffer))
 }
 
 pub(super) fn check_capture(cancelled: &AtomicBool, deadline: Instant) -> io::Result<()> {
@@ -311,17 +335,81 @@ fn read_modules(bytes: &mut [u8]) -> io::Result<usize> {
 mod tests {
     use super::*;
 
+    #[global_allocator]
+    static ALLOCATOR: Allocator = Allocator;
+
+    #[test]
+    fn busy_snapshot_returns_before_the_tracker_is_released() {
+        // Sampling is process-wide. Keep it out of parallel listener tests.
+        const CHILD: &str = "TORRPLAY_TEST_TRACKER_CONTENTION";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "collector::tests::busy_snapshot_returns_before_the_tracker_is_released",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("contention checked"));
+            return;
+        }
+
+        enable();
+        let held = std::sync::Barrier::new(2);
+        let returned = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let guard = tracker();
+                held.wait();
+                // Always release on regression so the test can join and fail.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !returned.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let completed = returned.load(Ordering::Acquire);
+                drop(guard);
+                completed
+            });
+            held.wait();
+            let result = without_sampling(snapshot);
+            returned.store(true, Ordering::Release);
+            assert!(
+                holder.join().unwrap(),
+                "snapshot waited for the tracker lock"
+            );
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        });
+        let first = without_sampling(snapshot).unwrap();
+        let address = Arc::as_ptr(&first);
+        assert_eq!(
+            without_sampling(snapshot).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(first);
+        let next = without_sampling(snapshot).unwrap();
+        assert_eq!(Arc::as_ptr(&next), address);
+        println!("contention checked");
+    }
+
     #[test]
     fn tracking_stays_bounded_and_freed_slots_can_be_reused() {
         let mut tracker = Tracker::new();
-        for address in 1..=BUCKETS * BUCKET_SIZE * 8 {
+        for address in 1..=CAPACITY * 8 {
             tracker.insert(Sample {
                 address,
                 bytes: 64,
                 frames: [address; STACK_DEPTH],
             });
         }
-        assert_eq!(tracker.dropped, (BUCKETS * BUCKET_SIZE * 7) as u64);
+        assert_eq!(tracker.live_samples().count(), 4096);
+        assert_eq!(tracker.dropped, (CAPACITY * 7) as u64);
         assert!(tracker.remove(1).is_some());
         assert!(tracker.remove(1).is_none());
         tracker.insert(Sample {
@@ -330,6 +418,31 @@ mod tests {
             frames: [1; STACK_DEPTH],
         });
         assert_eq!(tracker.remove(1).map(|sample| sample.bytes), Some(128));
+    }
+
+    #[test]
+    fn collisions_count_only_rejections_and_do_not_move_existing_samples() {
+        let mut tracker = Tracker::new();
+        let mut addresses = (1usize..).filter(|&address| Tracker::bucket_index(address) == 0);
+        let first = addresses.next().unwrap();
+        let sample = |address| Sample {
+            address,
+            bytes: 1,
+            frames: [1; STACK_DEPTH],
+        };
+        tracker.insert(sample(first));
+        for address in addresses.by_ref().take(BUCKET_SIZE - 1) {
+            tracker.insert(sample(address));
+        }
+        let rejected = addresses.next().unwrap();
+        tracker.insert(sample(rejected));
+        assert_eq!(tracker.dropped_samples(), 1);
+        assert_eq!(tracker.live_samples().count(), BUCKET_SIZE);
+        assert!(tracker.remove(first).is_some());
+        assert!(tracker.remove(rejected).is_none());
+        tracker.insert(sample(addresses.next().unwrap()));
+        assert_eq!(tracker.live_samples().count(), BUCKET_SIZE);
+        assert_eq!(tracker.dropped_samples(), 1);
     }
 
     #[test]
@@ -353,7 +466,7 @@ mod tests {
                 .kind(),
             io::ErrorKind::WriteZero
         );
-        let mut report = [0; REPORT_BYTES];
+        let mut report = vec![0; REPORT_BYTES];
         tracker
             .write(report.as_mut_slice(), &cancelled, deadline)
             .unwrap();
@@ -427,34 +540,28 @@ mod budget {
         static REQUESTED: Cell<usize> = const { Cell::new(0) };
     }
 
-    struct Meter;
-
-    #[global_allocator]
-    static METER: Meter = Meter;
-
-    // SAFETY: all storage and layouts pass unchanged to System. The
-    // counter is allocation-free and unavailable TLS is ignored at exit.
-    unsafe impl GlobalAlloc for Meter {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let _ =
-                REQUESTED.try_with(|total| total.set(total.get().saturating_add(layout.size())));
-            // SAFETY: forwarded from the GlobalAlloc caller.
-            unsafe { System.alloc(layout) }
-        }
-
-        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-            // SAFETY: the matching allocation was made by System.
-            unsafe { System.dealloc(pointer, layout) }
-        }
+    pub(super) fn count(bytes: usize) {
+        let _ = REQUESTED.try_with(|total| total.set(total.get().saturating_add(bytes)));
     }
 
     #[test]
     fn full_tracker_and_bundle_stay_within_capture_heap_budget() -> io::Result<()> {
+        // A table-sized stack temporary cannot fit on this worker.
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(measure_capture)?
+            .join()
+            .unwrap()
+    }
+
+    fn measure_capture() -> io::Result<()> {
         let mut tracker = Tracker::new();
         for (i, sample) in tracker.samples.iter_mut().flatten().enumerate() {
             sample.address = i + 1;
             sample.bytes = crate::SAMPLE_BYTES;
-            sample.frames = std::array::from_fn(|j| 0x1000 + (i * STACK_DEPTH + j) * 4);
+            sample.frames = std::array::from_fn(|j| {
+                (i * STACK_DEPTH + j + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize)
+            });
         }
         let cancelled = AtomicBool::new(false);
         let context = report::Context {
@@ -469,11 +576,15 @@ mod budget {
                     sample.frames = [0x1000; STACK_DEPTH];
                 }
             }
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 1 });
             let captured = SystemTime::now();
             REQUESTED.set(0);
-            let snapshot = Box::new(tracker);
+            let snapshot = tracker.clone();
             let addresses = platform::sampled_addresses(&snapshot);
+            if !shared_stack {
+                assert!(addresses.len() >= CAPACITY * STACK_DEPTH);
+            }
             let observation = platform::mappings(&addresses, &cancelled, deadline)?;
             drop(observation);
             let memory = platform::memory();
@@ -481,27 +592,27 @@ mod budget {
                 "mapped_bytes": 0, "teardown_bytes": 0, "retained_bytes": 0, "capacity_bytes": 100});
             let mappings: Vec<_> = (0..128)
                 .map(|index| platform::Mapping {
-                    start: 0x1000 + index * 512,
-                    end: 0x1000 + (index + 1) * 512,
+                    start: index * (u64::MAX / 128),
+                    end: (index + 1) * (u64::MAX / 128),
                     offset: 0,
                     path: "x".repeat(path_length),
                     build_id: "a".repeat(128),
                 })
                 .collect();
-            let heap = profile::capture(&snapshot, &mappings, captured, &cancelled, deadline);
-            if path_length == 4096 && !shared_stack {
-                assert!(matches!(heap, Err(error) if error.kind() == io::ErrorKind::WriteZero));
-            } else {
-                let heap = heap?;
-                assert_eq!(heap.possibly_truncated, 1024);
-                let bytes = report::bundle(
-                    heap, &context, cache, memory, captured, &cancelled, deadline,
-                )?;
-                assert!(bytes.len() <= 393 * 1024);
-            }
+            let heap = profile::capture(&snapshot, &mappings, captured, &cancelled, deadline)?;
+            assert_eq!(heap.live, CAPACITY);
+            assert_eq!(heap.possibly_truncated, CAPACITY);
+            let bytes = report::bundle(
+                heap, &context, cache, memory, captured, &cancelled, deadline,
+            )?;
+            assert!(bytes.len() <= 3337 * 1024);
             let total = REQUESTED.get();
-            eprintln!("capture with {path_length}-byte paths requested {total} bytes");
-            assert!((1024 * 1024..=8 * 1024 * 1024).contains(&total));
+            eprintln!(
+                "capture with {path_length}-byte paths requested {total} bytes, {} bytes zipped in {:?}",
+                bytes.len(),
+                start.elapsed()
+            );
+            assert!((1024 * 1024..=16 * 1024 * 1024).contains(&total));
         }
         Ok(())
     }

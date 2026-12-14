@@ -17,12 +17,15 @@ import verify_pprof
 
 class VerifyCaptureTest(unittest.TestCase):
     def test_diversity_uses_exported_addresses_and_rejects_aliases(self):
-        samples = "".join(f" 1 65536: 1 {i}\n" for i in range(1, 33))
+        samples = "".join(f" 1 65536: 1 {i}\n" for i in range(1, 33)) * 128
         locations = "".join(f"{i}: {hex(i)} M=1\n" for i in range(1, 33))
         profile = Path("over-limit.pb.gz")
         with patch("verify_pprof.subprocess.check_output", return_value=samples + locations) as raw:
             self.assertEqual(verify_pprof.verify_diversity("pprof", profile), 32)
             self.assertEqual(raw.call_args.args[0], ["pprof", "-raw", "-symbolize=none", profile])
+            raw.return_value = samples[:len(samples) // 4] + locations
+            with self.assertRaisesRegex(AssertionError, "stress occupancy"):
+                verify_pprof.verify_diversity("pprof", profile)
             raw.return_value = samples + locations.replace("0x20 ", "0x1 ")
             with self.assertRaisesRegex(AssertionError, "found 31"):
                 verify_pprof.verify_diversity("pprof", profile)

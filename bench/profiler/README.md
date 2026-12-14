@@ -128,39 +128,38 @@ allocation tracking and report generation. Build the probe with
 `--features bounded` to exercise TorrPlay's in-tree system allocator
 wrapper with fixed tracking and report budgets. Set
 `TORRPLAY_SPIKE_BOUNDED_DISABLED=1` to run the same executable without
-tracking, or `TORRPLAY_SPIKE_BOUNDED_STRESS=1` to hold 2,048 sampled
-allocations across four threads and take an over-limit snapshot.
+tracking, or `TORRPLAY_SPIKE_BOUNDED_STRESS=1` to hold 8,192 allocations
+of 64 KiB each (512 MiB) across four threads and take an over-limit
+snapshot.
 The stress probe also captures a deep stack before saturation, then uses
 different recursive call paths and keeps allocating during capture.
 The `bounded` feature alone writes text profiles. For pprof verification,
 build with `--features bounded-pprof` as shown in
 [Standard pprof export](#standard-pprof-export).
 The verifier reads the exported pprof file with `-raw -symbolize=none`,
-requires at least 32 distinct address sequences and checks the separate
-drop and possible truncation counts.
+requires 95% to 100% occupancy by the stress allocations and at least
+32 distinct address sequences, and checks the separate drop and possible
+truncation counts.
 
-The collector allocates 1,024 fixed tracking slots across 64 buckets.
+The collector allocates 4,096 fixed tracking slots across 256 buckets.
 Each slot records up to 16 instruction addresses. A full bucket drops
 new samples and increments the count reported in subsequent snapshots.
 The count is cumulative. Each thread samples at a byte interval, so
 the report contains bytes of the observed live samples. It does not
 estimate the full heap.
 
-Capture copies the fixed table and encodes it into a 384 KiB buffer.
+Capture copies the fixed table and encodes it into a 1,280 KiB text buffer.
 Overflow returns an error before the report is written. On a 64-bit
-target the table and its snapshot copy each use about 144 KiB.
+target the table and its reusable snapshot buffer each use about 576 KiB
+while sampling is enabled.
 Linux captures include process mappings in a separate file capped at
 128 KiB. Profiles are plain text with raw instruction addresses, which
 can be resolved offline using the mapping and the matching binary. On
 Windows and macOS, use the pprof export below to obtain load mappings.
 
-On Linux ARM64 the known 64 MiB allocation resolved to its Rust stack and
-disappeared after free. The four-thread stress run produced 1,024 live
-samples, reported 1,024 drops, and produced a 99,349-byte report. The next
-snapshot had no live samples. Unit tests passed for tracking overflow,
-slot reuse, and report-buffer overflow. Cross-compilation checks passed
-on Linux x64, macOS Intel and Apple Silicon, Windows MSVC x64 and ARM64,
-and Android ARM64.
+Check the known 64 MiB allocation before and after free. In the stress
+report, expect a positive drop count and up to 4,096 live samples.
+Allocations continue during capture, so drop counts can vary.
 
 Native stack capture and offline symbolization passed for the probe on
 Windows ARM64 and on the Android x64 emulator. Android ARM64 runtime
@@ -212,10 +211,10 @@ The profiler crate's all-feature tests meter cumulative heap allocations
 for a full snapshot, native observations, synthetic mappings, pprof
 encoding and ZIP bundling. Ignoring frees gives an upper bound on peak
 live bytes in each measured case. The [ADR](../../docs/adr/0019-heap-profiling.md#collection-and-resource-limits)
-defines the 8 MiB budget and exclusions.
+defines the 16 MiB budget and exclusions.
 
-The encoder bounds the protobuf buffer at 768 KiB and the compressed
-buffer at 384 KiB. It stores at most 16,384 frame addresses and 128
+The encoder bounds the protobuf buffer at 3,200 KiB and the compressed
+buffer at 3,328 KiB. It stores at most 65,536 frame addresses and 128
 executable mappings. It checks cancellation and the capture deadline
 during encoding and compression. A skipped or failed encoding produces
 no pprof file. The compressor uses its own scratch storage separately

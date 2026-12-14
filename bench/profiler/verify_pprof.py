@@ -15,6 +15,9 @@ def verify_diversity(pprof, profile):
     addresses = dict(re.findall(r"(?m)^[ \t]*(\d+): (0x[0-9a-f]+) ", raw))
     # Resolve location IDs so duplicate locations cannot inflate diversity.
     rows = re.findall(r"(?m)^[ \t]*1[ \t]+65536: ([0-9 ]+)$", raw)
+    # A full bucket can reject a sample while another still has room.
+    # Require near-capacity coverage under the four-thread workload.
+    assert 3892 <= len(rows) <= 4096, f"unexpected stress occupancy: {len(rows)}"
     stacks = {tuple(addresses[location] for location in row.split()) for row in rows}
     assert len(stacks) >= 32, f"expected diverse live allocation stacks, found {len(stacks)}"
     return len(stacks)
@@ -41,7 +44,7 @@ def main():
     assert re.search(r"Dropped samples since startup: [1-9]\d*", overflow), overflow
     assert re.search(r"Possibly truncated live stacks at 16 frames: [1-9]\d*", overflow), overflow
     profile = capture / "over-limit.pb.gz"
-    assert profile.stat().st_size <= 384 * 1024
+    assert profile.stat().st_size <= 3328 * 1024
     count = verify_diversity(pprof, profile)
     print(f"pprof resolved the 64 MiB sample, observed its release and verified {count} stress stacks")
 

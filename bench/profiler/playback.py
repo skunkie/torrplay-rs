@@ -19,7 +19,7 @@ import time
 import zipfile
 
 import churn
-from check_listener import snapshot_millis, symbolize
+from check_listener import symbolize, verify_diagnostics
 
 
 def run(*args, **kwargs):
@@ -211,7 +211,7 @@ def verify_bundles(directory, binary, expected_pid):
             heap = bundle.read("heap.pb.gz")
         assert metadata["build_id"], phase
         assert metadata["process_id"] == expected_pid, f"{phase} bundle came from another process"
-        assert snapshot_millis(heap) == metadata["captured_unix_ms"], phase
+        verify_diagnostics(metadata, heap)
         assert metadata["os_memory"]["rss_bytes"] > 0, phase
         cache = metadata["cache"]
         assert cache["usage_bytes"] == sum(

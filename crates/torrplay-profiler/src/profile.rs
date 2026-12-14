@@ -13,12 +13,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-use super::collector::{self, BUCKET_SIZE, BUCKETS, STACK_DEPTH, Tracker};
+use super::collector::{self, CAPACITY, STACK_DEPTH, Tracker};
 use super::platform::{self, Mapping};
 
-const PROTO_BYTES: usize = 768 * 1024;
-pub const GZIP_BYTES: usize = 384 * 1024;
-const LOCATION_LIMIT: usize = BUCKETS * BUCKET_SIZE * STACK_DEPTH;
+// At most 11 bytes per frame reference, 27 per distinct mapped location,
+// 16 more per sample and 128 mapping records with 4096-byte paths and
+// 128-byte identifiers. Leave headroom for incompressible DEFLATE blocks.
+const PROTO_BYTES: usize = 3200 * 1024;
+pub const GZIP_BYTES: usize = 3328 * 1024;
+const LOCATION_LIMIT: usize = CAPACITY * STACK_DEPTH;
 const COUNT: u64 = 1;
 const BYTES: u64 = 2;
 const LIVE_OBJECTS: u64 = 3;
@@ -49,6 +52,8 @@ pub(crate) struct HeapCapture {
     #[cfg(feature = "listener")]
     pub build_id: Option<String>,
     #[cfg(feature = "listener")]
+    pub live: usize,
+    #[cfg(feature = "listener")]
     pub dropped: u64,
     #[cfg(feature = "listener")]
     pub possibly_truncated: usize,
@@ -63,14 +68,24 @@ pub(crate) fn capture(
 ) -> io::Result<HeapCapture> {
     collector::without_sampling(|| {
         collector::check_capture(cancelled, deadline)?;
-        let mut proto = vec![0; PROTO_BYTES];
-        let mut gzip = vec![0; GZIP_BYTES];
+        // Size scratch space for the snapshot, not the maximum, to avoid
+        // distorting allocator observations on subsequent requests.
+        let live = snapshot.live_samples().count();
+        let mapping_bytes: usize = mappings
+            .iter()
+            .map(|m| m.path.len() + m.build_id.len() + 64)
+            .sum();
+        let bound = 1024 + live * (38 * STACK_DEPTH + 16) + mapping_bytes;
+        let mut proto = vec![0; bound.min(PROTO_BYTES)];
+        let mut gzip = vec![0; (bound + bound / 32 + 1024).min(GZIP_BYTES)];
         let length = encode(
             snapshot, mappings, captured, &mut proto, &mut gzip, cancelled, deadline,
         )?;
         gzip.truncate(length);
         Ok(HeapCapture {
             bytes: gzip,
+            #[cfg(feature = "listener")]
+            live,
             #[cfg(feature = "listener")]
             dropped: snapshot.dropped_samples(),
             #[cfg(feature = "listener")]

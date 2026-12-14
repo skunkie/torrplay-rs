@@ -25,7 +25,7 @@ pub(crate) fn bundle(
     heap: crate::profile::HeapCapture,
     context: &Context,
     cache: serde_json::Value,
-    memory: serde_json::Value,
+    memory: crate::platform::Memory,
     captured: SystemTime,
     cancelled: &AtomicBool,
     deadline: Instant,
@@ -43,11 +43,14 @@ pub(crate) fn bundle(
             "period_bytes": crate::SAMPLE_BYTES,
             "values": "observed_live_samples",
             "max_frames": crate::collector::STACK_DEPTH,
+            "live_samples": heap.live,
+            "capacity": crate::collector::CAPACITY,
             "dropped_since_startup": heap.dropped,
             "possibly_truncated_live_stacks": heap.possibly_truncated,
         },
         "cache": cache,
-        "os_memory": memory,
+        "os_memory": memory.os,
+        "allocator": memory.allocator,
     });
     check_capture(cancelled, deadline)?;
     let mut encoded = [0; METADATA_BYTES];
@@ -58,7 +61,7 @@ pub(crate) fn bundle(
             .map_or_else(|| io::Error::other(error), io::Error::from)
     })?;
     let metadata_length = json.position() as usize;
-    let mut output = vec![0; REPORT_BYTES];
+    let mut output = vec![0; (heap.bytes.len() + metadata_length + 1024).min(REPORT_BYTES)];
     let mut report = zip::ZipWriter::new(Cursor::new(output.as_mut_slice()));
     let stored =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);

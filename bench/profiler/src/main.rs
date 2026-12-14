@@ -153,7 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    let blocks: Vec<_> = (0..512).map(|path| deep_allocation(path, 24)).collect();
+                    let blocks: Vec<_> = (0..2048).map(|path| deep_allocation(path, 24)).collect();
                     barrier.wait();
                     let mut path = 0;
                     while !stop.load(Ordering::Acquire) {
