@@ -492,7 +492,7 @@ impl<'a> ProfilerBundles<'a> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             anyhow::ensure!(
-                bytes.len() + chunk.len() <= 393 * 1024,
+                bytes.len() + chunk.len() <= 3337 * 1024,
                 "profile bundle exceeds the limit"
             );
             bytes.extend_from_slice(&chunk);

@@ -81,17 +81,32 @@ unwinding stops at the limit.
 
 | Resource | Limit |
 | --- | --- |
-| Live tracker | 64 buckets of 16 entries, 16 frames each, about 144 KiB on 64-bit targets |
-| Snapshot | One table copy and up to 16,384 frame addresses plus the profiler address |
+| Live tracker | 256 buckets of 16 entries, 16 frames each, about 576 KiB on 64-bit targets |
+| Snapshot | One table copy and up to 65,536 frame addresses plus the profiler address |
 | Native mappings | 128 executable ranges, 4,096 UTF-8 bytes per path, 1,024 loaded modules on Windows |
-| Encoding | 768 KiB protobuf, 384 KiB gzip, 8 KiB metadata, 393 KiB ZIP |
-| Capture heap budget | 8 MiB per capture, including scratch storage |
+| Encoding | 3,200 KiB protobuf, 3,328 KiB gzip, 8 KiB metadata, 3,337 KiB ZIP |
+| Capture heap budget | 16 MiB per capture, including scratch storage |
 | Connections | 16 concurrent, 8 KiB HTTP read buffer, five seconds to read headers |
 | Capture | One second from slot acquisition through preparation, OS observation and encoding |
 | Delivery | 30 seconds total, including response headers |
 | Listener close | Two seconds total to join connections and report workers |
 
-Enforce the heap budget through bounded inputs, fixed buffers and
+Use 4,096 slots to leave headroom for busy caches without extending the
+16-entry scan on each free. Distribute addresses by the high eight bits
+of the multiplicative hash. Before enabling sampling, allocate the table
+and one reusable snapshot buffer on the heap (576 KiB each on 64-bit
+targets). Return busy if the previous capture still holds the buffer or
+the tracker lock is unavailable. Copy only entries and the cumulative
+drop count under that lock. Keep the buffer allocated between captures
+so cleanup never reenters the tracker through deallocation.
+
+Allow up to 11 bytes per frame reference and 27 per distinct mapped
+location, 16 more per sample, 64 bytes of overhead per mapping plus
+its path and up to 128 identifier bytes, and 1 KiB for remaining fields.
+Size buffers for the actual sample and mapping counts within the caps.
+Reserve space for incompressible gzip output and stored ZIP entries.
+
+Enforce the heap budget through bounded inputs, capped buffers and
 allocation regression checks for the pinned dependencies. Count the
 snapshot, address and location tables, module names and identifiers,
 OS and cache metadata, compressor and ZIP workspace and final report.
@@ -124,6 +139,25 @@ still running. The close deadline starts when the application joins the
 listener. Signal cancellation at the beginning of application shutdown.
 Return a shutdown error on timeout.
 
+### Allocator observation
+
+On GNU/Linux, resolve glibc's `mallinfo2` dynamically at capture time.
+It was introduced in glibc 2.33 and returns ten native `size_t` fields by
+value. Use the libc binding's layout and avoid a required symbol version
+or the older 32-bit `mallinfo` counters. A missing symbol or unsupported
+platform produces an explicit JSON null for `allocator`. Only bundles
+request this observation. Keep it on the same isolated native worker as
+the OS counters, outside allocator hooks and tracker locks. The call can
+wait for glibc arena locks. It shares the native observation permit,
+deadline and shutdown rules above.
+
+The [glibc implementation](https://codebrowser.dev/glibc/glibc/malloc/malloc.c.html#5328)
+walks arenas one at a time. Report total, in-use and free arena bytes,
+direct mmap bytes and count, and the main arena's top chunk separately.
+Thread caches can count as in use and fragmentation can keep free space
+resident. None of these figures establishes live ownership or predicts
+RSS reclamation. See [counter semantics](../observability.md#heap-profiling).
+
 ### Export
 
 Export live allocation stacks as a [pprof heap profile][pprof], using
@@ -134,10 +168,15 @@ report limits during pprof encoding.
 Serve the raw profile at `GET /debug/pprof/heap`. Offer the profile and
 diagnostic context at `GET /debug/pprof/bundle` as a single ZIP containing
 `heap.pb.gz` and `metadata.json`. Both routes share the bearer token, capture
-slot, and timeouts. Cap the raw profile at 384 KiB and the bundle at 393 KiB.
+slot, and timeouts. Cap the raw profile at 3,328 KiB and the bundle at
+3,337 KiB.
 
 Each bundle identifies the process, build, target, capture time, and
-sampling configuration. Include cache charges for reservations and heap
+sampling configuration. Report `sampling.live_samples`, `sampling.capacity`
+and cumulative `sampling.dropped_since_startup` from the same snapshot as
+the profile. Occupancy measures occupied slots, not the percentage of live
+bytes represented. A later free cannot recover a rejected sample.
+Include cache charges for reservations and heap
 buffers, including buffers retained for reuse or awaiting teardown. Report
 zero mapped cache bytes for the heap-backed cache. Pair those charges with
 the OS measurements available on the target. Use RSS and mapping residency on
@@ -232,7 +271,11 @@ For the heap budget, count cumulative Rust allocation requests without
 subtracting frees on an isolated test thread. This overestimates peak
 live bytes for the measured path. Exercise a full tracker and mapping
 table, including maximum-length paths, successful ZIP generation and
-explicit overflow.
+explicit overflow. Verify the exported sample count against live occupancy
+and test collisions while other buckets are empty. For glibc, compare
+arena totals with the sum of per-heap `malloc_info` system sizes while
+multiple allocating threads hold their blocks at a barrier. Check null
+allocator data on other platforms and when the symbol is unavailable.
 
 Verify that shutdown completes within its bound and the encoder exits when
 shutdown begins during capture. With an injected stalled OS observation,
