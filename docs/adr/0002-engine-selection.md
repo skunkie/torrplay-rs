@@ -499,10 +499,11 @@ number of rounds and fails when nothing is evictable.
 details. The fork adds the per-torrent upload switch (P2), which also keeps
 peers of a torrent that does not upload choked, and a memory torrent then
 announces no piece and refuses requests (PEER-01). Reconnecting after an
-eviction cost about a millisecond on loopback once `TCP_NODELAY` was set,
-so the patch to keep peers while idle (P5) is not needed; without
-`TCP_NODELAY`, which librqbit never sets, small messages waited about
-40 ms for delayed acknowledgments, a candidate patch for E6.
+eviction cost about a millisecond on loopback with `TCP_NODELAY`. The
+spike therefore set aside the proposal to keep idle peers connected
+(P5). [Milestone 5 benchmarks](#idle-peer-recovery) later led to P8.
+Without `TCP_NODELAY`, small messages waited about 40 ms for delayed
+acknowledgments. The [socket change remains deferred](#deferred-peer-socket-change).
 
 ### E5: readers without blocking permits
 
@@ -660,10 +661,13 @@ The baseline through `64fb1c38` has 35 commits on upstream
 | `eee77015` | Fix | Rebind the DHT UDP socket after a macOS receive returns `EADDRNOTAVAIL`. A regression test verifies that an active peer search sends a fresh query and receives its reply after the rebind |
 | `64fb1c38` | Fix | Log individual DHT receive failures at debug level and warn once when recovery requires repeated retries, with a regression test for the warning threshold and backoff reset |
 
-Keeping peers while idle, once thought unneeded as P5, became P8. The
-milestone 5 benchmark found that a torrent without streams lost its peers
-to idle timeouts and that its first stream waited seconds for librqbit's
-reconnect backoff.
+#### Idle peer recovery
+
+The milestone 5 benchmark found that a torrent without streams lost its
+peers to idle timeouts. Its first stream then waited seconds for librqbit's
+reconnect backoff. P8 revisited the earlier P5 proposal by applying the
+torrent's keep-alive interval and allowing immediate reconnection when
+a stream needs data.
 
 #### Tracker patch
 
@@ -675,11 +679,53 @@ of regular HTTP announces. It keeps the initial-check flag set until the
 torrent state lock is held, closing the start-during-check race described
 in E3. See [Settings](../lifecycle.md#settings) for current tracker behavior.
 
-#### Remaining patch candidate
+#### Peer retention and diagnostics
 
-Setting `TCP_NODELAY` on peer sockets remains a candidate. It cut the time
-to first byte after a reconnect from about 43 ms to about 1 ms on loopback
-(ADR 3).
+The fork exposes nonblocking peer table statistics for the optional
+[heap profiler](../observability.md#capture-a-heap-profile). It screens
+discovered and advertised destinations against the session's address
+policy before retaining them for outgoing connections. A closed incoming
+connection without a listening address is removed after releasing its
+inflight work. When the listening port differs from the source port,
+the fork records the advertised destination under its own address at
+disconnect. If an IPv4 peer advertises an IPv6 alternative in an IPv4-only
+session, the fork checks the incoming IPv4 address with the advertised
+port against the same address and port policies.
+Discovery during an incoming connection preserves the first outgoing
+attempt for a later announcement. When uploads are disabled, repeated
+announcements leave deferred peers idle. Opening an unfinished stream,
+selecting missing files, or evicting pieces can wake them again.
+After acquiring a connection permit, a worker checks demand and claims
+the queued address under the same lock. An incoming connection can take
+over the address while an outgoing retry sleeps. If that retry expires
+during the takeover, an incoming failure with outstanding demand queues
+the address again. While demand persists, an eviction scan preserves
+pending backoff on incoming failure. An explicit reconnect can reset it.
+Once demand ends, an eviction can wake the deferred peer even if the
+old timer is still asleep. Superseded timers cannot bypass a newer backoff.
+A closing seed stays live until its task exits and releases its
+outstanding work. At that point the fork checks
+whether a stream or eviction needs the seed again. It compares reconnect
+scans completed before teardown with scans started by the time it records
+the destination. This also catches a scan that already passed that address
+when teardown began. Peer concurrency limits do not bound the discovery
+queue or the number of outstanding retry timers.
+
+#### Deferred peer socket change
+
+The fork keeps the default TCP settings for outgoing peer connections.
+The delay observed after eviction in [ADR 3](0003-peer-behavior-for-evicted-pieces.md#spike-findings)
+also occurs during initial playback. On Linux ARM64 loopback, peer traces
+showed roughly 40 ms waits before the first block and sometimes again
+while downloading the first piece. Both main and the peer retention build
+showed slow starts. The cause of the difference in frequency is unresolved.
+
+In a controlled experiment, enabling `TCP_NODELAY` on TorrPlay's outgoing
+connection to the seed reduced median HTTP time to first byte from about
+52 ms to 8 ms. Enabling it only on the seed left the median near 50 ms.
+This is consistent with Nagle's algorithm interacting with delayed
+acknowledgments. The experiment used a test-only socket override. Packet
+counts and the tradeoffs on real networks remain unmeasured.
 
 ### Milestone 2 scenarios
 

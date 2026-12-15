@@ -340,3 +340,63 @@ async fn time_to_first_byte(
     );
     Ok(elapsed)
 }
+
+/// Incoming peers with no advertised listening port cannot help recover an
+/// evicted piece. The original seeder must remain available during churn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incoming_churn_preserves_the_seed_for_eviction_recovery() -> anyhow::Result<()> {
+    let spec = catalog::single_small();
+    let meta = spec.metainfo();
+    let seeder = Seeder::start(&spec, &meta.bytes).await?;
+    let leecher = Leecher::start().await?;
+    let addr = leecher_addr(&leecher)?;
+    let memory = MemoryCache::start(4 * MIB);
+    let (handle, cached) = add_in_memory(&leecher, &seeder, &spec, &memory.factory).await?;
+    let result = bounded("recovering pieces under peer churn", async {
+        handle.wait_until_completed().await?;
+        for piece in [10, 17, 24, 31, 38] {
+            while live_stats(&handle)?.snapshot.peer_stats.live != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let churn = async {
+                for _ in 0..64 {
+                    drop(ProbePeer::connect(addr, meta.info_hash).await?);
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let recover = async {
+                assert_eq!(cached.evict(&[piece])?, 1);
+                time_to_first_byte(
+                    &handle,
+                    &spec,
+                    u64::from(piece) * u64::from(spec.piece_length),
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(churn, recover)?;
+            handle.wait_until_completed().await?;
+        }
+        loop {
+            if let librqbit::PeerTableSample::Live(stats) = handle.try_peer_table_stats()
+                && stats.live == 0
+                && stats.connecting == 0
+                && stats.queued == 0
+                // The shard lengths and counters are read independently.
+                && stats.entries as u64 == u64::from(stats.dead) + u64::from(stats.not_needed)
+            {
+                return Ok(stats);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    leecher.session.stop().await;
+    seeder.session.stop().await;
+    memory.shutdown().await?;
+    let stats = result?;
+    assert_eq!(stats.entries, 1);
+    assert_eq!(stats.not_needed, 1);
+    assert_eq!(stats.removed, 320);
+    Ok(())
+}

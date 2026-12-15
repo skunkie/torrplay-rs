@@ -390,6 +390,27 @@ are capacity charges. They include reservations and heap buffers, with
 retained and teardown charges shown separately as subsets. The heap-backed
 piece cache reports zero mapped cache bytes.
 
+The optional `peer_tables` object in `metadata.json` reports live peer
+tables without peer addresses or torrent identifiers. Match each numeric
+row to `columns`. Compare the same `serial` within a run. A new table gets
+a new serial. `entries` counts stored peers. `capacity` sums the entry
+capacities of the table's shards. Each shard reports its current entries
+plus room for growth before it needs to resize or reorganize. This value
+can change without a change in allocated memory. It does not measure
+physical buckets or bytes. `queued` counts peers in that state, while
+`queue_depth` counts pending channel messages and `retry_waits` counts
+sleeping retries. The two `without_address` counts are subsets of the
+corresponding terminal states. Insertion, removal and rejection counts
+are cumulative per table. Repeated rejected announcements count separately.
+In IPv4-only sessions, `rejected_ipv6` counts an unsupported IPv6
+alternative even when the incoming IPv4 address passes the policy checks.
+
+The capture checks at most 128 registered torrents and includes up to 24
+live tables. `registered` includes inactive torrents. Skipping a paused
+torrent does not make the sample incomplete. Busy tables or limits
+can produce a partial result (`truncated`). A busy registry yields `null`.
+Gauges are read independently and can disagree during transitions.
+
 The bundle's `allocator` object reports glibc counters on GNU/Linux when
 `mallinfo2` is available (glibc 2.33 or newer). Other platforms and older
 glibc return `null`. The source is `glibc_mallinfo2`. These are process-wide

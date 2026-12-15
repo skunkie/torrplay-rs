@@ -568,7 +568,7 @@ mod budget {
             run_id: "budget".into(),
             version: "test",
             target: "test",
-            cache: Box::new(|| None),
+            application: Box::new(|| None),
         };
         for (path_length, shared_stack) in [(1024, false), (4096, false), (4096, true)] {
             if shared_stack {
@@ -603,7 +603,21 @@ mod budget {
             assert_eq!(heap.live, CAPACITY);
             assert_eq!(heap.possibly_truncated, CAPACITY);
             let bytes = report::bundle(
-                heap, &context, cache, memory, captured, &cancelled, deadline,
+                heap,
+                &context,
+                crate::ApplicationSnapshot {
+                    cache,
+                    peer_tables: Some(serde_json::json!({
+                        "columns": vec!["x".repeat(28); 18],
+                        "rows": vec![vec![u32::MAX; 18]; 24],
+                        "registered": u64::MAX,
+                        "truncated": true
+                    })),
+                },
+                memory,
+                captured,
+                &cancelled,
+                deadline,
             )?;
             assert!(bytes.len() <= 3337 * 1024);
             let total = REQUESTED.get();

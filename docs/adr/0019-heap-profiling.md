@@ -176,6 +176,10 @@ sampling configuration. Report `sampling.live_samples`, `sampling.capacity`
 and cumulative `sampling.dropped_since_startup` from the same snapshot as
 the profile. Occupancy measures occupied slots, not the percentage of live
 bytes represented. A later free cannot recover a rejected sample.
+Report bounded, best-effort peer table occupancy, state counts, queue
+depth, retries and rejection counters alongside the heap profile. Use
+process-local table serials and omit peer addresses and torrent identifiers.
+Skip busy tables so collection cannot wait for a peer transition.
 Include cache charges for reservations and heap
 buffers, including buffers retained for reuse or awaiting teardown. Report
 zero mapped cache bytes for the heap-backed cache. Pair those charges with

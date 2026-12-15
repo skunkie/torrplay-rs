@@ -1354,16 +1354,22 @@ pub async fn run_server(
             env!("CARGO_PKG_VERSION"),
             env!("TORRPLAY_PROFILER_TARGET"),
             Box::new(move || {
-                let stats = engine.upgrade()?.diagnostic_cache()?.memory_charges()?;
-                Some(serde_json::json!({
-                    "capacity_bytes": stats.capacity_bytes,
-                    "usage_bytes": stats.usage_bytes,
-                    "reservation_bytes": stats.reservation_bytes,
-                    "heap_bytes": stats.heap_bytes,
-                    "mapped_bytes": stats.mapped_bytes,
-                    "retained_bytes": stats.retained_bytes,
-                    "teardown_bytes": stats.teardown_bytes,
-                }))
+                let engine = engine.upgrade()?;
+                let stats = engine.diagnostic_cache()?.memory_charges()?;
+                Some(torrplay_profiler::ApplicationSnapshot {
+                    cache: serde_json::json!({
+                        "capacity_bytes": stats.capacity_bytes,
+                        "usage_bytes": stats.usage_bytes,
+                        "reservation_bytes": stats.reservation_bytes,
+                        "heap_bytes": stats.heap_bytes,
+                        "mapped_bytes": stats.mapped_bytes,
+                        "retained_bytes": stats.retained_bytes,
+                        "teardown_bytes": stats.teardown_bytes,
+                    }),
+                    peer_tables: engine
+                        .diagnostic_peer_tables()
+                        .map(|tables| serde_json::json!(tables)),
+                })
             }),
         )
         .await
