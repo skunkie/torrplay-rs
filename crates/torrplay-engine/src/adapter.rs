@@ -343,6 +343,16 @@ impl Torrent {
     }
 }
 
+/// Address-free, process-local peer table samples. Column names are shared
+/// across the rows to fit alongside the other counters in 8 KiB of metadata.
+#[derive(serde::Serialize)]
+pub struct PeerTableDiagnostics {
+    columns: [&'static str; 18],
+    rows: Vec<[u64; 18]>,
+    registered: usize,
+    truncated: bool,
+}
+
 /// The [`Engine`] facade over librqbit for memory and disk storage.
 pub struct LibrqbitEngine {
     // The engine itself, for the retrieval tasks it spawns.
@@ -844,6 +854,94 @@ impl LibrqbitEngine {
             Phase::Ready(running) => Some(running.cache.clone()),
             Phase::Starting | Phase::Stopped => None,
         }
+    }
+
+    /// Copy a bounded set of references before inspecting individual tables.
+    /// A busy registry or shard must never delay a heap capture.
+    pub fn diagnostic_peer_tables(&self) -> Option<PeerTableDiagnostics> {
+        const ROWS_MAX: usize = 24;
+        const CANDIDATES_MAX: usize = 128;
+        let (registered, torrents) = {
+            let registry = self.torrents.try_lock().ok()?;
+            (
+                registry.len(),
+                registry
+                    .values()
+                    .take(CANDIDATES_MAX)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut tables = PeerTableDiagnostics {
+            columns: [
+                "serial",
+                "entries",
+                "capacity",
+                "queued",
+                "connecting",
+                "live",
+                "dead",
+                "not_needed",
+                "dead_without_address",
+                "not_needed_without_address",
+                "queue_depth",
+                "retry_waits",
+                "inserted",
+                "removed",
+                "rejected_ipv6",
+                "rejected_port_zero",
+                "rejected_blocklist",
+                "rejected_allowlist",
+            ],
+            registered,
+            truncated: registered > CANDIDATES_MAX,
+            rows: Vec::new(),
+        };
+        for torrent in torrents {
+            let Ok(state) = torrent.state.try_lock() else {
+                tables.truncated = true;
+                continue;
+            };
+            let Some(live) = &state.live else {
+                continue;
+            };
+            let handle = live.handle.clone();
+            drop(state);
+            let s = match handle.try_peer_table_stats() {
+                librqbit::PeerTableSample::Live(stats) => stats,
+                librqbit::PeerTableSample::Inactive => continue,
+                librqbit::PeerTableSample::Busy => {
+                    tables.truncated = true;
+                    continue;
+                }
+            };
+            if tables.rows.len() == ROWS_MAX {
+                tables.truncated = true;
+                break;
+            }
+            tables.rows.push([
+                s.serial.into(),
+                s.entries as u64,
+                s.capacity as u64,
+                s.queued.into(),
+                s.connecting.into(),
+                s.live.into(),
+                s.dead.into(),
+                s.not_needed.into(),
+                s.dead_without_address.into(),
+                s.not_needed_without_address.into(),
+                s.queue_depth.into(),
+                s.retry_waits.into(),
+                s.inserted.into(),
+                s.removed.into(),
+                s.rejected_ipv6.into(),
+                s.rejected_port_zero.into(),
+                s.rejected_blocklist.into(),
+                s.rejected_allowlist.into(),
+            ]);
+        }
+        tables.rows.sort_unstable_by_key(|row| row[0]);
+        Some(tables)
     }
 
     fn tunables(&self) -> Tunables {
@@ -2545,6 +2643,50 @@ mod tests {
 
     use super::*;
     use crate::test_support::Seeder;
+
+    #[tokio::test]
+    async fn paused_torrents_do_not_truncate_peer_diagnostics() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let engine = LibrqbitEngine::new(EngineConfig::new(
+            directory.path().to_owned(),
+            NetworkConfig::isolated(Vec::new()),
+        ));
+        engine.start().await?;
+        let id = TorrentId::from_random_bytes([1; 16]);
+        engine
+            .add(
+                &id,
+                &Source::Metainfo(catalog::single_small().metainfo().bytes),
+                DesiredState::Started,
+            )
+            .await?;
+        engine.set_desired_state(&id, DesiredState::Paused).await?;
+        let paused = engine.diagnostic_peer_tables().unwrap();
+        engine
+            .add(
+                &TorrentId::from_random_bytes([2; 16]),
+                &Source::Metainfo(catalog::multi_boundary().metainfo().bytes),
+                DesiredState::Started,
+            )
+            .await?;
+        let mixed = engine.diagnostic_peer_tables().unwrap();
+        let torrent = engine.torrent(&id)?;
+        let busy = {
+            let _guard = torrent.state();
+            engine.diagnostic_peer_tables().unwrap()
+        };
+        engine.shutdown().await?;
+        assert_eq!(
+            (paused.registered, paused.rows.len(), paused.truncated),
+            (1, 0, false)
+        );
+        assert_eq!(
+            (mixed.registered, mixed.rows.len(), mixed.truncated),
+            (2, 1, false)
+        );
+        assert!(busy.truncated);
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_queued_disk_failure_leaves_storage_free_to_close_during_removal()

@@ -70,8 +70,13 @@ fn observe(
     Ok(NativeObservation { mappings, memory })
 }
 
-/// Adds the current application's cache accounting to a diagnostic bundle.
-pub type CacheSnapshot = Box<dyn Fn() -> Option<serde_json::Value> + Send + Sync>;
+/// Application counters sampled together before native memory observation.
+pub struct ApplicationSnapshot {
+    pub cache: serde_json::Value,
+    pub peer_tables: Option<serde_json::Value>,
+}
+
+pub type SnapshotProvider = Box<dyn Fn() -> Option<ApplicationSnapshot> + Send + Sync>;
 
 struct Options {
     token: [u8; TOKEN_LENGTH],
@@ -177,7 +182,7 @@ impl Listener {
         run_id: String,
         version: &'static str,
         target: &'static str,
-        cache: CacheSnapshot,
+        application: SnapshotProvider,
     ) -> io::Result<Option<Self>> {
         let Settings { token_file, port } = settings;
         let Some(file) = token_file else {
@@ -201,7 +206,7 @@ impl Listener {
                 run_id,
                 version,
                 target,
-                cache,
+                application,
             },
             delivery_timeout: DELIVERY_TIMEOUT,
         };
@@ -523,15 +528,16 @@ async fn capture_report(
                 // Keep the bounded tracker copy off the async connection stack.
                 let snapshot = collector::snapshot()?;
                 let captured = SystemTime::now();
-                let cache = bundle
+                let application = bundle
                     .then(|| {
-                        (prepare_state.options.context.cache)().ok_or(io::ErrorKind::WouldBlock)
+                        (prepare_state.options.context.application)()
+                            .ok_or(io::ErrorKind::WouldBlock)
                     })
                     .transpose()?;
                 let addresses = platform::sampled_addresses(&snapshot);
                 Ok((
                     Report {
-                        data: (snapshot, captured, cache),
+                        data: (snapshot, captured, application),
                         permit,
                     },
                     addresses,
@@ -564,16 +570,16 @@ async fn capture_report(
         &state.blocking_submission,
         Some(&state.workers),
         move || {
-            prepared.try_map(|(snapshot, captured, cache)| {
+            prepared.try_map(|(snapshot, captured, application)| {
                 collector::without_sampling(|| {
                     let heap = (capture_state.options.capture)(
                         &snapshot, &mappings, captured, &cancelled, deadline,
                     )?;
-                    if let Some(cache) = cache {
+                    if let Some(application) = application {
                         crate::report::bundle(
                             heap,
                             &capture_state.options.context,
-                            cache,
+                            application,
                             memory,
                             captured,
                             &cancelled,
@@ -715,29 +721,34 @@ mod tests {
     }
 
     async fn start(capture: Capture, delivery_timeout: Duration) -> Listener {
-        start_with_cache(
+        start_with_snapshot(
             capture,
             delivery_timeout,
-            Box::new(|| Some(serde_json::json!({"usage_bytes": 16384}))),
+            Box::new(|| {
+                Some(ApplicationSnapshot {
+                    cache: serde_json::json!({"usage_bytes": 16384}),
+                    peer_tables: Some(serde_json::json!({"rows": [[42, 99]]})),
+                })
+            }),
         )
         .await
     }
 
-    async fn start_with_cache(
+    async fn start_with_snapshot(
         capture: Capture,
         delivery_timeout: Duration,
-        cache: CacheSnapshot,
+        application: SnapshotProvider,
     ) -> Listener {
-        start_with_observer(capture, delivery_timeout, cache, fake_observe).await
+        start_with_observer(capture, delivery_timeout, application, fake_observe).await
     }
 
     async fn start_with_observer(
         capture: Capture,
         delivery_timeout: Duration,
-        cache: CacheSnapshot,
+        application: SnapshotProvider,
         observe: Observe,
     ) -> Listener {
-        let options = test_options(capture, delivery_timeout, cache, observe);
+        let options = test_options(capture, delivery_timeout, application, observe);
         Listener::start(0, options, CancellationToken::new())
             .await
             .unwrap()
@@ -746,7 +757,7 @@ mod tests {
     fn test_options(
         capture: Capture,
         delivery_timeout: Duration,
-        cache: CacheSnapshot,
+        application: SnapshotProvider,
         observe: Observe,
     ) -> Options {
         Options {
@@ -757,7 +768,7 @@ mod tests {
                 run_id: "test-run".to_owned(),
                 version: "test-build",
                 target: "test-target",
-                cache,
+                application,
             },
             delivery_timeout,
         }
@@ -959,6 +970,7 @@ mod tests {
         assert_eq!(metadata["sampling"]["dropped_since_startup"], 7);
         assert_eq!(metadata["sampling"]["possibly_truncated_live_stacks"], 2);
         assert_eq!(metadata["cache"]["usage_bytes"], 16384);
+        assert_eq!(metadata["peer_tables"]["rows"][0][1], 99);
         assert!(metadata["captured_unix_ms"].is_u64());
         assert!(metadata["os_memory"].is_object());
         assert_eq!(metadata.get("allocator"), Some(&serde_json::Value::Null));
@@ -990,7 +1002,10 @@ mod tests {
                 } else {
                     8192
                 };
-                Some(serde_json::json!({"usage_bytes": usage}))
+                Some(ApplicationSnapshot {
+                    cache: serde_json::json!({"usage_bytes": usage}),
+                    peer_tables: None,
+                })
             }),
             observe,
         )
@@ -1011,7 +1026,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_bundle_without_cache_accounting() {
         let listener =
-            start_with_cache(fake_capture, Duration::from_secs(20), Box::new(|| None)).await;
+            start_with_snapshot(fake_capture, Duration::from_secs(20), Box::new(|| None)).await;
         assert!(
             status(&listener, BUNDLE, &bearer(TOKEN))
                 .await

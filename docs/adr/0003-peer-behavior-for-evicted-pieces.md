@@ -172,9 +172,10 @@ served the block it requests, so its observations are meaningful.
   cut that to 0.8 to 1.4 ms: small messages such as requests otherwise wait
   for a delayed acknowledgment. Reconnecting therefore adds about a
   millisecond here plus the network's connection and handshake round
-  trips, so keeping peers while idle (P5) is not needed now. The
-  milestone 5 benchmarks measure it on real networks. Setting
-  `TCP_NODELAY` is a candidate patch for E6, which measures seek latency.
+  trips. The spike set aside keeping peers connected while idle (P5).
+  [Later benchmarks led to P8](0002-engine-selection.md#idle-peer-recovery).
+  [ADR 2](0002-engine-selection.md#deferred-peer-socket-change) records
+  the startup findings and the decision to defer `TCP_NODELAY`.
 
 ## Open questions
 
