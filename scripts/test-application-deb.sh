@@ -77,10 +77,12 @@ python3 "$(dirname "$0")/check-mpv-surface.py" /usr/bin/torrplay-mpv-surface
 
 help_entry=/usr/share/applications/org.torrplay.desktop.help.desktop
 help_icon=/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.help.png
-entry=$(dpkg-query --listfiles torrplay | grep '^/usr/share/applications/.*\.desktop$' | grep -Fxv "$help_entry") ||
+player_entry=/usr/share/applications/org.torrplay.desktop.player.desktop
+player_icon=/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.player.png
+entry=$(dpkg-query --listfiles torrplay | grep '^/usr/share/applications/.*\.desktop$' | grep -Fxv -e "$help_entry" -e "$player_entry") ||
   fail "the package installed no desktop entry"
 if command -v desktop-file-validate >/dev/null; then
-  desktop-file-validate "$entry" "$help_entry"
+  desktop-file-validate "$entry" "$help_entry" "$player_entry"
 fi
 grep -q '^Exec=torrplay-desktop %U$' "$entry" ||
   fail "the desktop entry does not pass files and links on"
@@ -90,6 +92,10 @@ cmp -s "$help_entry" "$(dirname "$0")/../packaging/linux/org.torrplay.desktop.he
   fail "the package did not install the Help desktop entry"
 cmp -s "$help_icon" "$(dirname "$0")/../desktop/icons/help.png" ||
   fail "the package did not install the Help icon"
+cmp -s "$player_entry" "$(dirname "$0")/../packaging/linux/org.torrplay.desktop.player.desktop" ||
+  fail "the package did not install the TorrPlayer desktop entry"
+cmp -s "$player_icon" "$(dirname "$0")/../desktop/icons/torrplayer.png" ||
+  fail "the package did not install the TorrPlayer icon"
 
 if [[ -n $keep ]]; then
   echo "the package is installed"
@@ -99,7 +105,7 @@ fi
 echo "== removal"
 sudo DEBIAN_FRONTEND=noninteractive apt-get purge --yes torrplay
 for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplayer /usr/bin/torrplay-mpv-surface \
-  "$entry" "$help_entry" "$help_icon" /usr/share/doc/torrplay; do
+  "$entry" "$help_entry" "$help_icon" "$player_entry" "$player_icon" /usr/share/doc/torrplay; do
   [[ ! -e $path ]] || fail "removing the package left $path"
 done
 

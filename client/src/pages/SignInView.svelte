@@ -8,10 +8,11 @@ SPDX-License-Identifier: MIT
   interface Props {
     busy: boolean;
     error: string | undefined;
+    warnings?: string[];
     onsubmit: (password: string) => void;
   }
 
-  let { busy, error, onsubmit }: Props = $props();
+  let { busy, error, warnings = [], onsubmit }: Props = $props();
   let password = $state("");
 </script>
 
@@ -24,6 +25,13 @@ SPDX-License-Identifier: MIT
   }}
 >
   <h1 class="text-2xl font-bold">{t().signIn.title}</h1>
+  {#if warnings.length > 0}
+    <div role="alert" class="alert space-y-2">
+      {#each warnings as warning (warning)}
+        <p>{warning}</p>
+      {/each}
+    </div>
+  {/if}
   <label class="flex flex-col gap-1.5 text-meta font-semibold">
     <span>{t().signIn.password}</span>
     <!-- svelte-ignore a11y_autofocus -->

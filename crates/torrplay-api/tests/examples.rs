@@ -49,6 +49,10 @@ fn through(schema: &str, example: &Value) -> Option<Result<Value, String>> {
         "LogLevel" => round_trip::<api::LogLevel>(example),
         "LogRecord" => round_trip::<api::LogRecord>(example),
         "LogRecordPage" => round_trip::<api::LogRecordPage>(example),
+        "NativePlaybackExchange" => round_trip::<api::NativePlaybackExchange>(example),
+        "NativePlaybackGrant" => round_trip::<api::NativePlaybackGrant>(example),
+        "NativePlaybackSession" => round_trip::<api::NativePlaybackSession>(example),
+        "NativePlaybackTarget" => round_trip::<api::NativePlaybackTarget>(example),
         "ObservedState" => round_trip::<api::ObservedState>(example),
         "Password" => round_trip::<api::Password>(example),
         "PasswordChange" => round_trip::<api::PasswordChange>(example),
@@ -72,8 +76,8 @@ fn through(schema: &str, example: &Value) -> Option<Result<Value, String>> {
         "ProfilePatch" => round_trip::<api::ProfilePatch>(example),
         "Progress" => round_trip::<api::Progress>(example),
         "ProgressPage" => round_trip::<api::ProgressPage>(example),
+        "FileProgressSnapshot" => round_trip::<api::FileProgressSnapshot>(example),
         "ProgressUpdate" => round_trip::<api::ProgressUpdate>(example),
-        "ProgressWritePermit" => round_trip::<api::ProgressWritePermit>(example),
         "SavedTitleEstimateState" => round_trip::<api::SavedTitleEstimateState>(example),
         "Settings" => round_trip::<api::Settings>(example),
         "SettingsPatch" => round_trip::<api::SettingsPatch>(example),
@@ -175,4 +179,83 @@ fn every_component_example_round_trips_through_its_generated_type() {
             Err(error) => panic!("{location} does not deserialize as {schema}: {error}"),
         }
     }
+}
+
+// setFileProgress uses an inline anyOf rather than a direct component reference.
+#[test]
+fn file_progress_examples_round_trip_through_both_request_variants() {
+    let document: Value = serde_saphyr::from_str(DOCUMENT).unwrap();
+    let path = "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}";
+    let examples =
+        &document["paths"][path]["put"]["requestBody"]["content"]["application/json"]["examples"];
+    let check = |body: &Value| {
+        let request: api::SetFileProgressRequest = serde_json::from_value(body.clone()).unwrap();
+        match &request {
+            api::SetFileProgressRequest::ProgressUpdate(_) => {
+                assert!(body.get("expected_revision").is_none());
+                assert_eq!(round_trip::<api::ProgressUpdate>(body).unwrap(), *body);
+            }
+            api::SetFileProgressRequest::ProgressCheckpointRequest(_) => {
+                assert!(body.get("expected_revision").is_some());
+                assert_eq!(
+                    round_trip::<api::ProgressCheckpointRequest>(body).unwrap(),
+                    *body
+                );
+            }
+        }
+        assert_eq!(serde_json::to_value(request).unwrap(), *body);
+    };
+    for example in examples.as_object().unwrap().values() {
+        check(&example["value"]);
+    }
+
+    let first = &examples["checkpoint"]["value"];
+    let close = serde_json::json!({
+        "expected_revision": first["expected_revision"],
+        "checkpoint_id": "41462fdb8c3945ddaf794d608346c5fe",
+        "progress": {"position_seconds": 1400.0, "duration_seconds": 5400.0, "viewed": false},
+        "after": {"checkpoint_id": first["checkpoint_id"], "progress": first["progress"]},
+    });
+    check(&close);
+}
+
+#[test]
+fn native_playback_authorization_is_limited_to_delegated_operations() {
+    let document: Value = serde_saphyr::from_str(DOCUMENT).unwrap();
+    let mut allowed = Vec::new();
+    for path in document["paths"].as_object().unwrap().values() {
+        for operation in path.as_object().unwrap().values() {
+            if operation
+                .get("security")
+                .and_then(Value::as_array)
+                .is_some_and(|schemes| {
+                    schemes
+                        .iter()
+                        .any(|scheme| scheme.get("nativePlaybackToken").is_some())
+                })
+            {
+                allowed.push(operation["operationId"].as_str().unwrap());
+            }
+        }
+    }
+    allowed.sort_unstable();
+    assert_eq!(
+        allowed,
+        [
+            "checkNativePlaybackSession",
+            "createFilePreload",
+            "deleteFilePreload",
+            "endNativePlaybackSession",
+            "getFilePreload",
+            "getFileProgressSnapshot",
+            "getTorrent",
+            "getTorrentConfiguration",
+            "getTorrentFile",
+            "getTorrentFileContent",
+            "headTorrentFileContent",
+            "listFilePreloads",
+            "listTorrentFiles",
+            "setFileProgress",
+        ]
+    );
 }

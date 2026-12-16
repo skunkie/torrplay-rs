@@ -11,6 +11,18 @@ export interface Sample {
   duration: number;
 }
 
+/** Only samples the service can commit may become checkpoint predecessors. */
+export function validSample({ position, duration }: Sample): boolean {
+  return (
+    Number.isFinite(duration) &&
+    Math.round(duration * 1000) > 0 &&
+    duration <= 1_000_000 &&
+    Number.isFinite(position) &&
+    position >= 0 &&
+    position <= duration
+  );
+}
+
 /** How often progress is saved while a file plays. */
 const SAVE_INTERVAL_MS = 10_000;
 
@@ -27,15 +39,16 @@ export function startPosition(progress: Progress | undefined): number {
  * position has not moved since the last save. `save` is told whether the
  * page is closing, so its request can outlive the page. */
 export class ProgressSaver {
-  #save: (sample: Sample, closing: boolean) => void;
+  #save: (sample: Sample, closing: boolean, pagehide?: boolean) => Promise<void> | void;
   #intervalMs: number;
   #now: () => number;
   #saved: number;
   #savedAt: number;
+  #pending: Promise<void> | undefined;
 
   /** `startAt` is the position playback starts from, which needs no save. */
   constructor(
-    save: (sample: Sample, closing: boolean) => void,
+    save: (sample: Sample, closing: boolean, pagehide?: boolean) => Promise<void> | void,
     startAt: number,
     intervalMs = SAVE_INTERVAL_MS,
     now: () => number = Date.now,
@@ -52,18 +65,26 @@ export class ProgressSaver {
     if (this.#now() - this.#savedAt >= this.#intervalMs) this.flush(sample, false);
   }
 
-  /** Saves `sample` now, unless it is unknown or already saved. */
-  flush(sample: Sample, closing: boolean): void {
+  /** Saves `sample` now. Retry an unconfirmed checkpoint on close or handoff. Pagehide
+   * also repeats an in-flight save before the document disappears. */
+  flush(sample: Sample, closing: boolean, pagehide?: boolean, retryUnconfirmed = false): void {
     const { position, duration } = sample;
-    if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(position)) return;
+    if (
+      !Number.isFinite(position) ||
+      !validSample({ position: Math.min(position, duration), duration })
+    )
+      return;
     this.#savedAt = this.#now();
-    if (position === this.#saved) return;
+    if (position === this.#saved && !(pagehide && this.#pending) && !retryUnconfirmed) return;
     this.#saved = position;
     // The contract takes positions to the millisecond within the duration.
     const round = (seconds: number) => Math.round(seconds * 1000) / 1000;
-    this.#save(
-      { position: round(Math.min(position, duration)), duration: round(duration) },
-      closing,
-    );
+    const rounded = { position: round(Math.min(position, duration)), duration: round(duration) };
+    const pending = this.#save(rounded, closing, pagehide);
+    this.#pending = pending ?? undefined;
+    const clear = () => {
+      if (this.#pending === pending) this.#pending = undefined;
+    };
+    void pending?.then(clear, clear);
   }
 }

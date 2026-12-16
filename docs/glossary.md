@@ -469,7 +469,9 @@ of each.
 
 **Authentication**
 : The check that a request carries a valid credential. It is on while a
-  password is set and off otherwise.
+  password is set. Without a password, ordinary API requests need no
+  token. Exchanging a native playback grant and accessing the current
+  native playback session still require their respective credentials.
 
 **Password**
 : The one secret that signs a client in. The application keeps only its
@@ -481,16 +483,35 @@ of each.
   digest.
 
 **Scope**
-: What a credential allows: `api`, every operation; `playback`, only
-  reading file content, posters, and avatars; or `metrics`, only reading the metrics,
-  the system resource, and statistics.
+: The operations a credential allows. An `api` access token permits
+  general API access, including requesting a native playback grant.
+  A `playback` access token permits reading file content, posters, avatars,
+  and Stremio addon resources.
+  A `metrics` token permits reading metrics, the system resource, and
+  statistics.
+
+**Native playback grant**
+: A short-lived, single-use secret that the desktop exchanges for a native
+  playback session for a particular profile, torrent, and video.
+
+**Native playback session**
+: Limited authorization for desktop playback. Its bearer credential is
+  required to check or end the session. A general API token cannot do so.
+
+**Progress revision**
+: An opaque value identifying the state of saved progress for one profile
+  and file, including the absence of saved progress.
+
+**Progress checkpoint**
+: A progress update that names the revision it expects. The service
+  compares the revision and saves the update atomically.
 
 **TorrPlayer**
 : The companion player that plays TorrPlay media in a separate window.
 
 **Playback operation**
 : `GET` or `HEAD` of a file's content, a torrent's poster, or a profile's
-  avatar, the operations a `playback` credential allows.
+  avatar, or a request for a Stremio addon resource.
 
 **Playback token**
 : A signed, expiring credential for the playback operations of one torrent,

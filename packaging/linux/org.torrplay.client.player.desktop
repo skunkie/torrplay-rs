@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+# TorrPlayer receives playback sessions from the client. If pinned, open
+# the library to select a video instead of launching an empty companion.
+[Desktop Entry]
+Type=Application
+Name=TorrPlayer
+NoDisplay=true
+Exec=torrplay-client
+Icon=org.torrplay.client.player
+StartupWMClass=org.torrplay.client.player
+Terminal=false
+Categories=AudioVideo;Video;Player;

@@ -27,6 +27,8 @@
         "files": {
           "/usr/share/applications/org.torrplay.desktop.help.desktop": "../packaging/linux/org.torrplay.desktop.help.desktop",
           "/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.help.png": "icons/help.png",
+          "/usr/share/applications/org.torrplay.desktop.player.desktop": "../packaging/linux/org.torrplay.desktop.player.desktop",
+          "/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.player.png": "icons/torrplayer.png",
           "/usr/share/man/man1/torrplay.1.gz": "../target/man/torrplay.1.gz",
           "/usr/share/doc/torrplay/help/index.html": "../target/reference/linux-application/help/index.html",
           "/usr/share/doc/torrplay/help/ru/index.html": "../target/reference/linux-application/help/ru/index.html",

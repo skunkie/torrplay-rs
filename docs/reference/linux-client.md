@@ -8,6 +8,32 @@ SPDX-License-Identifier: MIT
 
 <!-- include: client-usage.md -->
 
+## Connect to a remote server {#remote-server}
+
+In the local window, choose **Menu → Connect to Server…** in the title bar.
+Enter the server's HTTPS address and click **Connect**.
+
+    torrplay-client --server https://torrplay.example
+
+For a private IP address served over HTTP, select **Allow unencrypted
+connection** in the dialog. You can also grant approval from a terminal.
+
+    torrplay-client --server http://192.168.1.20:8642 --allow-lan-http
+
+The client remembers approval for that address and port. Choose **Forget
+HTTP approval** in the dialog to revoke it.
+
+If TorrPlayer is installed, open a video on the remote server, choose
+**TorrPlayer** from **Choose player**, then select **Play** or **Resume**.
+TorrPlayer uses the profile and sign-in already active in the remote
+window. It resumes from that profile's saved position and saves progress
+to the same server. TorrPlayer requires X11 or XWayland.
+
+To open the remote service in your default browser, choose **Menu → Open
+in browser** in the remote window's title bar.
+
+<!-- include: remote-server-safety.md -->
+
 ## Choose a player {#player-choice}
 
 When the client reaches the service at a loopback address such as

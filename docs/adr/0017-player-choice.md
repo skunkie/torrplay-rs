@@ -25,6 +25,9 @@ issue after pressing Play need a way to switch.
 Add **Default player** under playback settings in the trusted local
 desktop window. Store the choice and any selected application in that
 desktop installation. The initial default is **Built-in player**.
+Remote sessions offer **Default player** for the supported choices and
+store a separate preference for each server origin. Use ADR 15's
+[inheritance and fallback rules](0015-remote-service-client.md#play-in-torrplayer).
 Backward compatibility with earlier TorrPlay Rust builds is out of scope
 until the first public release.
 
@@ -38,12 +41,12 @@ Use **TorrPlayer** in the chooser and as the external window's
 title. In Settings, describe it with **Opens in a separate window**.
 Use GPUI and mpv as implementation names in technical documentation.
 
-For desktops that offer TorrPlayer, **Playback and cache** includes a
+In a local window that offers TorrPlayer, **Playback and cache** includes a
 collapsed **Advanced** disclosure below the player controls. The
 **TorrPlayer buffer** setting offers **Standard** (5 s / 64 MiB),
 **Larger** (10 s / 96 MiB), and **Largest** (15 s / 128 MiB).
-Standard is the default. Save the choice per device and apply it the
-next time TorrPlayer starts.
+Standard is the default. Save the choice per device and apply it to the
+next local TorrPlayer launch. Remote launches use Standard by default.
 
 Match the built-in player's experience in TorrPlayer as closely as
 the platform allows. Keep control icons, placement, overlay visibility,
@@ -123,16 +126,21 @@ upstream TCP connection before sending credentials. Linux accepts the
 service account and the client's own user under its local-service
 ownership rule. The Linux relay also
 checks that each incoming connection belongs to the client's user. Each
-player receives a relay URL scoped to the file. Remote Tauri windows use
-the built-in player as specified in [ADR 15](0015-remote-service-client.md#local-integration).
+player receives a relay URL scoped to the file. Remote windows use the same
+in-page controls for the built-in player and TorrPlayer. The desktop
+accepts remote playback through [ADR 15's scoped IPC bridge](0015-remote-service-client.md#local-integration).
+The service authorizes the handoff for the web session's active profile,
+and the desktop supplies a file-scoped relay.
 Service-only installs have no player dependency.
 
-Accept a native launch only for an explicit user playback action
-originating in the trusted local window's top-level TorrPlay page.
-The media content URL must belong to that window's configured TorrPlay
-origin. The desktop shell chooses the saved application identifier
-itself. Web content supplies neither a program path nor command
-arguments.
+The local flow accepts an explicit playback action from the trusted local
+window's top-level page. Its media URL must belong to that window's
+configured TorrPlay origin. The desktop chooses the saved application
+identifier. Remote launch uses only the bundled TorrPlayer and a grant
+from the connected service. The remote bridge trusts the approved top-level
+origin to request playback as [ADR 15](0015-remote-service-client.md#local-integration)
+describes. The desktop constructs its media URL and controls the executable
+and command arguments in both flows.
 
 ### Launch and recovery
 
@@ -179,9 +187,12 @@ and Russian labels and follows its keyboard and remote navigation conventions.
 
 The desktop shell reserves an external launch before the client exits
 fullscreen or releases the built-in playback and preload. For a new
-launch, the client settles the outgoing built-in handoff and completes
-the [preload step](#external-player-preload) before dispatching the
-reservation. A reservation the client abandons expires, and identity changes
+launch, settle the outgoing built-in handoff and complete the
+[preload step](#external-player-preload) before dispatching the player to
+the OS. For ADR 15 remote launches, the web UI settles the outgoing player
+and asks the desktop to prepare its reservation. The desktop owns preload
+and its cancellation during preparation. Only final dispatch starts the
+player process. A reservation the client abandons expires. Identity changes
 and shutdown invalidate any uncommitted reservation. Show that a launch is
 in progress and require a new action for a different playback request after
 the launch resolves. While the reservation or GPUI startup is pending,
@@ -229,10 +240,12 @@ visible in that app, so keep the player chooser available in TorrPlay
 after an external handoff. Unavailability or a launch failure
 leaves the saved default in place.
 
-The desktop owns one GPUI session at a time. If GPUI is already playing
-the file for the same profile and sign-in, bring its window forward.
-A new session or switch away from GPUI closes and reaps the old session
-before starting playback. Keep GPUI open when the user leaves the watch
+Each desktop window owns at most one GPUI session. The local and remote
+windows can play independently, even when connected to the same origin.
+If that window's GPUI session is already playing the file for the same
+profile and sign-in, bring the player forward. A new session or switch
+away from GPUI closes and reaps that window's old session before starting
+playback. Keep GPUI open when the user leaves the watch
 page. When its originating authentication session ends or is replaced,
 stop starting progress saves and close and reap GPUI. Any already
 submitted saves remain subject to the recovery rules below. On desktop
@@ -258,8 +271,9 @@ Keep the API access token in TorrPlay. Keep the playback URL and its
 token out of TorrPlay's logs and persisted settings. When the user
 retries after expiry, issue a fresh token.
 
-GPUI resumes at the profile's saved position, or at the current
-position when switching from the watch page. Bind the playback session
+GPUI resumes at the profile's saved position. A local switch from the
+watch page can pass the current position directly. Remote playback uses
+the position confirmed by the service. Bind the playback session
 to the server origin, profile, file, and authentication session at
 launch. TorrPlay retains ownership of progress while GPUI is open,
 including after the watch page closes. It serializes periodic, completion,
@@ -291,52 +305,38 @@ final valid position and duration through the same progress writer,
 even if the GPUI window stays open. Capture the sample before the player
 clears its position or duration. Treat each completion as one logical save
 and prevent a later close from overwriting it with an earlier or reset
-sample. Keep the terminal sample in the desktop's recovery record until
-the server confirms the save or newer progress supersedes it. If recovery
-shows it did not commit, or fences an earlier attempt without confirming
-the result, retry the retained sample under the recovered write authority
-when it is still the latest progress for that file. Recovery must avoid
-applying the same completion twice if the first attempt committed. The
-retry must work after a restart or a switch away from the finished file,
-with no further samples from the player. If the viewer starts a replay,
-resume periodic saves with the confirmed viewed flag. Stop, cancellation,
-and playback failure can save the last valid sample under the usual rules.
+sample. Keep a journaled terminal sample until the server confirms the
+save or newer progress supersedes it. If a response is lost, compare the
+recorded revision with the current snapshot under
+[ADR 15's recovery rules](0015-remote-service-client.md#progress-saves-and-recovery).
+Retry a journaled completion after a restart or a switch away from the
+finished file, without further samples from the player. If an older save
+still occupies the journal and the viewer switches away before the desktop
+can record the new completion, keep an unconfirmed-progress warning for
+that completion. If the viewer starts a replay, resume periodic saves
+with the confirmed viewed flag. Stop, cancellation, and playback failure
+can save the last valid sample under the usual rules.
 
 On a switch, stop the outgoing player's periodic saves, capture its
 last known playback position, and wait for its pending saves and final
 save to settle before enabling writes from the incoming player. Bound
-that wait. Before sending a progress save from a session eligible for
-a handoff, durably record it. After a definitive result, clear the record
-unless the completion rules above require keeping the sample for retry.
-On desktop restart, treat any unresolved record as an unknown outcome.
-If a submitted write still has an unknown outcome, report
-that progress could not be confirmed and let the viewer continue
-playback with saving suspended for that server, profile, and file.
-Resume saving only when TorrPlay receives a definitive outcome or the
-server guarantees that the earlier request can no longer commit.
-A plain position read cannot fence an earlier write. The desktop uses
-the API's single-use progress write permit (`issueProgressWritePermit`
-in [OpenAPI][progress-permit]). Issuing a replacement permit fences the
-old permit and returns the last committed revision and progress.
-Recovery compares that revision with the old permit ID and the revision
-recorded before the save. The old permit ID confirms that specific
-write. The original revision allows a retry with the new permit. The
-desktop uses that authority to retry retained completions. A completion
-queued behind an earlier save can still need a write when either
-revision matches. Any other revision supersedes the retained sample.
+that wait. Use [ADR 15's progress snapshots and revision checks](0015-remote-service-client.md#progress-saves-and-recovery)
+for TorrPlayer launches that save profile progress, including a one-launch
+override. Only a pending final native position or completion is durable.
+On restart, retry it if the server still has its expected revision.
+Otherwise use the latest committed state. If a live watch cannot confirm
+its own write and the revision has advanced, suspend saving for that watch.
 Deleting an idle temporary torrent preserves the recovery state for a
 re-add. [Expiration of saved temporary progress](../lifecycle.md#retention)
-advances the revision and invalidates its permit, superseding the prior
-sample. Resolve retained completions before clearing their records. Use
-this protocol for every TorrPlayer launch that saves profile progress,
-including a one-launch override.
+advances the revision, so an older sample cannot restore expired progress.
+Resolve retained completions before clearing their records.
 
-[progress-permit]: ../../api/openapi.yaml
-
-Release the outgoing built-in reader and preload before starting
-external playback. A failed launch leaves the watch page available for
-recovery. Ignore playback events from superseded sessions or sessions
-whose originating authentication is no longer current.
+For a handoff initiated on a local or remote Watch page, settle outgoing
+progress and release the built-in reader and preload before native
+preparation. Remote TorrPlayer resumes from the selected profile's latest
+committed progress after recovery. A failed launch leaves the Watch page
+available for recovery. Ignore playback events from superseded sessions or
+sessions whose originating authentication is no longer current.
 A later profile selection never retargets an existing session's saves.
 
 Direct desktop launches follow the server's standard temporary-torrent
@@ -759,9 +759,13 @@ Verify that browser playback uses the built-in player and that the
 browser shows neither **Default player** nor a player chooser, including
 after a playback error.
 
-Test native availability in trusted local and remote windows, requests
-from subframes, defaults and one-launch overrides, passive navigation,
-focus, startup failures, and expired grants. Verify that the watch-page
+Test native availability in trusted local windows. Verify that the approved
+top-level remote page can launch TorrPlayer through the playback bridge
+with a valid service-issued grant, as specified in
+[ADR 15](0015-remote-service-client.md#implementation-and-verification).
+Verify rejection of requests from subframes. Exercise defaults, one-launch
+overrides, passive navigation, focus, startup failures, and expired grants.
+Verify that the watch-page
 chooser uses the shared handoff during playback and after an error,
 and that the old fragment route cannot launch the player. Verify that
 opening the watch page while an external player is active waits for
@@ -793,15 +797,18 @@ Finish a file between periodic saves and leave the GPUI window open.
 Verify that its viewed mark updates through the completion
 save and survives closing the window without replaying. Verify that a
 stopped or failed playback below the completion threshold stays unviewed.
-Drop the completion save before it commits. Recover while the window
-stays open, and repeat after restart and after switching files. Verify
-that recovery retries the retained sample, marks the finished file
-viewed, and respects newer progress for that file.
+With no older pending final save, drop the completion save before it
+commits. Recover while the window stays open, and repeat after restart and
+after switching files. Verify that recovery retries the journaled sample,
+marks the finished file viewed, and respects newer progress for that file.
 Simulate a save that never reaches the server and a committed save whose
-response is lost. Restart the desktop with each record unresolved and
-verify that saving stays suspended until recovery, then resumes. Deliver
-an old request after a newer save and verify that it cannot overwrite
-the newer position.
+response is lost. Restart the desktop with each record unresolved. If
+recovery finishes before playback starts, verify that the player starts
+from the committed position and can save. If playback starts from an older
+position and recovery then advances the revision, verify that saving stays
+suspended for that watch and a new visit can save from the recovered position.
+Deliver an old request after a newer save and verify that it cannot
+overwrite the newer position.
 Verify that an explicit external launch creates one preload without a
 built-in reader or media element. Cover a warm file, a cold file, and a
 torrent in grace. Check head and tail preparation for installed players

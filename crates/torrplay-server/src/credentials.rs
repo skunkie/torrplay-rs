@@ -7,7 +7,9 @@
 //!
 //! Password checks and credential changes take the credential lane, so one
 //! password is hashed at a time and a check cannot race a change; hashing
-//! runs on a blocking thread.
+//! runs on a blocking thread. Move the credential guard into the admitted
+//! write so disconnecting cannot separate a durable change from publication
+//! to the credentials and native playback registries.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -96,7 +98,7 @@ fn access_token(token: &AccessToken) -> api::AccessToken {
 }
 
 /// Reads a JSON body of at most the JSON limit as an object.
-async fn json_body<E: Engine>(
+pub(crate) async fn json_body<E: Engine>(
     app: &App<E>,
     headers: &HeaderMap,
     body: Body,
@@ -252,7 +254,7 @@ pub(crate) async fn set_password<E: Engine>(
     let new = new.ok_or_else(Problem::internal)?;
     app.require_running()?;
 
-    let _lane = app.credential_lane().await;
+    let credentials = app.credential_lane().await;
     let enabled = app.credentials().is_enabled();
     match (enabled, current) {
         (true, None) => {
@@ -277,14 +279,23 @@ pub(crate) async fn set_password<E: Engine>(
             Problem::internal()
         })?;
     let now = app.now();
-    app.store()
-        .set_password(&hash, now, revoke)
-        .await
-        .map_err(store_failed)?;
-    app.credentials().set_password(hash, now);
-    if revoke {
-        app.credentials().remove_tokens();
-    }
+    app.complete_write(move |app, write| async move {
+        let _guards = (credentials, write);
+        app.store()
+            .set_password(&hash, now, revoke)
+            .await
+            .map_err(store_failed)?;
+        app.credentials().set_password(hash, now);
+        app.native_playback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        if revoke {
+            app.credentials().remove_tokens();
+        }
+        Ok(())
+    })
+    .await?;
     if enabled {
         tracing::info!(revoked = revoke, "the password was changed");
         json(StatusCode::OK, &password(now))
@@ -303,7 +314,7 @@ pub(crate) async fn delete_password<E: Engine>(
     State(app): State<Arc<App<E>>>,
 ) -> Result<Response, Problem> {
     app.require_running()?;
-    let _lane = app.credential_lane().await;
+    let credentials = app.credential_lane().await;
     if !app.credentials().is_enabled() {
         return Err(no_password());
     }
@@ -311,11 +322,20 @@ pub(crate) async fn delete_password<E: Engine>(
         tracing::error!(%error, "no random bytes for a signing key");
         Problem::internal()
     })?;
-    app.store()
-        .remove_password(&key)
-        .await
-        .map_err(store_failed)?;
-    app.credentials().remove_password(key);
+    app.complete_write(move |app, write| async move {
+        let _guards = (credentials, write);
+        app.store()
+            .remove_password(&key)
+            .await
+            .map_err(store_failed)?;
+        app.credentials().remove_password(key);
+        app.native_playback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        Ok(())
+    })
+    .await?;
     tracing::info!("the password was removed; authentication is off");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -405,7 +425,7 @@ pub(crate) async fn create_access_token<E: Engine>(
     }
     app.require_running()?;
 
-    let _lane = app.credential_lane().await;
+    let credentials = app.credential_lane().await;
     check_password(&app, given).await?;
     let now = app.now();
     if app.credentials().tokens(now).len() >= ACCESS_TOKEN_LIMIT {
@@ -431,11 +451,17 @@ pub(crate) async fn create_access_token<E: Engine>(
         digest,
     };
     let expired = app.credentials().expired(now);
-    app.store()
-        .insert_access_token(&token, &expired)
-        .await
-        .map_err(store_failed)?;
-    app.credentials().insert_token(token.clone(), &expired);
+    let token = app
+        .complete_write(move |app, write| async move {
+            let _guards = (credentials, write);
+            app.store()
+                .insert_access_token(&token, &expired)
+                .await
+                .map_err(store_failed)?;
+            app.credentials().insert_token(token.clone(), &expired);
+            Ok(token)
+        })
+        .await?;
     tracing::info!(access_token_id = %token.id, scope = token.scope.as_str(), "an access token was created");
 
     let representation = access_token(&token);
@@ -481,16 +507,26 @@ pub(crate) async fn delete_access_token<E: Engine>(
     Path(id): Path<String>,
 ) -> Result<Response, Problem> {
     app.require_running()?;
-    let _lane = app.credential_lane().await;
+    let credentials = app.credential_lane().await;
     let token = app
         .credentials()
         .token(&id, app.now())
         .ok_or_else(unknown_token)?;
-    app.store()
-        .delete_access_token(&token.id)
-        .await
-        .map_err(store_failed)?;
-    app.credentials().remove_token(token.id.as_str());
+    let token = app
+        .complete_write(move |app, write| async move {
+            let _guards = (credentials, write);
+            app.store()
+                .delete_access_token(&token.id)
+                .await
+                .map_err(store_failed)?;
+            app.credentials().remove_token(token.id.as_str());
+            app.native_playback
+                .lock()
+                .map_err(|_| Problem::internal())?
+                .revoke_issuer(&token.id);
+            Ok(token)
+        })
+        .await?;
     tracing::info!(access_token_id = %token.id, "an access token was revoked");
     Ok(StatusCode::NO_CONTENT.into_response())
 }

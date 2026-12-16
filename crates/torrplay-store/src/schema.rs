@@ -2,19 +2,20 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Opening the database: connection settings, the file lock, migrations, and
-//! reading the stored torrents.
+//! Opening the database: connection settings, the file lock, schema creation,
+//! migration, and reading the stored torrents.
 //!
-//! `PRAGMA user_version` holds the schema version. Each migration runs in its
-//! own transaction, so a failed one leaves the version before it, and a
-//! database from a newer schema is refused rather than opened. Names follow
-//! ADR 8's schema conventions.
+//! `PRAGMA user_version` holds the schema version. The store initializes an
+//! empty database or migrates schema 20 or 21 in one transaction.
+//! Names follow ADR 8's schema conventions.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
+use url::Url;
 
 use torrplay_core::id::{InfoHashV1, TorrentId};
 use torrplay_core::library::{self, Kind, Library};
@@ -24,286 +25,60 @@ use torrplay_core::settings::{self, Explicit, Stored};
 use crate::images::{self, Images};
 use crate::{StoreError, StoredTorrent};
 
-/// The schema version this build creates and migrates to.
-pub(crate) const VERSION: u32 = 21;
+/// The schema version this build creates and opens.
+pub(crate) const VERSION: i32 = 22;
+const TRACKER_VERSION: i32 = 21;
+const GRACE_VERSION: i32 = 20;
 
-/// The schema at each version, applied in order to reach the next one.
-const MIGRATIONS: [&str; VERSION as usize] = [
-    // Version 1: torrents and their torrent files.
-    "CREATE TABLE torrents (
-        id TEXT PRIMARY KEY,
-        info_hash BLOB NOT NULL CHECK (length(info_hash) = 20),
-        created_at_ns INTEGER NOT NULL CHECK (created_at_ns >= 0),
-        desired_state TEXT NOT NULL CHECK (desired_state IN ('started', 'paused')),
-        configuration_version INTEGER NOT NULL CHECK (configuration_version >= 1),
-        storage_mode TEXT NOT NULL DEFAULT 'memory' CHECK (storage_mode IN ('memory', 'disk')),
-        magnet_uri TEXT,
-        CONSTRAINT torrents_info_hash_key UNIQUE (info_hash)
-    ) STRICT;
-    CREATE INDEX torrents_created_at_ns_id_idx ON torrents (created_at_ns, id);
-    -- Torrent files can be megabytes; reading a torrent's row never reads
-    -- them.
-    CREATE TABLE torrent_files (
-        torrent_id TEXT PRIMARY KEY REFERENCES torrents (id) ON DELETE CASCADE,
-        bytes BLOB NOT NULL
-    ) STRICT;",
-    // Version 2: the settings, one nullable column per setting, so NULL is
-    // unset and takes the running release's default. A later setting is a
-    // new nullable column, unset in every existing database.
-    "CREATE TABLE settings (
+const SCHEMA: &str = include_str!("schema.sql");
+const MIGRATE_FROM_20: &str =
+    "ALTER TABLE settings ADD COLUMN additional_trackers TEXT NOT NULL DEFAULT '[]';";
+const MIGRATE_FROM_21: &str = "
+    CREATE TABLE progress_revision_epoch (
         id INTEGER PRIMARY KEY CHECK (id = 1),
-        version INTEGER NOT NULL CHECK (version >= 1),
-        piece_wait_seconds INTEGER CHECK (piece_wait_seconds >= 0),
-        idle_timeout_seconds INTEGER CHECK (idle_timeout_seconds >= 0),
-        idle_readers_per_torrent INTEGER CHECK (idle_readers_per_torrent >= 0),
-        idle_readers_total INTEGER CHECK (idle_readers_total >= 0),
-        drain_period_seconds INTEGER CHECK (drain_period_seconds >= 0),
-        peer_limit INTEGER CHECK (peer_limit >= 0)
-    ) STRICT;",
-    // Version 3: the cache capacity.
-    "ALTER TABLE settings
-        ADD COLUMN cache_capacity_bytes INTEGER CHECK (cache_capacity_bytes >= 0);",
-    // Version 4: the storage mode the configuration asks for, beside
-    // storage_mode, the one in effect, which a transition changes.
-    "ALTER TABLE torrents
-        ADD COLUMN desired_storage_mode TEXT NOT NULL DEFAULT 'memory'
-            CHECK (desired_storage_mode IN ('memory', 'disk'));",
-    // Version 5: whether the last run shut down cleanly, one row, which a
-    // run clears when it opens the store and sets when it shuts down.
-    "CREATE TABLE runs (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        clean_shutdown INTEGER NOT NULL CHECK (clean_shutdown IN (0, 1))
-    ) STRICT;",
-    // Version 6: the background downloads switch, NULL while unset.
-    "ALTER TABLE settings
-        ADD COLUMN background_downloads INTEGER CHECK (background_downloads IN (0, 1));",
-    // Version 7: the library members, NULL or no rows while unset, and
-    // posters. A list keeps its order by position.
-    "ALTER TABLE torrents ADD COLUMN title TEXT;
-    ALTER TABLE torrents
-        ADD COLUMN kind TEXT CHECK (kind IN ('movie', 'series', 'other'));
-    ALTER TABLE torrents
-        ADD COLUMN year INTEGER CHECK (year BETWEEN 1800 AND 2200);
-    ALTER TABLE torrents ADD COLUMN description TEXT;
-    CREATE TABLE torrent_categories (
-        torrent_id TEXT NOT NULL REFERENCES torrents (id) ON DELETE CASCADE,
-        position INTEGER NOT NULL CHECK (position >= 0),
-        name TEXT NOT NULL,
-        PRIMARY KEY (torrent_id, position),
-        CONSTRAINT torrent_categories_torrent_id_name_key UNIQUE (torrent_id, name)
+        epoch BLOB NOT NULL CHECK (length(epoch) = 16)
     ) STRICT;
-    CREATE TABLE torrent_genres (
-        torrent_id TEXT NOT NULL REFERENCES torrents (id) ON DELETE CASCADE,
-        position INTEGER NOT NULL CHECK (position >= 0),
-        name TEXT NOT NULL,
-        PRIMARY KEY (torrent_id, position),
-        CONSTRAINT torrent_genres_torrent_id_name_key UNIQUE (torrent_id, name)
+    INSERT INTO progress_revision_epoch (id, epoch) VALUES (1, randomblob(16));
+    CREATE TABLE torrent_progress_epochs (
+        info_hash BLOB PRIMARY KEY CHECK (length(info_hash) = 20),
+        epoch BLOB NOT NULL CHECK (length(epoch) = 16),
+        torrent_id TEXT REFERENCES torrents (id) ON DELETE CASCADE,
+        absent_since_ns INTEGER CHECK (absent_since_ns >= 0)
     ) STRICT;
-    -- Posters can be a megabyte; startup reads every column but the image.
-    CREATE TABLE torrent_posters (
-        torrent_id TEXT PRIMARY KEY REFERENCES torrents (id) ON DELETE CASCADE,
-        media_type TEXT NOT NULL CHECK (media_type IN
-            ('image/avif', 'image/gif', 'image/jpeg', 'image/png', 'image/webp')),
-        digest BLOB NOT NULL CHECK (length(digest) = 32),
-        updated_at_ns INTEGER NOT NULL CHECK (updated_at_ns >= 0),
-        bytes BLOB NOT NULL
-    ) STRICT;",
-    // Version 8: profiles, their avatars, their progress of torrents'
-    // files, and their dismissals of up next entries. Progress and
-    // dismissals go with their profile and their torrent.
-    "CREATE TABLE profiles (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        created_at_ns INTEGER NOT NULL CHECK (created_at_ns >= 0),
-        CONSTRAINT profiles_name_key UNIQUE (name)
-    ) STRICT;
-    CREATE TABLE profile_avatars (
-        profile_id TEXT PRIMARY KEY REFERENCES profiles (id) ON DELETE CASCADE,
-        media_type TEXT NOT NULL CHECK (media_type IN
-            ('image/avif', 'image/gif', 'image/jpeg', 'image/png', 'image/webp')),
-        digest BLOB NOT NULL CHECK (length(digest) = 32),
-        updated_at_ns INTEGER NOT NULL CHECK (updated_at_ns >= 0),
-        bytes BLOB NOT NULL
-    ) STRICT;
-    CREATE TABLE progress (
-        profile_id TEXT NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
-        torrent_id TEXT NOT NULL REFERENCES torrents (id) ON DELETE CASCADE,
-        file_id TEXT NOT NULL,
-        position_ms INTEGER NOT NULL CHECK (position_ms >= 0),
-        duration_ms INTEGER NOT NULL CHECK (duration_ms > 0 AND position_ms <= duration_ms),
-        viewed_at_ns INTEGER CHECK (viewed_at_ns >= 0),
-        updated_at_ns INTEGER NOT NULL CHECK (updated_at_ns >= 0),
-        PRIMARY KEY (profile_id, torrent_id, file_id)
-    ) STRICT;
-    CREATE INDEX progress_torrent_id_idx ON progress (torrent_id);
-    CREATE TABLE up_next_dismissals (
-        profile_id TEXT NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
-        entry_id TEXT NOT NULL,
-        torrent_id TEXT NOT NULL REFERENCES torrents (id) ON DELETE CASCADE,
-        dismissed_at_ns INTEGER NOT NULL CHECK (dismissed_at_ns >= 0),
-        PRIMARY KEY (profile_id, entry_id)
-    ) STRICT;
-    CREATE INDEX up_next_dismissals_torrent_id_idx ON up_next_dismissals (torrent_id);",
-    // Version 9: the password's hash, NULL while authentication is off, the
-    // key that signs playback tokens, one row, and access tokens by their
-    // secrets' digests.
-    "CREATE TABLE credentials (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        password_hash TEXT,
-        password_updated_at_ns INTEGER CHECK (password_updated_at_ns >= 0),
-        signing_key BLOB NOT NULL CHECK (length(signing_key) = 32),
-        CHECK ((password_hash IS NULL) = (password_updated_at_ns IS NULL))
-    ) STRICT;
-    CREATE TABLE access_tokens (
-        id TEXT PRIMARY KEY,
-        secret_digest BLOB NOT NULL CHECK (length(secret_digest) = 32),
-        name TEXT NOT NULL,
-        scope TEXT NOT NULL CHECK (scope IN ('api', 'playback')),
-        created_at_ns INTEGER NOT NULL CHECK (created_at_ns >= 0),
-        expires_at_ns INTEGER CHECK (expires_at_ns >= 0),
-        last_used_at_ns INTEGER CHECK (last_used_at_ns >= 0),
-        CONSTRAINT access_tokens_secret_digest_key UNIQUE (secret_digest)
-    ) STRICT;",
-    // Version 10: the DLNA media server switch, NULL while unset, and the
-    // media server's device UUID, one row, drawn when the store first opens.
-    "ALTER TABLE settings
-        ADD COLUMN dlna_enabled INTEGER CHECK (dlna_enabled IN (0, 1));
-    CREATE TABLE media_server (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        udn TEXT NOT NULL
-    ) STRICT;",
-    // Version 11: the media server's friendly name, the DHT switch, and the
-    // log level, each NULL while unset.
-    "ALTER TABLE settings ADD COLUMN dlna_name TEXT;
-    ALTER TABLE settings
-        ADD COLUMN dht_enabled INTEGER CHECK (dht_enabled IN (0, 1));
-    ALTER TABLE settings
-        ADD COLUMN log_level TEXT
-        CHECK (log_level IN ('error', 'warn', 'info', 'debug', 'trace'));",
-    // Version 12: the temporary torrents' idle limit and count limit, each
-    // NULL while unset.
-    "ALTER TABLE settings
-        ADD COLUMN temporary_idle_seconds INTEGER CHECK (temporary_idle_seconds >= 0);
-    ALTER TABLE settings
-        ADD COLUMN temporary_torrents_max INTEGER CHECK (temporary_torrents_max >= 0);",
-    // Version 13: each profile's kind, existing ones being people's, and at
-    // most one device profile.
-    "ALTER TABLE profiles
-        ADD COLUMN kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'device'));
-    CREATE UNIQUE INDEX profiles_kind_device_key ON profiles (kind) WHERE kind = 'device';",
-    // Version 14: each profile's progress of titles in external catalogs,
-    // which outlives torrents, so the file last played has no foreign key.
-    "CREATE TABLE title_progress (
-        profile_id TEXT NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
-        title_key TEXT NOT NULL,
-        position_ms INTEGER NOT NULL CHECK (position_ms >= 0),
-        duration_ms INTEGER NOT NULL CHECK (duration_ms > 0 AND position_ms <= duration_ms),
-        viewed_at_ns INTEGER CHECK (viewed_at_ns >= 0),
-        updated_at_ns INTEGER NOT NULL CHECK (updated_at_ns >= 0),
-        torrent_id TEXT,
-        file_id TEXT,
-        CHECK ((torrent_id IS NULL) = (file_id IS NULL)),
-        PRIMARY KEY (profile_id, title_key)
-    ) STRICT;",
-    // Version 15: temporary torrents' progress, by info hash because the
-    // torrents are not stored, and how long it is kept.
-    "ALTER TABLE settings
-        ADD COLUMN temporary_progress_seconds INTEGER CHECK (temporary_progress_seconds >= 0);
-    CREATE TABLE temporary_progress (
-        profile_id TEXT NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
-        info_hash TEXT NOT NULL,
-        file_id TEXT NOT NULL,
-        position_ms INTEGER NOT NULL CHECK (position_ms >= 0),
-        duration_ms INTEGER NOT NULL CHECK (duration_ms > 0 AND position_ms <= duration_ms),
-        viewed_at_ns INTEGER CHECK (viewed_at_ns >= 0),
-        updated_at_ns INTEGER NOT NULL CHECK (updated_at_ns >= 0),
-        PRIMARY KEY (profile_id, info_hash, file_id)
-    ) STRICT;",
-    // Version 16: the metrics scope. SQLite cannot change a CHECK
-    // constraint, so the table is rebuilt; nothing references it.
-    "CREATE TABLE access_tokens_v16 (
-        id TEXT PRIMARY KEY,
-        secret_digest BLOB NOT NULL CHECK (length(secret_digest) = 32),
-        name TEXT NOT NULL,
-        scope TEXT NOT NULL CHECK (scope IN ('api', 'playback', 'metrics')),
-        created_at_ns INTEGER NOT NULL CHECK (created_at_ns >= 0),
-        expires_at_ns INTEGER CHECK (expires_at_ns >= 0),
-        last_used_at_ns INTEGER CHECK (last_used_at_ns >= 0),
-        CONSTRAINT access_tokens_v16_secret_digest_key UNIQUE (secret_digest)
-    ) STRICT;
-    INSERT INTO access_tokens_v16 SELECT id, secret_digest, name, scope, created_at_ns,
-        expires_at_ns, last_used_at_ns FROM access_tokens;
-    DROP TABLE access_tokens;
-    ALTER TABLE access_tokens_v16 RENAME TO access_tokens;",
-    // Version 17: each torrent's IMDb title ID.
-    "ALTER TABLE torrents ADD COLUMN imdb_id TEXT CHECK (imdb_id GLOB 'tt[0-9]*');",
-    // Version 18: names aligned with the contract and the glossary. The
-    // settings' switch is named as the contract's other switches are, and
-    // their limits and the idle reader timeout name what they bound; the
-    // metainfo table is named for the glossary's term; and an up next entry's
-    // ID is named as the contract names it. Temporary progress stores info
-    // hashes as torrents do, and the access tokens' constraint loses the
-    // name version 16 gave it; SQLite cannot change a column's type or a
-    // constraint's name, so those tables are rebuilt.
-    "ALTER TABLE settings RENAME COLUMN background_downloads TO background_downloads_enabled;
-    ALTER TABLE settings RENAME COLUMN temporary_torrents_max TO temporary_torrent_limit;
-    ALTER TABLE settings RENAME COLUMN idle_readers_total TO idle_reader_limit;
-    ALTER TABLE settings
-        RENAME COLUMN idle_readers_per_torrent TO idle_reader_limit_per_torrent;
-    ALTER TABLE settings RENAME COLUMN idle_timeout_seconds TO idle_reader_timeout_seconds;
-    ALTER TABLE torrent_files RENAME TO torrent_metainfo;
-    ALTER TABLE up_next_dismissals RENAME COLUMN entry_id TO up_next_entry_id;
-    ALTER TABLE temporary_progress RENAME TO temporary_progress_v17;
-    CREATE TABLE temporary_progress (
+    CREATE INDEX torrent_progress_epochs_torrent_id_absent_since_ns_idx
+        ON torrent_progress_epochs (torrent_id, ifnull(absent_since_ns, -1));
+    CREATE TABLE progress_revisions (
         profile_id TEXT NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
         info_hash BLOB NOT NULL CHECK (length(info_hash) = 20),
         file_id TEXT NOT NULL,
-        position_ms INTEGER NOT NULL CHECK (position_ms >= 0),
-        duration_ms INTEGER NOT NULL CHECK (duration_ms > 0 AND position_ms <= duration_ms),
-        viewed_at_ns INTEGER CHECK (viewed_at_ns >= 0),
-        updated_at_ns INTEGER NOT NULL CHECK (updated_at_ns >= 0),
-        PRIMARY KEY (profile_id, info_hash, file_id)
-    ) STRICT;
-    -- unhex() is NULL for text that is not hexadecimal, which NOT NULL
-    -- refuses, so a damaged row fails the migration rather than vanishing.
-    INSERT INTO temporary_progress SELECT profile_id, unhex(info_hash), file_id, position_ms,
-        duration_ms, viewed_at_ns, updated_at_ns FROM temporary_progress_v17;
-    DROP TABLE temporary_progress_v17;
-    ALTER TABLE access_tokens RENAME TO access_tokens_v17;
-    CREATE TABLE access_tokens (
-        id TEXT PRIMARY KEY,
-        secret_digest BLOB NOT NULL CHECK (length(secret_digest) = 32),
-        name TEXT NOT NULL,
-        scope TEXT NOT NULL CHECK (scope IN ('api', 'playback', 'metrics')),
-        created_at_ns INTEGER NOT NULL CHECK (created_at_ns >= 0),
-        expires_at_ns INTEGER CHECK (expires_at_ns >= 0),
-        last_used_at_ns INTEGER CHECK (last_used_at_ns >= 0),
-        CONSTRAINT access_tokens_secret_digest_key UNIQUE (secret_digest)
-    ) STRICT;
-    INSERT INTO access_tokens SELECT id, secret_digest, name, scope, created_at_ns,
-        expires_at_ns, last_used_at_ns FROM access_tokens_v17;
-    DROP TABLE access_tokens_v17;",
-    // Version 19: the latest file progress revision and its single-use write permit.
-    "CREATE TABLE progress_write_permits (
-        profile_id TEXT NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
-        info_hash BLOB NOT NULL CHECK (length(info_hash) = 20),
-        file_id TEXT NOT NULL,
-        permit TEXT,
         revision TEXT NOT NULL,
         touched_at_ns INTEGER NOT NULL CHECK (touched_at_ns >= 0),
+        temporary INTEGER NOT NULL DEFAULT 0 CHECK (temporary IN (0, 1)),
         PRIMARY KEY (profile_id, info_hash, file_id)
     ) STRICT;
-    CREATE INDEX progress_write_permits_torrent_idx ON progress_write_permits (info_hash);
-    CREATE INDEX progress_write_permits_expiry_idx ON progress_write_permits (touched_at_ns);",
-    // Version 20: temporary-torrent grace, with NULL for the default.
-    "ALTER TABLE settings ADD COLUMN temporary_grace_seconds INTEGER
-        CHECK (temporary_grace_seconds BETWEEN 0 AND 86400);",
-    // Version 21: the configured list of extra tracker announce URLs.
-    "ALTER TABLE settings ADD COLUMN additional_trackers TEXT NOT NULL DEFAULT '[]';",
-];
+    INSERT INTO progress_revisions
+        SELECT profile_id, info_hash, file_id, revision, touched_at_ns,
+            NOT EXISTS (SELECT 1 FROM torrents WHERE torrents.info_hash = pending.info_hash)
+        FROM progress_write_permits AS pending;
+    DROP TABLE progress_write_permits;
+    CREATE INDEX progress_revisions_info_hash_idx ON progress_revisions (info_hash);
+    CREATE INDEX progress_revisions_touched_at_ns_idx
+        ON progress_revisions (touched_at_ns) WHERE temporary = 1;
+";
 
-/// Opens the database at `path`, takes its lock, and migrates it.
+/// Opens, initializes, or migrates the database at `path` and takes its lock.
 pub(crate) fn open(path: &Path) -> Result<Connection, StoreError> {
+    let resolved_path = path.canonicalize();
+    let sidecar_base = resolved_path.as_deref().unwrap_or(path);
+    // SQLite may roll back a hot journal before executing its first query.
+    // Reject such a file without permitting that write. TorrPlay uses WAL.
+    if !absent(&sidecar(sidecar_base, "-journal")) {
+        let probe = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        probe.busy_timeout(Duration::ZERO)?;
+        check_version(&probe, path, true)?;
+    }
+    let wal = sidecar(sidecar_base, "-wal");
+    let wal_was_absent = absent(&wal);
     let mut connection = Connection::open(path)?;
     // Nothing else may hold the file, so waiting for it would only delay the
     // failure; rusqlite's default is to wait five seconds.
@@ -312,22 +87,164 @@ pub(crate) fn open(path: &Path) -> Result<Connection, StoreError> {
     // process fails at once instead of waiting. WAL's shared memory then lives
     // in the process, which nothing else needs.
     connection.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    // The committed version may be in the WAL. Reading it must not let
+    // SQLite checkpoint or remove that WAL when a rejected connection closes.
+    connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    if let Err(error) = check_version(&connection, path, true) {
+        if rejected_schema(&error)
+            && wal_was_absent
+            && std::fs::metadata(&wal).is_ok_and(|metadata| metadata.len() == 0)
+        {
+            // SQLite can open a new empty WAL while reading a checkpointed
+            // database. There are no frames to checkpoint in that case.
+            let _ = connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+        }
+        return Err(error);
+    }
     connection
         .pragma_update(None, "journal_mode", "WAL")
-        .map_err(|error| in_use(error, path))?;
+        .map_err(|error| open_failed(error, path))?;
     // Durable once a commit returns, as ADR 8 decides.
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
-    // An exclusive transaction takes the lock now rather than at the first
-    // write.
-    connection
-        .execute_batch("BEGIN EXCLUSIVE; COMMIT;")
-        .map_err(|error| in_use(error, path))?;
-    migrate(&mut connection, path)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Exclusive)
+        .map_err(|error| open_failed(error, path))?;
+    let found = check_version(&transaction, path, true)?;
+    if found == 0 {
+        transaction.execute_batch(SCHEMA)?;
+        transaction.pragma_update(None, "user_version", VERSION)?;
+    }
+    transaction.commit()?;
+    if matches!(found, GRACE_VERSION | TRACKER_VERSION) {
+        // The connection retains the exclusive lock across transactions.
+        // VACUUM INTO includes committed WAL data and needs its own transaction.
+        backup_before_migration(&connection, path, found, sync_backup_directory)?;
+        let migration = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        if found == GRACE_VERSION {
+            migration.execute_batch(MIGRATE_FROM_20)?;
+        }
+        migration.execute_batch(MIGRATE_FROM_21)?;
+        commit_migration(migration)?;
+    }
+    connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(connection)
 }
 
-fn in_use(error: rusqlite::Error, path: &Path) -> StoreError {
+fn commit_migration(migration: rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    validate_layout(&migration, VERSION)?;
+    migration.pragma_update(None, "user_version", VERSION)?;
+    migration.commit()?;
+    Ok(())
+}
+
+fn sync_backup_directory(directory: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
+fn backup_before_migration(
+    connection: &Connection,
+    path: &Path,
+    version: i32,
+    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), StoreError> {
+    let backup = sidecar(path, &format!(".v{version}.bak"));
+    let fail = |source| StoreError::MigrationBackup {
+        path: backup.clone(),
+        source,
+    };
+    let directory = backup
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging = tempfile::Builder::new()
+        .prefix("backup-migration-")
+        .suffix(".tmp")
+        .tempfile_in(directory)
+        .map_err(fail)?;
+    // Unix paths are byte strings. Bind the exact filename bytes and let
+    // SQLite interpret them as a filename without a lossy Rust conversion.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        connection.execute(
+            "VACUUM INTO CAST(?1 AS TEXT)",
+            [staging.path().as_os_str().as_bytes()],
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        let target = staging.path().to_str().ok_or_else(|| {
+            fail(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the backup path is not UTF-8",
+            ))
+        })?;
+        connection.execute("VACUUM INTO ?1", [target])?;
+    }
+    if backup.try_exists().map_err(fail)? {
+        if !backup.is_file() {
+            return Err(fail(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the rollback copy must be a regular file",
+            )));
+        }
+        // Compare with a fresh snapshot, including the committed WAL. A
+        // structurally sound SQLite file can belong to another database.
+        fn digest(path: &Path) -> std::io::Result<[u8; 32]> {
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+
+            let mut hash = Sha256::new();
+            let mut file = std::fs::File::open(path)?;
+            let mut buffer = [0; 8192];
+            loop {
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buffer[..n]);
+            }
+            Ok(hash.finalize().into())
+        }
+        if digest(&backup).map_err(fail)? != digest(staging.path()).map_err(fail)? {
+            return Err(fail(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the existing rollback copy differs from the current database",
+            )));
+        }
+    } else {
+        staging.as_file().sync_all().map_err(fail)?;
+        staging
+            .persist_noclobber(&backup)
+            .map_err(|error| fail(error.error))?;
+    }
+    // A previous attempt may have published the name but failed to sync it.
+    sync_directory(directory).map_err(fail)
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_owned();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
+}
+
+fn absent(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn open_failed(error: rusqlite::Error, path: &Path) -> StoreError {
+    if matches!(&error, rusqlite::Error::SqliteFailure(error, _)
+        if error.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
+    {
+        return StoreError::RollbackRecoveryRequired {
+            path: path.to_owned(),
+        };
+    }
     match error.sqlite_error_code() {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => StoreError::InUse {
             path: path.to_owned(),
@@ -336,46 +253,124 @@ fn in_use(error: rusqlite::Error, path: &Path) -> StoreError {
     }
 }
 
-/// The copy of a database taken before migrating it from `version`.
-pub(crate) fn backup_path(path: &Path, version: u32) -> std::path::PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(format!(".v{version}.bak"));
-    path.with_file_name(name)
+fn rejected_schema(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::UnsupportedSchema { .. } | StoreError::IncompatibleSchema { .. }
+    )
 }
 
-fn migrate(connection: &mut Connection, path: &Path) -> Result<(), StoreError> {
-    let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if found > VERSION {
-        return Err(StoreError::TooNew {
-            found,
-            supported: VERSION,
-        });
-    }
-    // A database a release wrote is copied before it changes, so the user can
-    // go back to that release. A copy already there is the older one, from
-    // a migration that did not finish, and is kept.
-    if (1..VERSION).contains(&found) {
-        let backup = backup_path(path, found);
-        if !backup.exists() {
-            let target = backup
-                .to_str()
-                .ok_or_else(|| StoreError::Corrupt("the backup path is not UTF-8".into()))?;
-            connection.execute("VACUUM INTO ?1", [target])?;
+// Compare SQLite's stored DDL so keys, constraints, defaults, index
+// expressions and STRICT flags are checked along with column names.
+// ALTER TABLE quotes renamed tables and inserts commas before added columns.
+// Preserve whitespace inside SQL literals, including escaped quotes.
+fn canonical_ddl(sql: &str) -> String {
+    let mut result = String::new();
+    for (i, part) in sql.split('\'').enumerate() {
+        if i != 0 {
+            result.push('\'');
+        }
+        if i % 2 == 1 {
+            result.push_str(part);
+        } else {
+            let words = part.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            result.push_str(&words.replace(" ,", ",").replace(" )", ")").replace(
+                "CREATE TABLE \"torrent_metainfo\"",
+                "CREATE TABLE torrent_metainfo",
+            ));
         }
     }
-    for (version, migration) in (1..).zip(MIGRATIONS).skip(found as usize) {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(migration)?;
-        transaction.pragma_update(None, "user_version", version)?;
-        transaction.commit()?;
+    result
+}
+
+fn validate_layout(connection: &Connection, version: i32) -> Result<(), StoreError> {
+    let reference = Connection::open_in_memory()?;
+    if version == VERSION {
+        reference.execute_batch(SCHEMA)?;
+    } else {
+        reference.execute_batch(include_str!("schema20.sql"))?;
+        if version == TRACKER_VERSION {
+            reference.execute_batch(MIGRATE_FROM_20)?;
+        }
+    }
+    // SQLite owns autoindexes and ANALYZE statistics. The table DDL
+    // already describes the constraints that create autoindexes.
+    const OBJECTS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema
+                          WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name";
+    let mut expected = reference.prepare(OBJECTS)?;
+    let mut actual = connection.prepare(OBJECTS)?;
+    let mut rows = actual.query([])?;
+    let mut definitions = expected.query([])?;
+    let mismatch = || StoreError::IncompatibleSchema { version };
+    while let Some(definition) = definitions.next()? {
+        let row = rows.next()?.ok_or_else(mismatch)?;
+        for i in 0..3 {
+            if row.get_ref(i)? != definition.get_ref(i)? {
+                return Err(mismatch());
+            }
+        }
+        if canonical_ddl(&row.get::<_, String>(3)?)
+            != canonical_ddl(&definition.get::<_, String>(3)?)
+        {
+            return Err(mismatch());
+        }
+    }
+    if rows.next()?.is_some() {
+        return Err(mismatch());
+    }
+    if version == VERSION
+        && !connection.query_row(
+            "SELECT count(*) = 1 AND id = 1 AND typeof(epoch) = 'blob' AND length(epoch) = 16
+         FROM progress_revision_epoch",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(mismatch());
     }
     Ok(())
 }
 
+fn check_version(
+    connection: &Connection,
+    path: &Path,
+    allow_empty: bool,
+) -> Result<i32, StoreError> {
+    let found = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| open_failed(error, path))?;
+    if matches!(found, GRACE_VERSION | TRACKER_VERSION | VERSION) {
+        validate_layout(connection, found)?;
+        return Ok(found);
+    }
+    if found == 0 && allow_empty {
+        let empty: bool = connection
+            .query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| open_failed(error, path))?;
+        if empty {
+            return Ok(found);
+        }
+    }
+    Err(StoreError::UnsupportedSchema {
+        found,
+        supported: VERSION,
+    })
+}
+
 /// Reads the IDs of torrents that use disk storage or are switching to or from it.
 pub(crate) fn existing_disk_torrent_ids(path: &Path) -> Result<HashSet<TorrentId>, StoreError> {
+    // Even a read-only SQLite connection can create WAL sidecars. When the
+    // version is already known to be unsupported, reject without opening one.
+    if let Some(error) = checkpointed_schema_rejection(path) {
+        return Err(error);
+    }
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(Duration::ZERO)?;
+    check_version(&connection, path, false)?;
     let mut statement = connection.prepare(
         "SELECT id FROM torrents WHERE storage_mode = 'disk' OR desired_storage_mode = 'disk'",
     )?;
@@ -387,6 +382,30 @@ pub(crate) fn existing_disk_torrent_ids(path: &Path) -> Result<HashSet<TorrentId
         }
     }
     Ok(ids)
+}
+
+/// Reads a checkpointed SQLite header for rejection only. SQLite still locks
+/// and validates any database we accept or whose committed version may differ.
+fn checkpointed_schema_rejection(path: &Path) -> Option<StoreError> {
+    let path = path.canonicalize().ok()?;
+    let wal = sidecar(&path, "-wal");
+    let journal = sidecar(&path, "-journal");
+    let no_sidecars = || absent(&wal) && absent(&journal);
+    if !no_sidecars() {
+        return None;
+    }
+    // An immutable probe reads the main file without making sidecars. Keep
+    // the open inside SQLite so it coordinates with existing VFS handles.
+    let mut uri = Url::from_file_path(&path).ok()?;
+    uri.set_query(Some("immutable=1"));
+    let probe = Connection::open_with_flags(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .ok()?;
+    probe.busy_timeout(Duration::ZERO).ok()?;
+    let error = check_version(&probe, &path, false).err()?;
+    (rejected_schema(&error) && no_sidecars()).then_some(error)
 }
 
 /// Reads every stored torrent in creation order, in one transaction.
@@ -731,4 +750,62 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_incomplete_migration_rolls_back_before_the_version_changes() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(include_str!("schema20.sql"))
+            .unwrap();
+        let migration = connection.transaction().unwrap();
+        migration.execute_batch(MIGRATE_FROM_20).unwrap();
+        migration.execute_batch(MIGRATE_FROM_21).unwrap();
+        migration
+            .execute_batch("DROP INDEX progress_revisions_touched_at_ns_idx")
+            .unwrap();
+        assert!(matches!(
+            commit_migration(migration),
+            Err(StoreError::IncompatibleSchema { version: VERSION })
+        ));
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+                .unwrap(),
+            GRACE_VERSION
+        );
+        validate_layout(&connection, GRACE_VERSION).unwrap();
+    }
+
+    #[test]
+    fn migration_requires_a_durable_backup_name_even_on_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("torrplay.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(include_str!("schema20.sql"))
+            .unwrap();
+        for _ in 0..2 {
+            let result = backup_before_migration(&connection, &path, GRACE_VERSION, |parent| {
+                assert_eq!(parent, directory.path());
+                assert!(parent.join("torrplay.db.v20.bak").is_file());
+                Err(std::io::Error::other("directory sync failed"))
+            });
+            assert!(
+                matches!(result, Err(StoreError::MigrationBackup { source, .. }) if source.kind() == std::io::ErrorKind::Other)
+            );
+        }
+        drop(connection);
+        let migrated = open(&path).unwrap();
+        assert_eq!(
+            migrated
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+                .unwrap(),
+            VERSION
+        );
+    }
 }

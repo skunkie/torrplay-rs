@@ -31,6 +31,7 @@ gpui = { version = "=0.2.2", default-features = false, features = ["x11"] }
 # GPUI 0.2.2 pulls in xattr 0.2, which still uses Linux libc::ENOATTR.
 libc = "=0.2.189"
 x11rb = "0.13"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 getrandom = "0.4"

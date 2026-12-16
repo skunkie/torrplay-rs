@@ -728,6 +728,7 @@ test.describe("profiles", () => {
               player: "built_in" as const,
               torrplay: false,
               preferences_revision: 0,
+              recovery_pending: false,
               torrplayer_buffer: "standard" as const,
               installed: null,
               installed_configured: false,
@@ -1025,6 +1026,7 @@ test.describe("on the real server", () => {
           player: "installed" as const,
           torrplay: true,
           preferences_revision: 0,
+          recovery_pending: false,
           torrplayer_buffer: "standard" as const,
           installed: "Test Media App",
           installed_configured: true,
@@ -1132,6 +1134,7 @@ test.describe("on the real server", () => {
         player: useExternalDefault ? ("torrplay" as const) : ("built_in" as const),
         torrplay: true,
         preferences_revision: 0,
+        recovery_pending: false,
         torrplayer_buffer: "standard" as const,
         installed: null,
         installed_configured: false,
@@ -1819,7 +1822,14 @@ test.describe("on the real server", () => {
       await page.getByLabel("Password").fill(PASSWORD);
       await page.getByRole("button", { name: "Sign in" }).click();
       await expect(page).toHaveURL("/");
-      const secret = await page.evaluate(() => localStorage.getItem("torrplay.access-token"));
+      const secret = await page.evaluate(
+        () =>
+          (
+            JSON.parse(localStorage.getItem("torrplay.access-token") ?? "null") as {
+              secret: string;
+            } | null
+          )?.secret,
+      );
       const headers = { Authorization: `Bearer ${secret}` };
       expect((await request.get("/api/v1/settings", { headers })).ok()).toBe(true);
 
@@ -2383,7 +2393,10 @@ test.describe("the demo", () => {
     await page.goto("/library");
     await page.evaluate(() => {
       localStorage.setItem("torrplay.profile", "prf_real");
-      localStorage.setItem("torrplay.access-token", "secret");
+      localStorage.setItem(
+        "torrplay.access-token",
+        JSON.stringify({ secret: "secret", id: "atk_real" }),
+      );
     });
 
     await page.goto("/demo");
@@ -2399,7 +2412,7 @@ test.describe("the demo", () => {
       localStorage.getItem("torrplay.profile"),
       localStorage.getItem("torrplay.access-token"),
     ]);
-    expect(kept).toEqual(["prf_real", "secret"]);
+    expect(kept).toEqual(["prf_real", JSON.stringify({ secret: "secret", id: "atk_real" })]);
   });
 
   test("leaves through the menu, back to the real client", async ({ page }) => {
@@ -2418,7 +2431,7 @@ test.describe("the demo", () => {
     await memory.fill(changed);
     const prompt = page.getByRole("dialog", { name: "Leave without saving your changes?" });
     const menu = page.getByRole("button", { name: /^(Menu|Profile)/ });
-    const profile = page.getByRole("combobox", { name: "Profile", exact: true });
+    const profile = page.locator("#app-menu").getByRole("combobox", { name: "Profile" });
     for (const action of ["Cancel", "Leave without saving"]) {
       await menu.press("Enter");
       // The popover moves focus asynchronously when it opens.

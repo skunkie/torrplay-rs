@@ -136,7 +136,7 @@ case "$1" in
     mkdir -p "$work/seed/"{scripts,desktop/icons,docs/reference,LICENSES}
     cp "$root/scripts/"{check-reference.py,reference_versions.py,test-fedora-desktop.sh} "$work/seed/scripts"
     cp "$root/desktop/tests/"{fedora_desktop_smoke.py,smoke.py} "$work/seed/scripts"
-    cp "$root/desktop/icons/help.png" "$work/seed/desktop/icons"
+    cp "$root/desktop/icons/"{help,torrplayer}.png "$work/seed/desktop/icons"
     cp -r "$root/docs/reference/fonts" "$work/seed/docs/reference"
     cp "$root/LICENSES/OFL-1.1.txt" "$work/seed/LICENSES"
     cp "$root/client/e2e/fixtures/test-pattern.webm" "$work/seed/scripts"

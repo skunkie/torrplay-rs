@@ -411,8 +411,12 @@ A temporary torrent streams through the usual content URLs. After it goes
 idle, grace can keep those URLs available for another playback request.
 Create one with `retention: temporary`. Torrents are persisted by default.
 
-- A temporary torrent lives in memory storage only and is never stored in
-  the database. A restart forgets it, and its URLs answer `not-found`.
+- A temporary torrent uses memory storage. A restart forgets the torrent
+  and its URLs answer `not-found`. Even before a progress save, the database
+  retains its info hash and a random epoch to keep revisions stable across
+  temporary registrations. The retention sweep starts the epoch's
+  `temporary_progress_seconds` countdown when it observes the torrent is
+  absent.
 - It is left out of the torrents listing unless `retention` asks for
   temporary or any torrents, and the facets and listing version count the
   torrents the filter holds. The DLNA media server never shows it. Reading
@@ -427,8 +431,8 @@ Create one with `retention: temporary`. Torrents are persisted by default.
   progress again. Each file's progress is deleted
   `temporary_progress_seconds` after it was last saved, and the
   application looks for such progress every 10 seconds. Expiration also
-  invalidates any outstanding write permit and advances the progress
-  revision. Up next and the DLNA media server leave temporary torrents
+  advances the progress revision, preventing an older save from reviving
+  the expired progress. Up next and the DLNA media server leave temporary torrents
   out, and the device profile
   infers nothing for them. Background downloads, which apply to disk
   storage, never fetch its pieces.
@@ -500,6 +504,8 @@ forces exit if it has not finished after 30 seconds:
 2. Requests that change state or start streams return `engine-unavailable`,
    including reading a viewing, which can release a temporary torrent;
    other reads, torrent statistics among them, are still served.
+   Clients can end an existing native playback session during the drain.
+   New grants and session exchanges are refused.
 3. Streams in progress may finish during the drain period, 10 seconds by
    default; streams still running afterward are canceled.
 4. The listener closes, idle readers are released, and metadata retrieval
@@ -678,16 +684,14 @@ reports it in seconds, with the file's duration and a viewed mark.
   `precondition-failed` if it fails. Positions and durations are rounded
   to the millisecond, and a position past the duration is
   `validation-failed`.
-- A person profile can issue a single-use permit with `POST` to the
-  file's progress `write-permit` subresource. The response includes
-  current progress and its revision. Supply the permit in
-  `Progress-Write-Permit` on the next `PUT`. A newer permit or a progress
-  change fences the earlier permit. A successful permitted save consumes
-  the permit and uses its ID as the new revision. After an uncertain
-  response, issue a new permit. The old permit ID confirms the save. The
-  original revision means the save can be retried with the new permit.
-  Any other revision supersedes it. Permit state follows the profile,
-  info hash, and file ID across a temporary re-add or promotion.
+- A person profile can read committed progress and its revision with
+  `GET` on the file's `snapshot` subresource. A checkpoint through the
+  ordinary progress `PUT` supplies the expected revision in its body.
+  A stale revision returns `409 stale-progress-save` and preserves the
+  current progress. After a disconnect, the desktop can retry the
+  identical checkpoint once. On restart it checks the current snapshot
+  before retrying a journaled final sample.
+  See [ADR 15](adr/0015-remote-service-client.md#progress-saves-and-recovery).
 - A file is in progress while its position is at least 1% of its
   duration. Reaching 90% marks it viewed and resets its position to 0, and
   so does marking a file viewed that was not. A viewed file keeps the
@@ -842,16 +846,16 @@ Viewings are kept in memory:
 
 ## Authentication
 
-Authentication is off until a password is set. While it is off, anyone on
-a local network may use every operation, credentials are ignored, and
-content URLs need no token; other clients are refused, as
+Until a password is set, local clients need no access token and content
+URLs need no token. Native playback credentials remain scoped whenever
+present. Checking or ending a native session always requires its credential.
+Other clients are refused, as
 [Listening](#listening) describes. There is one password and no user names:
 the application serves one household, whose people are profiles.
 
 - `PUT /api/v1/password` sets the password, `201` with `Location`, which
   turns authentication on. While it is off, a client on a local network
-  may set it, as it may use every operation. Changing a password that is
-  set needs an access token, as every request then does, and
+  may set it. Changing a password that is set needs an API access token and
   `current_password`; a wrong one is `invalid-credentials`, and
   `current_password` is `validation-failed` when missing while a password
   is set or present while none is. A change keeps access tokens unless
@@ -874,9 +878,10 @@ a scope, and an optional lifetime.
 - The response is `201` with `Location` and the only copy of the secret:
   `tpa_` and 256 random bits in lowercase base32. The database keeps its
   SHA-256 digest, and the token's ID, `atk_`, is not secret.
-- The `api` scope allows every operation. The `playback` scope allows only
+- The `api` scope allows all operations except checking and ending a native
+  playback session. The `playback` scope allows only
   the playback operations: `GET` and `HEAD` of a file's content and of a
-  torrent's poster, for a television or a player that keeps one URL, and
+  torrent's poster or a profile's avatar, and
   the [Stremio addon](stremio.md)'s resources.
 - The `metrics` scope allows only reading `/metrics`, the system
   resource, and the application's and the piece cache's statistics, for a
@@ -890,12 +895,21 @@ a scope, and an optional lifetime.
   stored at most once an hour, so after a restart it may be up to an hour
   old.
 - `DELETE` revokes a token at once, with the playback tokens it issued; a
-  client may revoke its own to sign out. While authentication is off,
-  signing in is `lifecycle-conflict`, and no tokens exist.
+  client may revoke its own to sign out. Without a password, signing in
+  is `lifecycle-conflict` and no access tokens exist. Native playback still
+  uses single-use grants and scoped session credentials.
 
 While a password is set, every request needs a credential except the entry
 point, the API catalog, the OpenAPI document, the API reference, signing
-in, `/livez`, and `/readyz`.
+in, exchanging a single-use native playback grant, `/livez`, and `/readyz`.
+
+A desktop player exchanges a grant for a scoped bearer credential. It can
+read the selected torrent and its file list, stream only video files from
+that torrent, manage preloads, read progress snapshots, and submit
+checkpoints for the selected profile.
+The credential expires after twelve hours or when its issuer expires,
+whichever comes first. A password change, issuer revocation, restore or
+restart invalidates it. See [ADR 15](adr/0015-remote-service-client.md).
 
 - A request sends an access token as `Authorization: Bearer`
   ([RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html)). Playback
@@ -980,9 +994,13 @@ televisions, and other computers on the local network reach it:
 - `GET /api/v1/system` lists the URLs other devices may reach the application
   at, read from the network interfaces on each request, for a client to offer
   in a link. It cannot know a reverse proxy's name.
-- Behind a reverse proxy, the client's address is the proxy's, so a proxy
-  on this computer makes every client local: set a password before
-  exposing the application.
+- Behind a reverse proxy, TorrPlay sees the proxy's address. Set a TorrPlay
+  password before exposing a proxy that connects over loopback or from a
+  local network. For example, to serve `https://torrplay.example` through a
+  proxy forwarding to `127.0.0.1:8642`, set the password and add
+  `torrplay.example` to `TORRPLAY_ALLOWED_HOSTS` if the proxy forwards that
+  hostname. The remote desktop client uses the HTTPS origin and requires
+  TorrPlay at the origin root.
 - At startup it logs whether authentication is off and to which clients
   the API answers.
 
@@ -1018,9 +1036,10 @@ local filesystem, as [ADR 8](adr/0008-database.md) requires.
 
 ## Restarts
 
-- At startup the application opens its database, migrating it to the
-  current schema, and restores every stored torrent in creation order before
-  `/readyz` reports ready.
+- At startup the application opens its current database and restores every
+  stored torrent in creation order before `/readyz` reports ready. It creates
+  schema 22 if the database is empty and
+  [migrates schema 20 or 21 in place](adr/0008-database.md#schema-initialization-and-migration).
 - A restored torrent keeps its ID, creation time, configuration, and ETag,
   and its file IDs follow from its metadata, so links and content URLs saved
   before the restart keep working. Listing order and cursors stay valid.
@@ -1044,9 +1063,9 @@ local filesystem, as [ADR 8](adr/0008-database.md) requires.
 - A stored torrent the engine rejects is restored as `failed`, with a
   `failure` detail naming the cause. For example, a memory torrent may
   have pieces larger than the new cache capacity.
-- If the database cannot be opened, for example because it is damaged or
-  was written by a newer schema, the application stops with an error naming
-  the cause instead of starting without its torrents.
+- If the database is damaged or uses an unsupported schema version, the
+  application stops with an error naming the cause. An unsupported version
+  leaves the existing database untouched.
 
 ## Backup and restore
 
@@ -1118,8 +1137,12 @@ peers can supply again.
   the same info hash appears in the backup under another ID. The backup's
   torrents, profiles, and settings replace the current ones. The restored
   records keep their IDs and creation times, so links, content URLs,
-  cursors, and the device profile's resume positions carry over. A failed
-  write returns `internal-error` and leaves the records intact.
+  cursors, and the device profile's resume positions carry over. File
+  progress receives new revisions, so pending saves using pre-restore
+  revisions cannot overwrite restored progress even when the backup has
+  the same IDs and positions. A normal restart preserves committed
+  revisions. A failed write returns `internal-error` and leaves the
+  records intact.
 - In the background, TorrPlay sweeps entries named like torrent IDs,
   including existing orphans. It attempts to remove directories and
   resume bitfields outside the set of torrent IDs the backup records in
@@ -1144,13 +1167,18 @@ peers can supply again.
   during its write leaves either the records before it or the backup's.
 - Temporary files are named `backup-*.tmp` in the data directory, and those
   a crash leaves are deleted at the next startup.
-- A restore reads every earlier format version and refuses later ones, so a
-  newer release restores an older release's backup.
+- This build restores portable archives in format version 1. To move
+  records from an unsupported database schema, export a supported archive
+  with the build that can open the source database. Restore the archive
+  into a fresh data directory or a database with the current schema.
 - A stopped application backs up and restores on the command line, through
   its database alone. `torrplay backup create` writes the archive a
   download would to a file that must not exist yet, and refuses a data
-  directory without a database. `torrplay backup restore` checks an
-  archive as the API does, then replaces the records in one transaction.
+  directory without a database. `torrplay backup restore` checks an archive
+  as the API does and replaces the records in one transaction. Both
+  commands use the store's schema checks and can
+  [migrate schema 20 or 21](adr/0008-database.md#schema-initialization-and-migration).
+  Restore can also initialize a fresh data directory.
   On the next start, the startup sweep attempts to remove orphaned disk
   data before TorrPlay adds the restored torrents.
   Both fail while the application runs, since it holds the database.

@@ -9,7 +9,9 @@ SPDX-License-Identifier: MIT
   import "@videojs/html/video/ui";
   import "../lib/player/labels";
 
+  import { playerChoice } from "../lib/player/choice.svelte";
   import { exitPlayerFullscreen } from "../lib/player/media";
+  import { profiles } from "../lib/profile.svelte";
   import WatchPage from "./WatchPage.svelte";
 
   interface Props {
@@ -32,7 +34,7 @@ SPDX-License-Identifier: MIT
       bind:this={container}
       class="@container-size relative block size-full overflow-hidden"
     >
-      {#key `${torrentId}/${fileId}`}
+      {#key `${torrentId}/${fileId}/${playerChoice.supported ? (profiles.current?.id ?? "") : ""}`}
         <WatchPage {torrentId} {fileId} {exitPlaybackFullscreen} />
       {/key}
     </media-container>

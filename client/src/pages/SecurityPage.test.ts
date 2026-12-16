@@ -9,6 +9,7 @@ import { ApiError } from "../lib/api/http";
 import type { AccessToken, Backend, CreatedAccessToken, Password } from "../lib/backend";
 import { backendContext } from "../lib/context";
 import { en } from "../lib/i18n/en";
+import { playerChoice } from "../lib/player/choice.svelte";
 import { loadProfiles, profiles, resetProfiles } from "../lib/profile.svelte";
 import { session, signIn, signOut } from "../lib/session.svelte";
 import { chooseOption, fakeBackend, profile } from "../testing";
@@ -143,20 +144,30 @@ it("changes the password with the current one and keeps the session", async () =
 });
 
 it("signs in again after a change that revokes every token", async () => {
-  signIn({ secret: "tpa_old", id: "atk_a" });
-  const backend = withPassword({ signIn: vi.fn(async () => created) });
-  show(backend);
-  await fireEvent.click(await screen.findByRole("button", { name: "Change password" }));
-  await fill("Current password", "the old passphrase");
-  await fill("New password", NEW_PASSWORD);
-  await fill("Repeat the new password", NEW_PASSWORD);
-  await fireEvent.click(screen.getByLabelText(/Sign out every device/));
-  await fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+  const invoke = vi.fn(async () => null);
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  try {
+    signIn({ secret: "tpa_old", id: "atk_a" });
+    const backend = withPassword({ signIn: vi.fn(async () => created) });
+    show(backend);
+    await fireEvent.click(await screen.findByRole("button", { name: "Change password" }));
+    await fill("Current password", "the old passphrase");
+    await fill("New password", NEW_PASSWORD);
+    await fill("Repeat the new password", NEW_PASSWORD);
+    await fireEvent.click(screen.getByLabelText(/Sign out every device/));
+    await fireEvent.click(screen.getByRole("button", { name: "Change password" }));
 
-  await waitFor(() => expect(session.token).toBe("tpa_new"));
-  expect(backend.setPassword).toHaveBeenCalledWith(
-    expect.objectContaining({ revoke_access_tokens: true }),
-  );
+    await waitFor(() => expect(session.token).toBe("tpa_new"));
+    expect(backend.setPassword).toHaveBeenCalledWith(
+      expect.objectContaining({ revoke_access_tokens: true }),
+    );
+    expect(invoke).toHaveBeenCalledWith({ action: "invalidate", sign_out: true }, undefined);
+    expect(invoke).toHaveBeenCalledBefore(vi.mocked(backend.setPassword));
+  } finally {
+    playerChoice.supported = false;
+    delete window.__TORRPLAY_PLAYER_CHOICE__;
+  }
 });
 
 it("asks to sign in when the password is saved but signing in fails", async () => {

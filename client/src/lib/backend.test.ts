@@ -31,6 +31,44 @@ function replying(replies: Response[]) {
 
 const image = new File(["x"], "poster.png", { type: "image/png" });
 
+it("bounds password and token writes that can block sign-out", async () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  try {
+    const { backend, fetch } = answering(() => new Response(null, { status: 204 }));
+    const writes = [
+      backend.setPassword({ password: "a new passphrase", revoke_access_tokens: true }),
+      backend.deletePassword(),
+      backend.deleteAccessToken("atk_first"),
+    ];
+    deadline.abort();
+    await Promise.allSettled(writes);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    for (const [request] of fetch.mock.calls) expect(request.signal.aborted).toBe(true);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
+it("ignores the old token's delayed revocation failure after signing back in", async () => {
+  let token = "old";
+  const unauthorized = vi.fn();
+  const backend = httpBackend(
+    createHttp({
+      baseUrl: "http://torrplay.test",
+      token: () => token,
+      unauthorized,
+      fetch: async (request) => {
+        expect((request as Request).headers.get("Authorization")).toBe("Bearer old");
+        token = "new";
+        return new Response(null, { status: 401 });
+      },
+    }),
+  );
+  await expect(backend.deleteAccessToken("atk_first")).rejects.toMatchObject({ status: 401 });
+  expect(unauthorized).not.toHaveBeenCalled();
+});
+
 it("can bypass the Settings cache and still save with the response ETag", async () => {
   const tag = '"settings"';
   const { backend, fetch } = replying([

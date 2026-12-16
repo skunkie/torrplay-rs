@@ -241,7 +241,7 @@ with a table of contents, section anchors, and browser find.
 | --- | --- | --- |
 | macOS application | **TorrPlay Help**, with macOS startup settings and CLI examples | **Help → TorrPlay Help** opens the app bundle resource |
 | Windows NSIS application | **TorrPlay Help**, with Windows desktop startup settings and CLI examples | **F1** in the application and **TorrPlay Help** in the user's Start menu |
-| Windows service MSI | **TorrPlay Service Help**, with service administration, startup settings, and optional client usage | **F1** in the optional client and an all-users **TorrPlay Service Help** shortcut in Start, including service-only installs |
+| Windows service MSI | **TorrPlay Service Help**, with service administration, startup settings, and optional client usage | **Help** on the optional client’s local and remote menu bars, **F1** in the local window, and an all-users **TorrPlay Service Help** shortcut in Start, including service-only installs |
 | Standalone Linux Debian package and AppImage | **TorrPlay Help**, with application startup settings and CLI examples | **Help** in the application title bar opens the packaged guide. Open `/usr/share/doc/torrplay/help/index.html` directly from the installed package or the same path inside the extracted AppImage |
 | Linux service client Debian and Fedora RPM packages | **TorrPlay Client Help**, with client commands, connection settings, and troubleshooting | **Help** in the client title bar and **TorrPlay Client Help** in the applications menu |
 
@@ -282,10 +282,12 @@ report it. The menu and recovery route use the same bundled file.
 - For the Linux client, explain how it chooses the local service address
   and port and what to check if the connection fails. Cover browser access
   to a remote service. Include `--server` instructions for Linux and
-  Windows client builds that ship the remote mode from
-  [ADR 15](0015-remote-service-client.md). Keep Linux service administration
-  in the service man pages and keep `man torrplay-client` alongside the
-  HTML reference.
+  Windows service client builds and macOS application builds that ship the
+  remote mode from [ADR 15](0015-remote-service-client.md). In the macOS
+  reference, explain how to launch the installed `TorrPlay.app` in remote
+  mode, open its local window, and access Help while the remote server is
+  unavailable. Keep Linux service administration in the service man pages
+  and keep `man torrplay-client` alongside the HTML reference.
 - Show the package version and platform on the page. Use local section links
   to cross-reference commands and settings. Render UTF-8 with selectable
   examples and local styling. Opening the page requires no scripts, remote

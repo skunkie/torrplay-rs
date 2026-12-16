@@ -9,10 +9,41 @@ use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt, CreateWindowAux, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::FALLBACK_CONTROLS_HEIGHT;
 use crate::title_bar;
 use crate::track_menu::{MENU_RIGHT, MENU_WIDTH};
+
+// Window managers without desktop-file matching read ARGB pixels directly.
+pub(crate) fn install_icon() -> Result<()> {
+    let (connection, screen) = x11rb::connect(None)?;
+    let window = gpui_window(&connection, connection.setup().roots[screen].root)?;
+    let icon = image::load_from_memory_with_format(
+        include_bytes!("../../desktop/icons/torrplayer.png"),
+        image::ImageFormat::Png,
+    )?
+    .into_rgba8();
+    let mut data = vec![icon.width(), icon.height()];
+    data.extend(icon.pixels().map(|pixel| {
+        let [r, g, b, a] = pixel.0;
+        u32::from_be_bytes([a, r, g, b])
+    }));
+    let atom = connection
+        .intern_atom(false, b"_NET_WM_ICON")?
+        .reply()?
+        .atom;
+    connection
+        .change_property32(
+            x11rb::protocol::xproto::PropMode::REPLACE,
+            window,
+            atom,
+            AtomEnum::CARDINAL,
+            &data,
+        )?
+        .check()?;
+    Ok(())
+}
 
 pub(crate) struct VideoSurface {
     connection: RustConnection,

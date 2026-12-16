@@ -164,13 +164,10 @@ prevents reconsidering.
 - One database worker thread owns the writing connection. Mutations reach
   it over a bounded channel and reply through a one-shot channel, so async
   tasks never block on disk I/O and writes are serialized in one place.
-- Requests read the application's own in-memory records, which the store
-  writes through to: each mutation commits before the records change. The
-  database is read once, at startup, on the writing connection before the
-  worker takes it. If requests come to read the database, read-only
-  connections from a small pool would serve them, each read in one deferred
-  transaction; opening a connection took about 80 µs in the spike, so the
-  pool would keep them open.
+- Most requests read in-memory records loaded at startup. Each mutation
+  commits before those records change. The worker reads images, progress
+  revisions and retention candidates on demand in deferred read-only
+  transactions on its connection. A backup uses a separate snapshot.
 - The connection holds the database file's lock exclusively for as long as
   the store is open, so a second application on the same data directory
   fails at startup, naming the database as in use, instead of interleaving
@@ -179,29 +176,38 @@ prevents reconsidering.
   `synchronous=FULL`, so a returned commit survives power loss. With WAL,
   `NORMAL` would stay consistent but could lose the last commits; at a
   quarter of a millisecond per commit, durability is affordable.
-- No database call happens while an application lock is held. Callers
-  take what they need from the application's state, release its locks,
-  and then call the store; the engine and HTTP layers never see a
-  connection.
+- Release synchronous application locks before calling the store. The
+  asynchronous write lane can span a database operation to serialize a
+  revision check with its mutation. The engine and HTTP layers never see
+  a connection.
 - Shutdown closes the channel, lets the worker finish the mutation in
   progress, checkpoints the WAL, and joins the thread, surfacing its
   failure.
 
-## Migrations
+## Schema initialization and migration
 
-- `PRAGMA user_version` holds the schema version. Opening the database runs
-  each missing migration in its own transaction, numbered and forward only;
-  SQLite's DDL is transactional, so a failed migration leaves the previous
-  version.
-- A database from a newer schema is refused with an error naming both
-  versions, rather than opened, since an older build cannot know what a
-  newer schema means.
-- Before migrating an existing database, the store copies it with
-  `VACUUM INTO` beside the original, so a user can go back to the release
-  that wrote it. Schema version 1 has no earlier version to migrate from,
-  so the copy comes with the first migration.
-- Columns a migration adds carry defaults that describe existing rows, as
-  the storage mode's `memory` does for torrents stored before it.
+- `PRAGMA user_version` holds the schema version. The store creates the
+  current schema in an empty database and records its version in one
+  transaction.
+- The store opens schema 22 and migrates schema 20 or 21 in place. Before
+  migration it copies the SQLite database, including any committed WAL
+  data, to `torrplay.db.v20.bak` or `torrplay.db.v21.bak` beside the
+  original. On retry it compares the existing copy with a fresh SQLite
+  snapshot. If their bytes differ, migration stops without replacing the
+  copy. Move the previous copy aside before retrying a repaired database.
+  Migration and the version change commit together, preserving committed
+  progress and revisions and discarding write permits. Migration from
+  schema 20 adds the empty default tracker list. Migration from schema 21 preserves the
+  configured trackers.
+- The store leaves an unsupported database untouched. It reports the
+  version found and the version it requires, or reports a layout mismatch
+  if the stored version is recognized. The store checks all application table and
+  index definitions before backup and compares the migrated layout with
+  a fresh schema before committing. Schema validation preserves any
+  committed WAL frames.
+  If SQLite needs to replay a rollback journal to read the version, the
+  store reports that recovery is required and preserves both files.
+- The backup API is the portable format for restoring application records.
 
 ## Schema conventions
 
@@ -238,9 +244,11 @@ them when it is wired in.
 - Milestone 6's third step persists torrents through the SQLite store,
   using the domain's identifier and record types instead of the spike's,
   and removes the redb backend.
-- Settings are one JSON document of explicit values, validated and merged
-  with the running version's defaults in one write transaction, as the
-  spike's settings case does.
+- The store keeps settings in typed columns of a single row. A nullable
+  column distinguishes an unset value from an explicit zero or false.
+  The additional tracker list is a JSON array stored as text. The
+  application merges explicit values with the current defaults and
+  validates the settings before writing the row in one transaction.
 - Tests keep running against real database files in temporary directories,
   including the killed-writer cases, which need no special platform
   support.

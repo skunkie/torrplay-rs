@@ -219,7 +219,7 @@ pub fn new_secret() -> Result<(String, SecretDigest), RandomnessError> {
 /// What an access token allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// Every operation.
+    /// All operations except checking or ending a native playback session.
     Api,
     /// Only the playback operations.
     Playback,

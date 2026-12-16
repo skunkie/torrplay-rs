@@ -76,7 +76,10 @@ describe("inside the demo", () => {
   });
 
   it("neither reads nor changes the device's session", async () => {
-    localStorage.setItem("torrplay.access-token", "secret");
+    localStorage.setItem(
+      "torrplay.access-token",
+      JSON.stringify({ secret: "secret", id: "atk_real" }),
+    );
     const { session } = await loadedAt("/demo");
 
     expect(session.session.token).toBeUndefined();
@@ -85,7 +88,9 @@ describe("inside the demo", () => {
     expect(session.session.token).toBe("demo");
     session.signOut();
 
-    expect(localStorage.getItem("torrplay.access-token")).toBe("secret");
+    expect(localStorage.getItem("torrplay.access-token")).toBe(
+      JSON.stringify({ secret: "secret", id: "atk_real" }),
+    );
   });
 });
 

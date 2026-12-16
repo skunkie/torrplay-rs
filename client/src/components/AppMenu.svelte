@@ -4,14 +4,13 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
-  import { useBackend } from "../lib/context";
   import { showIntro } from "../lib/demo-intro.svelte";
   import { chooseLocale, i18n, isLocale, locales, profileName, t } from "../lib/i18n/index.svelte";
   import { navigate } from "../lib/navigation.svelte";
-  import { changePlaybackIdentity } from "../lib/player/choice.svelte";
+  import { changePlaybackIdentity, playerChoice } from "../lib/player/choice.svelte";
   import { chooseProfile, profiles, resetProfiles } from "../lib/profile.svelte";
   import { demo, homePath, settingsPath, signInPath } from "../lib/routes";
-  import { session, signOut } from "../lib/session.svelte";
+  import { beginSignOut, session } from "../lib/session.svelte";
   import { chooseTheme, theme, themes } from "../lib/theme.svelte";
   import ProfileAvatar from "./ProfileAvatar.svelte";
   import SelectField from "./SelectField.svelte";
@@ -19,14 +18,10 @@ SPDX-License-Identifier: MIT
   interface Props {
     /** Whether the button sits on a hero, which is dark in both themes. */
     overHero?: boolean;
+    showSettings?: boolean;
   }
 
-  let { overHero = false }: Props = $props();
-
-  /** How long signing out waits for the server to revoke the token. */
-  const REVOKE_WAIT_MS = 3000;
-
-  const backend = useBackend();
+  let { overHero = false, showSettings = true }: Props = $props();
 
   const name = $derived(profiles.current ? profileName(profiles.current) : undefined);
   let requestedProfile = $state.raw<{ id: string }>();
@@ -51,19 +46,19 @@ SPDX-License-Identifier: MIT
    * working, and forgets it even if the server cannot be told, without waiting long
    * for a server that does not answer. */
   async function leave(): Promise<void> {
+    if (session.signingOut) return;
     document.getElementById("app-menu")?.hidePopover();
-    const revoke = async () => {
-      if (session.tokenId) {
-        await Promise.race([
-          backend.deleteAccessToken(session.tokenId).catch(() => {}),
-          new Promise((resolve) => setTimeout(resolve, REVOKE_WAIT_MS)),
-        ]);
-      }
-      signOut();
+    const revoke = beginSignOut(playerChoice.remote);
+    const finish = async (playbackUnconfirmed = false) => {
+      if (!(await revoke(playbackUnconfirmed))) return;
       resetProfiles();
       navigate(signInPath);
     };
-    await changePlaybackIdentity(revoke).catch(revoke);
+    try {
+      await changePlaybackIdentity(finish, true);
+    } catch {
+      await finish(true);
+    }
   }
 </script>
 
@@ -143,13 +138,15 @@ SPDX-License-Identifier: MIT
       class="field bg-surface font-normal"
     />
   </div>
-  <a
-    href={settingsPath()}
-    class="btn btn-secondary"
-    onclick={() => document.getElementById("app-menu")?.hidePopover()}
-  >
-    {t().settings.title}
-  </a>
+  {#if showSettings}
+    <a
+      href={settingsPath()}
+      class="btn btn-secondary"
+      onclick={() => document.getElementById("app-menu")?.hidePopover()}
+    >
+      {t().settings.title}
+    </a>
+  {/if}
   {#if demo}
     <button
       type="button"
@@ -166,7 +163,7 @@ SPDX-License-Identifier: MIT
     <a href="/" class="btn btn-secondary">{t().demo.leave}</a>
   {/if}
   {#if session.token}
-    <button type="button" class="btn btn-secondary" onclick={leave}>
+    <button type="button" class="btn btn-secondary" disabled={session.signingOut} onclick={leave}>
       {t().nav.signOut}
     </button>
   {/if}

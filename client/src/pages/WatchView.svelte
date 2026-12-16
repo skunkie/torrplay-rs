@@ -50,7 +50,7 @@ SPDX-License-Identifier: MIT
     /** Playback moved on, as it does several times a second. */
     onplayed: (sample: Sample) => void;
     /** Playback paused or ended, or the page is closing (`closing`). */
-    onflush: (sample: Sample, closing: boolean) => void;
+    onflush: (sample: Sample, closing: boolean, pagehide?: boolean) => void;
     /** The file's audio tracks, by label, offered when there are several. */
     tracks: string[];
     /** The index of the audio track playing. */
@@ -274,13 +274,15 @@ SPDX-License-Identifier: MIT
     const media = video;
     if (!media) return;
     const closing = () => onflush(sampleOf(media), true);
+    const pagehide = (event: PageTransitionEvent) =>
+      onflush(sampleOf(media), true, !event.persisted);
     const hidden = () => {
       if (document.visibilityState === "hidden") closing();
     };
-    window.addEventListener("pagehide", closing);
+    window.addEventListener("pagehide", pagehide);
     document.addEventListener("visibilitychange", hidden);
     return () => {
-      window.removeEventListener("pagehide", closing);
+      window.removeEventListener("pagehide", pagehide);
       document.removeEventListener("visibilitychange", hidden);
       // Leaving the page within the client saves where playback stopped.
       closing();
