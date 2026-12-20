@@ -2725,7 +2725,7 @@ dependencies = [
 [[package]]
 name = "librqbit"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2788,7 +2788,7 @@ dependencies = [
 [[package]]
 name = "librqbit-bencode"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -2804,7 +2804,7 @@ dependencies = [
 [[package]]
 name = "librqbit-buffers"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "bytes",
  "librqbit-clone-to-owned",
@@ -2815,7 +2815,7 @@ dependencies = [
 [[package]]
 name = "librqbit-clone-to-owned"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "bytes",
 ]
@@ -2823,7 +2823,7 @@ dependencies = [
 [[package]]
 name = "librqbit-core"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2852,7 +2852,7 @@ dependencies = [
 [[package]]
 name = "librqbit-dht"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "anyhow",
  "backon",
@@ -2899,7 +2899,7 @@ dependencies = [
 [[package]]
 name = "librqbit-lsd"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "anyhow",
  "atoi",
@@ -2918,7 +2918,7 @@ dependencies = [
 [[package]]
 name = "librqbit-peer-protocol"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "anyhow",
  "bitvec",
@@ -2938,7 +2938,7 @@ dependencies = [
 [[package]]
 name = "librqbit-sha1-wrapper"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "assert_cfg",
  "aws-lc-rs",
@@ -2947,7 +2947,7 @@ dependencies = [
 [[package]]
 name = "librqbit-tracker-comms"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2975,7 +2975,7 @@ dependencies = [
 [[package]]
 name = "librqbit-upnp"
 version = "9.0.1"
-source = "git+https://github.com/skunkie/rqbit?rev=d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1#d7cb8ec6ea30cf6fdd33823e10ab961b87c992a1"
+source = "git+https://github.com/skunkie/rqbit?rev=d3fd8f303f8212b054604a7cd30181c6babbac47#d3fd8f303f8212b054604a7cd30181c6babbac47"
 dependencies = [
  "anyhow",
  "bstr",

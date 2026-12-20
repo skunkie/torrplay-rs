@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::json;
 
 use crate::collector::check_capture;
-use crate::listener::CacheSnapshot;
+use crate::listener::SnapshotProvider;
 
 const METADATA_BYTES: usize = 8 * 1024;
 const REPORT_BYTES: usize = crate::profile::GZIP_BYTES + METADATA_BYTES + 1024;
@@ -18,13 +18,13 @@ pub(crate) struct Context {
     pub run_id: String,
     pub version: &'static str,
     pub target: &'static str,
-    pub cache: CacheSnapshot,
+    pub application: SnapshotProvider,
 }
 
 pub(crate) fn bundle(
     heap: crate::profile::HeapCapture,
     context: &Context,
-    cache: serde_json::Value,
+    application: crate::listener::ApplicationSnapshot,
     memory: crate::platform::Memory,
     captured: SystemTime,
     cancelled: &AtomicBool,
@@ -48,7 +48,8 @@ pub(crate) fn bundle(
             "dropped_since_startup": heap.dropped,
             "possibly_truncated_live_stacks": heap.possibly_truncated,
         },
-        "cache": cache,
+        "cache": application.cache,
+        "peer_tables": application.peer_tables,
         "os_memory": memory.os,
         "allocator": memory.allocator,
     });

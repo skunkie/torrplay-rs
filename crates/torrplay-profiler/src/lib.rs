@@ -20,5 +20,5 @@ pub use collector::save_modules;
 pub use collector::save_text;
 pub use collector::{Allocator, enable, enabled};
 #[cfg(feature = "listener")]
-pub use listener::{CacheSnapshot, Listener, Settings};
+pub use listener::{ApplicationSnapshot, Listener, Settings, SnapshotProvider};
 pub use profile::capture_pprof;
