@@ -482,6 +482,8 @@ class Environment:
             **os.environ,
             "DISPLAY": DISPLAY,
             "GDK_BACKEND": "x11",
+            # WebKit GPU workers can still write to the temporary home after exit.
+            "MESA_SHADER_CACHE_DISABLE": "true",
             "HOME": self.home,
             "XDG_CONFIG_HOME": os.path.join(self.home, ".config"),
             "XDG_DATA_HOME": os.path.join(self.home, ".local", "share"),
@@ -1754,12 +1756,24 @@ event('completed', 2, 100)
             os.kill(desktop_pid, signal.SIGTERM)
             wait_until(lambda: not listening(), STOP_SECONDS, "the server to stop")
             self.assertFalse(os.path.exists(f"/proc/{player_pid}"), "shutdown reaped the companion")
+            # Let SIGTERM finish releasing the instance and database locks before WebDriver cleanup.
+            wait_until(
+                lambda: not os.path.exists(f"/proc/{desktop_pid}/exe"),
+                STOP_SECONDS,
+                "the desktop to exit after SIGTERM",
+            )
         finally:
             driver.stop()
 
         next_run = self.environment.start()
         try:
-            wait_until(listening, READY_SECONDS, "the restarted server to listen")
+            def restarted():
+                status = next_run.poll()
+                if status is not None:
+                    self.fail(f"restarted desktop exited before listening (status {status})")
+                return listening()
+
+            wait_until(restarted, READY_SECONDS, "the restarted server to listen")
             url = f"{ORIGIN}/api/v1/profiles/{profile['id']}/torrents/{torrent['id']}/progress"
 
             def saved_position():

@@ -108,6 +108,60 @@ function Assert-DownloadDirectory([string] $Log, [string] $Directory) {
     }
 }
 
+# A newly installed executable can still be open for scanning when the
+# smoke test immediately reinstalls it. Probe without truncating any files.
+function Wait-ReinstallFiles([string] $Directory) {
+    $files = Get-ChildItem -LiteralPath $Directory -File -Recurse
+    if (-not (Wait-Until {
+        foreach ($file in $files) {
+            try {
+                [IO.File]::Open($file.FullName, 'Open', 'Write', 'ReadWrite, Delete').Dispose()
+            } catch [IO.IOException] {
+                if (($_.Exception.HResult -band 0xffff) -ne 32) { throw }
+                Write-Host "Waiting for write access to $($file.FullName)"
+                return $false
+            }
+        }
+        return $true
+    } 10)) {
+        Fail "a sharing violation still prevents reinstalling $Directory"
+    }
+    $files
+}
+
+# Keep the deliberate Start menu lock in place through diagnostics. File
+# access after setup exits is a snapshot, not proof of the original failure.
+function Invoke-HelpReinstall([string] $Directory) {
+    $traceId = [Security.Cryptography.RandomNumberGenerator]::GetInt32(1, [int]::MaxValue)
+    $traceFile = Join-Path ([IO.Path]::GetTempPath()) "torrplay-INSTALL-trace-$traceId.log"
+    if (Test-Path -LiteralPath $traceFile) { Fail "the setup trace already exists at $traceFile" }
+    $files = @(Wait-ReinstallFiles $Directory)
+    $previous = $env:TORRPLAY_NSIS_INSTALL_TRACE_ID
+    try {
+        $env:TORRPLAY_NSIS_INSTALL_TRACE_ID = $traceId.ToString([Globalization.CultureInfo]::InvariantCulture)
+        $code = Invoke-Setup $Directory
+        if ($code -ne 0) {
+            $failures = @(foreach ($file in $files) {
+                try {
+                    [IO.File]::Open($file.FullName, 'Open', 'Write', 'ReadWrite, Delete').Dispose()
+                } catch {
+                    $cause = $_.Exception.GetBaseException()
+                    '{0} (HRESULT 0x{1:X8})' -f $file.FullName, $cause.HResult
+                }
+            })
+            Write-Host "NSIS reinstall: exit=$code, files inaccessible after exit=$($failures.Count)"
+            foreach ($failure in $failures) { Write-Host "NSIS reinstall: $failure" }
+            Fail "the install with a read-only Help shortcut handle exited with $code"
+        }
+    } finally {
+        $env:TORRPLAY_NSIS_INSTALL_TRACE_ID = $previous
+        $phases = Get-Content -LiteralPath $traceFile -ErrorAction SilentlyContinue
+        if (!$phases) { Write-Warning 'No NSIS reinstall hook trace was captured.' }
+        foreach ($phase in $phases) { Write-Host "NSIS reinstall: $phase" }
+        Remove-Item -LiteralPath $traceFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # Runs the installer silently and returns its exit code.
 function Invoke-Setup([string] $Directory = '', [switch] $NoShortcuts, [switch] $Update) {
     # NSIS requires /D= last and takes the rest of the command line literally.
@@ -402,7 +456,7 @@ function Assert-UninstallerTrace($Trace) {
 function Invoke-Uninstaller([string] $Directory) {
     $remove = Join-Path $Directory 'uninstall.exe'
     $traceId = [Security.Cryptography.RandomNumberGenerator]::GetInt32(1, [int]::MaxValue)
-    $traceName = "torrplay-uninstall-trace-$traceId"
+    $traceName = "torrplay-UNINSTALL-trace-$traceId"
     $traceFile = Join-Path ([IO.Path]::GetTempPath()) "$traceName.log"
     if (Test-Path -LiteralPath $traceFile) { Fail "the uninstall trace file already exists at $traceFile" }
     $sources = @()
@@ -433,6 +487,23 @@ function Invoke-Uninstaller([string] $Directory) {
             $ErrorActionPreference = 'Stop'
             $env:TORRPLAY_NSIS_UNINSTALL_TRACE_ID = $args[1].ToString([Globalization.CultureInfo]::InvariantCulture)
             $PID
+            # An immediate uninstall can catch a scanner reading the new
+            # executable. Probe here, after tracing and job startup. Cleanup
+            # after a partial uninstall may only have uninstall.exe left.
+            $executable = Join-Path (Split-Path -Parent $args[0]) 'torrplay-desktop.exe'
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while (Test-Path -LiteralPath $executable) {
+                try {
+                    [IO.File]::Open($executable, 'Open', 'Read', 'None').Dispose()
+                    break
+                } catch [IO.IOException] {
+                    if (($_.Exception.HResult -band 0xffff) -ne 32 -or $clock.Elapsed.TotalSeconds -ge 10) {
+                        throw
+                    }
+                    Write-Host "Waiting for exclusive access to $executable"
+                    Start-Sleep -Milliseconds 500
+                }
+            }
             $launcher = Start-Process -FilePath $args[0] -ArgumentList '/S' -Wait -PassThru
             [pscustomobject]@{ Id = $launcher.Id; ExitCode = $launcher.ExitCode }
         }
@@ -805,8 +876,7 @@ try {
     $shortcutHash = (Get-FileHash -LiteralPath $protectedLink).Hash
     $linkReader = [IO.File]::Open($protectedLink, 'Open', 'Read', 'Read')
     try {
-        $code = Invoke-Setup $customDirectory
-        if ($code -ne 0) { Fail "the install with a read-only Help shortcut handle exited with $code" }
+        Invoke-HelpReinstall $customDirectory
     } finally {
         $linkReader.Dispose()
     }
@@ -822,9 +892,24 @@ try {
     $lockJob = Start-Job -ArgumentList $viewerExecutable -ScriptBlock {
         param($Executable)
         $ErrorActionPreference = 'Stop'
-        $lease = [IO.File]::Open($Executable, 'Open', 'ReadWrite', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        # Hold the same read-only handle as Help. A scanner can still deny
+        # access after setup exits, so retry the actual acquisition here.
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        while ($true) {
+            $lease = $null
+            try {
+                $lease = [IO.File]::Open($Executable, 'Open', 'Read', $share)
+                $lease.Lock(0, 1)
+                break
+            } catch [IO.IOException] {
+                if ($lease) { $lease.Dispose() }
+                $code = $_.Exception.GetBaseException().HResult -band 0xffff
+                if ($code -notin 32, 33 -or $clock.Elapsed.TotalSeconds -ge 10) { throw }
+                Start-Sleep -Milliseconds 200
+            }
+        }
         try {
-            $lease.Lock(0, 1)
             Write-Output 'locked'
             Start-Sleep -Seconds 90
         } finally {
