@@ -17,7 +17,7 @@ SPDX-License-Identifier: MIT
   import SelectField from "./SelectField.svelte";
 
   let busy = $state(false);
-  let failed = $state(false);
+  let failure = $state<number | "generic">();
   let chooseApplication = $state<HTMLButtonElement>();
   const options = $derived(playerChoice.options);
   const players = $derived(availablePlayers());
@@ -34,16 +34,24 @@ SPDX-License-Identifier: MIT
         ? document.activeElement
         : undefined;
     busy = true;
-    failed = false;
+    failure = undefined;
     try {
       await updateChoice(choice);
-    } catch {
-      failed = true;
+    } catch (error) {
+      failure =
+        error &&
+        typeof error === "object" &&
+        "required_player_settings_version" in error &&
+        typeof error.required_player_settings_version === "number"
+          ? error.required_player_settings_version
+          : "generic";
     } finally {
       busy = false;
     }
     const focusTarget =
-      choice.action === "clear_application" && !failed ? chooseApplication : bufferTrigger;
+      choice.action === "clear_application" && failure === undefined
+        ? chooseApplication
+        : bufferTrigger;
     if (focusTarget) {
       await tick();
       if (document.activeElement === document.body) focusTarget.focus({ preventScroll: true });
@@ -138,8 +146,12 @@ SPDX-License-Identifier: MIT
         </div>
       </details>
     {/if}
-    {#if failed}
-      <p role="alert" class="alert text-arriving-text">{t().playerChoice.settingsFailed}</p>
+    {#if failure !== undefined}
+      <p role="alert" class="alert text-arriving-text">
+        {failure === "generic"
+          ? t().playerChoice.settingsFailed
+          : t().playerChoice.settingsVersion(failure)}
+      </p>
     {/if}
   </section>
 {/if}

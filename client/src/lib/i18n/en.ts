@@ -60,6 +60,8 @@ export const en = {
     choose: "Choose player",
     chooseApplication: "Choose application",
     removeApplication: "Remove from settings",
+    settingsVersion: (version: number) =>
+      `TorrPlay requires format version ${version} for player.json. Quit TorrPlay and rename or delete the file to reset your player settings.`,
     settingsFailed: "Could not update player settings.",
     launchFailed: "The selected player could not start.",
     launching: "Opening player…",

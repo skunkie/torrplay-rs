@@ -140,6 +140,54 @@ it("offers the application picker without bundled TorrPlayer", async () => {
   expect(invoke).toHaveBeenCalledWith({ action: "pick_application" }, undefined);
 });
 
+function localPlayerOptions() {
+  return {
+    player: "built_in" as const,
+    torrplay: true,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard" as const,
+    installed: null,
+    installed_configured: false,
+    generation: 0,
+    installed_active: false,
+    launch_pending: false,
+    torrplay_starting: false,
+    installed_starting: false,
+    external: false,
+    unconfirmed: false,
+  };
+}
+
+it("explains the required player settings version only for incompatible files", async () => {
+  let error: Error = Object.assign(new Error("incompatible"), {
+    required_player_settings_version: 1,
+  });
+  const invoke = vi.fn(
+    async (request: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (request.action === "set") throw error;
+      return localPlayerOptions();
+    },
+  );
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  navigate(settingsPath("playback"));
+  render(App, { backend: backend() });
+
+  const picker = await screen.findByRole("combobox", { name: en.playerChoice.defaultPlayer });
+  async function chooseTorrPlayer() {
+    await fireEvent.click(picker);
+    await fireEvent.click(screen.getByRole("option", { name: "TorrPlayer" }));
+  }
+  await chooseTorrPlayer();
+  expect(await screen.findByText(en.playerChoice.settingsVersion(1))).toHaveTextContent(
+    "format version 1 for player.json",
+  );
+  error = new Error("write failed");
+  await chooseTorrPlayer();
+  expect(await screen.findByText(en.playerChoice.settingsFailed)).toBeInTheDocument();
+  expect(screen.queryByText(en.playerChoice.settingsVersion(1))).toBeNull();
+});
+
 it("keeps TorrPlayer buffer presets under a collapsed disclosure and saves a selection", async () => {
   let status: NonNullable<typeof playerChoice.options> = {
     player: "built_in",

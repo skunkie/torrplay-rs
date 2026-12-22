@@ -61,6 +61,8 @@ export const ru: Messages = {
     choose: "Выбрать плеер",
     chooseApplication: "Выбрать приложение",
     removeApplication: "Убрать из настроек",
+    settingsVersion: (version: number) =>
+      `Для player.json нужна версия формата ${version}. Чтобы сбросить настройки плеера, закройте TorrPlay и переименуйте или удалите файл.`,
     settingsFailed: "Не удалось обновить настройки плеера.",
     launchFailed: "Не удалось открыть выбранный плеер.",
     launching: "Открываем плеер…",

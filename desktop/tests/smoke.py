@@ -1814,7 +1814,7 @@ event('completed', 2, 100)
             settings = config / "org.torrplay.desktop" / "player.json"
             settings.parent.mkdir(parents=True)
             settings.write_text(
-                json.dumps({"player": "built_in", "application_id": application_id}),
+                json.dumps({"format_version": 1, "player": "built_in", "application_id": application_id}),
                 encoding="utf-8",
             )
 

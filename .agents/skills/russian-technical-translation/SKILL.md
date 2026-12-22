@@ -119,6 +119,7 @@ English message.
 | Recently added | Недавно добавленные | |
 | Home | Главная | The page, in navigation |
 | Menu | Меню | The button holding profile, language, and sign-out |
+| Settings file format version | Версия формата файла настроек | Keep file names and `format_version` unchanged. |
 | Settings | Настройки | The page and the values managed there |
 | Help | Справка | `Справка TorrPlay` for the macOS menu item and Windows application shortcut, `Справка по клиенту TorrPlay` for the Linux client launcher |
 | Open in browser / Cancel | Открыть в браузере / Отмена | Help recovery dialog when a readable guide is available |
