@@ -93,6 +93,7 @@ def package(output, cargo_version, version, release, references, settings_templa
         "torrplay-mpv-surface": ROOT / "target/linux-service-companion/torrplay-mpv-surface",
         "icon.png": ROOT / "desktop/icons/icon.png",
         "help.png": ROOT / "desktop/icons/help.png",
+        "torrplayer.png": ROOT / "desktop/icons/torrplayer.png",
         "index.html": references / "help/index.html",
         "help-ru.html": references / "help/ru/index.html",
         "MIT.txt": ROOT / "LICENSES/MIT.txt",
@@ -103,6 +104,7 @@ def package(output, cargo_version, version, release, references, settings_templa
     sources.update((name, LINUX / name) for name in (
         "torrplay.service", "torrplay.sysusers", "torrplay.firewalld.xml",
         "org.torrplay.client.desktop", "org.torrplay.client.help.desktop",
+        "org.torrplay.client.player.desktop",
     ))
     sources.update((name, references / "man" / name) for name in (
         "torrplay.1.gz", "torrplay.env.5.gz", "torrplay-client.1.gz",

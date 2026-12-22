@@ -8,5 +8,6 @@ Name=TorrPlay Client Help
 Name[ru]=Справка по клиенту TorrPlay
 Exec=torrplay-client --offline-help
 Icon=org.torrplay.client.help
+StartupWMClass=org.torrplay.client.help
 Terminal=false
 Categories=AudioVideo;Video;

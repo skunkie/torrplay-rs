@@ -38,6 +38,8 @@ Source16:       help.png
 Source17:       torrplayer
 Source18:       torrplay-mpv-surface
 Source19:       torrplay-client-THIRD-PARTY-NOTICES.txt
+Source20:       org.torrplay.client.player.desktop
+Source21:       torrplayer.png
 
 %description
 TorrPlay streams torrents to browsers, players, and televisions.
@@ -88,6 +90,8 @@ install -Dpm0644 "%{SOURCE7}" "%{buildroot}%{_mandir}/man5/torrplay.env.5.gz"
 install -Dpm0644 "%{SOURCE8}" "%{buildroot}%{_mandir}/man1/torrplay-client.1.gz"
 install -Dpm0644 "%{SOURCE9}" "%{buildroot}%{_datadir}/applications/org.torrplay.client.desktop"
 install -Dpm0644 "%{SOURCE10}" "%{buildroot}%{_datadir}/applications/org.torrplay.client.help.desktop"
+install -Dpm0644 "%{SOURCE20}" "%{buildroot}%{_datadir}/applications/org.torrplay.client.player.desktop"
+install -Dpm0644 "%{SOURCE21}" "%{buildroot}%{_datadir}/icons/hicolor/128x128/apps/org.torrplay.client.player.png"
 install -Dpm0644 "%{SOURCE11}" "%{buildroot}%{_datadir}/icons/hicolor/512x512/apps/org.torrplay.client.png"
 install -Dpm0644 "%{SOURCE16}" "%{buildroot}%{_datadir}/icons/hicolor/128x128/apps/org.torrplay.client.help.png"
 install -Dpm0644 "%{SOURCE12}" "%{buildroot}%{_docdir}/torrplay-client/help/index.html"
@@ -155,6 +159,8 @@ fi
 %{_libexecdir}/torrplay-client/torrplay-mpv-surface
 %{_datadir}/applications/org.torrplay.client.desktop
 %{_datadir}/applications/org.torrplay.client.help.desktop
+%{_datadir}/applications/org.torrplay.client.player.desktop
+%{_datadir}/icons/hicolor/128x128/apps/org.torrplay.client.player.png
 %{_datadir}/icons/hicolor/512x512/apps/org.torrplay.client.png
 %{_datadir}/icons/hicolor/128x128/apps/org.torrplay.client.help.png
 %{_mandir}/man1/torrplay-client.1*

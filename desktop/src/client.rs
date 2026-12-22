@@ -341,6 +341,8 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
         .manage(Pages::default())
         .setup(move |app| {
             let handle = app.handle().clone();
+            #[cfg(target_os = "linux")]
+            crate::linux_title_bar::set_desktop_id(&handle.config().identifier);
             start_logging(&handle);
             for request in requests {
                 window::open_request(&handle, request);

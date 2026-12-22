@@ -88,6 +88,13 @@ fn help_error_message(path: &Path, language: Language) -> String {
     }
 }
 
+// After GTK initializes, set both the Wayland program name and X11 class
+// before the first window. Help's per-guide instance ID is not a launcher ID.
+pub(crate) fn set_desktop_id(id: &str) {
+    gtk::glib::set_prgname(Some(id));
+    gtk::gdk::set_program_class(id);
+}
+
 pub(crate) fn install(
     window: &tauri::WebviewWindow,
     webview: &webkit2gtk::WebView,
@@ -142,6 +149,14 @@ fn install_header(
 ) -> anyhow::Result<()> {
     use gtk::prelude::*;
 
+    // A 512px RGBA icon exceeds the standard X11 request size. Keep a
+    // smaller embedded fallback for shells that don't match desktop files.
+    if let Some(icon) = native.icon()
+        && icon.width() > 128
+        && let Some(small) = icon.scale_simple(128, 128, gtk::gdk_pixbuf::InterpType::Bilinear)
+    {
+        native.set_icon(Some(&small));
+    }
     header.set_decoration_layout(Some(":minimize,maximize,close"));
     header.style_context().add_class("torrplay-title-bar");
     if let Some(screen) = gtk::prelude::GtkWindowExt::screen(native) {
