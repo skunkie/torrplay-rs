@@ -36,7 +36,7 @@ engine = [
 ]
 # The client connects to the local service and uses the service manager to find it on
 # Windows. Build with `--no-default-features --features client`.
-client = ["dep:network-interface", "dep:gtk", "dep:javascriptcore-rs", "dep:tauri-plugin-shell", "dep:webkit2gtk", "dep:windows-service"]
+client = ["dep:network-interface", "dep:gtk", "dep:javascriptcore-rs", "dep:tauri-plugin-shell", "dep:webkit2gtk", "dep:windows-service", "dep:zbus"]
 service-player = [
     "client", "dep:getrandom", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
     "dep:reqwest", "dep:serde", "dep:socket2", "dep:tokio", "dep:torrplay-api", "dep:tower-service", "tokio/net",
@@ -90,6 +90,7 @@ torrplay-api = { path = "../crates/torrplay-api", optional = true }
 tower-service = { version = "0.3", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", optional = true }
 gtk = { version = "0.18", optional = true }
 javascriptcore-rs = { version = "1", optional = true }
 libc = "0.2"
