@@ -333,9 +333,10 @@ the tokens.
 - **Security.** A section of the settings sets, changes, and removes the
   password, and creates and revokes access tokens. This device signs itself in
   with the new password when setting or changing it takes away its token, since
-  it already knows it. It keeps its token's ID beside the secret to mark that
-  token in the list, so one signed in before the ID was kept stays unmarked
-  until the next sign-in.
+  it already knows it. The client stores the token ID and secret together
+  so it can identify the device in the list and revoke its token. It discards
+  incomplete credentials and requires a new sign-in when authentication
+  is enabled.
 - **Backup.** A section of the settings downloads and restores backups. A backup
   needs the access token, which a link cannot send, and a playback token cannot
   read one, so the download is held in the browser's memory before it is saved.
@@ -408,9 +409,10 @@ set, so sign-in has none, and a failed read leaves it out.
   names something else, as an image's does. Pasting a magnet URI outside a text
   field also opens Add. The Add page takes any file, and says when the server
   refuses it, since the server has the last word on what a torrent is.
-- Signing out revokes this device's access token, whose secret would otherwise
-  go on working. Signing in creates one that does not expire, so a device stays
-  signed in until then.
+- Signing in creates a token with no expiration. On sign-out the client
+  attempts to revoke it and forgets it locally even if the server cannot
+  confirm revocation. A delayed response from an earlier session cannot
+  sign out a newer session.
 - A subtitle file over 16 MiB is offered as not supported and never read: it is
   read whole, and a file that large is not subtitles.
 

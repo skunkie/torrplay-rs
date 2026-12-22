@@ -40,7 +40,7 @@ SPDX-License-Identifier: MIT
   import { poll } from "./lib/poll";
   import { loadProfiles, profiles, resetProfiles } from "./lib/profile.svelte";
   import { addPath, demo, homePath, libraryPath, match, pagePath, signInPath } from "./lib/routes";
-  import { session, signOut } from "./lib/session.svelte";
+  import { rejectCredential, session } from "./lib/session.svelte";
   import { isSettingSection, type SettingSection } from "./lib/settings";
   import { followSystem } from "./lib/theme.svelte";
   import AddPage from "./pages/AddPage.svelte";
@@ -81,7 +81,8 @@ SPDX-License-Identifier: MIT
 
   /** Signs out and asks for the password, coming back here after. */
   function unauthorized(): void {
-    signOut();
+    if (match(pagePath(location.path))?.name === "signIn" && !session.token) return;
+    rejectCredential();
     resetProfiles();
     if (match(pagePath(location.path))?.name !== "signIn") {
       navigate(`${signInPath}?${new URLSearchParams({ next: here() })}`);
@@ -430,7 +431,7 @@ SPDX-License-Identifier: MIT
           </a>
         {/if}
       {/if}
-      <AppMenu />
+      <AppMenu showSettings={page?.name !== "signIn"} />
     </div>
   </header>
 {/if}
@@ -486,7 +487,9 @@ SPDX-License-Identifier: MIT
       </div>
     {/await}
   {:else if page?.name === "signIn"}
-    <SignInPage />
+    {#key location.visit + location.search}
+      <SignInPage />
+    {/key}
   {:else}
     <NotFound path={location.path} />
   {/if}
