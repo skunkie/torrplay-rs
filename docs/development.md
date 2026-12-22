@@ -12,6 +12,20 @@ infrastructure, and the Cargo workspace with the engine, contract tooling, and
 server crates. Update the contract and lifecycle semantics before implementing
 public HTTP behavior.
 
+## Development-build compatibility
+
+Backward compatibility with earlier TorrPlay builds is out of scope until
+the project tags release `1.0.0`. Use disposable data when testing changes to
+stored formats.
+
+A feature branch represents one cohesive change. Any migration it
+provides starts from a format on the base branch. Intermediate revisions
+of the feature branch have no migration support for any stored format.
+
+TorrPlay supports database migrations during development. Before the first
+public release, we plan to squash the development migrations into the initial
+schema for that release.
+
 ## Checks available now
 
 Run from the repository root:
