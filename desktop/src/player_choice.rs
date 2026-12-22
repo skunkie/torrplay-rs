@@ -29,6 +29,7 @@ use torrplay_api::{PlaybackToken, PlaybackTokenCreation, ProgressUpdate, Torrent
 
 use crate::player_session::{
     Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
+    SessionRequest,
 };
 use crate::progress_recovery::{NativeMediaUrl, ProgressIdentity, ProgressKey, ProgressRecovery};
 
@@ -156,6 +157,14 @@ pub(crate) struct Options {
     installed_starting: bool,
     installed_active: bool,
     unconfirmed: bool,
+    saving_stopped: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ViewedSample {
+    sequence: u64,
+    position_seconds: f64,
+    duration_seconds: f64,
 }
 
 #[derive(Deserialize)]
@@ -201,11 +210,22 @@ pub(crate) enum Choice {
         stopped_installed: bool,
     },
     Invalidate,
+    CloseReady,
+    Promoted {
+        torrent_id: String,
+        info_hash: String,
+    },
     Recover {
         profile_id: String,
         credential: Option<String>,
     },
+    ResumeBuiltIn {
+        target: PlayTarget,
+    },
     SaveBuiltIn {
+        writer: u64,
+        sequence: u64,
+        preceding: Option<ViewedSample>,
         target: PlayTarget,
         sample: ProgressUpdate,
         terminal: bool,
@@ -222,6 +242,13 @@ const MAX_LAUNCH_FOLLOWERS: usize = 32;
 #[serde(untagged)]
 pub(crate) enum ChoiceResponse {
     Options(Options),
+    Recovered {
+        recovery: crate::progress_recovery::RecoveryReport,
+    },
+    Resume {
+        progress: Option<Box<torrplay_api::Progress>>,
+        writer: Option<u64>,
+    },
     Reserved(Reservation),
     LaunchFailed {
         launch_error: String,
@@ -599,10 +626,11 @@ impl PlayTarget {
 }
 
 struct LiveSession {
+    saving_stopped: Arc<AtomicBool>,
     target: PlayTarget,
     file: watch::Receiver<String>,
     action: watch::Sender<SessionAction>,
-    focus: mpsc::Sender<()>,
+    requests: mpsc::Sender<SessionRequest>,
     ready: watch::Receiver<Option<bool>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -688,6 +716,13 @@ pub(crate) struct NativePlayers {
     // Launches read the saved preset at dispatch without waiting on settings I/O.
     torrplayer_buffer: watch::Sender<TorrPlayerBuffer>,
     recovery: Arc<AsyncMutex<ProgressRecovery>>,
+    foreground: watch::Sender<()>,
+    final_sample: watch::Sender<()>,
+    shutdown_finals: watch::Sender<()>,
+    closing_window: AtomicBool,
+    close_ready: Arc<tokio::sync::Notify>,
+    // A different watch can start before the next recovery poll.
+    recovery_pending: Arc<AtomicBool>,
     session: RwLock<Option<LiveSession>>,
     reservations: Mutex<LaunchReservations>,
     installed_active: AtomicBool,
@@ -736,6 +771,18 @@ impl NativePlayers {
             .as_str(),
         )?;
         let recovery = ProgressRecovery::new(origin.clone(), data_dir)?;
+        if recovery.unreadable_journal() {
+            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+            let message = if crate::window::locale().is_some_and(|tag| tag.starts_with("ru")) {
+                "Не удалось прочитать player-progress.json. Нужна версия формата 1. Закройте TorrPlay и переименуйте или удалите файл. Несинхронизированные позиции просмотра могут быть потеряны."
+            } else {
+                "Could not read player-progress.json. TorrPlay requires format version 1. Quit TorrPlay and rename or delete the file. Unsynced playback positions may be lost."
+            };
+            app.dialog()
+                .message(message)
+                .kind(MessageDialogKind::Warning)
+                .show(|_| {});
+        }
         #[cfg(feature = "service-player")]
         let recovery = {
             let mut recovery = recovery;
@@ -751,6 +798,12 @@ impl NativePlayers {
                 torrplayer_buffer: watch::Sender::new(preferences.torrplayer_buffer),
                 preferences: Mutex::new(preferences),
                 recovery,
+                foreground: watch::Sender::new(()),
+                final_sample: watch::Sender::new(()),
+                shutdown_finals: watch::Sender::new(()),
+                closing_window: AtomicBool::new(false),
+                close_ready: Arc::default(),
+                recovery_pending: Arc::default(),
                 session: RwLock::new(None),
                 reservations: Mutex::new(LaunchReservations::default()),
                 installed_active: AtomicBool::new(false),
@@ -789,11 +842,17 @@ impl NativePlayers {
                             return {{ action, preset: choice.preset }};
                         case 'stop':
                             return {{ action, stopped_installed: choice.stopped_installed }};
+                        case 'promoted':
+                            return {{ action, torrent_id: choice.torrent_id, info_hash: choice.info_hash }};
                         case 'recover':
                             return {{ action, profile_id: choice.profile_id, credential: choice.credential }};
+                        case 'resume_built_in':
+                            return {{ action, target: playTarget(choice.target) }};
                         case 'save_built_in': {{
                             const {{ position_seconds, duration_seconds, viewed }} = choice.sample;
-                            return {{ action, target: playTarget(choice.target), terminal: choice.terminal,
+                            return {{ action, target: playTarget(choice.target), writer:choice.writer, sequence:choice.sequence, terminal: choice.terminal,
+                                preceding: choice.preceding && {{ sequence: choice.preceding.sequence,
+                                    position_seconds: choice.preceding.position_seconds, duration_seconds: choice.preceding.duration_seconds }},
                                 sample: {{ position_seconds, duration_seconds, viewed }} }};
                         }}
                         case 'launch':
@@ -830,14 +889,23 @@ impl NativePlayers {
                         throw error;
                     }}
                 }};
+                const saving = new Set();
                 const bridge = async (request, before) => {{
                     const choice = snapshot(request);
                     if (['launch', 'pick_application', 'clear_application'].includes(choice.action) &&
                         !navigator.userActivation?.isActive) {{
                         throw new Error('Player choice requires user activation');
                     }}
-                    return invoke(choice, before);
+                    const result = invoke(choice, before);
+                    if (choice.action !== 'save_built_in' && choice.action !== 'promoted') return result;
+                    saving.add(result);
+                    try {{ return await result; }} finally {{ saving.delete(result); }}
                 }};
+                Object.defineProperty(bridge, 'finish', {{ value: async () => {{
+                    window.dispatchEvent(new Event('torrplay-close'));
+                    await Promise.allSettled([...saving]);
+                    await send({{ action: 'close_ready' }});
+                }} }});
                 Object.defineProperty(bridge, 'playbackAction', {{ value: () => {{
                     if (!navigator.userActivation?.isActive) return;
                     let used = false;
@@ -968,6 +1036,7 @@ impl NativePlayers {
             launch_pending,
             torrplay_starting,
             installed_starting,
+            saving_stopped,
         ) = {
             let session = self.session.try_read();
             let installed_active = self.installed_active.load(Ordering::Acquire);
@@ -978,14 +1047,15 @@ impl NativePlayers {
                     reservations.installed.is_some(),
                 )
             };
-            let torrplay_starting = session
+            let live = session
                 .as_ref()
-                .is_ok_and(|session| session.as_ref().is_some_and(LiveSession::starting));
-            let torrplay_active = session.as_ref().is_ok_and(|session| {
-                session
-                    .as_ref()
-                    .is_some_and(|session| !session.task.is_finished())
-            });
+                .ok()
+                .and_then(|guard| guard.as_ref())
+                .filter(|session| !session.task.is_finished());
+            let torrplay_starting = live.is_some_and(LiveSession::starting);
+            let torrplay_active = live.is_some();
+            let saving_stopped =
+                live.is_some_and(|session| session.saving_stopped.load(Ordering::Acquire));
             // Installed playback can require stop confirmation even after the
             // app has closed. A reservation or a busy session can also block playback.
             let external =
@@ -997,6 +1067,7 @@ impl NativePlayers {
                 launch_pending,
                 torrplay_starting,
                 installed_starting,
+                saving_stopped,
             )
         };
         Options {
@@ -1008,7 +1079,9 @@ impl NativePlayers {
             installed,
             installed_configured: preferences.application_id.is_some(),
             installed_active,
-            unconfirmed: self.unconfirmed.load(Ordering::Acquire),
+            saving_stopped,
+            unconfirmed: self.unconfirmed.load(Ordering::Acquire)
+                || self.recovery_pending.load(Ordering::Acquire),
             external,
             torrplay_active,
             launch_pending,
@@ -1335,6 +1408,166 @@ impl NativePlayers {
         Ok(())
     }
 
+    // The companion owns the recovery lock for its session. Route promotion
+    // through that owner or acquire the lock directly after the session exits.
+    async fn promoted(&self, id: String, hash: String) -> Result<()> {
+        ensure!(valid_id(&id, "trr_"), "invalid torrent ID");
+        ensure!(
+            hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid info hash"
+        );
+        // Never wait for a companion's reply under the session lock.
+        // A stopped companion drops its reply, so locate the new owner.
+        loop {
+            let active = self.session.read().await;
+            let Some(session) = active.as_ref().filter(|s| !s.requests.is_closed()) else {
+                self.foreground.send_replace(());
+                self.final_sample.send_replace(());
+                let mut recovery = self.recovery.lock().await;
+                drop(active);
+                return recovery.promoted(&id, &hash).await;
+            };
+            let requests = session.requests.clone();
+            drop(active);
+            let (reply, result) = oneshot::channel();
+            if requests
+                .send(SessionRequest::Promoted(id.clone(), hash.clone(), reply))
+                .await
+                .is_ok()
+                && let Ok(saved) = result.await
+            {
+                return saved;
+            }
+        }
+    }
+
+    pub fn closing_window(&self) -> bool {
+        self.closing_window.load(Ordering::Acquire)
+    }
+
+    // ExitRequested arrives after webview teardown. Let the live page submit
+    // its last sample first, but never strand a window on a hung renderer.
+    pub fn finish_window(&self, window: WebviewWindow) {
+        if self.closing_window.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ready = self.close_ready.clone();
+        tauri::async_runtime::spawn(async move {
+            if window
+                .eval("window.__TORRPLAY_PLAYER_CHOICE__?.finish()")
+                .is_ok()
+                && tokio::time::timeout(Duration::from_secs(5), ready.notified())
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("timed out waiting for the built-in player to finish");
+            }
+            if let Err(error) = window.destroy() {
+                if let Some(players) = window.try_state::<NativePlayers>() {
+                    players.closing_window.store(false, Ordering::Release);
+                }
+                tracing::warn!(%error,"could not close the main window");
+            }
+        });
+    }
+
+    async fn save_built_in(
+        &self,
+        target: &PlayTarget,
+        writer: u64,
+        sequence: u64,
+        preceding: Option<ViewedSample>,
+        sample: ProgressUpdate,
+        terminal: bool,
+    ) -> Result<ChoiceResponse> {
+        let authority = self.progress_identity.authority();
+        // Subscribe before checking admission so shutdown cannot miss a queued final.
+        let interrupt = if terminal {
+            self.shutdown_finals.subscribe()
+        } else {
+            self.final_sample.subscribe()
+        };
+        ensure!(!self.launch_identity.is_stopping(), "playback is stopping");
+        self.foreground.send_replace(());
+        let mut recovery = if terminal {
+            self.final_sample.send_replace(());
+            self.recovery.lock().await
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), self.recovery.lock())
+                .await
+                .context("a player handoff is in progress")?
+        };
+        let may_submit =
+            || authority.admits_write() && (terminal || !self.launch_identity.is_stopping());
+        ensure!(may_submit(), "playback identity changed");
+        let Some(key) = recovery.visit_key(
+            writer,
+            &target.profile_id,
+            &target.torrent_id,
+            &target.file_id,
+        ) else {
+            return Ok(ChoiceResponse::Resume {
+                progress: None,
+                writer: None,
+            });
+        };
+        // A later seek can reach the bridge first. Retain its predecessor
+        // exactly once, without waiting for the original IPC call.
+        if let Some(mark) = &preceding {
+            ensure!(mark.sequence < sequence, "invalid viewed sample sequence");
+            if recovery.is_new_sequence(mark.sequence) {
+                if let Err(error) = recovery
+                    .retain_viewed(
+                        &key,
+                        ProgressUpdate {
+                            position_seconds: mark.position_seconds,
+                            duration_seconds: mark.duration_seconds,
+                            viewed: false,
+                        },
+                        &may_submit,
+                    )
+                    .await
+                {
+                    if recovery.has_failure(&key.profile_id) {
+                        self.recovery_pending.store(true, Ordering::Release);
+                    }
+                    return Err(error);
+                }
+                recovery.record_sequence(mark.sequence, true);
+            }
+        }
+        if !recovery.is_new_sequence(sequence) {
+            return Ok(ChoiceResponse::Acknowledged);
+        }
+        if preceding.is_some_and(|mark| mark.position_seconds >= mark.duration_seconds) {
+            recovery.replay_started();
+        }
+        recovery.interrupt_on(Some(interrupt));
+        let saved = recovery
+            .save_at_sequence(
+                &key,
+                target.credential.as_deref(),
+                sample,
+                terminal,
+                Some(sequence),
+                may_submit,
+            )
+            .await;
+        recovery.interrupt_on(None);
+        if saved.is_err() {
+            self.recovery_pending.store(true, Ordering::Release);
+        }
+        if !recovery.can_save(&key) {
+            recovery.take_suspended_writer(&key.profile_id);
+            return Ok(ChoiceResponse::Resume {
+                progress: None,
+                writer: None,
+            });
+        }
+        saved?;
+        Ok(ChoiceResponse::Acknowledged)
+    }
+
     pub async fn shutdown(&self, hurry: impl Future<Output = ()>) -> Result<()> {
         tokio::pin!(hurry);
         {
@@ -1355,6 +1588,10 @@ impl NativePlayers {
                 "a pending player launch did not settle before forced shutdown"
             );
         }
+        // Interrupt HTTP waits, then drain admitted terminal saves through journal sync.
+        self.foreground.send_replace(());
+        self.final_sample.send_replace(());
+        self.shutdown_finals.send_replace(());
         let active = tokio::select! {
             biased;
             active = self.session.write() => Some(active),
@@ -1369,7 +1606,12 @@ impl NativePlayers {
         if let Some(session) = active.take() {
             session.stop(SessionAction::Finish).await?;
         }
-        Ok(())
+        drop(active);
+        tokio::select! {
+            biased;
+            () = self.shutdown_finals.closed() => Ok(()),
+            () = &mut hurry => anyhow::bail!("a final progress save did not settle before forced shutdown"),
+        }
     }
 
     async fn switch_to_built_in(
@@ -1413,6 +1655,15 @@ impl NativePlayers {
         Ok(())
     }
 
+    fn companion_status(&self) -> Arc<AtomicBool> {
+        // The previous task has joined. Preserve its last status before the
+        // new companion starts reporting on its own file.
+        if self.unconfirmed.load(Ordering::Acquire) {
+            self.recovery_pending.store(true, Ordering::Release);
+        }
+        self.unconfirmed.clone()
+    }
+
     async fn launch(
         &self,
         target: PlayTarget,
@@ -1442,7 +1693,7 @@ impl NativePlayers {
             {
                 // Coalesce repeated requests while the player is busy.
                 submission.check_deadline()?;
-                let _ = session.focus.try_send(());
+                let _ = session.requests.try_send(SessionRequest::Focus);
                 session.ready.clone()
             } else {
                 ensure!(
@@ -1458,12 +1709,15 @@ impl NativePlayers {
                 );
                 let path = configured_player().context("TorrPlayer is unavailable")?;
                 let (action, mut stop) = watch::channel(SessionAction::Play);
-                let (focus, focus_requests) = mpsc::channel(1);
+                let (requests, incoming) = mpsc::channel(1);
                 let (send, ready) = watch::channel(None);
                 let (current_file, file) = watch::channel(target.file_id.clone());
                 let origin = self.origin.clone();
                 let identity = self.launch_identity.clone();
-                let unconfirmed = self.unconfirmed.clone();
+                let unconfirmed = self.companion_status();
+                let saving_stopped = Arc::new(AtomicBool::new(false));
+                let stopped = saving_stopped.clone();
+                let recovery_pending = self.recovery_pending.clone();
                 let recovery = self.recovery.clone();
                 let torrplayer_buffer = self.torrplayer_buffer.subscribe();
                 let requested = target.clone();
@@ -1500,14 +1754,24 @@ impl NativePlayers {
                     }
                     // Recovery may be writing the journal on a blocking worker.
                     // Keep its lock until that operation has settled.
+                    let outgoing = recovery.watch_revision(&playback.key).map(str::to_owned);
                     let recovered = recovery
-                        .recover_while(&playback.key, &playback.torrent_id, credential, || {
+                        .begin_watch(&playback.key, &playback.torrent_id, credential, || {
                             authority.admits_write() && *stop.borrow() == SessionAction::Play
                         })
                         .await;
-                    unconfirmed.store(recovered.is_err(), Ordering::Release);
+                    let profile_id = playback.key.profile_id.clone();
+                    if recovery.has_failure(&profile_id) {
+                        recovery_pending.store(true, Ordering::Release);
+                    }
+                    unconfirmed.store(!recovery.can_save(&playback.key), Ordering::Release);
+                    // A competing save during handoff invalidates the outgoing position.
                     let start_at = playback
                         .start_at
+                        .filter(|_| {
+                            outgoing.is_some()
+                                && outgoing.as_deref() == recovery.watch_revision(&playback.key)
+                        })
                         .or(recovered
                             .ok()
                             .flatten()
@@ -1581,14 +1845,18 @@ impl NativePlayers {
                                 .with_window(window),
                             SessionControl {
                                 action: stop,
-                                focus: focus_requests,
+                                requests: incoming,
                                 ready: report,
                                 unconfirmed,
+                                stopped,
                                 authority,
                             },
                         ),
                         events,
                     );
+                    if recovery.has_failure(&profile_id) {
+                        recovery_pending.store(true, Ordering::Release);
+                    }
                     if result.is_err() {
                         tracing::warn!(
                             "TorrPlayer stopped with an unconfirmed save or playback error"
@@ -1596,10 +1864,11 @@ impl NativePlayers {
                     }
                 });
                 *active = Some(LiveSession {
+                    saving_stopped,
                     target,
                     file,
                     action,
-                    focus,
+                    requests,
                     ready: ready.clone(),
                     task,
                 });
@@ -2031,62 +2300,84 @@ pub(crate) async fn player_choice(
                 state.stop(SessionAction::Cancel).await?;
                 None
             }
+            Choice::CloseReady => {
+                ensure!(state.closing_window(), "no window close pending");
+                state.close_ready.notify_one();
+                return Ok(ChoiceResponse::Acknowledged);
+            }
+            Choice::Promoted {
+                torrent_id,
+                info_hash,
+            } => {
+                state.promoted(torrent_id, info_hash).await?;
+                return Ok(ChoiceResponse::Acknowledged);
+            }
             Choice::Recover {
                 ref profile_id,
                 ref credential,
             } => {
                 let authority = state.progress_identity.authority();
-                if let Ok(mut recovery) = state.recovery.try_lock() {
-                    let pending = recovery
-                        .recover_pending(profile_id, credential.as_deref(), || {
-                            authority.admits_write() && !state.launch_identity.is_stopping()
-                        })
-                        .await;
-                    ensure!(authority.admits_write(), "playback identity changed");
-                    state.unconfirmed.store(
-                        pending.as_ref().map_or(true, |pending| !pending.is_empty()),
-                        Ordering::Release,
-                    );
-                    pending?;
-                }
-                None
-            }
-            Choice::SaveBuiltIn {
-                ref target,
-                ref sample,
-                terminal,
-            } => {
-                let authority = state.progress_identity.authority();
-                let may_submit =
-                    || authority.admits_write() && !state.launch_identity.is_stopping();
+                let interrupt = state.foreground.subscribe();
                 let mut recovery = state
                     .recovery
                     .try_lock()
-                    .map_err(|_| anyhow::anyhow!("a player handoff is in progress"))?;
-                let playback = file_playback(&recovery, target.clone()).await?;
-                let settled = recovery
-                    .recover_if_pending(
-                        &playback.key,
-                        &playback.torrent_id,
-                        playback.credential.as_deref(),
-                        may_submit,
-                    )
+                    .context("progress recovery is busy")?;
+                recovery.interrupt_on(Some(interrupt));
+                let report = recovery
+                    .recover_pending(profile_id, credential.as_deref(), || {
+                        authority.admits_write() && !state.launch_identity.is_stopping()
+                    })
                     .await;
-                if !terminal {
-                    settled?;
+                recovery.interrupt_on(None);
+                if !authority.admits_write() {
+                    if let Ok(report) = report {
+                        recovery.retain_undelivered_report(profile_id, report);
+                    }
+                    anyhow::bail!("playback identity changed");
                 }
+                state.unconfirmed.store(false, Ordering::Release);
+                state.recovery_pending.store(
+                    report.as_ref().map_or(true, |report| report.pending),
+                    Ordering::Release,
+                );
+                return Ok(ChoiceResponse::Recovered { recovery: report? });
+            }
+            Choice::SaveBuiltIn {
+                writer,
+                sequence,
+                preceding,
+                ref target,
+                sample,
+                terminal,
+            } => {
+                return state
+                    .save_built_in(target, writer, sequence, preceding, sample, terminal)
+                    .await;
+            }
+            Choice::ResumeBuiltIn { ref target } => {
+                let authority = state.progress_identity.authority();
+                let may_submit =
+                    || authority.admits_write() && !state.launch_identity.is_stopping();
+                state.foreground.send_replace(());
+                let mut recovery =
+                    tokio::time::timeout(Duration::from_secs(5), state.recovery.lock())
+                        .await
+                        .context("a player handoff is in progress")?;
                 ensure!(may_submit(), "playback identity changed");
-                recovery
-                    .save(
-                        &playback.key,
-                        &playback.torrent_id,
-                        playback.credential.as_deref(),
-                        sample.clone(),
-                        terminal,
-                        may_submit,
-                    )
+                let playback = file_playback(&recovery, target.clone()).await?;
+                let credential = playback.credential.as_deref();
+                let progress = recovery
+                    .begin_watch(&playback.key, &playback.torrent_id, credential, may_submit)
                     .await?;
-                return Ok(ChoiceResponse::Acknowledged);
+                ensure!(may_submit(), "playback identity changed");
+                if recovery.has_failure(&playback.key.profile_id) {
+                    state.recovery_pending.store(true, Ordering::Release);
+                }
+                let writer = recovery.built_in_visit(&playback.key, authority);
+                return Ok(ChoiceResponse::Resume {
+                    progress: progress.map(Box::new),
+                    writer,
+                });
             }
             Choice::ReserveLaunch {
                 player,
@@ -2495,6 +2786,255 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_clean_companion_launch_does_not_hide_an_earlier_unconfirmed_exit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let players = test_players(dir.path())?;
+        let first = players.companion_status();
+        first.store(true, Ordering::Release);
+        let second = players.companion_status();
+        second.store(false, Ordering::Release);
+        assert!(players.options(&Preferences::default()).unconfirmed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn promotion_interrupts_a_stalled_periodic_save_before_waiting_for_recovery() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let players = test_players(dir.path())?;
+        let held = players.recovery.lock().await;
+        let mut interrupt = players.final_sample.subscribe();
+        let (promoted, ()) = tokio::join!(
+            players.promoted(format!("trr_{}", "a".repeat(26)), "b".repeat(40)),
+            async {
+                tokio::time::timeout(Duration::from_secs(1), interrupt.changed())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(held);
+            }
+        );
+        promoted
+    }
+
+    #[tokio::test]
+    async fn a_new_writer_does_not_hide_the_previous_files_pending_final() -> Result<()> {
+        queued_final(false).await
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_a_built_in_final_queued_behind_a_periodic_save() -> Result<()> {
+        queued_final(true).await
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_seek_journals_the_overtaken_viewed_sample_once() -> Result<()> {
+        close_after_seek(false).await
+    }
+
+    #[tokio::test]
+    async fn closing_retries_a_viewed_sample_that_failed_before_journaling() -> Result<()> {
+        close_after_seek(true).await
+    }
+
+    async fn close_after_seek(fail_first: bool) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let players = test_players(dir.path())?;
+        let target = launch_request(0).target;
+        let key = ProgressKey {
+            profile_id: target.profile_id.clone(),
+            info_hash: "a".repeat(40),
+            file_id: target.file_id.clone(),
+        };
+        let mut recovery = players.recovery.lock().await;
+        recovery.seed_watch(&key, &target.torrent_id);
+        let writer = recovery
+            .built_in_visit(&key, players.progress_identity.authority())
+            .unwrap();
+        let sample = |position_seconds| ProgressUpdate {
+            position_seconds,
+            duration_seconds: 100.,
+            viewed: false,
+        };
+        if fail_first {
+            drop(recovery);
+            let journal = dir.path().join("player-progress.json");
+            std::fs::create_dir(&journal)?;
+            assert!(
+                players
+                    .save_built_in(&target, writer, 1, None, sample(95.), false)
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_dir(&journal)?;
+            recovery = players.recovery.lock().await;
+        }
+        let mut queued = players.final_sample.subscribe();
+        let close = players.save_built_in(
+            &target,
+            writer,
+            2,
+            Some(ViewedSample {
+                sequence: 1,
+                position_seconds: 95.,
+                duration_seconds: 100.,
+            }),
+            sample(15.),
+            true,
+        );
+        let (saved, interrupted) = tokio::join!(close, async {
+            queued.changed().await?;
+            players.shutdown_finals.send_replace(());
+            drop(recovery);
+            Ok::<_, anyhow::Error>(())
+        });
+        interrupted?;
+        assert!(saved.is_err());
+        players
+            .save_built_in(&target, writer, 1, None, sample(95.), false)
+            .await?;
+        let journal: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("player-progress.json"))?)?;
+        let entries = journal["pending"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]["checkpoint"]["progress"]["position_seconds"],
+            95.
+        );
+        assert_eq!(entries[0]["following"]["position_seconds"], 15.);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_predecessor_is_reported_even_after_the_journal_recovers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let players = test_players(dir.path())?;
+        let target = launch_request(0).target;
+        let key = ProgressKey {
+            profile_id: target.profile_id.clone(),
+            info_hash: "a".repeat(40),
+            file_id: target.file_id.clone(),
+        };
+        let mut recovery = players.recovery.lock().await;
+        recovery.seed_watch(&key, &target.torrent_id);
+        let writer = recovery
+            .built_in_visit(&key, players.progress_identity.authority())
+            .unwrap();
+        drop(recovery);
+        let path = dir.path().join("player-progress.json");
+        std::fs::create_dir(&path)?;
+        let viewed = ViewedSample {
+            sequence: 1,
+            position_seconds: 95.,
+            duration_seconds: 100.,
+        };
+        let final_sample = ProgressUpdate {
+            position_seconds: 15.,
+            duration_seconds: 100.,
+            viewed: false,
+        };
+        assert!(
+            players
+                .save_built_in(&target, writer, 2, Some(viewed), final_sample, true)
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir(path)?;
+        assert!(players.options(&Preferences::default()).unconfirmed);
+        let mut recovery = players.recovery.lock().await;
+        let report = recovery
+            .recover_pending(&key.profile_id, None, || true)
+            .await?;
+        assert!(report.previous_failed && !report.pending);
+        assert!(
+            !recovery
+                .recover_pending(&key.profile_id, None, || true)
+                .await?
+                .previous_failed
+        );
+        Ok(())
+    }
+
+    async fn queued_final(shutdown: bool) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let players = test_players(dir.path())?;
+        let key = ProgressKey {
+            profile_id: "person".into(),
+            info_hash: "a".repeat(40),
+            file_id: "episode".into(),
+        };
+        let target = PlayTarget {
+            profile_id: key.profile_id.clone(),
+            torrent_id: "torrent".into(),
+            file_id: key.file_id.clone(),
+            credential: None,
+            start_at: None,
+        };
+        let mut recovery = players.recovery.lock().await;
+        recovery.seed_watch(&key, &target.torrent_id);
+        let writer = recovery
+            .built_in_visit(&key, players.progress_identity.authority())
+            .unwrap();
+        let mut queued = players.final_sample.subscribe();
+        let save = || {
+            players.save_built_in(
+                &target,
+                writer,
+                1,
+                None,
+                ProgressUpdate {
+                    position_seconds: 82.,
+                    duration_seconds: 100.,
+                    viewed: false,
+                },
+                true,
+            )
+        };
+        if !shutdown {
+            let (saved, interrupted) = tokio::join!(save(), async {
+                queued.changed().await?;
+                players.shutdown_finals.send_replace(());
+                drop(recovery);
+                Ok::<_, anyhow::Error>(())
+            });
+            interrupted?;
+            assert!(saved.is_err());
+            let mut recovery = players.recovery.lock().await;
+            let other = ProgressKey {
+                file_id: "next".into(),
+                ..key.clone()
+            };
+            recovery.seed_watch(&other, &target.torrent_id);
+            assert!(
+                recovery
+                    .built_in_visit(&other, players.progress_identity.authority())
+                    .is_some()
+            );
+            assert!(recovery.has_pending(&key).await?);
+            assert!(players.options(&Preferences::default()).unconfirmed);
+            return Ok(());
+        }
+        let (saved, stopped) = tokio::join!(save(), async {
+            queued.changed().await?;
+            let shutdown = players.shutdown(std::future::pending());
+            tokio::pin!(shutdown);
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => panic!("shutdown skipped the queued final"),
+                () = tokio::task::yield_now() => {}
+            }
+            assert!(players.launch_identity.is_stopping());
+            drop(recovery);
+            shutdown.await
+        });
+        stopped?;
+        assert!(saved.is_err(), "network submission should be deferred");
+        assert!(players.recovery.lock().await.has_pending(&key).await?);
+        assert!(save().await.is_err());
+        Ok(())
+    }
+
     fn test_players(directory: &Path) -> Result<NativePlayers> {
         let origin = Url::parse("http://127.0.0.1:12345/")?;
         Ok(NativePlayers {
@@ -2502,6 +3042,12 @@ mod tests {
             settings: directory.join("player.json"),
             preferences: Mutex::new(Preferences::default()),
             torrplayer_buffer: watch::Sender::new(TorrPlayerBuffer::Standard),
+            foreground: watch::Sender::new(()),
+            final_sample: watch::Sender::new(()),
+            shutdown_finals: watch::Sender::new(()),
+            closing_window: AtomicBool::new(false),
+            close_ready: Arc::default(),
+            recovery_pending: Arc::default(),
             recovery: Arc::new(AsyncMutex::new(ProgressRecovery::new(
                 origin.clone(),
                 directory,
@@ -2898,16 +3444,17 @@ mod tests {
         let target = launch_request(0).target;
         let (_, file) = watch::channel(target.file_id.clone());
         let (action, mut stop) = watch::channel(SessionAction::Play);
-        let (focus, mut focus_requests) = mpsc::channel(1);
+        let (requests, mut incoming) = mpsc::channel(1);
         let (report_ready, ready) = watch::channel(None);
         let task = tokio::spawn(async move {
             let _ = stop.changed().await;
         });
         *players.session.write().await = Some(LiveSession {
+            saving_stopped: Arc::default(),
             target,
             file,
             action,
-            focus,
+            requests,
             ready,
             task,
         });
@@ -2916,10 +3463,10 @@ mod tests {
         let (started, next) = tokio::join!(
             players.launch_reserved(first, None, None, Arc::default()),
             async {
-                assert_eq!(
-                    tokio::time::timeout(Duration::from_secs(2), focus_requests.recv()).await?,
-                    Some(())
-                );
+                assert!(matches!(
+                    tokio::time::timeout(Duration::from_secs(2), incoming.recv()).await?,
+                    Some(SessionRequest::Focus)
+                ));
                 let mut different = launch_request(0);
                 different.target.file_id = "different".into();
                 assert!(reserve(&players, different).is_err());

@@ -8275,12 +8275,8 @@ mod scenario {
             50.0,
             "kept until the retention passes"
         );
-        let issued = server
-            .send(empty(Method::POST, &format!("{item}/write-permit")))
-            .await;
-        assert_eq!(issued.status, StatusCode::OK);
-        let issued = issued.json();
-        assert_eq!(issued["progress"]["position_seconds"], 50.0);
+        let before_expiry = server.get(&format!("{item}/snapshot")).await.json();
+        assert_eq!(before_expiry["progress"]["position_seconds"], 50.0);
         assert_eq!(
             server.send(empty(Method::DELETE, &path)).await.status,
             StatusCode::NO_CONTENT
@@ -8289,22 +8285,15 @@ mod scenario {
         server.app.expire_temporaries().await;
         let (path, _, item) = add_temporary(&server, &spec, &profile).await;
         assert_problem(&server.get(&item).await, StatusCode::NOT_FOUND, "not-found");
-        let mut late = put_progress(&item, 90.0, 100.0, false);
-        late.headers_mut().insert(
-            "progress-write-permit",
-            issued["permit"].as_str().unwrap().parse().unwrap(),
-        );
         assert_problem(
-            &server.send(late).await,
-            StatusCode::PRECONDITION_FAILED,
-            "precondition-failed",
+            &server
+                .send(checkpoint_save(&item, &before_expiry, 1, 90.0))
+                .await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
         );
-        let recovered = server
-            .send(empty(Method::POST, &format!("{item}/write-permit")))
-            .await;
-        assert_eq!(recovered.status, StatusCode::OK);
-        let recovered = recovered.json();
-        assert_ne!(recovered["revision"], issued["revision"]);
+        let recovered = server.get(&format!("{item}/snapshot")).await.json();
+        assert_ne!(recovered["revision"], before_expiry["revision"]);
         assert!(recovered["progress"].is_null());
         assert_eq!(
             server.send(empty(Method::DELETE, &path)).await.status,
@@ -8316,136 +8305,810 @@ mod scenario {
         server.stop().await;
     }
 
-    pub async fn progress_write_recovery() {
+    fn checkpoint_save(
+        item: &str,
+        snapshot: &Value,
+        id: u8,
+        position: f64,
+    ) -> http::Request<Vec<u8>> {
+        json_request(
+            Method::PUT,
+            item,
+            &json!({
+                "expected_revision": snapshot["revision"],
+                "checkpoint_id": format!("{id:032x}"),
+                "progress": {"position_seconds": position, "duration_seconds": 100.0, "viewed": false},
+            }),
+        )
+    }
+
+    pub async fn a_revoked_token_cannot_confirm_a_checkpoint() {
         let server = TestServer::start().await;
         let profile = default_profile(&server).await;
-        let media = catalog::media_names();
-        let (path, _, item) = add_temporary(&server, &media, &profile).await;
-        let before_removal = server
-            .send(empty(Method::POST, &format!("{item}/write-permit")))
-            .await
-            .json();
+        let (_, _, item) = add_temporary(&server, &catalog::media_names(), &profile).await;
+        let initial = server.get(&format!("{item}/snapshot")).await.json();
+        set_first_password(&server).await;
+        let (id, secret) = sign_in(&server, "Player", "api").await;
+        let (_, admin) = sign_in(&server, "Owner", "api").await;
+        let save = |token: &str| {
+            let mut request = checkpoint_save(&item, &initial, 1, 40.0);
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            request
+        };
+        let created = server.send(save(&secret)).await;
+        assert_eq!(created.status, StatusCode::CREATED);
+        assert_eq!(
+            server
+                .send(bearer_empty(
+                    Method::DELETE,
+                    &format!("/api/v1/access-tokens/{id}"),
+                    &admin
+                ))
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+        assert_unauthenticated(&server.send(save(&secret)).await, Some("invalid_token"));
+        let confirmed = server.send(save(&admin)).await;
+        assert_eq!(confirmed.status, StatusCode::OK);
+        assert_eq!(confirmed.json(), created.json());
+        server.stop().await;
+    }
+
+    pub async fn a_refused_registration_keeps_temporary_checkpoint_receipts() {
+        refused_registration(false).await;
+    }
+
+    pub async fn failed_registration_rollback_blocks_conflicting_temporary_progress() {
+        refused_registration(true).await;
+    }
+
+    async fn refused_registration(fail_rollback: bool) {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let spec = catalog::media_names();
+        let (path, _, item) = add_temporary(&server, &spec, &profile).await;
+        let initial = server.get(&format!("{item}/snapshot")).await.json();
+        let saved = server.send(checkpoint_save(&item, &initial, 1, 40.0)).await;
+        assert_eq!(saved.status, StatusCode::CREATED);
         assert_eq!(
             server.send(empty(Method::DELETE, &path)).await.status,
             StatusCode::NO_CONTENT
         );
-        let (path, _, item) = add_temporary(&server, &media, &profile).await;
-        let endpoint = format!("{item}/write-permit");
-        let issue = || empty(Method::POST, &endpoint);
-        let save = |permit: &Value, position| {
-            let mut request = put_progress(&item, position, 100.0, false);
-            request.headers_mut().insert(
-                "progress-write-permit",
-                permit.as_str().unwrap().parse().unwrap(),
+        server.engine.set_disk_free_bytes(0);
+        let (entered, release) = server.engine.hold_next_add();
+        let add = server.send(form(&[
+            (
+                "metainfo",
+                Some("application/x-bittorrent"),
+                spec.metainfo().bytes,
+            ),
+            ("storage_mode", None, b"disk".to_vec()),
+        ]));
+        let while_pending = async {
+            tokio::time::timeout(Duration::from_secs(5), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            let listing = server.get("/api/v1/torrents").await.json();
+            let id = listing["items"][0]["id"].as_str().unwrap();
+            let target = format!(
+                "{profile}/torrents/{id}/progress/{}",
+                item.rsplit('/').next().unwrap()
             );
-            request
+            for response in [
+                server.get(&format!("{target}/snapshot")).await,
+                server
+                    .send(checkpoint_save(&target, &initial, 1, 40.0))
+                    .await,
+                server
+                    .send(json_request(
+                        Method::PUT,
+                        &target,
+                        &json!({
+                            "position_seconds":25.0, "duration_seconds":100.0, "viewed":false
+                        }),
+                    ))
+                    .await,
+            ] {
+                assert_problem(&response, StatusCode::CONFLICT, "lifecycle-conflict");
+            }
+            server.app.store().fail_writes(fail_rollback);
+            release.send(()).unwrap();
         };
+        let (refused, ()) = tokio::join!(add, while_pending);
+        assert_problem(
+            &refused,
+            StatusCode::INSUFFICIENT_STORAGE,
+            "insufficient-storage",
+        );
+        server.app.store().fail_writes(false);
+        if fail_rollback {
+            let retry = create_temporary(&server, &spec).await;
+            assert_eq!(retry.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                server.get("/api/v1/torrents?retention=any").await.json()["items"],
+                json!([])
+            );
+            server.stop().await;
+            return;
+        }
+        let (_, _, item) = add_temporary(&server, &spec, &profile).await;
+        let retried = server.send(checkpoint_save(&item, &initial, 1, 40.0)).await;
+        assert_eq!(retried.status, StatusCode::OK);
+        assert_eq!(retried.json()["revision"], saved.json()["revision"]);
+        server.stop().await;
+    }
 
-        let initial = server.send(issue()).await;
-        assert_eq!(initial.status, StatusCode::OK);
-        assert_eq!(initial.header(header::CACHE_CONTROL), Some("no-store"));
-        let initial = initial.json();
+    pub async fn retained_temporary_progress_cannot_write_to_a_fresh_persisted_registration() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let spec = catalog::media_names();
+        let (temporary, _, progress) = add_temporary(&server, &spec, &profile).await;
+        let old = server.get(&format!("{progress}/snapshot")).await.json();
+        assert_eq!(
+            server
+                .send(checkpoint_save(&progress, &old, 1, 40.0))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            server.send(empty(Method::DELETE, &temporary)).await.status,
+            StatusCode::NO_CONTENT
+        );
+
+        let created = server.create_magnet(&magnet(&spec)).await;
+        let persisted = created.header(header::LOCATION).unwrap();
+        let torrent = server.id_of(&created);
+        let video = file_ids(&server, persisted).await["video.mkv"].clone();
+        let item = format!("{profile}/torrents/{torrent}/progress/{video}");
+        let snapshot = format!("{item}/snapshot");
+        let baseline = server.get(&snapshot).await.json();
+        assert!(baseline["progress"].is_null());
+        assert_problem(
+            &server.send(checkpoint_save(&item, &old, 1, 40.0)).await,
+            StatusCode::CONFLICT,
+            "lifecycle-conflict",
+        );
+        assert_problem(
+            &server.send(checkpoint_save(&item, &old, 2, 41.0)).await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
+        );
+        server.advance_clock(Duration::from_secs(2_592_001));
+        server.app.expire_temporaries().await;
+        assert_problem(
+            &server.send(checkpoint_save(&item, &old, 1, 40.0)).await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
+        );
+        assert_eq!(server.get(&snapshot).await.json(), baseline);
+        assert_eq!(
+            server
+                .send(checkpoint_save(&item, &baseline, 2, 60.0))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+        server.stop().await;
+    }
+
+    pub async fn temporary_receipts_survive_an_independent_persisted_registration() {
+        for write_persisted in [false, true] {
+            let server = TestServer::start().await;
+            let profile = default_profile(&server).await;
+            let spec = catalog::media_names();
+            let (path, _, item) = add_temporary(&server, &spec, &profile).await;
+            let initial = server.get(&format!("{item}/snapshot")).await.json();
+            let saved = server.send(checkpoint_save(&item, &initial, 1, 40.0)).await;
+            assert_eq!(saved.status, StatusCode::CREATED);
+            assert_eq!(
+                server.send(empty(Method::DELETE, &path)).await.status,
+                StatusCode::NO_CONTENT
+            );
+            let created = server.create_magnet(&magnet(&spec)).await;
+            let persisted = created.header(header::LOCATION).unwrap();
+            if write_persisted {
+                let id = server.id_of(&created);
+                let file = item.rsplit('/').next().unwrap();
+                let other = format!("{profile}/torrents/{id}/progress/{file}");
+                let baseline = server.get(&format!("{other}/snapshot")).await.json();
+                assert_eq!(
+                    server
+                        .send(checkpoint_save(&other, &baseline, 2, 70.0))
+                        .await
+                        .status,
+                    StatusCode::CREATED
+                );
+            }
+            assert_eq!(
+                server.send(empty(Method::DELETE, persisted)).await.status,
+                StatusCode::NO_CONTENT
+            );
+            let (_, _, readded) = add_temporary(&server, &spec, &profile).await;
+            let replay = server
+                .send(checkpoint_save(&readded, &initial, 1, 40.0))
+                .await;
+            assert_eq!(replay.status, StatusCode::OK);
+            assert_eq!(replay.json()["revision"], saved.json()["revision"]);
+            assert_eq!(replay.json()["position_seconds"], 40.0);
+            server.stop().await;
+        }
+    }
+
+    pub async fn the_first_completion_can_be_recovered_after_temporary_readdition() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let spec = catalog::media_names();
+        let (torrent, id, item) = add_temporary(&server, &spec, &profile).await;
+        let initial = server.get(&format!("{item}/snapshot")).await.json();
         assert!(initial["progress"].is_null());
-        assert_eq!(initial["revision"], before_removal["revision"]);
-        let configuration = format!("{path}/configuration");
-        let tag = server
-            .get(&configuration)
-            .await
-            .header(header::ETAG)
-            .unwrap()
-            .to_owned();
+
+        // The first completion's save never reaches the service.
+        // Only the read-only snapshot exists before removal and restart.
+        assert_eq!(
+            server.send(empty(Method::DELETE, &torrent)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let fresh = server.create_magnet(&magnet(&spec)).await;
+        let persisted = fresh.header(header::LOCATION).unwrap();
+        let other = item.replace(&id, server.id_of(&fresh).as_str());
+        assert_problem(
+            &server
+                .send(checkpoint_save(&other, &initial, 1, 100.0))
+                .await,
+            StatusCode::CONFLICT,
+            "lifecycle-conflict",
+        );
+        assert_eq!(
+            server.send(empty(Method::DELETE, persisted)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let server = server.restart().await;
+        // The test registry restarts its deterministic ID generator.
+        let unrelated = server.create_magnet(&unknown_magnet(0xff)).await;
+        assert_eq!(unrelated.status, StatusCode::CREATED);
+        let (registration, readded, item) = add_temporary(&server, &spec, &profile).await;
+        assert_ne!(id, readded, "this must be a new public torrent ID");
+        let readded_snapshot = server.get(&format!("{item}/snapshot")).await.json();
+        assert_eq!(readded_snapshot["revision"], initial["revision"]);
+        assert!(readded_snapshot["progress"].is_null());
+        assert_eq!(
+            server
+                .send(checkpoint_save(&item, &initial, 1, 100.0))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+        let completed = server.get(&format!("{item}/snapshot")).await.json();
+        assert_eq!(completed["progress"]["viewed"], true);
+        assert_eq!(completed["progress"]["position_seconds"], 0.0);
+        assert_eq!(
+            server
+                .send(empty(Method::DELETE, &registration))
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+        let (_, latest, item) = add_temporary(&server, &spec, &profile).await;
+        assert_ne!(latest, readded);
+        let snapshot = server.get(&format!("{item}/snapshot")).await.json();
+        assert_eq!(snapshot["revision"], completed["revision"]);
+        assert_eq!(snapshot["progress"]["links"]["self"], item);
+        assert_eq!(snapshot["progress"]["viewed"], true);
+        server.stop().await;
+    }
+
+    pub async fn an_untracked_temporary_revision_survives_promotion_and_expires_after_absence() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let spec = catalog::media_names();
+        let (temporary, _, item) = add_temporary(&server, &spec, &profile).await;
+        let initial = server.get(&format!("{item}/snapshot")).await.json();
+        assert_eq!(
+            server
+                .send(put_progress(&item, 40.0, 100.0, false))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            server.send(empty(Method::DELETE, &item)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let cleared = server.get(&format!("{item}/snapshot")).await.json();
+        assert_ne!(cleared["revision"], initial["revision"]);
+        assert_eq!(
+            server.send(empty(Method::DELETE, &temporary)).await.status,
+            StatusCode::NO_CONTENT
+        );
+        server.app.expire_temporaries().await;
+        server.advance_clock(Duration::from_secs(2_592_001));
+        server.app.expire_temporaries().await;
+
+        let (temporary, _, item) = add_temporary(&server, &spec, &profile).await;
+        let snapshot = format!("{item}/snapshot");
+        let after_expiry = server.get(&snapshot).await.json();
+        assert_ne!(after_expiry["revision"], initial["revision"]);
+        assert_ne!(after_expiry["revision"], cleared["revision"]);
+        let configuration = format!("{temporary}/configuration");
+        let current = server.get(&configuration).await;
         assert_eq!(
             server
                 .send(merge_patch(
                     &configuration,
-                    &tag,
-                    &json!({ "retention": "persisted" })
+                    current.header(header::ETAG).unwrap(),
+                    &json!({ "retention": "persisted" }),
                 ))
                 .await
                 .status,
             StatusCode::OK
         );
-        assert_eq!(
-            server.send(save(&initial["permit"], 92.0)).await.status,
-            StatusCode::CREATED
-        );
-        let server = server.restart().await;
+        assert_eq!(after_expiry["temporary"], true);
+        let promoted = server.get(&snapshot).await.json();
+        assert_eq!(promoted["temporary"], false);
+        assert_eq!(promoted["revision"], after_expiry["revision"]);
+        server.stop().await;
+    }
 
-        let recovered = server.send(issue()).await.json();
-        assert_eq!(recovered["revision"], initial["permit"]);
-        assert_eq!(recovered["progress"]["position_seconds"], 0.0);
-        assert_eq!(recovered["progress"]["viewed"], true);
-        assert_problem(
-            &server.send(save(&initial["permit"], 50.0)).await,
-            StatusCode::PRECONDITION_FAILED,
-            "precondition-failed",
-        );
+    async fn persisted_progress_path(server: &TestServer) -> String {
+        let profile = default_profile(server).await;
+        let spec = catalog::media_names();
+        let uploaded = server.upload(&spec.metainfo().bytes, None).await;
+        let torrent = server.id_of(&uploaded);
+        let file =
+            file_ids(server, uploaded.header(header::LOCATION).unwrap()).await["video.mkv"].clone();
+        format!("{profile}/torrents/{torrent}/progress/{file}")
+    }
 
-        let fenced = server.send(issue()).await.json();
-        assert_eq!(fenced["revision"], recovered["revision"]);
-        assert_problem(
-            &server.send(save(&recovered["permit"], 20.0)).await,
-            StatusCode::PRECONDITION_FAILED,
-            "precondition-failed",
-        );
-        assert_eq!(
-            server.send(save(&fenced["permit"], 42.0)).await.status,
-            StatusCode::OK
-        );
-        assert_problem(
-            &server.send_unchecked(save(&json!("invalid"), 20.0)).await,
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-        );
+    fn local_api_request(
+        mut request: http::Request<axum::body::Body>,
+    ) -> http::Request<axum::body::Body> {
+        request
+            .headers_mut()
+            .insert(header::HOST, "localhost".parse().unwrap());
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        request
+    }
 
-        let pending = server.send(issue()).await.json();
-        assert_eq!(
-            server
-                .send(put_progress(&item, 10.0, 100.0, false))
+    async fn race_progress_writes(
+        server: &TestServer,
+        first: http::Request<Vec<u8>>,
+        second: http::Request<Vec<u8>>,
+    ) -> (Exchange, Exchange) {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+
+        let paused = server.app.store().pause_next_write();
+        let competing = async {
+            let resume = tokio::time::timeout(Duration::from_secs(5), paused)
                 .await
-                .status,
-            StatusCode::OK
-        );
+                .expect("the first write reaches the store")
+                .unwrap();
+            // A duplicate applied twice would now have a different updated_at.
+            server.advance_clock(Duration::from_secs(1));
+            // Hold the first write until the second PUT handler consumes its
+            // body. Starting two HTTP requests alone permits serial execution.
+            let (read, consumed) = tokio::sync::oneshot::channel();
+            let request = second.clone().map(|bytes| {
+                Body::from_stream(futures_util::stream::once(async move {
+                    read.send(()).unwrap();
+                    Ok::<_, std::convert::Infallible>(bytes)
+                }))
+            });
+            let router = torrplay_server::router(server.app.clone());
+            let response = router.oneshot(local_api_request(request));
+            tokio::pin!(response);
+            tokio::select! {
+                _ = &mut response => panic!("second PUT finished while the first was paused"),
+                result = tokio::time::timeout(Duration::from_secs(5), consumed) => {
+                    result.expect("second PUT reaches the handler").unwrap();
+                }
+            }
+            resume.send(()).unwrap();
+            let (parts, body) = response.await.unwrap().into_parts();
+            let body = to_bytes(body, 16_384).await.unwrap().to_vec();
+            let response = http::Response::from_parts(parts, body);
+            torrplay_contract::contract()
+                .unwrap()
+                .check(&second, &response)
+                .unwrap();
+            let (parts, body) = response.into_parts();
+            Exchange {
+                status: parts.status,
+                headers: parts.headers,
+                body,
+            }
+        };
+        tokio::join!(server.send(first), competing)
+    }
+
+    pub async fn concurrent_progress_checkpoints_accept_only_one_distinct_sample() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let initial = server.get(&snapshot).await.json();
+        let (a, b) = race_progress_writes(
+            &server,
+            checkpoint_save(&item, &initial, 1, 20.0),
+            checkpoint_save(&item, &initial, 2, 60.0),
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::CREATED);
+        assert_problem(&b, StatusCode::CONFLICT, "stale-progress-save");
+        let current = server.get(&snapshot).await.json();
+        assert_eq!(current["revision"], a.json()["revision"]);
+        assert_eq!(current["progress"]["position_seconds"], 20.0);
+        server.stop().await;
+    }
+
+    pub async fn concurrent_identical_checkpoints_commit_once() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let initial = server.get(&snapshot).await.json();
+        let save = checkpoint_save(&item, &initial, 1, 20.0);
+        let (a, b) = race_progress_writes(&server, save.clone(), save).await;
+        assert_eq!(a.status, StatusCode::CREATED);
+        assert_eq!(b.status, StatusCode::OK);
+        assert_eq!(a.json(), b.json());
+        let current = server.get(&snapshot).await.json();
+        assert_eq!(current["revision"], a.json()["revision"]);
+        assert_eq!(current["progress"]["updated_at"], a.json()["updated_at"]);
+        server.stop().await;
+    }
+
+    pub async fn an_ordinary_progress_write_invalidates_a_concurrent_checkpoint() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let initial = server.get(&snapshot).await.json();
+        let save = checkpoint_save(&item, &initial, 1, 20.0);
+        let (ordinary, guarded) = race_progress_writes(
+            &server,
+            put_progress(&item, 60.0, 100.0, false),
+            save.clone(),
+        )
+        .await;
+        assert_eq!(ordinary.status, StatusCode::CREATED);
+        assert_problem(&guarded, StatusCode::CONFLICT, "stale-progress-save");
         assert_problem(
-            &server.send(save(&pending["permit"], 20.0)).await,
-            StatusCode::PRECONDITION_FAILED,
-            "precondition-failed",
+            &server.send(save).await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
         );
-        let pending = server.send(issue()).await.json();
+        let current = server.get(&snapshot).await.json();
+        assert_eq!(current["progress"]["position_seconds"], 60.0);
+        assert_ne!(current["revision"], initial["revision"]);
+        server.stop().await;
+    }
+
+    pub async fn restoring_saved_progress_invalidates_the_checkpoint_and_its_revision() {
+        for temporary in [false, true] {
+            let server = TestServer::start().await;
+            let profile = default_profile(&server).await;
+            let spec = catalog::media_names();
+            let item = if temporary {
+                add_temporary(&server, &spec, &profile).await.2
+            } else {
+                persisted_progress_path(&server).await
+            };
+            let initial = server.get(&format!("{item}/snapshot")).await.json();
+            let save = server.send(checkpoint_save(&item, &initial, 1, 35.)).await;
+            assert_eq!(save.status, StatusCode::CREATED);
+            let committed = save.json();
+            let archive = server.get("/api/v1/backup").await;
+            assert_eq!(archive.status, StatusCode::OK);
+            let restore = server.send(super::backup::put_backup(archive.body)).await;
+            assert_eq!(restore.status, StatusCode::NO_CONTENT, "{restore:?}");
+            super::backup::restored(&server).await;
+            let server = server.restart().await;
+            let item = if temporary {
+                add_temporary(&server, &spec, &profile).await.2
+            } else {
+                item
+            };
+            let snapshot = format!("{item}/snapshot");
+            let restored = server.get(&snapshot).await.json();
+            assert_eq!(restored["progress"]["position_seconds"], 35.);
+            assert_ne!(restored["revision"], committed["revision"]);
+            for request in [
+                checkpoint_save(&item, &initial, 1, 35.),
+                checkpoint_save(&item, &committed, 2, 61.),
+            ] {
+                assert_problem(
+                    &server.send(request).await,
+                    StatusCode::CONFLICT,
+                    "stale-progress-save",
+                );
+            }
+            assert_eq!(server.get(&snapshot).await.json(), restored);
+            server.stop().await;
+        }
+    }
+
+    pub async fn an_unanswered_checkpoint_is_recognized_after_restart() {
+        use tower::ServiceExt;
+
+        let server = TestServer::start().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let initial = server.get(&snapshot).await.json();
+        let save = checkpoint_save(&item, &initial, 1, 20.0);
+        let request = local_api_request(save.clone().map(axum::body::Body::from));
+        let paused = server.app.store().pause_next_write();
+        let handler = tokio::spawn(torrplay_server::router(server.app.clone()).oneshot(request));
+        let resume = tokio::time::timeout(Duration::from_secs(5), paused)
+            .await
+            .expect("the checkpoint reaches the store")
+            .unwrap();
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        // Poll the request while the admitted write is still blocked.
+        let read = local_api_request(empty(Method::GET, &snapshot).map(axum::body::Body::from));
+        let mut pending = std::pin::pin!(torrplay_server::router(server.app.clone()).oneshot(read));
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        resume.send(()).unwrap();
+        let response = pending.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let committed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(committed["progress"]["position_seconds"], 20.0);
+        let server = server.restart().await;
+        server.advance_clock(Duration::from_secs(60));
+        let retry = server.send(save).await;
+        assert_eq!(retry.status, StatusCode::OK);
+        assert_eq!(retry.json()["revision"], committed["revision"]);
+        assert_eq!(
+            retry.json()["updated_at"],
+            committed["progress"]["updated_at"]
+        );
+        assert_eq!(server.get(&snapshot).await.json(), committed);
+        server.stop().await;
+    }
+
+    pub async fn progress_checkpoints_use_the_confirmed_revision_and_reject_stale_writes() {
+        let server = TestServer::start_with_fixed_clock().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let initial = server.get(&snapshot).await.json();
+        assert!(initial["progress"].is_null());
+        assert_eq!(initial["temporary"], false);
+        let save = || checkpoint_save(&item, &initial, 1, 93.0);
+        for header in [header::IF_MATCH, header::IF_NONE_MATCH] {
+            let mut request = save();
+            request.headers_mut().insert(header, "*".parse().unwrap());
+            assert_problem(
+                &server.send(request).await,
+                StatusCode::BAD_REQUEST,
+                "malformed-request",
+            );
+            assert_eq!(server.get(&snapshot).await.json(), initial);
+        }
+        for (body, pointer) in [
+            (json!({"checkpoint_id":"bad"}), "/checkpoint_id"),
+            (
+                json!({"checkpoint_id":"00000000000000000000000000000001","progress":0}),
+                "/progress",
+            ),
+            (
+                json!({"checkpoint_id":"00000000000000000000000000000001","progress":{"viewed":"false","duration_seconds":100,"position_seconds":1}}),
+                "/progress/viewed",
+            ),
+            (
+                json!({"checkpoint_id":"00000000000000000000000000000001","progress":{"viewed":false,"duration_seconds":1000000.0004,"position_seconds":1}}),
+                "/progress/duration_seconds",
+            ),
+            (
+                json!({"checkpoint_id":"00000000000000000000000000000001","progress":{"viewed":false,"duration_seconds":1000000,"position_seconds":1000000.0004}}),
+                "/progress/position_seconds",
+            ),
+        ] {
+            let mut invalid = body;
+            invalid["expected_revision"] = initial["revision"].clone();
+            let result = server
+                .send_unchecked(json_request(Method::PUT, &item, &invalid))
+                .await;
+            assert_eq!(result.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(result.json()["errors"][0]["pointer"], pointer);
+        }
+        let first = server.send(save()).await;
+        assert_eq!(first.status, StatusCode::CREATED);
+        assert_eq!(first.header(header::LOCATION), Some(item.as_str()));
+        let first = first.json();
+        assert_eq!(first["position_seconds"], 0.0);
+        assert_eq!(first["viewed"], true);
+        assert_ne!(first["revision"], initial["revision"]);
+        server.advance_clock(Duration::from_secs(60));
+        assert_eq!(server.send(save()).await.json(), first);
+        let changed = server.send(checkpoint_save(&item, &initial, 1, 94.0)).await;
+        assert_problem(&changed, StatusCode::CONFLICT, "stale-progress-save");
+        assert_eq!(
+            changed.json()["detail"],
+            "The expected playback progress revision is no longer current."
+        );
+        let second = server.send(checkpoint_save(&item, &first, 2, 15.0)).await;
+        assert_eq!(second.status, StatusCode::OK);
+        assert_ne!(second.json()["revision"], first["revision"]);
         assert_eq!(
             server.send(empty(Method::DELETE, &item)).await.status,
             StatusCode::NO_CONTENT
         );
-        let replaced = server.send(issue()).await.json();
-        assert_ne!(replaced["revision"], pending["revision"]);
-        assert_ne!(replaced["revision"], pending["permit"]);
-        assert!(replaced["progress"].is_null());
-
-        let unknown = format!("{profile}/torrents/unknown/progress/unknown/write-permit");
+        let cleared = server.get(&snapshot).await.json();
+        assert!(cleared["progress"].is_null());
+        assert_ne!(cleared["revision"], initial["revision"]);
         assert_problem(
-            &server.send(empty(Method::POST, &unknown)).await,
-            StatusCode::NOT_FOUND,
-            "not-found",
+            &server.send(save()).await,
+            StatusCode::CONFLICT,
+            "stale-progress-save",
         );
+        server.stop().await;
+    }
+
+    pub async fn checkpoint_times_are_bounded_before_rounding_and_compared_afterwards() {
+        let server = TestServer::start().await;
+        let item = persisted_progress_path(&server).await;
+        let snapshot = format!("{item}/snapshot");
+        let mut revision = server.get(&snapshot).await.json()["revision"].clone();
+        for (id, (position, duration, expected)) in [
+            (0., 0.0004, Err("/progress/duration_seconds")),
+            (0., 0.0005, Ok(0.001)),
+            (100.0005, 100., Err("/progress/position_seconds")),
+            (100.0004, 100., Ok(100.)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body = json!({
+                "expected_revision": revision,
+                "checkpoint_id": format!("{id:032x}"),
+                "progress": {"viewed":false, "duration_seconds":duration, "position_seconds":position}
+            });
+            let request = json_request(Method::PUT, &item, &body);
+            match expected {
+                Err(pointer) => {
+                    let result = server.send_unchecked(request).await;
+                    assert_eq!(result.status, StatusCode::UNPROCESSABLE_ENTITY);
+                    assert_eq!(result.json()["errors"][0]["pointer"], pointer);
+                }
+                Ok(rounded) => {
+                    let result = server.send(request).await;
+                    assert!(result.status.is_success());
+                    let saved = result.json();
+                    assert_eq!(saved["duration_seconds"], rounded);
+                    assert_eq!(saved["viewed"], position > 0.);
+                    revision = saved["revision"].clone();
+                }
+            }
+        }
+        server.stop().await;
+    }
+
+    pub async fn progress_snapshot_is_discoverable_before_the_first_save() {
+        let server = TestServer::start().await;
+        let profile = default_profile(&server).await;
+        let spec = catalog::media_names();
+        let uploaded = server.upload(&spec.metainfo().bytes, None).await;
+        let torrent = server.id_of(&uploaded);
+        let path = uploaded.header(header::LOCATION).unwrap();
+        let file = file_ids(&server, path).await["video.mkv"].clone();
+        let item = format!("{profile}/torrents/{torrent}/progress/{file}");
+        let absent = server.get(&item).await;
+        assert_eq!(absent.status, StatusCode::NOT_FOUND);
+        let (target, relation) = absent
+            .header(header::LINK)
+            .unwrap()
+            .split_once(">; ")
+            .unwrap();
+        assert_eq!(
+            relation,
+            "rel=\"tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot\""
+        );
+        let snapshot_uri = target.strip_prefix('<').unwrap();
+        let before = server.get(snapshot_uri).await.json();
+        assert!(before["progress"].is_null());
+        assert_eq!(before["links"]["self"], snapshot_uri);
+        assert_eq!(before["links"]["progress"], item);
         let device = device_profile(&server).await;
-        let device_endpoint = endpoint.replacen(&profile, &device, 1);
+        let device_snapshot = snapshot_uri.replacen(&profile, &device, 1);
         assert_problem(
-            &server.send(empty(Method::POST, &device_endpoint)).await,
+            &server.get(&device_snapshot).await,
             StatusCode::CONFLICT,
             "lifecycle-conflict",
         );
+        let missing = torrplay_core::id::FileId::derive(&["absent-video.mkv"]);
+        let missing_snapshot = snapshot_uri.replace(&file, &missing.to_string());
+        assert_problem(
+            &server.get(&missing_snapshot).await,
+            StatusCode::NOT_FOUND,
+            "not-found",
+        );
+        server.app.store().fail_reads(true);
+        assert_eq!(
+            server.get(snapshot_uri).await.status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        server.app.store().fail_reads(false);
         server.app.store().fail_writes(true);
         assert_eq!(
-            server.send(issue()).await.status,
+            server
+                .send(checkpoint_save(&item, &before, 1, 20.0))
+                .await
+                .status,
             StatusCode::INTERNAL_SERVER_ERROR
         );
         server.app.store().fail_writes(false);
-        server.app.begin_shutdown();
-        assert_problem(
-            &server.send(issue()).await,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "engine-unavailable",
-        );
+        assert_eq!(server.get(snapshot_uri).await.json(), before);
+        let saved = server.send(checkpoint_save(&item, &before, 1, 20.0)).await;
+        assert_eq!(saved.status, StatusCode::CREATED);
+        let current = server.get(snapshot_uri).await.json();
+        assert_eq!(current["revision"], saved.json()["revision"]);
+        assert_eq!(current["progress"]["position_seconds"], 20.0);
+        server.stop().await;
+    }
+
+    pub async fn progress_snapshot_waiting_on_a_profile_deletion_returns_not_found() {
+        use axum::{body::Body, extract::ConnectInfo};
+        use std::future::{Future, poll_fn};
+        use std::net::SocketAddr;
+        use std::pin::pin;
+        use std::task::Poll;
+        use tower::ServiceExt;
+
+        let server = TestServer::start().await;
+        let profile = server
+            .send(json_request(
+                Method::POST,
+                "/api/v1/profiles",
+                &json!({"name": "Sam"}),
+            ))
+            .await;
+        let profile_path = profile.header(header::LOCATION).unwrap();
+        let (_, _, item) = add_temporary(&server, &catalog::media_names(), profile_path).await;
+        let paused = server.app.store().pause_next_write();
+        let deletion = server.send(empty(Method::DELETE, profile_path));
+        let queued = async {
+            let resume = tokio::time::timeout(Duration::from_secs(5), paused)
+                .await
+                .unwrap()
+                .unwrap();
+            let router = torrplay_server::router(server.app.clone());
+            let local = |method, path: &str| {
+                request(method, path)
+                    .header(header::HOST, "localhost")
+                    .extension(ConnectInfo(
+                        "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+                    ))
+            };
+            let mut snapshot = pin!(
+                router.oneshot(
+                    local(Method::GET, &format!("{item}/snapshot"))
+                        .body(Body::empty())
+                        .unwrap()
+                )
+            );
+            poll_fn(|context| {
+                assert!(snapshot.as_mut().poll(context).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            resume.send(()).unwrap();
+            assert_eq!(snapshot.await.unwrap().status(), StatusCode::NOT_FOUND);
+        };
+        let (deleted, ()) = tokio::join!(deletion, queued);
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT);
         server.stop().await;
     }
 
@@ -9910,7 +10573,22 @@ scenarios!(
     facets,
     profiles,
     progress,
-    progress_write_recovery,
+    a_revoked_token_cannot_confirm_a_checkpoint,
+    a_refused_registration_keeps_temporary_checkpoint_receipts,
+    failed_registration_rollback_blocks_conflicting_temporary_progress,
+    retained_temporary_progress_cannot_write_to_a_fresh_persisted_registration,
+    temporary_receipts_survive_an_independent_persisted_registration,
+    the_first_completion_can_be_recovered_after_temporary_readdition,
+    an_untracked_temporary_revision_survives_promotion_and_expires_after_absence,
+    concurrent_progress_checkpoints_accept_only_one_distinct_sample,
+    concurrent_identical_checkpoints_commit_once,
+    an_ordinary_progress_write_invalidates_a_concurrent_checkpoint,
+    restoring_saved_progress_invalidates_the_checkpoint_and_its_revision,
+    an_unanswered_checkpoint_is_recognized_after_restart,
+    progress_checkpoints_use_the_confirmed_revision_and_reject_stale_writes,
+    checkpoint_times_are_bounded_before_rounding_and_compared_afterwards,
+    progress_snapshot_is_discoverable_before_the_first_save,
+    progress_snapshot_waiting_on_a_profile_deletion_returns_not_found,
     up_next,
     device_profile_name_taken,
     profiles_restart,

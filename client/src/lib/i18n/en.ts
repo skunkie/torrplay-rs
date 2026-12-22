@@ -66,6 +66,8 @@ export const en = {
     launchFailed: "The selected player could not start.",
     launching: "Opening player…",
     stopInstalled: "Have you stopped playback in the installed player?",
+    previousProgressFailed: "Progress for the previous video could not be saved.",
+    progressStopped: "Progress saving stopped. Reopen the file to resume from the saved position.",
     progressUnconfirmed: "Some playback progress could not be confirmed.",
   },
   settings: {

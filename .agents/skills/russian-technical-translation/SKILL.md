@@ -112,6 +112,8 @@ English message.
 | Next episode | Следующая серия | |
 | Previous episode | Предыдущая серия | |
 | Back 10 seconds / Forward 10 seconds | На 10 секунд назад / На 10 секунд вперёд | Playback controls. Keep the number and unit together. |
+| Progress saving stopped | Прогресс просмотра больше не сохраняется | Saving is suspended for the current watch |
+| Unsynced playback positions | Несинхронизированные позиции просмотра | A warning about resetting player-progress.json |
 | Progress | Прогресс просмотра; often omitted | `Осталось 26 мин` says it without the noun |
 | Dismissal | Убрать из раздела «Продолжить просмотр» | The action; the noun is rarely shown |
 | Profile | Профиль | The chooser's heading is `Выберите профиль`; not `Кто смотрит?`, a calque, nor `Кто будет смотреть?` |

@@ -87,6 +87,7 @@ it("can remove an unavailable installed player from playback settings", async ()
     installed_starting: false,
     external: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const invoke = vi.fn(
     async (request: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
@@ -128,6 +129,7 @@ it("offers the application picker without bundled TorrPlayer", async () => {
     installed_starting: false,
     external: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const invoke = vi.fn(async () => options);
   window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
@@ -139,6 +141,23 @@ it("offers the application picker without bundled TorrPlayer", async () => {
   expect(picker).toBeEnabled();
   await fireEvent.click(picker);
   expect(invoke).toHaveBeenCalledWith({ action: "pick_application" }, undefined);
+});
+
+it("explains when TorrPlayer cannot save again during this watch", async () => {
+  const options = {
+    ...localPlayerOptions(),
+    external: true,
+    torrplay_active: true,
+    unconfirmed: true,
+    saving_stopped: true,
+  };
+  const invoke = vi.fn(async () => options);
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  navigate(settingsPath("playback"));
+  render(App, { backend: backend() });
+  expect(await screen.findByText(/Progress saving stopped/)).toBeVisible();
+  expect(screen.queryByText(/Some playback progress could not be confirmed/)).toBeNull();
 });
 
 function localPlayerOptions() {
@@ -156,6 +175,7 @@ function localPlayerOptions() {
     installed_starting: false,
     external: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
 }
 
@@ -204,6 +224,7 @@ it("keeps TorrPlayer buffer presets under a collapsed disclosure and saves a sel
     installed_starting: false,
     external: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const invoke = vi.fn(
     async (request: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
@@ -257,6 +278,7 @@ it("skips recovery for a profile superseded during native invalidation", async (
     installed_starting: false,
     external: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   let invalidations = 0;
   window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(

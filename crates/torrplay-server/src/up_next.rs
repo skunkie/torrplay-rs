@@ -106,7 +106,7 @@ async fn entries<E: Engine>(
                 torrent: representation::torrent(view),
                 file: representation::file(&entry.torrent, file),
                 progress: saved.map(|saved| {
-                    representation::progress(&profile.id, &entry.torrent, &entry.file, saved)
+                    representation::progress(profile, &entry.torrent, &entry.file, saved)
                 }),
                 links: api::UpNextEntryLinks {
                     self_field: format!("{path}/{}", entry.id),

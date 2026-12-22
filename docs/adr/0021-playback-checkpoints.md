@@ -20,11 +20,11 @@ The same rule should protect a deliberate seek backward or a cleared
 position. Neither the largest position nor the last request to arrive
 tells us which change the viewer intended.
 
-[ADR 17](0017-player-choice.md) gives TorrPlayer a single-use write
-permit. Issuing a replacement permit invalidates the previous one and
-helps recover a save whose reply was lost. But a permit obtained just
-before saving can already reflect another player's change since resume.
-It also costs a request and a server write before each save.
+The original [ADR 17](0017-player-choice.md) gave TorrPlayer a single-use
+write permit. Issuing a replacement invalidated the previous permit and
+helped recover a save whose reply was lost. But a permit obtained just
+before saving could already reflect another player's change since resume.
+It also cost a request and a server write before each save.
 
 The [current API](../../api/openapi.yaml) also supports conditional
 writes. An ETag identifies a representation. A player that saw no
@@ -120,21 +120,35 @@ that watch and tell the viewer. Other files and profiles can still save.
 Use the Problem Details type to decide whether to discard pending work.
 A `stale-progress-save` supersedes the checkpoint and any final sample
 queued behind it. A `409` with `lifecycle-conflict` can mean metadata is
-still loading after re-addition. Retain the entry and retry once the file
+still loading after re-addition. It also covers a retry against an
+independent persisted torrent while the checkpoint or its base revision
+remains current for the retained temporary torrent of the same hash.
+Retain the entry and retry once the original registration
 is available. Neither a timeout nor loss of authorization proves that the
 write was superseded.
 
 A `404` alone cannot distinguish permanent removal from a temporary
 torrent awaiting re-addition. Keep the entry while the outcome is
 ambiguous. Retire it when the server confirms that the profile or
-registration is permanently gone. Define that evidence in the API
-contract before implementation. Never evict a recoverable entry to
-make room for another save.
+registration is permanently gone. Use a confirmed `not-found` from
+`getProfile` or, for a persisted registration identified by the snapshot
+or a successful local promotion, `getTorrent`. Promotion preserves the
+revision. On an observed promotion, rebind pending temporary entries for
+the same info hash across profiles to the promoted ID. A fresh persisted
+registration alone does not prove that a promotion occurred.
+Never evict a recoverable entry to make room for another save.
 
 A final position or completion must survive a crash even if a periodic
-save is outstanding. Keep at most one queued final sample in the same
-journal entry. Never replace a captured completion with a reset position
-from a later close. Resolve the outstanding request first.
+save is outstanding. Queue one final sample in the same journal entry.
+Never replace a captured completion with a reset position from a later
+close. Keep one additional final position when playback resumes after
+a queued completion or a backward seek follows the only queued sample
+that marks the file viewed. Resolve these samples in order.
+
+On ordinary desktop window close, ask the live webview to flush its
+built-in player and wait up to five seconds for acknowledgment before
+teardown. A forced exit or an unresponsive renderer can lose a sample
+that has not reached the journal.
 
 - On confirmation, carry forward both the returned revision and the
   committed viewed flag. A backward seek after crossing 90% must not
@@ -173,13 +187,12 @@ requires no row. Keep revisions stable across ordinary restarts.
 
 ## Adoption
 
-This decision replaces the permit protocol in ADR 17. Until the
-replacement ships, its existing recovery rules remain in force.
+This decision replaces the permit protocol in ADR 17.
 
 1. Change the OpenAPI contract first. Ship the server, database, generated
    clients and local TorrPlayer recovery together. Remove
    `issueProgressWritePermit` and `Progress-Write-Permit` in that change.
-   The current desktop depends on both. Maintaining two working protocols
+   The pre-checkpoint desktop depended on both. Maintaining two protocols
    would require each to invalidate outstanding writes from the other.
 2. Adopt checkpoints in desktop built-in playback and player handoff.
    Resolve the outgoing save before allowing the incoming player to
@@ -193,8 +206,14 @@ Migrate the base database in one transaction, retaining saved progress
 and invalidating outstanding permits. Validate the complete resulting
 schema before commit. Roll back on failure. Version the desktop journal
 and reject incompatible files with recovery guidance. Do not replay
-permit records as checkpoints. To keep saved data when
-downgrading, restore a matching pre-upgrade backup.
+permit records as checkpoints. To downgrade, stop TorrPlay and move the
+current database and any accompanying `-wal`, `-shm`, and `-journal` files
+aside together. Move the matching [rollback copy](0008-database.md)
+(`torrplay.db.v{version}.bak`) to a secure location outside the data
+directory and copy it back as `torrplay.db`. This restores the state at
+upgrade time and leaves the reserved backup path free for the next
+upgrade. The API backup archive omits credentials and cannot replace the
+rollback copy.
 
 ## Consequences and verification
 

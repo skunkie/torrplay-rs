@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { createHttp, unwrap } from "../api/http";
-import { httpBackend } from "../backend";
+import { httpBackend, type Progress } from "../backend";
 import { requestConfirmation } from "../confirmation.svelte";
 import { t } from "../i18n/index.svelte";
 import { location, navigate, navigatePlayback } from "../navigation.svelte";
@@ -32,6 +32,7 @@ interface Options {
   torrplay_starting: boolean;
   installed_starting: boolean;
   unconfirmed: boolean;
+  saving_stopped: boolean;
 }
 
 type Choice =
@@ -40,10 +41,15 @@ type Choice =
   | { action: "set_torrplayer_buffer"; preset: TorrPlayerBuffer }
   | { action: "stop"; stopped_installed: boolean }
   | { action: "recover"; profile_id: string; credential: string | undefined }
+  | { action: "promoted"; torrent_id: string; info_hash: string }
+  | { action: "resume_built_in"; target: PlayTarget }
   | {
       action: "save_built_in";
+      writer: number;
+      sequence: number;
       target: PlayTarget;
       terminal: boolean;
+      preceding: ViewedSample | undefined;
       sample: { position_seconds: number; duration_seconds: number; viewed: boolean };
     }
   | {
@@ -77,7 +83,17 @@ export interface OutgoingPlayback {
   offset?: number | undefined;
   onCancel?: () => void;
 }
-type InvokeChoice = (choice: Choice, before?: PlaybackHandoff) => Promise<Options | null>;
+interface Resume {
+  progress: Progress | null;
+  writer: number | null;
+}
+interface Recovered {
+  recovery: { pending: boolean; previous_failed: boolean; suspended_writer: number | null };
+}
+type InvokeChoice = (
+  choice: Choice,
+  before?: PlaybackHandoff,
+) => Promise<Options | Resume | Recovered | null>;
 
 declare global {
   interface Window {
@@ -104,6 +120,8 @@ export const playerChoice = $state({
   failed: false,
   holdAfterFailure: false,
   unconfirmed: false,
+  suspendedWriter: undefined as number | undefined,
+  previousSaveFailed: false,
 });
 
 export async function confirmInstalledStop(): Promise<boolean> {
@@ -122,8 +140,20 @@ export async function confirmInstalledStop(): Promise<boolean> {
   );
 }
 
+let playbackIdentity = 0;
+
+function currentIdentity(profile: string, credential: string | undefined) {
+  const identity = playbackIdentity;
+  return () =>
+    identity === playbackIdentity &&
+    !playerChoice.changingIdentity &&
+    profile === profiles.current?.id &&
+    credential === session.token;
+}
+
 let choiceRequest = 0;
 let appliedChoiceRequest = 0;
+let lastResume: Resume | undefined;
 
 export async function updateChoice(
   choice: Choice,
@@ -132,9 +162,40 @@ export async function updateChoice(
 ): Promise<void> {
   if (playerChoice.supported) {
     const request = ++choiceRequest;
-    const next = await invoke?.(choice, before);
+    if (choice.action === "invalidate") {
+      playbackIdentity++;
+      lastResume = undefined;
+      playerChoice.unconfirmed = false;
+      playerChoice.suspendedWriter = undefined;
+      playerChoice.previousSaveFailed = false;
+      pendingWriter = undefined;
+    }
+    const watch = lastResume;
+    const save = latestSave;
+    const currentRecovery =
+      choice.action === "recover"
+        ? currentIdentity(choice.profile_id, choice.credential)
+        : undefined;
+    const next = await invoke?.(choice, before).catch((failure: unknown) => {
+      if (currentRecovery && !currentRecovery()) return null;
+      throw failure;
+    });
     // An unrelated launch can be declined while another player is pending.
-    if (next === null) return;
+    if (next === null || (next && "writer" in next)) return;
+    if (next && "recovery" in next) {
+      if (currentRecovery?.()) {
+        const { pending, previous_failed, suspended_writer } = next.recovery;
+        // A poll can finish after another watch opens or a new save starts.
+        if (watch === lastResume && save === latestSave) playerChoice.unconfirmed = pending;
+        if (suspended_writer !== null) {
+          if (watch !== lastResume && suspended_writer !== lastResume?.writer)
+            playerChoice.previousSaveFailed = true;
+          else playerChoice.suspendedWriter = suspended_writer;
+        }
+        if (previous_failed) playerChoice.previousSaveFailed = true;
+      }
+      return;
+    }
     const current = playerChoice.options;
     if (!next || !current) {
       playerChoice.options = next;
@@ -248,45 +309,135 @@ async function checkPlayable(
   }
 }
 
+/** Serialize opening a watch behind the outgoing writer, even on a same-file return. */
+export async function resumeBuiltIn(
+  profile_id: string,
+  torrent_id: string,
+  file_id: string,
+  visit: number,
+): Promise<Resume> {
+  const credential = session.token;
+  const current = currentIdentity(profile_id, credential);
+  const resume = builtInSaves.then(async () => {
+    if (visit !== location.visit || !current()) throw new Error("Playback identity changed");
+    const result = await window.__TORRPLAY_PLAYER_CHOICE__?.({
+      action: "resume_built_in",
+      target: { profile_id, torrent_id, file_id, credential },
+    });
+    if (!current()) throw new Error("Playback identity changed");
+    if (!result || !("writer" in result)) throw new Error("Missing progress snapshot");
+    if (playerChoice.suspendedWriter !== undefined) playerChoice.previousSaveFailed = true;
+    playerChoice.suspendedWriter = undefined;
+    pendingWriter = undefined;
+    lastResume = result;
+    playerChoice.unconfirmed = result.writer === null;
+    return result;
+  });
+  builtInSaves = resume.then(
+    () => {},
+    () => {},
+  );
+  return resume;
+}
+
+interface ViewedSample {
+  sequence: number;
+  position_seconds: number;
+  duration_seconds: number;
+}
+let queued:
+  | { writer: number; sample: Sample; sequence: number; preceding: ViewedSample | undefined }
+  | undefined;
+let latestSave = 0;
+let lastViewed: (ViewedSample & { writer: number }) | undefined;
+let pendingWriter: number | undefined;
+
+/** A pause or hide can enqueue the same position the page closes on. */
+export function needsFinalSave(writer: number | null): boolean {
+  return writer !== null && pendingWriter === writer;
+}
+
 export function saveBuiltIn(
   torrent_id: string,
   file_id: string,
   sample: Sample,
   visit: number,
+  writer: number,
+  final = false,
+  replay = false,
 ): void {
   const profile_id = profiles.current?.id;
   const credential = session.token;
   const outgoing = preservingOutgoingPlayback(visit);
   if (
     !profile_id ||
+    playerChoice.suspendedWriter === writer ||
     playerChoice.changingIdentity ||
     (playerChoice.pending && !outgoing) ||
     (playerChoice.options?.external && !outgoing)
   )
     return;
-  builtInSaves = builtInSaves.then(async () => {
-    if (
-      playerChoice.changingIdentity ||
-      profiles.current?.id !== profile_id ||
-      session.token !== credential
-    )
-      return;
+  const current = currentIdentity(profile_id, credential);
+  const prior = lastViewed?.writer === writer ? lastViewed : undefined;
+  // Ignore media resets after EOF, but allow seeks after a 90% sample.
+  const afterEof = prior && prior.position_seconds >= prior.duration_seconds;
+  if (afterEof && !replay) return;
+  const terminal = final || sample.position >= sample.duration;
+  pendingWriter = terminal ? undefined : writer;
+  const sequence = ++latestSave;
+  // A close can overtake an earlier IPC call or replace a queued pause.
+  // Preserve the sample that earned the viewed mark before a backward seek.
+  const viewed = Math.round(sample.position * 1000) * 10 >= Math.round(sample.duration * 1000) * 9;
+  // An unconfirmed EOF also tells the native writer that a later position
+  // is a replay. Keep that signal across subsequent 90% samples.
+  const pending = { writer, sample, sequence, preceding: afterEof || !viewed ? prior : undefined };
+  if (viewed && (!afterEof || sample.position >= sample.duration))
+    lastViewed = {
+      writer,
+      sequence,
+      position_seconds: sample.position,
+      duration_seconds: sample.duration,
+    };
+  if (!terminal && queued?.writer === writer) {
+    Object.assign(queued, pending);
+    return;
+  }
+  queued = terminal ? undefined : pending;
+  const dispatch = async () => {
+    if (!terminal && queued !== pending) return;
+    if (queued === pending) queued = undefined;
+    const { sample, sequence, preceding } = pending;
+    if (!current()) return;
     try {
-      await window.__TORRPLAY_PLAYER_CHOICE__?.({
+      const result = await window.__TORRPLAY_PLAYER_CHOICE__?.({
         action: "save_built_in",
         target: { profile_id, torrent_id, file_id, credential },
-        terminal: sample.position >= sample.duration,
+        writer,
+        sequence,
+        preceding,
+        terminal,
         sample: {
           position_seconds: sample.position,
           duration_seconds: sample.duration,
           viewed: false,
         },
       });
-      playerChoice.unconfirmed = false;
+      if (!current()) return;
+      if (result && "writer" in result && result.writer === null)
+        playerChoice.suspendedWriter = writer;
+      if (sequence === latestSave) {
+        playerChoice.unconfirmed = false;
+        pendingWriter = undefined;
+      }
     } catch {
-      playerChoice.unconfirmed = true;
+      if (current() && sequence === latestSave) playerChoice.unconfirmed = true;
     }
-  });
+  };
+  // The native bridge must see the final sample while it can still interrupt
+  // the periodic HTTP wait. Handoffs continue to await both IPC calls.
+  builtInSaves = terminal
+    ? Promise.all([builtInSaves, dispatch()]).then(() => {})
+    : builtInSaves.then(dispatch);
 }
 
 export function availablePlayers(): Player[] {
@@ -442,8 +593,12 @@ export function explicitPlayback(
       if (!sameAction()) throw new Error("Playback request changed");
       if (performance.now() >= expires) throw timeout();
       clearTimeout(handoffTimer);
-      if (preparation) await prepareExternal(preparation, outgoing);
-      return outgoing?.startAt;
+      const confirmed =
+        playerChoice.unconfirmed || playerChoice.suspendedWriter !== undefined
+          ? undefined
+          : outgoing;
+      if (preparation) await prepareExternal(preparation, confirmed);
+      return confirmed?.startAt;
     } finally {
       clearTimeout(handoffTimer);
     }

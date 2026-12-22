@@ -69,12 +69,77 @@ impl Event {
     fn sample(&self) -> Option<ProgressUpdate> {
         let duration = self.duration?;
         let position = self.position?;
-        ((0.001..=1_000_000.0).contains(&duration) && (0.0..=duration).contains(&position))
-            .then_some(ProgressUpdate {
-                duration_seconds: duration,
-                position_seconds: position,
-                viewed: false,
-            })
+        crate::progress_recovery::valid_sample(position, duration).then_some(ProgressUpdate {
+            duration_seconds: duration,
+            position_seconds: position,
+            viewed: false,
+        })
+    }
+}
+
+async fn next_event(
+    events: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
+) -> Result<Option<Event>> {
+    events
+        .next_line()
+        .await?
+        .map(|line| serde_json::from_str(&line).context("reading the player's playback event"))
+        .transpose()
+}
+
+// Keep the last valid sample even if the player fails to close in time.
+// Only a Position event after EOF distinguishes a replay from a reset.
+#[derive(Default)]
+struct ClosingSamples {
+    completed: bool,
+    replay: bool,
+    completion: Option<ProgressUpdate>,
+    latest: Option<ProgressUpdate>,
+}
+
+impl ClosingSamples {
+    async fn drain(
+        &mut self,
+        sequence: u64,
+        mut deferred: Option<Result<Option<Event>>>,
+        events: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    ) -> Result<()> {
+        loop {
+            let event = match deferred.take() {
+                Some(event) => event?,
+                None => next_event(events).await?,
+            };
+            let Some(event) = event else { return Ok(()) };
+            if event.sequence != sequence {
+                continue;
+            }
+            match event.event {
+                EventType::Completed => {
+                    if let Some(sample) = event.sample() {
+                        self.completion = Some(sample);
+                        self.completed = true;
+                        self.latest = None;
+                        self.replay = false;
+                    }
+                }
+                EventType::Position => {
+                    if let Some(sample) = event.sample() {
+                        self.replay |= self.completed;
+                        self.completed = false;
+                        self.latest = Some(sample);
+                    }
+                }
+                EventType::Closed => {
+                    if !self.completed
+                        && let Some(sample) = event.sample()
+                    {
+                        self.latest = Some(sample);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -226,11 +291,17 @@ async fn recovery_action(
     }
 }
 
+pub(crate) enum SessionRequest {
+    Focus,
+    Promoted(String, String, oneshot::Sender<Result<()>>),
+}
+
 pub(crate) struct SessionControl {
     pub action: watch::Receiver<SessionAction>,
-    pub focus: mpsc::Receiver<()>,
+    pub requests: mpsc::Receiver<SessionRequest>,
     pub ready: oneshot::Sender<Result<()>>,
     pub unconfirmed: Arc<AtomicBool>,
+    pub stopped: Arc<AtomicBool>,
     pub authority: ProgressAuthority,
 }
 
@@ -293,14 +364,6 @@ impl Companion {
         })
     }
 
-    async fn next(&mut self) -> Result<Option<Event>> {
-        self.events
-            .next_line()
-            .await?
-            .map(|line| serde_json::from_str(&line).context("reading the player's playback event"))
-            .transpose()
-    }
-
     async fn send(&mut self, bytes: &[u8]) -> Result<()> {
         let input = self.input.as_mut().context("the player input is closed")?;
         timeout(CLOSE_TIMEOUT, input.write_all(bytes)).await??;
@@ -352,15 +415,16 @@ impl Companion {
     ) -> Result<()> {
         let SessionControl {
             mut action,
-            mut focus,
+            mut requests,
             ready,
             unconfirmed,
+            stopped,
             authority,
         } = control;
         let first = tokio::select! {
             biased;
             _ = action.changed() => None,
-            event = timeout(START_TIMEOUT, self.next()) => event.ok().and_then(Result::ok).flatten(),
+            event = timeout(START_TIMEOUT, next_event(&mut self.events)) => event.ok().and_then(Result::ok).flatten(),
         };
         let lifecycle = action.clone();
         let playing = || *lifecycle.borrow() == SessionAction::Play && authority.admits_write();
@@ -394,6 +458,17 @@ impl Companion {
         let mut suspended = unconfirmed.load(Ordering::Acquire);
         let mut changed = false;
         let mut outgoing_unconfirmed = VecDeque::new();
+        // A superseded checkpoint leaves the journal immediately. Keep
+        // its notice visible until the desktop can collect the failure.
+        let profile_id = playback.key.profile_id.clone();
+        let publish_status = |recovery: &ProgressRecovery, key: &ProgressKey, pending: bool| {
+            stopped.store(!recovery.can_save(key), Ordering::Release);
+            unconfirmed.store(
+                pending || recovery.has_failure(&profile_id),
+                Ordering::Release,
+            );
+        };
+        publish_status(recovery, &playback.key, suspended);
         // Keep the outgoing address valid until the player reports on its new
         // sequence. Unsent or rejected handoffs only drop their staged address.
         let mut outgoing_media = None;
@@ -401,6 +476,7 @@ impl Companion {
         // An identity change still prevents it from proceeding to submission.
         let may_finish =
             || *lifecycle.borrow() != SessionAction::Cancel && authority.admits_write();
+        let mut deferred: Option<Result<Option<Event>>> = None;
         let result = async {
             if let Some(buttons) = buttons {
                 self.send_command(b'b', buttons).await?;
@@ -408,9 +484,15 @@ impl Companion {
             while *action.borrow() == SessionAction::Play {
                 let event = tokio::select! {
                     biased;
+                    _ = std::future::ready(()), if deferred.is_some() => deferred.take().context("missing deferred event")??,
                     _ = action.changed() => break,
-                    Some(()) = focus.recv() => {
-                        self.send(b"f").await?;
+                    Some(request) = requests.recv() => {
+                        match request {
+                            SessionRequest::Focus => self.send(b"f").await?,
+                            SessionRequest::Promoted(id, hash, reply) => {
+                                let _ = reply.send(recovery.promoted(&id,&hash).await);
+                            }
+                        }
                         continue;
                     }
                     () = tokio::time::sleep_until(next_retry.into()),
@@ -424,36 +506,20 @@ impl Companion {
                                 .await
                                 .is_err();
                             if !suspended {
-                                outgoing_unconfirmed.retain(|(key, _)| key != &playback.key);
+                                outgoing_unconfirmed.retain(|key| key != &playback.key);
                             }
                         }
                         if *action.borrow() == SessionAction::Play
-                            && let Some((key, terminal)) = outgoing_unconfirmed.pop_front()
+                            && let Some(key) = outgoing_unconfirmed.pop_front()
+                            && recovery.recover_outgoing(&key, &playback.torrent_id, credential, playing).await.is_err()
                         {
-                            let failed = if key == playback.key {
-                                suspended = recovery
-                                    .recover_completion(&key, &playback.torrent_id, credential, playing)
-                                    .await
-                                    .is_err();
-                                suspended
-                            } else {
-                                recovery
-                                    .recover_outgoing(&key, &playback.torrent_id, credential, terminal, playing)
-                                    .await
-                                    .is_err()
-                            };
-                            if failed {
-                                outgoing_unconfirmed.push_back((key, terminal));
-                            }
+                            outgoing_unconfirmed.push_back(key);
                         }
                         next_retry = Instant::now() + SAVE_INTERVAL;
-                        unconfirmed.store(
-                            !outgoing_unconfirmed.is_empty() || suspended,
-                            Ordering::Release,
-                        );
+                        publish_status(recovery, &playback.key, !outgoing_unconfirmed.is_empty() || suspended);
                         continue;
                     }
-                    event = self.next() => event?,
+                    event = next_event(&mut self.events) => event?,
                 };
                 let Some(event) = event else {
                     break;
@@ -534,6 +600,29 @@ impl Companion {
                         changed = true;
                         completed = event.completed;
                     }
+                    // Persist the outgoing position before requesting a playback
+                    // token for the incoming episode, which can stall or fail.
+                    let had_sample = changed;
+                    if changed
+                        && *action.borrow() == SessionAction::Play
+                        && let Some(sample) = sample.clone()
+                    {
+                        suspended = recovery
+                            .save(
+                                &playback.key,
+                                credential,
+                                sample,
+                                true,
+                                may_finish,
+                            )
+                            .await
+                            .is_err();
+                        if !suspended {
+                            outgoing_unconfirmed.retain(|key| key != &playback.key);
+                        }
+                        changed = false;
+                        publish_status(recovery, &playback.key, !outgoing_unconfirmed.is_empty() || suspended);
+                    }
                     let url = tokio::select! {
                         biased;
                         _ = action.changed() => break,
@@ -553,7 +642,7 @@ impl Companion {
                         }
                         continue;
                     };
-                    if suspended && *action.borrow() == SessionAction::Play {
+                    if suspended && !had_sample && *action.borrow() == SessionAction::Play {
                         let retained = recovery
                             .has_retained_completion(&playback.key)
                             .await
@@ -564,57 +653,18 @@ impl Companion {
                                 .await
                                 .is_err();
                         if retained && !suspended {
-                            outgoing_unconfirmed.retain(|(key, _)| key != &playback.key);
+                            outgoing_unconfirmed.retain(|key| key != &playback.key);
                         }
-                        unconfirmed.store(
-                            !outgoing_unconfirmed.is_empty() || suspended,
-                            Ordering::Release,
-                        );
-                    }
-                    if changed
-                        && (!suspended || completed)
-                        && *action.borrow() == SessionAction::Play
-                        && let Some(sample) = sample.clone()
-                    {
-                        suspended = recovery
-                            .save(
-                                &playback.key,
-                                &playback.torrent_id,
-                                credential,
-                                sample,
-                                completed,
-                                may_finish,
-                            )
-                            .await
-                            .is_err();
-                        if !suspended {
-                            outgoing_unconfirmed.retain(|(key, _)| key != &playback.key);
-                        }
-                        changed = false;
-                        unconfirmed.store(
-                            !outgoing_unconfirmed.is_empty() || suspended,
-                            Ordering::Release,
-                        );
+                        publish_status(recovery, &playback.key, !outgoing_unconfirmed.is_empty() || suspended);
                     }
                     if *action.borrow() != SessionAction::Play {
                         break;
                     }
-                    if suspended {
-                        if let Some((_, terminal)) = outgoing_unconfirmed
-                            .iter_mut()
-                            .find(|(key, _)| key == &playback.key)
-                        {
-                            *terminal |= completed;
-                        } else {
-                            outgoing_unconfirmed.push_back((playback.key.clone(), completed));
-                        }
-                    }
-                    // Recovery can be persisting a journal entry on a blocking worker.
-                    let pending_completion = outgoing_unconfirmed
-                        .iter()
-                        .any(|(key, terminal)| *terminal && key == &incoming.key);
+                    // Keep retrying only actual journal entries. A stale
+                    // completion revokes this writer but leaves no pending save.
+                    let retry_outgoing = suspended && recovery.has_pending(&playback.key).await.unwrap_or(true);
                     let recovered = match recovery
-                        .recover_for_handoff(&incoming.key, &incoming.torrent_id, credential, pending_completion, playing)
+                        .recover_for_handoff(&incoming.key, &incoming.torrent_id, credential, playing)
                         .await
                     {
                         Ok(recovered) => recovered,
@@ -627,14 +677,14 @@ impl Companion {
                             continue;
                         }
                     };
-                    suspended = recovered.is_err();
-                    if !suspended || !pending_completion {
-                        outgoing_unconfirmed.retain(|(key, _)| key != &incoming.key);
+                    if retry_outgoing && !outgoing_unconfirmed.contains(&playback.key) {
+                        outgoing_unconfirmed.push_back(playback.key.clone());
                     }
-                    unconfirmed.store(
-                        !outgoing_unconfirmed.is_empty() || suspended,
-                        Ordering::Release,
-                    );
+                    suspended = !recovery.can_save(&incoming.key);
+                    if !suspended {
+                        outgoing_unconfirmed.retain(|key| key != &incoming.key);
+                    }
+                    publish_status(recovery, &incoming.key, !outgoing_unconfirmed.is_empty() || suspended);
                     if *action.borrow() != SessionAction::Play {
                         break;
                     }
@@ -680,99 +730,108 @@ impl Companion {
                 if completed && terminal {
                     continue;
                 }
+                if completed && !terminal {
+                    recovery.replay_started();
+                }
                 sample = Some(position.clone());
                 completed = terminal;
                 changed = true;
                 if terminal || Instant::now() >= next_save {
-                    if suspended {
-                        let retained = recovery
-                            .has_retained_completion(&playback.key)
-                            .await
-                            .unwrap_or(false);
-                        suspended = recovery
-                            .recover_while(&playback.key, &playback.torrent_id, credential, playing)
-                            .await
-                            .is_err();
-                        if retained && !suspended {
-                            outgoing_unconfirmed.retain(|(key, _)| key != &playback.key);
+                    // Keep reading while a periodic request waits. A close, EOF or
+                    // switch takes priority over waiting for the HTTP reply.
+                    let (interrupt, signal) = watch::channel(());
+                    recovery.interrupt_on((!terminal).then_some(signal));
+                    changed = false;
+                    suspended = {
+                        let save = recovery.save(
+                            &playback.key, credential, position,
+                            terminal, may_finish,
+                        );
+                        tokio::pin!(save);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                result = &mut save => break result.is_err(),
+                                _ = action.changed(), if !terminal => {
+                                    interrupt.send_replace(());
+                                    break save.await.is_err();
+                                }
+                                incoming = next_event(&mut self.events), if !terminal => {
+                                    match incoming {
+                                        Ok(Some(event)) if event.sequence != sequence => continue,
+                                        Ok(Some(event)) if event.event == EventType::Position => {
+                                            if let Some(position) = event.sample() {
+                                                sample = Some(position);
+                                                changed = true;
+                                            }
+                                        }
+                                        event => {
+                                            interrupt.send_replace(());
+                                            let failed = save.await.is_err();
+                                            deferred = Some(event);
+                                            break failed;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    }
-                    if (!suspended || terminal) && *action.borrow() == SessionAction::Play {
-                        suspended = recovery
-                            .save(
-                                &playback.key,
-                                &playback.torrent_id,
-                                credential,
-                                position,
-                                terminal,
-                                may_finish,
-                            )
-                            .await
-                            .is_err();
-                        if !suspended {
-                            outgoing_unconfirmed.retain(|(key, _)| key != &playback.key);
-                        }
-                        changed = false;
+                    };
+                    recovery.interrupt_on(None);
+                    if !suspended {
+                        outgoing_unconfirmed.retain(|key| key != &playback.key);
                     }
                     next_save = Instant::now() + SAVE_INTERVAL;
-                    unconfirmed.store(
-                        !outgoing_unconfirmed.is_empty() || suspended,
-                        Ordering::Release,
-                    );
+                    publish_status(recovery, &playback.key, !outgoing_unconfirmed.is_empty() || suspended);
                 }
             }
             Ok::<(), anyhow::Error>(())
         }
         .await;
+        let mut closing = ClosingSamples {
+            completed,
+            ..Default::default()
+        };
         if *action.borrow() == SessionAction::Finish {
             drop(self.input.take());
-            let closing = timeout(CLOSE_TIMEOUT, async {
-                while let Some(event) = self.next().await? {
-                    if event.sequence == sequence
-                        && matches!(event.event, EventType::Completed | EventType::Closed)
-                        && let Some(position) = event.sample()
-                    {
-                        return Ok::<_, anyhow::Error>(Some((event.event, position)));
-                    }
-                }
-                Ok(None)
-            })
+            let _ = timeout(
+                CLOSE_TIMEOUT,
+                closing.drain(sequence, deferred, &mut self.events),
+            )
             .await;
-            if let Ok(Ok(Some((event, position)))) = closing
-                && !completed
-            {
+            if let Some(position) = closing.latest.or_else(|| closing.completion.take()) {
                 sample = Some(position);
-                completed = event == EventType::Completed;
                 changed = true;
             }
         }
-        self.reap().await?;
-        if *action.borrow() == SessionAction::Finish && changed && suspended {
-            suspended = recovery
-                .recover_while(&playback.key, &playback.torrent_id, credential, may_finish)
-                .await
-                .is_err();
-        }
+        recovery.interrupt_on(None);
         if *action.borrow() != SessionAction::Cancel
             && changed
-            && (!suspended || completed)
             && let Some(sample) = sample
         {
-            let result = recovery
-                .save(
-                    &playback.key,
-                    &playback.torrent_id,
-                    credential,
-                    sample,
-                    completed,
-                    may_finish,
-                )
-                .await;
-            unconfirmed.store(
+            let save = async {
+                if let Some(eof) = closing.completion {
+                    recovery
+                        .retain_viewed(&playback.key, eof, &may_finish)
+                        .await?;
+                }
+                if closing.replay {
+                    recovery.replay_started();
+                }
+                recovery
+                    .save(&playback.key, credential, sample, true, may_finish)
+                    .await
+            };
+            let (result, reaped) = tokio::join!(save, self.reap());
+            reaped?;
+            publish_status(
+                recovery,
+                &playback.key,
                 !outgoing_unconfirmed.is_empty() || result.is_err(),
-                Ordering::Release,
             );
             result?;
+            suspended = false;
+        } else {
+            self.reap().await?;
         }
         if suspended {
             bail!("TorrPlayer could not confirm its last progress save");
@@ -784,6 +843,82 @@ impl Companion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_accepts_durations_that_round_to_one_millisecond() {
+        for duration in [0.0004, 0.0005, 0.0008, 0.001] {
+            let event = Event {
+                event: EventType::Completed,
+                position: Some(duration),
+                duration: Some(duration),
+                sequence: 0,
+                direction: None,
+                completed: true,
+            };
+            assert_eq!(event.sample().is_some(), duration >= 0.0005);
+        }
+    }
+
+    #[tokio::test]
+    async fn finishing_uses_the_deferred_terminal_event_before_reading_eof() -> Result<()> {
+        for event in [EventType::Completed, EventType::Closed] {
+            let deferred = Event {
+                event,
+                position: Some(90.),
+                duration: Some(100.),
+                sequence: 7,
+                direction: None,
+                completed: false,
+            };
+            let mut closing = ClosingSamples::default();
+            closing
+                .drain(7, Some(Ok(Some(deferred))), &mut tokio::io::empty().lines())
+                .await?;
+            let sample = closing.latest.or(closing.completion).unwrap();
+            assert_eq!(sample.position_seconds, 90.);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finishing_distinguishes_a_buffered_replay_from_a_reset_after_eof() -> Result<()> {
+        let position = r#"{"event":"position","position":3,"duration":100}"#;
+        let close = r#"{"event":"closed","position":5,"duration":100}"#;
+        for already_completed in [true, false] {
+            for replay in [false, true] {
+                let deferred = (!already_completed).then_some(Ok(Some(Event {
+                    event: EventType::Completed,
+                    position: Some(100.),
+                    duration: Some(100.),
+                    sequence: 0,
+                    direction: None,
+                    completed: false,
+                })));
+                let events = if replay {
+                    format!("{position}\n{close}\n")
+                } else {
+                    format!("{close}\n")
+                };
+                let mut closing = ClosingSamples {
+                    completed: already_completed,
+                    ..Default::default()
+                };
+                closing
+                    .drain(0, deferred, &mut events.as_bytes().lines())
+                    .await?;
+                assert_eq!(closing.replay, replay);
+                assert_eq!(
+                    closing.latest.map(|s| s.position_seconds),
+                    replay.then_some(5.)
+                );
+                assert_eq!(
+                    closing.completion.map(|s| s.position_seconds),
+                    (!already_completed).then_some(100.)
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn episode_order_breaks_ties_in_metadata_order_and_crosses_seasons() {

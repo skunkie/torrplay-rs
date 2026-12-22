@@ -411,8 +411,13 @@ A temporary torrent streams through the usual content URLs. After it goes
 idle, grace can keep those URLs available for another playback request.
 Create one with `retention: temporary`. Torrents are persisted by default.
 
-- A temporary torrent lives in memory storage only and is never stored in
-  the database. A restart forgets it, and its URLs answer `not-found`.
+- Temporary torrent data lives in memory. A restart forgets the torrent,
+  and its URLs answer `not-found`. To recognize retries after re-addition,
+  the database keeps its info hash and a random registration identifier
+  even without playback, including when the engine refuses the add.
+  The temporary progress retention period for this identifier starts
+  when cleanup first observes the torrent absent. Promotion keeps it
+  with the persisted torrent.
 - It is left out of the torrents listing unless `retention` asks for
   temporary or any torrents, and the facets and listing version count the
   torrents the filter holds. The DLNA media server never shows it. Reading
@@ -427,7 +432,7 @@ Create one with `retention: temporary`. Torrents are persisted by default.
   progress again. Each file's progress is deleted
   `temporary_progress_seconds` after it was last saved, and the
   application looks for such progress every 10 seconds. Expiration also
-  invalidates any outstanding write permit and advances the progress
+  invalidates any current checkpoint and advances the progress
   revision. Up next and the DLNA media server leave temporary torrents
   out, and the device profile
   infers nothing for them. Background downloads, which apply to disk
@@ -678,16 +683,24 @@ reports it in seconds, with the file's duration and a viewed mark.
   `precondition-failed` if it fails. Positions and durations are rounded
   to the millisecond, and a position past the duration is
   `validation-failed`.
-- A person profile can issue a single-use permit with `POST` to the
-  file's progress `write-permit` subresource. The response includes
-  current progress and its revision. Supply the permit in
-  `Progress-Write-Permit` on the next `PUT`. A newer permit or a progress
-  change fences the earlier permit. A successful permitted save consumes
-  the permit and uses its ID as the new revision. After an uncertain
-  response, issue a new permit. The old permit ID confirms the save. The
-  original revision means the save can be retried with the new permit.
-  Any other revision supersedes it. Permit state follows the profile,
-  info hash, and file ID across a temporary re-add or promotion.
+- For a person profile, read the file progress URL plus `/snapshot` to
+  resume from a position and revision together. A known file with no
+  progress has a revision and null progress. Send `expected_revision`,
+  a fresh `checkpoint_id` and the `progress` update to the ordinary file
+  progress `PUT`. Omit HTTP conditions on checkpoints. Use the returned
+  revision for the next distinct save.
+- Retry a lost reply with the same checkpoint. While it remains current,
+  the server confirms it without refreshing retention. A competing save,
+  clear or expiration causes `409 stale-progress-save`. Stop saving for
+  that watch. Retry a `409 lifecycle-conflict` after torrent registration
+  finishes and metadata is available. Snapshot reads, saves and clears
+  cannot race a registration for the same info hash. A separate persisted
+  torrent with that hash also returns `409 lifecycle-conflict` if the
+  checkpoint or its expected revision is still current on the retained
+  temporary registration.
+  Keep the checkpoint for temporary re-addition.
+  See [ADR 21](adr/0021-playback-checkpoints.md) for
+  recovery across restarts, temporary re-addition and promotion.
 - A file is in progress while its position is at least 1% of its
   duration. Reaching 90% marks it viewed and resets its position to 0, and
   so does marking a file viewed that was not. A viewed file keeps the

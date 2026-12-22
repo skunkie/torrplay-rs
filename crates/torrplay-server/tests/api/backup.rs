@@ -64,7 +64,7 @@ fn with_document(
     entries
 }
 
-fn put_backup(archive: Vec<u8>) -> http::Request<Vec<u8>> {
+pub(super) fn put_backup(archive: Vec<u8>) -> http::Request<Vec<u8>> {
     request(Method::PUT, BACKUP)
         .header(header::CONTENT_TYPE, "application/zip")
         .body(archive)
@@ -101,7 +101,7 @@ pub(super) async fn restore_title_progress(
 }
 
 /// Waits until the torrents a restore adds are back.
-async fn restored(server: &TestServer) {
+pub(super) async fn restored(server: &TestServer) {
     for _ in 0..200 {
         if server.get("/readyz").await.status == StatusCode::OK {
             return;

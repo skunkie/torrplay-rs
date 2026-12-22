@@ -738,6 +738,7 @@ test.describe("profiles", () => {
               installed_starting: false,
               external: false,
               unconfirmed: false,
+              saving_stopped: false,
             };
           },
           { playbackAction: () => undefined },
@@ -1035,6 +1036,7 @@ test.describe("on the real server", () => {
           installed_starting: false,
           external: installedActive || choice.action === "launch",
           unconfirmed: false,
+          saving_stopped: false,
         };
       }
       window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
@@ -1142,15 +1144,19 @@ test.describe("on the real server", () => {
         installed_starting: false,
         external: false,
         unconfirmed: false,
+        saving_stopped: false,
       };
+      let writer = 0;
       const invoke: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
         async (
           choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0],
           before?: () => Promise<number | undefined>,
         ) => {
           const { action } = choice;
+          if (action === "resume_built_in") return { writer: ++writer, progress: null };
           if (choice.action === "save_built_in") {
             sessionStorage.setItem("test-last-built-in-save", JSON.stringify(choice));
+            return null;
           }
           if (action === "launch" && sessionStorage.getItem("reject-reservation") === "yes")
             throw new Error("Native reservation rejected");
@@ -1234,13 +1240,14 @@ test.describe("on the real server", () => {
     await video.evaluate((element: HTMLMediaElement) => element.pause());
     await page.evaluate(() => sessionStorage.setItem("progress-warning", "on"));
     const controls = page.locator("media-controls");
-    await expect(
-      controls.getByText("Some playback progress could not be confirmed."),
-    ).toBeVisible();
+    const notice = page.getByText("Some playback progress could not be confirmed.");
+    await expect(notice).toBeVisible();
+    await expect(controls.getByText("Some playback progress could not be confirmed.")).toHaveCount(
+      0,
+    );
     await page.mouse.move(180, 100);
     await expect(controls).toHaveAttribute("data-visible", "");
     await page.mouse.wheel(0, 120);
-    await expect.poll(() => controls.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
     await expect(controls.getByRole("button", { name: "Enter fullscreen" })).toBeInViewport({
       ratio: 1,
     });

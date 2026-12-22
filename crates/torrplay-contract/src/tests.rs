@@ -97,7 +97,7 @@ fn the_contract_parses_with_every_operation() {
     assert_eq!(contract.operations.len(), 73);
     let responses = contract.documented_responses();
     assert!(responses.contains(&("getTorrent".into(), 200)));
-    assert!(responses.contains(&("issueProgressWritePermit".into(), 200)));
+    assert!(responses.contains(&("getFileProgressSnapshot".into(), 200)));
     assert!(responses.contains(&("getTitleEstimateState".into(), 200)));
     assert!(responses.contains(&("saveTitleEstimate".into(), 412)));
 }

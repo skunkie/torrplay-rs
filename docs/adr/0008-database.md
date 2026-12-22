@@ -164,25 +164,21 @@ prevents reconsidering.
 - One database worker thread owns the writing connection. Mutations reach
   it over a bounded channel and reply through a one-shot channel, so async
   tasks never block on disk I/O and writes are serialized in one place.
-- Requests read the application's own in-memory records, which the store
-  writes through to: each mutation commits before the records change. The
-  database is read once, at startup, on the writing connection before the
-  worker takes it. If requests come to read the database, read-only
-  connections from a small pool would serve them, each read in one deferred
-  transaction; opening a connection took about 80 µs in the spike, so the
-  pool would keep them open.
+- Most requests read in-memory records updated after each commit.
+  The database worker also serves reads, including progress revisions,
+  in deferred transactions on the same connection.
 - The connection holds the database file's lock exclusively for as long as
   the store is open, so a second application on the same data directory
   fails at startup, naming the database as in use, instead of interleaving
   its writes.
-- The database runs in WAL mode, so readers never block the writer, with
-  `synchronous=FULL`, so a returned commit survives power loss. With WAL,
+- The database runs in WAL mode with `synchronous=FULL` so a returned
+  commit survives power loss. With WAL,
   `NORMAL` would stay consistent but could lose the last commits; at a
   quarter of a millisecond per commit, durability is affordable.
-- No database call happens while an application lock is held. Callers
-  take what they need from the application's state, release its locks,
-  and then call the store; the engine and HTTP layers never see a
-  connection.
+- Callers release synchronous state locks before awaiting the store.
+  Progress snapshots and mutations hold the asynchronous write lane
+  across database calls to keep revisions and in-memory progress
+  consistent. The engine and HTTP layers never own a connection.
 - Shutdown closes the channel, lets the worker finish the mutation in
   progress, checkpoints the WAL, and joins the thread, surfacing its
   failure.
@@ -190,16 +186,23 @@ prevents reconsidering.
 ## Migrations
 
 - `PRAGMA user_version` holds the schema version. Opening the database runs
-  each missing migration in its own transaction, numbered and forward only;
-  SQLite's DDL is transactional, so a failed migration leaves the previous
-  version.
+  all missing migrations in order in one transaction. Validate the full
+  resulting schema before committing the new version. A failure rolls back
+  the entire upgrade as required by [ADR 21](0021-playback-checkpoints.md).
 - A database from a newer schema is refused with an error naming both
   versions, rather than opened, since an older build cannot know what a
   newer schema means.
 - Before migrating an existing database, the store copies it with
-  `VACUUM INTO` beside the original, so a user can go back to the release
-  that wrote it. Schema version 1 has no earlier version to migrate from,
-  so the copy comes with the first migration.
+  `VACUUM INTO` to `torrplay.db.v{version}.bak` beside the original, where
+  `version` is the pre-upgrade schema version. Protect this copy like the
+  database. Unlike the API backup archive, it includes credentials such as
+  the playback signing key. Retry an upgrade only if the rollback copy still
+  matches the source database. Preserve both files if they differ.
+  Refuse to publish or reuse a rollback copy with SQLite sidecars.
+  An existing copy must be a regular file at the backup path. Reject
+  symbolic links because SQLite can read sidecars beside the target.
+  The data directory reserves `.torrplay-migration-XXXXXX.tmp` (six
+  alphanumeric characters) for staging. A retry removes abandoned copies.
 - Columns a migration adds carry defaults that describe existing rows, as
   the storage mode's `memory` does for torrents stored before it.
 

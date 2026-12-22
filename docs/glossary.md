@@ -433,6 +433,12 @@ of each.
 : An opaque value identifying a particular state of a profile's file
   progress, including the absence of saved progress.
 
+**Progress revision epoch**
+: A database value used to derive initial progress revisions. The database
+  epoch changes on restore, invalidating previous revisions. A temporary
+  torrent also has a registration epoch that survives re-addition during
+  retention and promotion to persistent storage.
+
 **Playback checkpoint**
 : A [file progress save](adr/0021-playback-checkpoints.md) that
   carries the revision the player expects and an ID for retrying that

@@ -364,12 +364,15 @@ pub(crate) fn expire_temporary_progress(
     cutoff: std::time::SystemTime,
 ) -> Result<(), StoreError> {
     let cutoff = to_ns(cutoff)?;
+    // Expiration invalidates old saves without extending retention. A live
+    // registration already protects its empty revisions from pruning.
     connection.execute(
-        "UPDATE progress_write_permits
-         SET revision = lower(hex(randomblob(16))), permit = NULL
-         WHERE (profile_id, info_hash, file_id) IN (
-             SELECT profile_id, info_hash, file_id FROM temporary_progress WHERE updated_at_ns < ?1
-         )",
+        "INSERT INTO progress_revisions
+             (profile_id, info_hash, file_id, revision, touched_at_ns, temporary)
+         SELECT profile_id, info_hash, file_id, lower(hex(randomblob(16))), updated_at_ns, 1
+         FROM temporary_progress WHERE updated_at_ns < ?1
+         ON CONFLICT (profile_id, info_hash, file_id, temporary) DO UPDATE SET
+             revision = excluded.revision, touched_at_ns = excluded.touched_at_ns",
         [cutoff],
     )?;
     connection.execute(

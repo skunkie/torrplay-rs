@@ -8,7 +8,10 @@ import { ApiError, createHttp } from "./api/http";
 import { dispositionName, httpBackend } from "./backend";
 
 /** A backend whose requests all answer `response`. */
-function answering(response: () => Response) {
+function answering(
+  response: () => Response,
+  onPromoted?: (id: string, hash: string) => Promise<void>,
+) {
   const fetch = vi.fn<(request: Request) => Promise<Response>>(async () => response());
   const backend = httpBackend(
     createHttp({
@@ -17,16 +20,17 @@ function answering(response: () => Response) {
       baseUrl: "http://torrplay.test",
       fetch: fetch as unknown as typeof globalThis.fetch,
     }),
+    onPromoted,
   );
   return { backend, fetch };
 }
 
-function replying(replies: Response[]) {
+function replying(replies: Response[], onPromoted?: (id: string, hash: string) => Promise<void>) {
   return answering(() => {
     const reply = replies.shift();
     if (!reply) throw new Error("Unexpected request after the configured replies");
     return reply;
-  });
+  }, onPromoted);
 }
 
 const image = new File(["x"], "poster.png", { type: "image/png" });
@@ -89,20 +93,28 @@ it("can bypass the Settings cache and still save with the response ETag", async 
   expect(fetch.mock.lastCall?.[0].headers.get("If-Match")).toBe(tag);
 });
 
+function promotedTorrent() {
+  return Response.json({ info_hashes: [{ algorithm: "sha1", value: "a".repeat(40) }] });
+}
+
 it("rereads configuration and keeps the torrent after metadata makes its ETag stale", async () => {
   const configuration = (tag: string) =>
     Response.json({ retention: "temporary" }, { headers: { ETag: tag } });
   const replies = [
     configuration('"old"'),
+    promotedTorrent(),
     new Response(null, { status: 412 }),
     configuration('"with-metadata"'),
     Response.json({ retention: "persisted" }),
   ];
-  const { backend, fetch } = replying(replies);
+  const notify = vi.fn(async () => {});
+  const { backend, fetch } = replying(replies, notify);
 
   await backend.keepTorrent("trr_a", "memory");
+  expect(notify).toHaveBeenCalledExactlyOnceWith("trr_a", "a".repeat(40));
 
   expect(fetch.mock.calls.map(([request]) => request.method)).toEqual([
+    "GET",
     "GET",
     "PATCH",
     "GET",
@@ -113,17 +125,83 @@ it("rereads configuration and keeps the torrent after metadata makes its ETag st
   expect(await retry?.json()).toEqual({ retention: "persisted" });
 });
 
+it("confirms a lost promotion reply without repeating the write", async () => {
+  let calls = 0;
+  const notify = vi.fn(async () => {});
+  const { backend, fetch } = answering(() => {
+    calls++;
+    if (calls === 2) return promotedTorrent();
+    if (calls === 3) throw new TypeError("lost reply");
+    return Response.json(
+      { retention: calls === 1 ? "temporary" : "persisted" },
+      { headers: { ETag: '"tag"' } },
+    );
+  }, notify);
+  await backend.keepTorrent("trr_a", "memory");
+  expect(notify).toHaveBeenCalledExactlyOnceWith("trr_a", "a".repeat(40));
+  expect(fetch.mock.calls.map(([request]) => request.method)).toEqual([
+    "GET",
+    "GET",
+    "PATCH",
+    "GET",
+  ]);
+});
+
+it.each(["temporary", "persisted"])(
+  "checks %s retention after two stale tags without a third write",
+  async (retention) => {
+    const configuration = (value: string) =>
+      Response.json({ retention: value }, { headers: { ETag: '"tag"' } });
+    const notify = vi.fn(async () => {});
+    const { backend, fetch } = replying(
+      [
+        configuration("temporary"),
+        promotedTorrent(),
+        new Response(null, { status: 412 }),
+        configuration("temporary"),
+        new Response(null, { status: 412 }),
+        configuration(retention),
+      ],
+      notify,
+    );
+    const keeping = backend.keepTorrent("trr_a", "memory");
+    if (retention === "persisted") {
+      await keeping;
+      expect(notify).toHaveBeenCalledExactlyOnceWith("trr_a", "a".repeat(40));
+    } else {
+      await expect(keeping).rejects.toMatchObject({ status: 412 });
+      expect(notify).not.toHaveBeenCalled();
+    }
+    expect(fetch.mock.calls.map(([request]) => request.method)).toEqual([
+      "GET",
+      "GET",
+      "PATCH",
+      "GET",
+      "PATCH",
+      "GET",
+    ]);
+  },
+);
+
 it("leaves storage alone if another request kept the torrent during promotion", async () => {
   const replies = [
     Response.json({ retention: "temporary" }, { headers: { ETag: '"temporary"' } }),
+    promotedTorrent(),
     new Response(null, { status: 412 }),
     Response.json({ retention: "persisted" }, { headers: { ETag: '"persisted"' } }),
   ];
-  const { backend, fetch } = replying(replies);
+  const notify = vi.fn(async () => {});
+  const { backend, fetch } = replying(replies, notify);
 
   await backend.keepTorrent("trr_a", "disk");
+  expect(notify).toHaveBeenCalledExactlyOnceWith("trr_a", "a".repeat(40));
 
-  expect(fetch.mock.calls.map(([request]) => request.method)).toEqual(["GET", "PATCH", "GET"]);
+  expect(fetch.mock.calls.map(([request]) => request.method)).toEqual([
+    "GET",
+    "GET",
+    "PATCH",
+    "GET",
+  ]);
 });
 
 it.each([201, 204])("takes a poster stored with an empty %i", async (status) => {

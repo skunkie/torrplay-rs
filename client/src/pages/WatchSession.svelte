@@ -9,15 +9,18 @@ SPDX-License-Identifier: MIT
   import "@videojs/html/video/ui";
   import "../lib/player/labels";
 
+  import type { Snippet } from "svelte";
+
   import { exitPlayerFullscreen } from "../lib/player/media";
   import WatchPage from "./WatchPage.svelte";
 
   interface Props {
     torrentId: string;
     fileId: string;
+    playbackNotice: Snippet;
   }
 
-  let { torrentId, fileId }: Props = $props();
+  let { torrentId, fileId, playbackNotice }: Props = $props();
   let container = $state<HTMLElement>();
 
   async function exitPlaybackFullscreen(media: HTMLMediaElement | undefined): Promise<void> {
@@ -35,6 +38,7 @@ SPDX-License-Identifier: MIT
       {#key `${torrentId}/${fileId}`}
         <WatchPage {torrentId} {fileId} {exitPlaybackFullscreen} />
       {/key}
+      {@render playbackNotice()}
     </media-container>
   </video-player>
 </media-i18n>

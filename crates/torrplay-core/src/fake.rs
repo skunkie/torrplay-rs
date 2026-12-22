@@ -73,6 +73,10 @@ struct State {
     transition_failure: Option<String>,
     /// Holds transitions until notified, while set.
     transition_gate: Option<Arc<tokio::sync::Notify>>,
+    next_add: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     transition_entered: Arc<tokio::sync::Notify>,
     cache_statistics: CacheStatistics,
     engine_statistics: EngineStatistics,
@@ -146,6 +150,7 @@ impl FakeEngine {
                 disk_free_bytes: u64::MAX,
                 transition_failure: None,
                 transition_gate: None,
+                next_add: None,
                 transition_entered: Arc::default(),
                 cache_statistics: CacheStatistics::default(),
                 engine_statistics: EngineStatistics::default(),
@@ -352,6 +357,19 @@ impl FakeEngine {
     /// for `None`.
     pub fn fail_transitions(&self, detail: Option<&str>) {
         self.lock().transition_failure = detail.map(str::to_owned);
+    }
+
+    /// Pause the next registration after inspection until the caller releases it.
+    pub fn hold_next_add(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        self.lock().next_add = Some((entered, gate));
+        (wait, release)
     }
 
     /// Holds every later storage mode transition until the returned gate is
@@ -627,6 +645,11 @@ impl Engine for FakeEngine {
         desired_state: DesiredState,
         storage_mode: StorageMode,
     ) -> Result<(), EngineError> {
+        let gate = self.lock().next_add.take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         let mut state = self.ready()?;
         let inspection = state.inspect(source)?;
         if storage_mode == StorageMode::Memory

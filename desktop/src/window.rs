@@ -304,6 +304,24 @@ pub fn open_window(app: &AppHandle, own: Url) -> anyhow::Result<()> {
     let dragged = window.clone();
     let handle = app.clone();
     window.on_window_event(move |event| {
+        #[cfg(any(
+            all(
+                feature = "engine",
+                any(target_os = "linux", target_os = "macos", windows)
+            ),
+            feature = "service-player"
+        ))]
+        if let WindowEvent::CloseRequested { api, .. } = event
+            && let Some(players) = handle.try_state::<crate::player_choice::NativePlayers>()
+            && dragged.url().is_ok_and(|url| {
+                url.scheme() != "about"
+                    && url.path() != "/demo"
+                    && !url.path().starts_with("/demo/")
+            })
+        {
+            api.prevent_close();
+            players.finish_window(dragged.clone());
+        }
         if let WindowEvent::DragDrop(drag) = event {
             handle_drag(&handle, &dragged, drag);
         }

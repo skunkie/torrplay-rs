@@ -38,6 +38,7 @@ pub(crate) enum ProblemType {
     NotAcceptable,
     RequestTimeout,
     LifecycleConflict,
+    StaleProgressSave,
     DuplicateTorrent,
     TooManyPreloads,
     DuplicateProfile,
@@ -71,6 +72,7 @@ impl ProblemType {
             Self::NotAcceptable => "not-acceptable",
             Self::RequestTimeout => "request-timeout",
             Self::LifecycleConflict => "lifecycle-conflict",
+            Self::StaleProgressSave => "stale-progress-save",
             Self::DuplicateTorrent => "duplicate-torrent",
             Self::TooManyPreloads => "too-many-preloads",
             Self::DuplicateProfile => "duplicate-profile",
@@ -104,6 +106,7 @@ impl ProblemType {
             Self::NotAcceptable => "Not acceptable",
             Self::RequestTimeout => "Request timeout",
             Self::LifecycleConflict => "Lifecycle conflict",
+            Self::StaleProgressSave => "Stale progress save",
             Self::DuplicateTorrent => "Duplicate torrent",
             Self::TooManyPreloads => "Too many preloads",
             Self::DuplicateProfile => "Duplicate profile",
@@ -137,6 +140,7 @@ impl ProblemType {
             Self::NotAcceptable => StatusCode::NOT_ACCEPTABLE,
             Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::LifecycleConflict
+            | Self::StaleProgressSave
             | Self::DuplicateTorrent
             | Self::TooManyPreloads
             | Self::DuplicateProfile
@@ -485,7 +489,7 @@ impl From<EngineError> for Problem {
 mod tests {
     use super::*;
 
-    const ALL: [ProblemType; 28] = [
+    const ALL: [ProblemType; 29] = [
         ProblemType::MalformedRequest,
         ProblemType::AuthenticationRequired,
         ProblemType::InsufficientScope,
@@ -496,6 +500,7 @@ mod tests {
         ProblemType::NotAcceptable,
         ProblemType::RequestTimeout,
         ProblemType::LifecycleConflict,
+        ProblemType::StaleProgressSave,
         ProblemType::DuplicateTorrent,
         ProblemType::TooManyPreloads,
         ProblemType::DuplicateProfile,
