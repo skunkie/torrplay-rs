@@ -9,9 +9,10 @@
 //! running the client counts too, since the kernel names a socket's user; Windows names
 //! its process, so there only the running service's counts.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use anyhow::bail;
+use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 
 #[cfg(all(windows, feature = "client"))]
 mod probe;
@@ -23,9 +24,52 @@ mod probe;
 #[cfg(any(target_os = "linux", all(windows, feature = "client")))]
 const SERVICE: &str = "torrplay";
 
+#[derive(Debug)]
+pub(crate) struct NonLocalAddress(pub IpAddr);
+
+impl std::fmt::Display for NonLocalAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the service address {} does not belong to this computer",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NonLocalAddress {}
+
+/// A wildcard listener covers addresses on this computer only. Check before
+/// connecting and again when verifying ownership after a service restart.
+pub fn require_local(
+    ip: IpAddr,
+    interfaces: impl FnOnce() -> network_interface::Result<Vec<NetworkInterface>>,
+) -> anyhow::Result<()> {
+    let ip = ip.to_canonical();
+    if !ip.is_loopback() && !assigned(ip, &interfaces()?) {
+        bail!(NonLocalAddress(ip));
+    }
+    Ok(())
+}
+
+fn assigned(ip: IpAddr, interfaces: &[NetworkInterface]) -> bool {
+    interfaces
+        .iter()
+        .flat_map(|interface| &interface.addr)
+        .any(|address| address.ip().to_canonical() == ip)
+}
+
 /// Whether everything that listens at `address` is the service's or this user's,
 /// with an error when nothing listens there or the system cannot say.
 pub fn trusted(address: SocketAddr) -> anyhow::Result<bool> {
+    trusted_with_interfaces(address, NetworkInterface::show)
+}
+
+fn trusted_with_interfaces(
+    address: SocketAddr,
+    interfaces: impl FnOnce() -> network_interface::Result<Vec<NetworkInterface>>,
+) -> anyhow::Result<bool> {
+    require_local(address.ip(), interfaces)?;
     #[cfg(target_os = "linux")]
     return linux::trusted(address);
     #[cfg(all(windows, feature = "client"))]
@@ -48,7 +92,12 @@ pub use linux::{client_connection, client_uid, trusted_connection};
 /// Whether a listener on `local` takes connections to `address`: on its port, at its
 /// address or every address.
 fn covers(local: SocketAddr, address: SocketAddr) -> bool {
-    local.port() == address.port() && (local.ip() == address.ip() || local.ip().is_unspecified())
+    let ip = local.ip().to_canonical();
+    let destination = address.ip().to_canonical();
+    // An IPv6 wildcard can accept both families, but an IPv4 wildcard
+    // (including its mapped form) can never serve a native IPv6 destination.
+    local.port() == address.port()
+        && (ip == destination || (ip.is_unspecified() && (ip.is_ipv6() || destination.is_ipv4())))
 }
 
 /// What the owners of the listeners at an address make of it.
@@ -181,10 +230,14 @@ mod tables {
 mod linux {
     use std::net::SocketAddr;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
 
     use anyhow::Context;
 
     use super::tables::{listening_owners, user_id};
+
+    const PROC_NET: &str = "/proc/net";
+    pub(super) const MAX_TABLE_BYTES: u64 = 16 * 1024 * 1024;
 
     pub fn client_uid() -> anyhow::Result<u32> {
         Ok(std::fs::metadata("/proc/self")
@@ -200,13 +253,7 @@ mod linux {
     }
 
     pub fn trusted(address: SocketAddr) -> anyhow::Result<bool> {
-        let mut owners = Vec::new();
-        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            // A system without IPv6 has no table for it.
-            if let Ok(contents) = std::fs::read_to_string(table) {
-                owners.extend(listening_owners(&contents, address));
-            }
-        }
+        let owners = tcp_owners(PROC_NET, |table| listening_owners(table, address))?;
         super::judge(&owners, &trusted_users()?)
     }
 
@@ -243,14 +290,22 @@ mod linux {
 
     #[cfg(feature = "service-player")]
     fn connection_owners(peer: SocketAddr, local: SocketAddr) -> anyhow::Result<Vec<u32>> {
+        tcp_owners(PROC_NET, |table| {
+            super::tables::connection_owners(table, peer, local)
+        })
+    }
+
+    pub(super) fn tcp_owners(
+        directory: impl AsRef<Path>,
+        owners_for: impl Fn(&str) -> Vec<u32>,
+    ) -> anyhow::Result<Vec<u32>> {
         use std::io::{ErrorKind, Read as _};
 
-        const MAX_TABLE_BYTES: u64 = 16 * 1024 * 1024;
         let mut owners = Vec::new();
-        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            let file = match std::fs::File::open(table) {
+        for table in ["tcp", "tcp6"] {
+            let file = match std::fs::File::open(directory.as_ref().join(table)) {
                 Ok(file) => file,
-                Err(error) if table == "/proc/net/tcp6" && error.kind() == ErrorKind::NotFound => {
+                Err(error) if table == "tcp6" && error.kind() == ErrorKind::NotFound => {
                     continue;
                 }
                 Err(error) => return Err(error).context("opening the TCP socket table"),
@@ -263,7 +318,7 @@ mod linux {
                 contents.len() as u64 <= MAX_TABLE_BYTES,
                 "the TCP socket table has too many entries"
             );
-            owners.extend(super::tables::connection_owners(&contents, peer, local));
+            owners.extend(owners_for(&contents));
         }
         Ok(owners)
     }
@@ -375,6 +430,80 @@ mod tests {
             .unwrap_or_else(|error| panic!("{text}: {error}"))
     }
 
+    #[test]
+    fn only_assigned_interface_addresses_are_local() {
+        let lan = address("192.0.2.7:8642").ip();
+        let v6 = address("[2001:db8::7]:8642").ip();
+        let interfaces = vec![
+            NetworkInterface::new_afinet("lan", "192.0.2.7".parse().unwrap(), None, None, 1, false),
+            NetworkInterface::new_afinet6(
+                "lan",
+                "2001:db8::7".parse().unwrap(),
+                None,
+                None,
+                1,
+                false,
+            ),
+        ];
+        assert!(assigned(lan, &interfaces));
+        assert!(assigned(v6, &interfaces));
+        assert!(!assigned(address("192.0.2.8:8642").ip(), &interfaces));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wildcard_listener_does_not_authorize_another_host() -> anyhow::Result<()> {
+        let listener = std::net::TcpListener::bind("0.0.0.0:0")?;
+        let port = listener.local_addr()?.port();
+        assert!(trusted(SocketAddr::from(([127, 0, 0, 1], port)))?);
+        let interfaces = || {
+            Ok(vec![NetworkInterface::new_afinet(
+                "lan",
+                "192.0.2.7".parse().unwrap(),
+                None,
+                None,
+                1,
+                false,
+            )])
+        };
+        assert!(trusted_with_interfaces(
+            SocketAddr::from(([192, 0, 2, 7], port)),
+            interfaces
+        )?);
+        let error = trusted_with_interfaces(SocketAddr::from(([192, 0, 2, 1], port)), interfaces)
+            .unwrap_err();
+        assert!(error.is::<NonLocalAddress>());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listener_ownership_requires_complete_bounded_tcp_tables() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let tcp = directory.path().join("tcp");
+        let tcp6 = directory.path().join("tcp6");
+        let owners = || {
+            linux::tcp_owners(directory.path(), |table| {
+                listening_owners(table, address("127.0.0.1:8642"))
+            })
+        };
+        std::fs::write(&tcp6, TCP6)?;
+        assert!(
+            owners().is_err(),
+            "an IPv6 wildcard cannot replace the IPv4 table"
+        );
+        std::fs::write(&tcp, TCP)?;
+        assert_eq!(owners()?, [1001, 998]);
+        std::fs::remove_file(&tcp6)?;
+        assert_eq!(owners()?, [1001], "IPv6 may be disabled");
+        std::fs::create_dir(&tcp6)?;
+        assert!(owners().is_err(), "an unreadable IPv6 table is not absent");
+        std::fs::remove_dir(&tcp6)?;
+        std::fs::File::create(&tcp6)?.set_len(linux::MAX_TABLE_BYTES + 1)?;
+        assert!(owners().is_err(), "never trust a partial table");
+        Ok(())
+    }
+
     // Port 8642 is 21C2; 127.0.0.1 is 0100007F in the host's byte order.
     const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:21C2 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 1 1 0000000000000000 100 0 0 10 0
@@ -398,6 +527,50 @@ mod tests {
             "IPv6 loopback"
         );
         assert!(listening_owners(TCP, address("127.0.0.1:9000")).is_empty());
+    }
+
+    #[test]
+    fn mapped_addresses_cannot_hide_a_listener_behind_a_trusted_wildcard() -> anyhow::Result<()> {
+        let mapped = address("[::ffff:127.0.0.1]:8642");
+        let mut linux = listening_owners(TCP6, mapped);
+        linux.extend(listening_owners(TCP, mapped));
+        assert!(!judge(&linux, &[998])?);
+
+        let windows = "TCP [::]:8642 [::]:0 LISTENING 998\n\
+                       TCP 127.0.0.1:8642 0.0.0.0:0 LISTENING 1001";
+        assert!(!judge(&netstat_listeners(windows, mapped), &[998])?);
+        Ok(())
+    }
+
+    #[test]
+    fn ipv4_wildcards_do_not_cover_native_ipv6() {
+        let linux = TCP6.replace(
+            "00000000000000000000000000000000:21C2",
+            "0000000000000000FFFF000000000000:21C3",
+        );
+        let windows =
+            "TCP [::ffff:0.0.0.0]:8643 [::]:0 LISTENING 998\nTCP [::1]:8643 [::]:0 LISTENING 1001";
+        for (destination, expected) in [
+            ("[::1]:8643", 1001),
+            ("127.0.0.1:8643", 998),
+            ("[::ffff:127.0.0.1]:8643", 998),
+        ] {
+            assert_eq!(listening_owners(&linux, address(destination)), [expected]);
+            assert_eq!(netstat_listeners(windows, address(destination)), [expected]);
+        }
+        assert!(listening_owners(TCP, address("[::1]:8080")).is_empty());
+    }
+
+    #[test]
+    fn ipv4_destinations_include_mapped_listeners() {
+        let ipv4 = address("127.0.0.1:8642");
+        let linux = TCP6.replace(
+            "00000000000000000000000001000000:21C3",
+            "0000000000000000FFFF00000100007F:21C2",
+        );
+        assert_eq!(listening_owners(&linux, ipv4), [998, 1001]);
+        let windows = "TCP [::ffff:127.0.0.1]:8642 [::]:0 LISTENING 1001";
+        assert_eq!(netstat_listeners(windows, ipv4), [1001]);
     }
 
     #[test]

@@ -131,6 +131,9 @@ English message.
 | Play now / Stay here | Смотреть сейчас / Остаться | The end of an episode; `Начнётся через 8 секунд` counts down |
 | Search | Поиск | `Найти` for the action |
 | Player | Плеер | Inanimate: `выберите плеер` |
+| Local IP addresses | IP-адреса этого компьютера | Local service address verification |
+| Environment variable | Переменная среды | Preserve the variable name, such as `TORRPLAY_LISTEN`. |
+| Default address | Адрес по умолчанию | Service listen address |
 | Default player | Плеер по умолчанию | Local playback preference |
 | Built-in player | Встроенный плеер | Playback in the TorrPlay window |
 | TorrPlayer | TorrPlayer | Branded name of the companion player. Keep the Latin spelling. |
