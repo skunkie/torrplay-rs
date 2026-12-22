@@ -523,6 +523,8 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
     let app = app
         .setup(move |app| {
             let handle = app.handle().clone();
+            #[cfg(target_os = "linux")]
+            crate::linux_title_bar::set_desktop_id(&handle.config().identifier);
             for request in requests {
                 window::open_request(&handle, request);
             }

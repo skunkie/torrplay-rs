@@ -125,6 +125,12 @@ class ClientWindowTests(unittest.TestCase):
         cls.service.stop()
         cls.environment.remove()
 
+    def test_client_dock_icon(self):
+        windows = Windows()
+        self.addCleanup(windows.close_display)
+        window = wait_until(lambda: next(iter(windows.closable()), None), 10, "the client window")
+        smoke.check_dock_icon(self.environment, window, IDENTIFIER, "icon.png")
+
     def test_opens_the_services_page(self):
         wait_until(
             lambda: self.driver.script("return document.title") == "Invented service",

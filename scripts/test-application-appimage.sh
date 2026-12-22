@@ -61,10 +61,18 @@ cmp -s "$root/usr/share/applications/org.torrplay.desktop.help.desktop" \
 cmp -s "$root/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.help.png" \
   "$repository/desktop/icons/help.png" ||
   fail "the AppImage holds no Help icon"
+cmp -s "$root/usr/share/applications/org.torrplay.desktop.player.desktop" \
+  "$repository/packaging/linux/org.torrplay.desktop.player.desktop" ||
+  fail "the AppImage holds no TorrPlayer desktop entry"
+cmp -s "$root/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.player.png" \
+  "$repository/desktop/icons/torrplayer.png" ||
+  fail "the AppImage holds no TorrPlayer icon"
 root_entries=("$root"/*.desktop)
 if [[ ${#root_entries[@]} -ne 1 ]] || ! grep -Fxq 'Exec=torrplay-desktop %U' "${root_entries[0]}"; then
   fail "the AppImage must expose only the main application launcher at its root"
 fi
+grep -Fxq 'StartupWMClass=org.torrplay.desktop' "${root_entries[0]}" ||
+  fail "the desktop entry does not match the standalone window class"
 grep -q '^GNU Lesser General Public License, version 2.1$' \
   "$root/usr/share/doc/torrplay/THIRD-PARTY-NOTICES.txt" ||
   fail "the AppImage holds no third-party notices with FFmpeg's license"

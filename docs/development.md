@@ -367,6 +367,7 @@ cargo-deny --manifest-path desktop/Cargo.toml --locked check
 The smoke test drives a built application through WebKitWebDriver on a virtual
 display, in a private temporary home, so nothing appears on your desktop. It needs
 `webkit2gtk-driver` (`webkitgtk-webdriver` on Ubuntu), `xvfb`, `dbus-daemon`,
+`xprop` (from `x11-utils` on Debian and Ubuntu),
 `python3-gi` with `gir1.2-gtk-3.0`, AT-SPI (`at-spi2-core` and
 `gir1.2-atspi-2.0`), and GStreamer's plugins. It stops only what it started.
 From `desktop/`:
@@ -477,11 +478,13 @@ loads libmpv from the image.
 
 The packaged desktop smoke test also launches TorrPlayer from the chooser
 with authentication enabled and seeds a synthetic video over loopback.
-It checks saved playback progress and the renderer's loaded libmpv.
+It checks the player's X11 window class and icon artwork, saved playback
+progress, and the renderer's loaded libmpv.
 After switching to the built-in player, it checks process cleanup and
 that video resumes within one second of the saved position and advances.
-It uses FFmpeg for the fixture, `aria2` for local seeding, and
-`mesa-vulkan-drivers` for software Vulkan.
+It uses FFmpeg for the fixture, `aria2` for local seeding,
+`mesa-vulkan-drivers` for software Vulkan, and `xprop` (from `x11-utils`
+on Debian and Ubuntu) to inspect the player window.
 When testing an AppImage from another distribution, use a WebKitWebDriver
 version that matches the WebKitGTK bundled in the image.
 
@@ -1093,7 +1096,9 @@ check against the extracted AppImage, selecting each GTK theme through
 
 On Wayland, the desktop shell looks up the Help icon using the package's
 Help desktop entry. Debian and Fedora install the matching entry and icon.
-The AppImage includes the application edition's Help entry and icon for
+TorrPlayer has a separate hidden desktop entry per edition so that opening
+a pinned player starts the corresponding library. The AppImage includes
+the application edition's Help and TorrPlayer entries and icons for
 desktop integration. An unintegrated AppImage may show the shell's
 generic icon on Wayland.
 

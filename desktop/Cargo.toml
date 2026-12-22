@@ -140,6 +140,8 @@ assets = [
     ["../packaging/linux/org.torrplay.client.help.desktop", "usr/share/applications/", "644"],
     ["icons/icon.png", "usr/share/icons/hicolor/512x512/apps/org.torrplay.client.png", "644"],
     ["icons/help.png", "usr/share/icons/hicolor/128x128/apps/org.torrplay.client.help.png", "644"],
+    ["../packaging/linux/org.torrplay.client.player.desktop", "usr/share/applications/", "644"],
+    ["icons/torrplayer.png", "usr/share/icons/hicolor/128x128/apps/org.torrplay.client.player.png", "644"],
     ["../target/man/torrplay-client.1.gz", "usr/share/man/man1/", "644"],
     ["../target/reference/debian/help/index.html", "usr/share/doc/torrplay-client/help/index.html", "644"],
     ["../target/reference/debian/help/ru/index.html", "usr/share/doc/torrplay-client/help/ru/index.html", "644"],

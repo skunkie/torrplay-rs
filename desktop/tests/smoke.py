@@ -93,6 +93,32 @@ class XWindowAttributes(ctypes.Structure):
     ]
 
 
+def check_dock_icon(environment, window, desktop_id, artwork):
+    import gi
+
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+
+    # Request the raw ARGB values instead of xprop's text rendering of the icon.
+    properties = subprocess.check_output(
+        ["xprop", "-id", str(window), "-len", "262144", "WM_CLASS", "32x", "_NET_WM_ICON"],
+        env={**environment.variables, "LC_ALL": "C"}, text=True, timeout=5,
+    )
+    if f'WM_CLASS(STRING) = "{desktop_id}", "{desktop_id}"' not in properties:
+        raise AssertionError(f"Wrong dock identity for {desktop_id}: {properties[:150]}")
+    icon = GdkPixbuf.Pixbuf.new_from_file(str(Path(__file__).resolve().parents[1] / "icons" / artwork))
+    if icon.get_width() > 128:
+        icon = icon.scale_simple(128, 128, GdkPixbuf.InterpType.BILINEAR)
+    expected = [128, 128]
+    expected.extend(
+        (a << 24) | (r << 16) | (g << 8) | b
+        for r, g, b, a in struct.iter_unpack("4B", icon.get_pixels())
+    )
+    raw = properties.partition("_NET_WM_ICON(CARDINAL) = ")[2]
+    if not raw or [int(value, 16) for value in raw.split(",")] != expected:
+        raise AssertionError(f"{desktop_id} does not display the 128×128 {artwork} icon")
+
+
 class Windows:
     """The top-level windows on the virtual display, through libX11."""
 
@@ -2150,6 +2176,14 @@ class PackagedPlayerTests(unittest.TestCase):
             libraries = wait_until(
                 lambda: self.libmpv_mappings(renderer), 10, "the renderer to load libmpv",
             )
+            windows = Windows()
+            cleanup.callback(windows.close_display)
+            player_window = wait_until(
+                lambda: next((window for window in windows.closable()
+                              if windows.process_id(window) == player), None),
+                10, "the packaged TorrPlayer window",
+            )
+            check_dock_icon(environment, player_window, "org.torrplay.desktop.player", "torrplayer.png")
             self.assertEqual(len(libraries), 1)
             library = libraries.pop()
             if appdir:
@@ -2357,6 +2391,8 @@ class LifecycleTests(unittest.TestCase):
     def test_offline_viewer_keeps_find_visible_and_preserves_settings_anchors(self):
         self.driver = driver = Driver(self.environment, help_viewer=True, isolate_process_group=True)
         self.assertFalse(listening(), "opening just Help must not start the server")
+        window = wait_until(lambda: next(iter(self.windows.closable()), None), 10, "the Help window")
+        check_dock_icon(self.environment, window, "org.torrplay.desktop.help", "help.png")
         self.assertTrue(driver.script("""
             const input = document.querySelector('.help-find input');
             document.dispatchEvent(new Event('torrplay-find-help'));
@@ -2804,6 +2840,8 @@ result.with_suffix(".finished").touch()
 
     def test_closing_the_window_stops_cleanly(self):
         process = self.start_and_open()
+        window = wait_until(lambda: next(iter(self.windows.closable()), None), 10, "the main window")
+        check_dock_icon(self.environment, window, "org.torrplay.desktop", "icon.png")
         # GTK may advertise the protocol on a window it is still realizing.
         # Keep sending the window-manager request until the window closes.
         try:

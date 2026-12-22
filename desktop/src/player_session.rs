@@ -254,10 +254,19 @@ impl Companion {
             .arg(start_at.to_string())
             .env("TORRPLAY_PLAYBACK_TITLE", title.unwrap_or_default());
         #[cfg(target_os = "linux")]
-        command.env(
-            "TORRPLAY_TITLE_BAR_THEME",
-            crate::linux_title_bar::player_title_bar_theme(),
-        );
+        command
+            .env(
+                "TORRPLAY_TITLE_BAR_THEME",
+                crate::linux_title_bar::player_title_bar_theme(),
+            )
+            .env(
+                "TORRPLAY_DESKTOP_EDITION",
+                if cfg!(feature = "client") {
+                    "client"
+                } else {
+                    "application"
+                },
+            );
         #[cfg(windows)]
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         command
