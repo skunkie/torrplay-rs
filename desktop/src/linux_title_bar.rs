@@ -95,6 +95,21 @@ pub(crate) fn set_desktop_id(id: &str) {
     gtk::gdk::set_program_class(id);
 }
 
+thread_local! {
+    static HELP_BUTTON: gtk::glib::WeakRef<gtk::Button> = gtk::glib::WeakRef::new();
+}
+
+pub(crate) fn refresh_language() {
+    use gtk::prelude::*;
+    HELP_BUTTON.with(|button| {
+        if let Some(help) = button.upgrade() {
+            let (title, label) = help_labels(crate::window::locale().as_deref());
+            help.set_label(title);
+            help.set_tooltip_text(Some(label));
+        }
+    });
+}
+
 pub(crate) fn install(
     window: &tauri::WebviewWindow,
     webview: &webkit2gtk::WebView,
@@ -109,11 +124,10 @@ pub(crate) fn install(
         .show_close_button(true)
         .build();
     if let Some(path) = packaged_help() {
-        let locale = sys_locale::get_locale();
-        let (title, label) = help_labels(locale.as_deref());
-        let help = gtk::Button::with_label(title);
+        let help = gtk::Button::new();
+        HELP_BUTTON.with(|button| button.set(Some(&help)));
+        refresh_language();
         help.set_valign(gtk::Align::Center);
-        help.set_tooltip_text(Some(label));
         help.style_context().add_class("help");
         let app = app.clone();
         help.connect_clicked(move |_| open_help(&app, path.clone()));

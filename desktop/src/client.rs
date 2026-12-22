@@ -158,7 +158,7 @@ fn probe_service(
     Ok(connect(&address, ANSWER_TIMEOUT).is_ok())
 }
 
-/// How to start the service, in the system's language. On Linux it is `restart`,
+/// How to start the service, in the selected language. On Linux it is `restart`,
 /// which starts a stopped unit and one waiting out its restart backoff at once,
 /// while `start` waits for the backoff.
 fn how_to_start(locale: Option<&str>) -> &'static str {
@@ -215,7 +215,7 @@ fn fail(app: &AppHandle, notice: Notice, message: &str) {
         .message(message)
         .title(window::notice_text(
             notice,
-            sys_locale::get_locale().as_deref(),
+            crate::window::locale().as_deref(),
         ))
         .kind(MessageDialogKind::Error)
         .blocking_show();
@@ -242,7 +242,7 @@ fn service_error_message(error: &anyhow::Error, locale: Option<&str>) -> String 
 }
 
 fn verify_service(app: &AppHandle, url: &Url, address: SocketAddr, source: &ListenSource) -> bool {
-    let locale = sys_locale::get_locale();
+    let locale = crate::window::locale();
     let source = source.label(locale.as_deref());
     match probe_service(address, NetworkInterface::show, TcpStream::connect_timeout) {
         Ok(true) => {}
@@ -293,7 +293,7 @@ fn open(app: &AppHandle) {
     let (url, address) = match service_url(&listen) {
         Ok(target) => target,
         Err(error) => {
-            let message = service_url_error(&error, &source, sys_locale::get_locale().as_deref());
+            let message = service_url_error(&error, &source, crate::window::locale().as_deref());
             return fail(app, Notice::ClientCouldNotStart, &message);
         }
     };
@@ -418,17 +418,22 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
     let app = app.plugin(tauri_plugin_shell::init());
     #[cfg(feature = "service-player")]
     let app = app.invoke_handler(tauri::generate_handler![
+        crate::client_language::set_client_language,
         crate::player_choice::player_choice,
         opening::pick_torrent_file
     ]);
     #[cfg(not(feature = "service-player"))]
-    let app = app.invoke_handler(tauri::generate_handler![opening::pick_torrent_file]);
+    let app = app.invoke_handler(tauri::generate_handler![
+        crate::client_language::set_client_language,
+        opening::pick_torrent_file
+    ]);
     let app = app
         .manage(Pages::default())
         .setup(move |app| {
             let handle = app.handle().clone();
             #[cfg(target_os = "linux")]
             crate::linux_title_bar::set_desktop_id(&handle.config().identifier);
+            crate::client_language::restore(&handle);
             start_logging(&handle);
             for request in requests {
                 window::open_request(&handle, request);
@@ -447,6 +452,9 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
     #[cfg(feature = "service-player")]
     let mut finishing_player = false;
     app.run(move |_app, _event| {
+        if matches!(&_event, tauri::RunEvent::Exit) {
+            crate::client_language::finish(_app);
+        }
         #[cfg(feature = "service-player")]
         if let tauri::RunEvent::ExitRequested {
             code: None, api, ..
@@ -659,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn address_rejection_follows_the_system_language_at_both_checks() -> anyhow::Result<()> {
+    fn address_rejection_follows_the_selected_language_at_both_checks() -> anyhow::Result<()> {
         let ip = "192.0.2.1".parse()?;
         let error = anyhow::Error::new(owner::NonLocalAddress(ip));
         for error in [
@@ -694,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn how_to_start_the_service_follows_the_systems_language() {
+    fn how_to_start_the_service_follows_the_selected_language() {
         for message in [how_to_start, not_the_service] {
             let english = message(Some("en-US"));
             assert_eq!(message(None), english);

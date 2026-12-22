@@ -716,7 +716,7 @@ impl NativePlayers {
 
             // The Settings UI cannot report a failure before the bridge exists.
             if let Some(message) =
-                startup_settings_warning(error, sys_locale::get_locale().as_deref())
+                startup_settings_warning(error, crate::window::locale().as_deref())
             {
                 app.dialog()
                     .message(message)

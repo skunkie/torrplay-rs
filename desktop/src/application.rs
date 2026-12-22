@@ -193,7 +193,7 @@ fn macos_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         && let Some(entry) = menu.get(HELP_SUBMENU_ID)
         && let Some(submenu) = entry.as_submenu()
     {
-        let (title, label) = help::help_labels(sys_locale::get_locale().as_deref());
+        let (title, label) = help::help_labels(crate::window::locale().as_deref());
         submenu.set_text(title)?;
         submenu.append(&MenuItem::with_id(
             app,
@@ -207,9 +207,23 @@ fn macos_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn refresh_help_menu(app: &AppHandle) {
+    if let Some(menu) = app.menu()
+        && let Some(entry) = menu.get(HELP_SUBMENU_ID)
+        && let Some(submenu) = entry.as_submenu()
+        && let Some(entry) = submenu.get(HELP_ITEM_ID)
+        && let Some(item) = entry.as_menuitem()
+    {
+        let (title, label) = help::help_labels(window::locale().as_deref());
+        let _ = submenu.set_text(title);
+        let _ = item.set_text(label);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn help_location() -> Option<String> {
     let path = help::bundled_help()?;
-    let (_, label) = help::help_labels(sys_locale::get_locale().as_deref());
+    let (_, label) = help::help_labels(crate::window::locale().as_deref());
     Some(format!("{label}: {}", path.display()))
 }
 
@@ -249,7 +263,7 @@ fn report_failure(app: &AppHandle, error: &anyhow::Error, notice: Option<Notice>
             .message(message)
             .title(window::notice_text(
                 notice,
-                sys_locale::get_locale().as_deref(),
+                crate::window::locale().as_deref(),
             ))
             .kind(MessageDialogKind::Error)
             .blocking_show();
@@ -509,11 +523,15 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
     let app = app.plugin(tauri_plugin_shell::init());
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let app = app.invoke_handler(tauri::generate_handler![
+        crate::client_language::set_client_language,
         crate::player_choice::player_choice,
         opening::pick_torrent_file
     ]);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let app = app.invoke_handler(tauri::generate_handler![opening::pick_torrent_file]);
+    let app = app.invoke_handler(tauri::generate_handler![
+        crate::client_language::set_client_language,
+        opening::pick_torrent_file
+    ]);
     #[cfg(target_os = "macos")]
     let app = app.menu(macos_menu).on_menu_event(|app, event| {
         if event.id() == HELP_ITEM_ID {
@@ -525,6 +543,7 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
             let handle = app.handle().clone();
             #[cfg(target_os = "linux")]
             crate::linux_title_bar::set_desktop_id(&handle.config().identifier);
+            crate::client_language::restore(&handle);
             for request in requests {
                 window::open_request(&handle, request);
             }
@@ -590,6 +609,7 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
         // The new run starts here, once the single instance's lock is let go, which Tauri
         // does only on cleaning up after this event.
         RunEvent::Exit => {
+            crate::client_language::finish(app);
             #[cfg(target_os = "macos")]
             {
                 // AppKit's applicationWillTerminate can reach this event

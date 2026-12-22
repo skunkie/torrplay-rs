@@ -15,6 +15,7 @@ it is asked to open, and leaves the service running when it closes. It needs wha
 import http.server
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -131,6 +132,19 @@ class ClientWindowTests(unittest.TestCase):
         self.addCleanup(windows.close_display)
         window = wait_until(lambda: next(iter(windows.closable()), None), 10, "the client window")
         smoke.check_dock_icon(self.environment, window, IDENTIFIER, "icon.png")
+
+    def test_local_page_synchronizes_the_native_language(self):
+        path = os.path.join(self.environment.variables["XDG_DATA_HOME"], IDENTIFIER, "client-language")
+
+        def saved(tag):
+            if not os.path.isfile(path):
+                return False
+            with open(path, encoding="utf-8") as file:
+                return file.read() == tag
+
+        for tag in ("ru", "en-US"):
+            self.driver.script("window.__TORRPLAY_SET_LANGUAGE__(arguments[0])", tag)
+            wait_until(lambda: saved(tag), 5, "the desktop language to be saved")
 
     def test_opens_the_services_page(self):
         wait_until(
@@ -318,6 +332,22 @@ class ClientLifecycleTests(unittest.TestCase):
             self.assertEqual(self.close_until_ended(replacement), 0)
         finally:
             service.stop()
+
+    def test_startup_dialog_uses_the_saved_language_before_the_page_loads(self):
+        directory = os.path.join(self.environment.variables["XDG_DATA_HOME"], IDENTIFIER)
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "client-language"), "w", encoding="utf-8") as file:
+            file.write("ru")
+        self.environment.variables.update(
+            LANGUAGE="en_US", LC_ALL="C.UTF-8", NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge",
+        )
+        process = self.environment.start()
+        wait_until(self.windows.closable, smoke.READY_SECONDS, "the dialog")
+        subprocess.run(
+            [sys.executable, "-c", smoke.NATIVE_BUTTON_ACTION, "Служба TorrPlay не отвечает"],
+            env=self.environment.variables, check=True, timeout=20,
+        )
+        self.assertEqual(self.close_until_ended(process), 1)
 
     def test_says_when_the_service_does_not_answer(self):
         process = self.environment.start()
