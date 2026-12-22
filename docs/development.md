@@ -404,6 +404,14 @@ only torrent files and magnet URIs, says how to start the service when nothing
 answers, and opens the page only when the service's own account, or on Linux the user
 running it, listens there.
 
+On Linux the service client takes an exclusive lock on `client.lock` in
+its local data directory before registering on the session bus. A second
+launch on the same bus checks that the running window accepted its
+request before reporting success. A client on another
+session bus waits up to five seconds for a departing instance, then exits
+with an error if that directory is still in use. Closing the process
+releases the lock. The lock file can remain on disk.
+
 The client is TorrPlay Client, with the identifier `org.torrplay.client`, as ADR 13
 decides, so its data, log, and single-instance lock are its own. Those come from
 `desktop/tauri.client.conf.json`, which `build.rs` merges over `tauri.conf.json` when

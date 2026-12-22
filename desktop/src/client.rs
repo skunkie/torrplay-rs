@@ -393,24 +393,25 @@ pub fn main() -> ExitCode {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_instance;
+
 fn run(requests: Vec<Request>) -> anyhow::Result<()> {
-    let app = tauri::Builder::default()
-        // First, so a second launch ends before the rest of it starts anything.
-        .plugin(tauri_plugin_single_instance::init(
-            |app, arguments, directory| {
-                let (_, requests) = opening::split_arguments(
-                    arguments.into_iter().skip(1),
-                    Path::new(&directory),
-                    &[],
-                );
-                if let Some(window) = app.get_webview_window(window::MAIN_WINDOW) {
-                    window::bring_forward(&window);
-                }
-                for request in requests {
-                    window::open_request(app, request);
-                }
-            },
-        ))
+    let app = tauri::Builder::default();
+    #[cfg(not(target_os = "linux"))]
+    let app = app.plugin(tauri_plugin_single_instance::init(
+        |app, arguments, directory| {
+            let (_, requests) =
+                opening::split_arguments(arguments.into_iter().skip(1), Path::new(&directory), &[]);
+            if let Some(window) = app.get_webview_window(window::MAIN_WINDOW) {
+                window::bring_forward(&window);
+            }
+            for request in requests {
+                window::open_request(app, request);
+            }
+        },
+    ));
+    let app = app
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init());
     #[cfg(target_os = "linux")]
@@ -438,6 +439,11 @@ fn run(requests: Vec<Request>) -> anyhow::Result<()> {
         })
         .build(crate::context())
         .context("starting the client")?;
+    #[cfg(target_os = "linux")]
+    let Some(_instance) = linux_instance::acquire(app.handle())? else {
+        app.cleanup_before_exit();
+        return Ok(());
+    };
     #[cfg(feature = "service-player")]
     let mut finishing_player = false;
     app.run(move |_app, _event| {

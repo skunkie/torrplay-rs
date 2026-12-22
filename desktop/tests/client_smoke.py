@@ -15,6 +15,7 @@ it is asked to open, and leaves the service running when it closes. It needs wha
 import http.server
 import os
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -240,6 +241,83 @@ class ClientLifecycleTests(unittest.TestCase):
 
         wait_until(ended, 20, "the client to end")
         return process.returncode
+
+    def test_waiting_client_cannot_acknowledge_another_launch(self):
+        import fcntl
+
+        directory = os.path.join(self.environment.variables["XDG_DATA_HOME"], IDENTIFIER)
+        os.makedirs(directory, exist_ok=True)
+        # Model an owner on another bus. Neither local launch can accept
+        # the other's request while the owner holds the data directory.
+        with open(os.path.join(directory, "client.lock"), "a") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            torrent = write_torrent(self.environment.root, "Waiting")
+            waiting = self.environment.start()
+            self.addCleanup(waiting.wait, 5)
+            forwarded = self.environment.start([torrent])
+            self.addCleanup(forwarded.wait, 5)
+            self.assertEqual([waiting.wait(15), forwarded.wait(15)], [1, 1])
+
+    def test_another_data_directory_cannot_take_over_the_bus_name(self):
+        service = Service()
+        try:
+            first = self.environment.start()
+            self.addCleanup(first.wait, 5)
+            wait_until(lambda: service.pages, smoke.READY_SECONDS, "the first client")
+            other = os.path.join(self.environment.root, "other-data")
+            second = subprocess.Popen(
+                [self.environment.binary],
+                env={**self.environment.variables, "XDG_DATA_HOME": other},
+            )
+            self.addCleanup(second.wait, 5)
+            self.assertEqual(second.wait(15), 1)
+
+            # Even when a different session owns the other directory,
+            # this session's first window must not receive its launches.
+            import fcntl
+
+            with open(os.path.join(other, IDENTIFIER, "client.lock"), "a") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                third = subprocess.Popen(
+                    [self.environment.binary],
+                    env={**self.environment.variables, "XDG_DATA_HOME": other},
+                )
+                self.addCleanup(third.wait, 5)
+                self.assertEqual(third.wait(15), 1)
+            self.assertEqual(service.pages, 1)
+            self.assertIsNone(first.poll())
+            self.assertEqual(self.close_until_ended(first), 0)
+        finally:
+            service.stop()
+
+    def test_separate_session_buses_cannot_share_client_data(self):
+        service = Service()
+        try:
+            first = self.environment.start()
+            self.addCleanup(first.wait, 5)
+            wait_until(lambda: service.pages, smoke.READY_SECONDS, "the first client")
+            with tempfile.TemporaryFile() as log:
+                second = subprocess.Popen(
+                    ["dbus-run-session", "--", self.environment.binary],
+                    env=self.environment.variables, stderr=log,
+                )
+                try:
+                    wait_until(lambda: second.poll() is not None or service.pages > 1,
+                               15, "the second session to finish starting")
+                    self.assertEqual(service.pages, 1, "the second session opened the same client data")
+                    self.assertEqual(second.wait(5), 1)
+                    log.seek(0)
+                    self.assertIn(b"locking TorrPlay Client data", log.read())
+                finally:
+                    if second.poll() is None:
+                        self.close_until_ended(second)
+            self.assertIsNone(first.poll())
+            self.assertEqual(self.close_until_ended(first), 0)
+            replacement = self.environment.start()
+            wait_until(lambda: service.pages > 1, smoke.READY_SECONDS, "the replacement client")
+            self.assertEqual(self.close_until_ended(replacement), 0)
+        finally:
+            service.stop()
 
     def test_says_when_the_service_does_not_answer(self):
         process = self.environment.start()
