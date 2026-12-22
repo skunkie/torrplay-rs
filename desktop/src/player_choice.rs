@@ -60,14 +60,84 @@ impl TorrPlayerBuffer {
     }
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
+const PREFERENCES_FORMAT: u32 = 1;
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Preferences {
+    format_version: u32,
     player: Player,
     application_id: Option<String>,
     #[serde(default)]
     torrplayer_buffer: TorrPlayerBuffer,
     #[serde(skip)]
     revision: u64,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            format_version: PREFERENCES_FORMAT,
+            player: Player::default(),
+            application_id: None,
+            torrplayer_buffer: TorrPlayerBuffer::default(),
+            revision: 0,
+        }
+    }
+}
+
+impl Preferences {
+    fn load(path: &Path) -> Result<Self> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(error).context("opening player settings"),
+        };
+        // A different version can also change the shape of the other fields.
+        #[derive(Deserialize)]
+        struct Header {
+            format_version: Option<u32>,
+        }
+        let header: Header = serde_json::from_slice(&bytes).context("reading player settings")?;
+        ensure!(
+            header.format_version == Some(PREFERENCES_FORMAT),
+            UnsupportedPlayerSettings
+        );
+        serde_json::from_slice(&bytes).context("reading player settings")
+    }
+}
+
+#[derive(Debug)]
+struct UnsupportedPlayerSettings;
+
+impl std::fmt::Display for UnsupportedPlayerSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "player.json requires format_version {PREFERENCES_FORMAT}"
+        )
+    }
+}
+
+fn startup_settings_warning(error: &anyhow::Error, locale: Option<&str>) -> Option<String> {
+    error.downcast_ref::<UnsupportedPlayerSettings>()?;
+    let required = PREFERENCES_FORMAT;
+    Some(if locale.is_some_and(|locale| locale.starts_with("ru")) {
+        format!(
+            "Для player.json нужна версия формата {required}. Чтобы сбросить настройки плеера, закройте TorrPlay и переименуйте или удалите файл."
+        )
+    } else {
+        format!(
+            "TorrPlay requires format version {required} for player.json. Quit TorrPlay and rename or delete the file to reset your player settings."
+        )
+    })
+}
+
+fn settings_version_error(error: &anyhow::Error) -> Option<serde_json::Value> {
+    error.downcast_ref::<UnsupportedPlayerSettings>()?;
+    Some(serde_json::json!({"required_player_settings_version": PREFERENCES_FORMAT}))
 }
 
 #[derive(Serialize)]
@@ -641,11 +711,19 @@ impl NativePlayers {
         getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
         let capability_key = URL_SAFE_NO_PAD.encode(secret);
         let settings = app.path().app_config_dir()?.join("player.json");
-        let preferences = match fs::read(&settings) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("reading player settings")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Preferences::default(),
-            Err(error) => return Err(error).context("opening player settings"),
-        };
+        let preferences = Preferences::load(&settings).inspect_err(|error| {
+            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+            // The Settings UI cannot report a failure before the bridge exists.
+            if let Some(message) =
+                startup_settings_warning(error, sys_locale::get_locale().as_deref())
+            {
+                app.dialog()
+                    .message(message)
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| {});
+            }
+        })?;
         app.add_capability(
             serde_json::json!({
                 "identifier": "local-native-player",
@@ -791,6 +869,8 @@ impl NativePlayers {
         let file = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer(file.as_file(), preferences)?;
         file.as_file().sync_all()?;
+        // Another process may have replaced this file since startup.
+        Preferences::load(&self.settings)?;
         file.persist(&self.settings)?;
         // The new file is already visible. Publish the same preferences in
         // memory even if the rename cannot be confirmed durable.
@@ -1912,7 +1992,7 @@ pub(crate) async fn player_choice(
     window: WebviewWindow,
     key: String,
     choice: Choice,
-) -> std::result::Result<ChoiceResponse, String> {
+) -> std::result::Result<ChoiceResponse, serde_json::Value> {
     async {
         let state = window
             .try_state::<NativePlayers>()
@@ -2088,7 +2168,9 @@ pub(crate) async fn player_choice(
         .context("reading player preferences")?
     }
     .await
-    .map_err(|error: anyhow::Error| error.to_string())
+    .map_err(|error: anyhow::Error| {
+        settings_version_error(&error).unwrap_or_else(|| error.to_string().into())
+    })
 }
 
 #[cfg(test)]
@@ -2241,9 +2323,92 @@ mod tests {
     }
 
     #[test]
-    fn defaults_the_buffer_for_existing_preferences_and_saves_the_selected_preset() -> Result<()> {
-        let old: Preferences =
-            serde_json::from_str(r#"{"player":"installed","application_id":"test.desktop"}"#)?;
+    fn player_preferences_require_version_one() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("player.json");
+        assert_eq!(Preferences::load(&path)?.format_version, 1);
+        for unsupported in [
+            r#"{"player":"built_in"}"#,
+            r#"{"format_version":0,"player":"built_in"}"#,
+            r#"{"format_version":2,"player":"built_in"}"#,
+        ] {
+            fs::write(&path, unsupported)?;
+            let error = Preferences::load(&path).err().expect("unsupported format");
+            assert_eq!(
+                settings_version_error(&error),
+                Some(serde_json::json!({"required_player_settings_version": 1}))
+            );
+            assert_eq!(fs::read_to_string(&path)?, unsupported);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_settings_on_cold_start_explain_recovery_without_rewriting() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("player.json");
+        let contents = r#"{"format_version":2}"#;
+        fs::write(&path, contents)?;
+        let error = Preferences::load(&path).err().expect("unsupported version");
+        let warning = startup_settings_warning(&error, None).unwrap();
+        assert!(warning.contains("format version 1 for player.json"));
+        assert!(warning.contains("Quit TorrPlay and rename or delete"));
+        assert!(
+            startup_settings_warning(&error, Some("ru-RU"))
+                .unwrap()
+                .contains("версия формата 1")
+        );
+        assert_eq!(fs::read_to_string(path)?, contents);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_player_data_is_not_a_version_error() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("player.json");
+        for invalid in ["invalid", r#"{"format_version":1,"player":"unknown"}"#] {
+            fs::write(&path, invalid)?;
+            let error = Preferences::load(&path).err().expect("invalid settings");
+            assert!(settings_version_error(&error).is_none());
+            assert!(startup_settings_warning(&error, None).is_none());
+            assert_eq!(fs::read_to_string(&path)?, invalid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_replacement_survives_a_settings_edit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let contents = r#"{"format_version":2,"future_setting":true}"#;
+        fs::write(&players.settings, contents)?;
+        let error = players
+            .preference_options(
+                Choice::SetTorrplayerBuffer {
+                    preset: TorrPlayerBuffer::Larger,
+                },
+                None,
+            )
+            .err()
+            .expect("unsupported version");
+        assert_eq!(
+            settings_version_error(&error),
+            Some(serde_json::json!({"required_player_settings_version":1}))
+        );
+        assert_eq!(fs::read_to_string(&players.settings)?, contents);
+        assert_eq!(
+            players.preferences()?.torrplayer_buffer,
+            TorrPlayerBuffer::Standard
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn defaults_the_buffer_for_version_one_preferences_and_saves_the_selected_preset() -> Result<()>
+    {
+        let old: Preferences = serde_json::from_str(
+            r#"{"format_version":1,"player":"installed","application_id":"test.desktop"}"#,
+        )?;
         assert_eq!(old.torrplayer_buffer, TorrPlayerBuffer::Standard);
         let directory = tempfile::tempdir()?;
         let players = test_players(directory.path())?;

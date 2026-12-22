@@ -426,7 +426,13 @@ TORRPLAY_SMOKE_SERVICE_PLAYER=1 dbus-run-session -- python3 tests/client_smoke.p
 TorrPlayer defaults to a five-second forward cache target with a 64 MiB byte
 limit for loopback stream URLs. The desktop application and local Linux
 and Windows service clients store the preset alongside the default player
-in their local `player.json`. TorrPlayer reads the preset when it starts and
+in their local `player.json`. This file requires `format_version` 1.
+If the version is absent or unsupported, TorrPlay leaves the file in
+place and explains how to reset it. At startup, native player choices
+remain unavailable until you quit, rename or delete the incompatible
+file, and restart. A failed update leaves the active preferences intact.
+
+TorrPlayer reads the preset when it starts and
 uses it for subsequent episodes in the same window. TorrPlay's torrent
 readahead follows the player's HTTP reader. For other stream URLs,
 TorrPlayer uses mpv's cache defaults.
