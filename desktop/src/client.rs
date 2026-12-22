@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context;
+use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use tauri::{AppHandle, Manager, Url};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use torrplay_settings_file::SettingsFile;
@@ -74,6 +75,25 @@ fn parse(arguments: impl IntoIterator<Item = String>, directory: &Path) -> Resul
     }
 }
 
+enum ListenSource {
+    Settings(String),
+    Environment,
+    Default,
+}
+
+impl ListenSource {
+    fn label(&self, locale: Option<&str>) -> &str {
+        let russian = locale.is_some_and(|locale| locale.starts_with("ru"));
+        match self {
+            Self::Settings(path) => path,
+            Self::Environment if russian => "переменная среды TORRPLAY_LISTEN",
+            Self::Environment => "the client's own environment",
+            Self::Default if russian => "адрес по умолчанию",
+            Self::Default => "the default",
+        }
+    }
+}
+
 /// The service's listen address, with where it came from for messages: the one in the
 /// settings file at `settings`, or else `own`, the client's own `TORRPLAY_LISTEN`, or
 /// else the default. That is the service's order on Windows, where both inherit the
@@ -83,7 +103,7 @@ fn parse(arguments: impl IntoIterator<Item = String>, directory: &Path) -> Resul
 fn service_listen(
     own: Option<String>,
     settings: Option<&Path>,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, ListenSource)> {
     if let Some(path) = settings {
         let file = SettingsFile::read(path).with_context(|| {
             format!(
@@ -92,13 +112,16 @@ fn service_listen(
             )
         })?;
         if let Some(listen) = file.as_ref().and_then(|file| file.get(LISTEN_VARIABLE)) {
-            return Ok((listen.to_owned(), path.display().to_string()));
+            return Ok((
+                listen.to_owned(),
+                ListenSource::Settings(path.display().to_string()),
+            ));
         }
     }
     if let Some(own) = own {
-        return Ok((own, "the client's own environment".to_owned()));
+        return Ok((own, ListenSource::Environment));
     }
-    Ok((LISTEN_DEFAULT.to_owned(), "the default".to_owned()))
+    Ok((LISTEN_DEFAULT.to_owned(), ListenSource::Default))
 }
 
 /// The service's page and the address it is at, from its listen address, `listen`.
@@ -115,9 +138,24 @@ fn service_url(listen: &str) -> anyhow::Result<(Url, SocketAddr)> {
     Ok((url, address))
 }
 
-/// Whether something accepts connections at `address`.
-fn answers(address: SocketAddr) -> bool {
-    TcpStream::connect_timeout(&address, ANSWER_TIMEOUT).is_ok()
+fn service_url_error(error: &anyhow::Error, source: &ListenSource, locale: Option<&str>) -> String {
+    let label = source.label(locale);
+    if error.is::<std::net::AddrParseError>()
+        && locale.is_some_and(|locale| locale.starts_with("ru"))
+    {
+        return format!("Не удалось прочитать адрес службы ({label}). Укажите IP-адрес и порт.");
+    }
+    format!("{LISTEN_VARIABLE} from {label}: {error:#}")
+}
+
+// Verify local assignment before sending any traffic to the configured address.
+fn probe_service(
+    address: SocketAddr,
+    interfaces: impl FnOnce() -> network_interface::Result<Vec<NetworkInterface>>,
+    connect: impl FnOnce(&SocketAddr, Duration) -> std::io::Result<TcpStream>,
+) -> anyhow::Result<bool> {
+    owner::require_local(address.ip(), interfaces)?;
+    Ok(connect(&address, ANSWER_TIMEOUT).is_ok())
 }
 
 /// How to start the service, in the system's language. On Linux it is `restart`,
@@ -184,36 +222,83 @@ fn fail(app: &AppHandle, notice: Notice, message: &str) {
     app.exit(1);
 }
 
+fn service_error_message(error: &anyhow::Error, locale: Option<&str>) -> String {
+    if error.is::<network_interface::Error>() {
+        tracing::error!(error = %format_args!("{error:#}"), "could not enumerate local addresses");
+        return if locale.is_some_and(|locale| locale.starts_with("ru")) {
+            "Не удалось определить IP-адреса этого компьютера.".into()
+        } else {
+            "Could not determine this computer's IP addresses.".into()
+        };
+    }
+    let Some(owner::NonLocalAddress(ip)) = error.downcast_ref() else {
+        return format!("{error:#}");
+    };
+    if locale.is_some_and(|locale| locale.starts_with("ru")) {
+        format!("Адрес {ip} не принадлежит этому компьютеру. Проверьте TORRPLAY_LISTEN.")
+    } else {
+        format!("The address {ip} does not belong to this computer. Check TORRPLAY_LISTEN.")
+    }
+}
+
+fn verify_service(app: &AppHandle, url: &Url, address: SocketAddr, source: &ListenSource) -> bool {
+    let locale = sys_locale::get_locale();
+    let source = source.label(locale.as_deref());
+    match probe_service(address, NetworkInterface::show, TcpStream::connect_timeout) {
+        Ok(true) => {}
+        Ok(false) => {
+            let message = format!("{url} ({source})\n\n{}", how_to_start(locale.as_deref()));
+            fail(app, Notice::ServiceNotAnswering, &message);
+            return false;
+        }
+        Err(error) => {
+            let reason = service_error_message(&error, locale.as_deref());
+            fail(
+                app,
+                Notice::ClientCouldNotStart,
+                &format!("{url} ({source})\n\n{reason}"),
+            );
+            return false;
+        }
+    }
+    match owner::trusted(address) {
+        Ok(true) => true,
+        Ok(false) => {
+            let message = format!("{url}\n\n{}", not_the_service(locale.as_deref()));
+            fail(app, Notice::NotTheService, &message);
+            false
+        }
+        Err(error) => {
+            let error = error.context("checking who listens at the service's address");
+            fail(
+                app,
+                Notice::ClientCouldNotStart,
+                &service_error_message(&error, locale.as_deref()),
+            );
+            false
+        }
+    }
+}
+
 /// Opens the service's page, or says why it cannot.
 fn open(app: &AppHandle) {
     let own = std::env::var(LISTEN_VARIABLE).ok();
     let settings = std::env::var_os(SETTINGS_FILE_VARIABLE)
         .map(PathBuf::from)
         .or_else(torrplay_settings_file::location);
-    let found = service_listen(own, settings.as_deref()).and_then(|(listen, source)| {
-        let (url, address) =
-            service_url(&listen).with_context(|| format!("{LISTEN_VARIABLE} from {source}"))?;
-        Ok((url, address, source))
-    });
-    let (url, address, source) = match found {
+    let (listen, source) = match service_listen(own, settings.as_deref()) {
         Ok(found) => found,
         Err(error) => return fail(app, Notice::ClientCouldNotStart, &format!("{error:#}")),
     };
-    let locale = sys_locale::get_locale();
-    if !answers(address) {
-        let message = format!("{url} ({source})\n\n{}", how_to_start(locale.as_deref()));
-        return fail(app, Notice::ServiceNotAnswering, &message);
-    }
-    match owner::trusted(address) {
-        Ok(true) => {}
-        Ok(false) => {
-            let message = format!("{url}\n\n{}", not_the_service(locale.as_deref()));
-            return fail(app, Notice::NotTheService, &message);
-        }
+    let (url, address) = match service_url(&listen) {
+        Ok(target) => target,
         Err(error) => {
-            let error = error.context("checking who listens at the service's address");
-            return fail(app, Notice::ClientCouldNotStart, &format!("{error:#}"));
+            let message = service_url_error(&error, &source, sys_locale::get_locale().as_deref());
+            return fail(app, Notice::ClientCouldNotStart, &message);
         }
+    };
+    if !verify_service(app, &url, address, &source) {
+        return;
     }
     #[cfg(feature = "service-player")]
     if address.ip().is_loopback()
@@ -225,7 +310,7 @@ fn open(app: &AppHandle) {
     {
         tracing::warn!(%error, "could not enable native player choices for the local service");
     }
-    tracing::info!(%url, source, "opening the service's page");
+    tracing::info!(%url, source = source.label(None), "opening the service's page");
     if let Err(error) = window::open_window(app, url) {
         fail(app, Notice::ClientCouldNotStart, &format!("{error:#}"));
     }
@@ -430,6 +515,65 @@ mod tests {
     }
 
     #[test]
+    fn the_local_service_rejects_other_hosts_before_probing() -> anyhow::Result<()> {
+        for listen in [
+            "192.0.2.1:8642",
+            "[2001:db8::1]:8642",
+            "[::ffff:192.0.2.1]:8642",
+        ] {
+            let (_, address) = service_url(listen)?;
+            let result = probe_service(
+                address,
+                || Ok(vec![]),
+                |_, _| panic!("unexpected probe of {listen}"),
+            );
+            assert!(
+                result.unwrap_err().is::<owner::NonLocalAddress>(),
+                "{listen}"
+            );
+        }
+        for listen in ["[::1]:8642", "[::ffff:127.0.0.1]:8642"] {
+            let (_, address) = service_url(listen)?;
+            assert!(!probe_service(
+                address,
+                || panic!("loopback needs no interface lookup"),
+                |_, _| Err(std::io::ErrorKind::ConnectionRefused.into())
+            )?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_service_addresses_use_the_system_language() {
+        let error = service_url("every interface").unwrap_err();
+        let source = ListenSource::Environment;
+        assert_eq!(
+            service_url_error(&error, &source, Some("ru-RU")),
+            "Не удалось прочитать адрес службы (переменная среды TORRPLAY_LISTEN). Укажите IP-адрес и порт."
+        );
+        assert!(
+            service_url_error(&error, &source, Some("en")).contains("the client's own environment")
+        );
+    }
+
+    #[test]
+    fn service_address_sources_use_the_system_language() -> anyhow::Result<()> {
+        let (_, environment) = service_listen(Some("192.0.2.1:8642".into()), None)?;
+        let (_, default) = service_listen(None, None)?;
+        assert_eq!(
+            environment.label(Some("ru-RU")),
+            "переменная среды TORRPLAY_LISTEN"
+        );
+        assert_eq!(default.label(Some("ru")), "адрес по умолчанию");
+        assert_eq!(
+            environment.label(Some("en")),
+            "the client's own environment"
+        );
+        assert_eq!(default.label(None), "the default");
+        Ok(())
+    }
+
+    #[test]
     fn the_listen_address_comes_from_the_settings_then_the_client_then_the_default()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -441,7 +585,9 @@ mod tests {
             listen, "[::]:9000",
             "the settings file before the environment"
         );
-        assert_eq!(source, settings.display().to_string(), "named in messages");
+        for language in ["en", "ru"] {
+            assert_eq!(source.label(Some(language)), settings.display().to_string());
+        }
         std::fs::write(&settings, "# Nothing set\n")?;
         assert_eq!(service_listen(own(), Some(&settings))?.0, "127.0.0.1:9100");
         assert_eq!(service_listen(None, Some(&settings))?.0, LISTEN_DEFAULT);
@@ -482,9 +628,17 @@ mod tests {
     fn a_service_answers_only_while_it_listens() -> anyhow::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
-        assert!(answers(address));
+        assert!(probe_service(
+            address,
+            NetworkInterface::show,
+            TcpStream::connect_timeout
+        )?);
         drop(listener);
-        assert!(!answers(address));
+        assert!(!probe_service(
+            address,
+            NetworkInterface::show,
+            TcpStream::connect_timeout
+        )?);
         Ok(())
     }
 
@@ -493,6 +647,41 @@ mod tests {
     fn a_listener_of_this_users_own_is_trusted() -> anyhow::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         assert!(owner::trusted(listener.local_addr()?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn address_rejection_follows_the_system_language_at_both_checks() -> anyhow::Result<()> {
+        let ip = "192.0.2.1".parse()?;
+        let error = anyhow::Error::new(owner::NonLocalAddress(ip));
+        for error in [
+            anyhow::Error::new(owner::NonLocalAddress(ip)),
+            error.context("checking ownership"),
+        ] {
+            let english = service_error_message(&error, Some("en-US"));
+            assert_eq!(service_error_message(&error, None), english);
+            assert_eq!(
+                english,
+                "The address 192.0.2.1 does not belong to this computer. Check TORRPLAY_LISTEN."
+            );
+            assert_eq!(
+                service_error_message(&error, Some("ru-RU")),
+                "Адрес 192.0.2.1 не принадлежит этому компьютеру. Проверьте TORRPLAY_LISTEN."
+            );
+        }
+        let error = anyhow::Error::new(network_interface::Error::GetIfAddrsError(
+            "fixture".into(),
+            1,
+        ))
+        .context("checking ownership");
+        assert_eq!(
+            service_error_message(&error, Some("ru")),
+            "Не удалось определить IP-адреса этого компьютера."
+        );
+        assert_eq!(
+            service_error_message(&error, None),
+            "Could not determine this computer's IP addresses."
+        );
         Ok(())
     }
 
