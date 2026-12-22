@@ -364,6 +364,13 @@ cargo test --locked
 cargo-deny --manifest-path desktop/Cargo.toml --locked check
 ```
 
+The local page sends its selected language to the desktop shell on page
+load and on changes. The shell updates its notices and the Linux and macOS
+Help controls. It caches `en-US` or `ru` in `client-language` under the
+application's local data directory for notices before the next page load.
+The system locale is the fallback. The offline Help viewer keeps its own
+language preference.
+
 The smoke test drives a built application through WebKitWebDriver on a virtual
 display, in a private temporary home, so nothing appears on your desktop. It needs
 `webkit2gtk-driver` (`webkitgtk-webdriver` on Ubuntu), `xvfb`, `dbus-daemon`,

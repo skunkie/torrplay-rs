@@ -311,6 +311,7 @@ SPDX-License-Identifier: MIT
   $effect(() => {
     // Screen readers pronounce the page in the language it names.
     document.documentElement.lang = i18n.locale;
+    window.__TORRPLAY_SET_LANGUAGE__?.(i18n.locale);
   });
 
   /** The running build, which the page's last line names. */

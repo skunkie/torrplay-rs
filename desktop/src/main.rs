@@ -33,6 +33,8 @@ compile_error!("native playback in the service client requires Linux or Windows"
 mod application;
 #[cfg(feature = "client")]
 mod client;
+#[cfg(any(feature = "client", feature = "engine"))]
+mod client_language;
 #[cfg(any(
     windows,
     all(target_os = "macos", any(feature = "engine", feature = "macos-help")),
