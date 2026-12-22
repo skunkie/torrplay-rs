@@ -90,6 +90,14 @@ const EPISODE_START_TIMEOUT: Duration = Duration::from_secs(12);
 
 type CurrentReporter = Rc<RefCell<Option<Rc<ProgressReporter>>>>;
 
+#[cfg(target_os = "linux")]
+fn player_desktop_id(edition: Option<&str>) -> &'static str {
+    match edition {
+        Some("client") => "org.torrplay.client.player",
+        _ => "org.torrplay.desktop.player",
+    }
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -258,6 +266,10 @@ fn run() -> Result<()> {
             )),
             #[cfg(target_os = "linux")]
             window_decorations: Some(WindowDecorations::Client),
+            #[cfg(target_os = "linux")]
+            app_id: Some(
+                player_desktop_id(std::env::var("TORRPLAY_DESKTOP_EDITION").ok().as_deref()).into(),
+            ),
             ..Default::default()
         };
         let playback_failed = failed_in_app.clone();
@@ -276,6 +288,10 @@ fn run() -> Result<()> {
         });
         match result {
             Ok(handle) => {
+                #[cfg(target_os = "linux")]
+                if let Err(error) = linux_video::install_icon() {
+                    eprintln!("could not set the TorrPlayer icon: {error:#}");
+                }
                 #[cfg(target_os = "macos")]
                 cx.activate(true);
                 if let Some(owner) = owner {
@@ -336,6 +352,7 @@ struct LoadEpisode {
     start_at: f64,
     sequence: u64,
     buttons: Option<EpisodeButtons>,
+    title: Option<String>,
 }
 
 enum OwnerCommand {
@@ -555,6 +572,7 @@ impl ProgressReporter {
             "sequence": self.sequence,
             "position": state.position,
             "duration": state.duration,
+            "completed": self.completed.get(),
         }))
     }
 
@@ -1084,6 +1102,9 @@ impl Player {
             ..PlaybackState::default()
         };
         self.episode_buttons = episode.buttons;
+        if let Some(title) = episode.title {
+            self.title = (!title.is_empty()).then_some(title);
+        }
         self.episode_error = false;
         self.resume_after_rejection = false;
         self.switching_episode = true;
@@ -2233,6 +2254,39 @@ impl Render for Player {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn player_uses_the_launching_editions_desktop_entry() {
+        for (edition, entry, launcher) in [
+            (
+                "client",
+                include_str!("../../packaging/linux/org.torrplay.client.player.desktop"),
+                "torrplay-client",
+            ),
+            (
+                "application",
+                include_str!("../../packaging/linux/org.torrplay.desktop.player.desktop"),
+                "torrplay-desktop",
+            ),
+        ] {
+            let id = super::player_desktop_id(Some(edition));
+            for field in [
+                format!("Icon={id}"),
+                format!("StartupWMClass={id}"),
+                format!("Exec={launcher}"),
+            ] {
+                assert!(
+                    entry.lines().any(|line| line == field),
+                    "{edition}: missing {field}"
+                );
+            }
+        }
+        assert_eq!(
+            super::player_desktop_id(None),
+            "org.torrplay.desktop.player"
+        );
+    }
+
     use super::{BufferPreset, TransportSizing, Url, load_command};
     #[cfg(unix)]
     use super::{

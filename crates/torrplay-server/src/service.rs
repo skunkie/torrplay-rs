@@ -47,6 +47,8 @@ pub(crate) async fn get_entry_point(headers: HeaderMap) -> Result<Response, Prob
                 password: password_path(),
                 access_tokens: access_tokens_path(),
                 playback_tokens: playback_tokens_path(),
+                native_playback_grants: format!("{BASE}/native-playback-grants"),
+                native_playback_sessions: format!("{BASE}/native-playback-sessions"),
                 api_catalog: API_CATALOG_PATH.to_owned(),
             },
         },

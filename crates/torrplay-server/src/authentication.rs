@@ -61,6 +61,8 @@ enum Requirement {
     /// An `api` or `metrics` credential: reading the metrics, the system
     /// resource, and statistics.
     Metrics,
+    /// A native session can only be checked or ended with its own bearer.
+    NativeSession,
     /// An `api` credential.
     Api,
 }
@@ -81,6 +83,7 @@ fn requirement(route: Option<&str>, method: &Method) -> Requirement {
         return Requirement::Playback;
     }
     match route {
+        crate::native_playback::SESSION_PATH => Requirement::NativeSession,
         "/livez" | "/readyz" => Requirement::Nothing,
         "/api/v1"
         | "/api/v1/"
@@ -141,7 +144,8 @@ pub(crate) async fn guard<E: Engine>(
     if requirement == Requirement::Host {
         return next.run(request).await;
     }
-    if !credentials.is_enabled() {
+    let password_enabled = credentials.is_enabled();
+    if !password_enabled {
         // As the ConnectInfo extractor does, a test's MockConnectInfo stands
         // in for the connection's address.
         let extensions = request.extensions();
@@ -162,9 +166,40 @@ pub(crate) async fn guard<E: Engine>(
             )
             .into_response();
         }
-        return next.run(request).await;
     }
     let route = route.as_ref().map(MatchedPath::as_str);
+    if route == Some("/api/v1/native-playback-sessions") && request.method() == Method::POST {
+        return next.run(request).await;
+    }
+    if !stremio_path_token(route)
+        && let Some(token) = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(bearer)
+            .filter(|token| token.starts_with(crate::native_playback::SESSION_PREFIX))
+    {
+        let session = match crate::native_playback::authorize(
+            &app,
+            token,
+            route.unwrap_or_default(),
+            request.uri().path(),
+            request.method(),
+        ) {
+            Ok(session) => session,
+            Err(problem) => return problem.into_response(),
+        };
+        request.extensions_mut().insert(session);
+        return next.run(request).await;
+    }
+    if requirement == Requirement::NativeSession
+        && !request.headers().contains_key(header::AUTHORIZATION)
+    {
+        return unauthenticated(None, "Send the native playback session credential.")
+            .into_response();
+    }
+    if !password_enabled {
+        return next.run(request).await;
+    }
     let (credential, in_query) = match credential(&request, route, requirement) {
         Ok(found) => found,
         Err(problem) => return problem.into_response(),
@@ -198,7 +233,10 @@ pub(crate) async fn guard<E: Engine>(
             .into_response();
         }
         (Grant::Token { scope, .. }, requirement) => allows(*scope, requirement),
-        (Grant::Playback { .. }, Requirement::Api | Requirement::Metrics) => false,
+        (
+            Grant::Playback { .. },
+            Requirement::Api | Requirement::Metrics | Requirement::NativeSession,
+        ) => false,
         (Grant::Playback { torrent: None }, _) => true,
         (
             Grant::Playback {
@@ -208,15 +246,7 @@ pub(crate) async fn guard<E: Engine>(
         ) => torrent_of(request.uri().path()) == Some(torrent.as_str()),
     };
     if !allowed {
-        return Problem::new(
-            ProblemType::InsufficientScope,
-            "The token does not allow this operation.",
-        )
-        .with_header(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Bearer realm="TorrPlay", error="insufficient_scope""#),
-        )
-        .into_response();
+        return insufficient_scope("The token does not allow this operation.").into_response();
     }
     request.extensions_mut().insert(Caller(checked.grant));
     next.run(request).await
@@ -229,13 +259,25 @@ fn allows(scope: Scope, requirement: Requirement) -> bool {
         Requirement::Nothing | Requirement::Host => true,
         Requirement::Playback => matches!(scope, Scope::Api | Scope::Playback),
         Requirement::Metrics => matches!(scope, Scope::Api | Scope::Metrics),
+        Requirement::NativeSession => false,
         Requirement::Api => scope == Scope::Api,
     }
 }
 
-/// The request's credential, and whether it came from the query: the
-/// bearer token, or else, for a playback operation, the `token` query
-/// parameter.
+fn bearer(value: &HeaderValue) -> Option<&str> {
+    value
+        .to_str()
+        .ok()?
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim())
+}
+
+fn stremio_path_token(route: Option<&str>) -> bool {
+    route.is_some_and(|route| route.starts_with("/stremio/{token}/"))
+}
+
+/// The request credential and whether it came from the URL.
 fn credential(
     request: &Request,
     route: Option<&str>,
@@ -243,7 +285,7 @@ fn credential(
 ) -> Result<(Option<String>, bool), Problem> {
     // The Stremio addon is installed from a URL that carries its token in
     // the path, which counts as a URL's token, as the query's does.
-    if route.is_some_and(|route| route.starts_with("/stremio/{token}/")) {
+    if stremio_path_token(route) {
         let token = request.uri().path().split('/').nth(2).map(|token| {
             form_urlencoded::parse(format!("t={token}").as_bytes())
                 .next()
@@ -252,12 +294,7 @@ fn credential(
         return Ok((token, true));
     }
     if let Some(value) = request.headers().get(header::AUTHORIZATION) {
-        let token = value
-            .to_str()
-            .ok()
-            .and_then(|value| value.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, token)| token.trim().to_owned());
+        let token = bearer(value).map(str::to_owned);
         return match token {
             Some(token) => Ok((Some(token), false)),
             None => Err(unauthenticated(
@@ -280,9 +317,16 @@ fn torrent_of(path: &str) -> Option<&str> {
     path.strip_prefix("/api/v1/torrents/")?.split('/').next()
 }
 
+pub(crate) fn insufficient_scope(detail: &str) -> Problem {
+    Problem::new(ProblemType::InsufficientScope, detail).with_header(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static(r#"Bearer realm="TorrPlay", error="insufficient_scope""#),
+    )
+}
+
 /// An `authentication-required` with its challenge, which names `error`
 /// when the request carried a credential.
-fn unauthenticated(error: Option<&str>, detail: &str) -> Problem {
+pub(crate) fn unauthenticated(error: Option<&str>, detail: &str) -> Problem {
     let challenge = match error {
         Some(error) => format!(r#"Bearer realm="TorrPlay", error="{error}""#),
         None => r#"Bearer realm="TorrPlay""#.to_owned(),

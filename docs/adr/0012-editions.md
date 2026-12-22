@@ -43,6 +43,8 @@ Option 4: two editions.
 - **The application** is the desktop application as it is: one process with
   the engine, the server, and the window, on Linux, Windows, and macOS. Its
   data stays in the user's data directory. It is the only edition on macOS.
+  [ADR 15](0015-remote-service-client.md) defines a remote mode for
+  `TorrPlay.app` that can run without starting the local engine or server.
 - **The service edition**, on Windows and Linux, is `torrplay` installed as a
   system service that starts at boot, with a client that has no engine.
   - On Linux, a systemd system unit runs it as its own system user,
@@ -73,13 +75,14 @@ Option 4: two editions.
   Closing it leaves the service running. When the service does not answer, a
   dialog says so, with how to start the service, as one does for any other
   reason the client cannot go on.
-- **The client opens only the service's page.** The service's port needs no
+- **The local client verifies the service listener.** The service's port needs no
   privilege, so while the service is stopped another user could listen there,
   and a page at that origin could read the sign-in the client's page stores.
   Before it opens the window, the client checks who listens at the address: on
   Linux, the socket's owner must be the service's account or the user running
   the client; on Windows, the listening process must be the running service's.
-  The check runs once, when the client starts.
+  The check runs before the client opens the local window. The separate
+  remote mode follows the checks defined in [ADR 15](0015-remote-service-client.md).
 - **One edition per computer.** Both use port 8642, so each installer refuses
   to install while the other edition is installed and names it.
 - **No import.** The service edition starts with an empty library; it does

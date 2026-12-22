@@ -153,11 +153,13 @@ jobs:
         with:
           name: web-client-dist
           path: client/dist
-      - name: Test Help taskbar property cleanup
+      - name: Test Help taskbar cleanup and remote window titles
         working-directory: desktop
         run: >-
           cargo test --locked --no-default-features --features client --bin torrplay-desktop
-          -- help_viewer::windows_taskbar::tests::taskbar_properties_are_cleared_on_window_close_and_explicit_exit --exact
+          -- --exact
+          help_viewer::windows_taskbar::tests::taskbar_properties_are_cleared_on_window_close_and_explicit_exit
+          remote::tests::remote_title_uses_saved_name_or_origin_and_preserves_http_warning
       - name: Install the Tauri CLI
         run: python scripts/install-tauri-cli.py
       - name: Download the package notices
@@ -209,6 +211,31 @@ jobs:
           scripts/test-windows-service.ps1 -Package target/msi/torrplay-service.msi `
             -Upgrade target/msi/torrplay-service-next.msi -Wizard -WithTorrPlayer `
             -PackageWithoutTorrPlayer $env:PACKAGE_WITHOUT_PLAYER
+      - name: Build the Windows x64 remote desktop test client
+        id: remote-client-build
+        if: inputs.arch == 'x64'
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          cargo build --locked --no-default-features --features windows-client-player,remote-ipc-smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the remote playback test client.' }
+      - name: Check Windows x64 native title bars and menus
+        if: steps.remote-client-build.outcome == 'success'
+        working-directory: desktop
+        shell: pwsh
+        run: python tests/remote_native_smoke.py --disposable-account --caption-only target/debug/torrplay-desktop.exe
+      - name: Check remote desktop playback on Windows x64
+        if: ${{ !cancelled() && steps.remote-client-build.outcome == 'success' }}
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          python tests/remote_native_smoke.py --disposable-account --skip-caption target/debug/torrplay-desktop.exe
+          $protocolResult = $LASTEXITCODE
+          python tests/remote_native_smoke.py --disposable-account target/debug/torrplay-desktop.exe --bundled ../target/torrplayer-windows
+          $bundledResult = $LASTEXITCODE
+          if ($protocolResult -ne 0 -or $bundledResult -ne 0) {
+            throw "Remote playback checks failed (protocol: $protocolResult, bundled: $bundledResult)."
+          }
       - name: Upload the tested installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

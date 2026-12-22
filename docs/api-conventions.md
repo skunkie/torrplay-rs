@@ -190,10 +190,76 @@ URLs.
   title's progress is unchanged.
 - State-bearing responses normally send `Cache-Control: no-cache`, so
   caches revalidate before reuse. The OpenAPI document, posters, and avatars
-  also send it. Health checks, responses that hold a secret, and
-  title-estimate responses with status `200`, `201`, or `304` use
-  `no-store`. File content sends no cache directive and relies on its
-  strong ETag, which identifies its bytes.
+  also send it. Health checks, responses that hold a secret, file
+  progress snapshots, and title-estimate responses with status `200`, `201`,
+  or `304` use `no-store`. File content sends no cache directive and relies
+  on its strong ETag, which identifies its bytes.
+
+### File progress checkpoints
+
+API clients can use checkpoints for a person profile. A native playback
+credential requires them. Each checkpoint protects one file. It does not
+also update [title progress](lifecycle.md#profiles-and-progress).
+
+At the start of a watch, read
+`GET /api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/snapshot`.
+Use the position, viewed mark, and opaque `revision` from that same response.
+A successful snapshot with `progress: null` provides a valid first revision.
+If the read fails, retry the read before starting or play without saving.
+A later read cannot establish which revision the viewer started from.
+
+Send a JSON `PUT` to the snapshot's `links.progress` URL. For example, a
+player that started from revision `3fd20cfbe76a49c0a2a5ade27fe9f69c` can
+save its position at 20 seconds with this body.
+
+```json
+{
+  "expected_revision": "3fd20cfbe76a49c0a2a5ade27fe9f69c",
+  "checkpoint_id": "90c04bfe73814e9f87dccd528cd1bbdd",
+  "progress": { "position_seconds": 20, "duration_seconds": 100, "viewed": false }
+}
+```
+
+Serialize writes for each watch. Generate 16 fresh random bytes encoded as
+32 lowercase hexadecimal characters for each new checkpoint ID. On `201`
+(creation) or `200` (update or replay), use the returned `revision` as the
+next `expected_revision`. Keep the returned viewed mark for subsequent saves.
+
+If the response is lost, retry the identical request while still authorized.
+Bound the retries and keep the same checkpoint ID and body on each attempt.
+While the checkpoint is current, a retry succeeds without applying the sample
+again. If the outcome remains unknown, a conservative client can pause
+periodic saves. TorrPlayer checks the snapshot before resuming. The local
+built-in player can send its next sample against the last confirmed
+revision. A competing write makes that revision stale. See
+[ADR 15](adr/0015-remote-service-client.md#progress-saves-and-recovery).
+
+A player closing at 30 seconds can send one final checkpoint with
+the original revision and the outstanding sample in `after`.
+
+```json
+{
+  "expected_revision": "3fd20cfbe76a49c0a2a5ade27fe9f69c",
+  "checkpoint_id": "41462fdb8c3945ddaf794d608346c5fe",
+  "progress": { "position_seconds": 30, "duration_seconds": 100, "viewed": false },
+  "after": {
+    "checkpoint_id": "90c04bfe73814e9f87dccd528cd1bbdd",
+    "progress": { "position_seconds": 20, "duration_seconds": 100, "viewed": false }
+  }
+}
+```
+
+The final save can commit if the original revision is still current or if
+that one preceding checkpoint just committed. If the final save arrives
+first, the late 20-second write cannot undo it.
+
+- On `409 stale-progress-save`, stop saving for this watch and discard its
+  queued writes. A new watch can start from a fresh snapshot. Never attach
+  an older sample to a competing writer's revision.
+- Checkpoints need no extra HTTP preconditions. If supplied, `If-Match` and
+  `If-None-Match` are checked before duplicate recognition. A failed condition
+  returns `412 Precondition Failed` even if the original write committed.
+  Reconcile with a fresh snapshot before starting a new watch.
 
 ## Content resources
 
@@ -262,7 +328,7 @@ The initial problem types, by name, each appended to the base above:
 | Name | Status | Used when |
 |---|---|---|
 | `malformed-request` | 400 | The body cannot be parsed, or a path or query parameter is unknown, malformed, or out of bounds, including an invalid cursor. |
-| `authentication-required` | 401 | Authentication is on and the request carries no valid credential. |
+| `authentication-required` | 401 | The operation requires a valid credential. Native playback grant exchange and session checks require one even without a password. |
 | `insufficient-scope` | 403 | The credential's scope or torrent does not allow the operation. |
 | `invalid-credentials` | 403 | The password a request gives does not match. |
 | `forbidden` | 403 | The resource is not served to the client's address: the DLNA media server is not to public addresses, nor, while authentication is off, are operations that need a credential once a password is set. |
@@ -271,6 +337,7 @@ The initial problem types, by name, each appended to the base above:
 | `not-acceptable` | 406 | No supported media type matches `Accept`. |
 | `request-timeout` | 408 | The request body did not arrive within the request body timeout, 30 seconds by default, or, for a backup's restore, stopped arriving for that long. |
 | `lifecycle-conflict` | 409 | The resource's current state does not allow the request, such as reading files before metadata is available. |
+| `stale-progress-save` | 409 | The checkpoint conflicts with the current file progress revision. |
 | `duplicate-torrent` | 409 | A torrent with the same info hash already exists; the `torrent` extension member holds its URI. |
 | `too-many-preloads` | 409 | Creating a preload would exceed the limit of active preloads per file or in total. |
 | `duplicate-profile` | 409 | Another profile has the name; the `profile` extension member holds its URI. |
@@ -287,7 +354,7 @@ The initial problem types, by name, each appended to the base above:
 | `precondition-required` | 428 | A PATCH omits `If-Match`. |
 | `too-many-attempts` | 429 | Recent wrong passwords make the request wait; `Retry-After` gives how long. |
 | `internal-error` | 500 | An unexpected failure. |
-| `engine-unavailable` | 503 | The torrent engine cannot serve the request right now; `Retry-After` is sent when a retry time is known. |
+| `engine-unavailable` | 503 | The engine is unavailable or the native playback grant or session limit was reached. The service sends `Retry-After` when a retry time is known. |
 | `insufficient-storage` | 507 | A filesystem has less free space than the request needs: the download directory's for a torrent in disk storage, or the data directory's for a backup's temporary file. |
 
 Adding a problem type is an additive change; changing a type's meaning or
@@ -333,11 +400,12 @@ status is not.
 
 ## Security
 
-- Authentication is off until a password is set; then every operation
-  needs a credential unless its security requirements include the empty
-  one ([lifecycle](lifecycle.md#authentication)). The contract describes
-  the credentials as the `accessToken` bearer scheme and the
-  `playbackToken` query scheme.
+- The default security alternatives allow anonymous local access until
+  a password is set. Operations with `security: []` accept requests without
+  a bearer token. The contract lists `accessToken` and `nativePlaybackToken`
+  bearer credentials and the `playbackToken` query scheme where supported.
+  Native session checks and deletion always require the session credential.
+  See [authentication](lifecycle.md#authentication).
 - Any operation that needs a credential may answer `401
   authentication-required`, with `WWW-Authenticate`, `403 insufficient-scope`,
   and, while authentication is off, `403 forbidden` to a client beyond the

@@ -12,11 +12,13 @@ info:
     docs/api-conventions.md defines the naming, linking, pagination, and error
     conventions every operation follows, including the 401, 403, 405, 406,
     and 421 responses any operation may return. Authentication is off until
-    a password is set; then every operation needs an access token unless
-    its security requirements include the empty one. While it is off, those
+    a password is set. Protected operations accept the credentials declared
+    by their security requirements. While authentication is off, those
     operations answer only clients on a local network (loopback, private,
     and link-local addresses, and the shared address space 100.64.0.0/10),
     and others 403 forbidden, setting the password included.
+    Native playback credentials remain scoped even without a password.
+    Checking or ending a native session always requires its credential.
     docs/lifecycle.md describes access tokens, playback tokens, local
     networks, and the allowed hosts. The host check accepts configured exact
     names and DNS suffix wildcards alongside the built-in names and IP literals.
@@ -106,6 +108,8 @@ paths:
                       password: /api/v1/password
                       access_tokens: /api/v1/access-tokens
                       playback_tokens: /api/v1/playback-tokens
+                      native_playback_grants: /api/v1/native-playback-grants
+                      native_playback_sessions: /api/v1/native-playback-sessions
                       service-desc: /api/v1/openapi.yaml
                       service-doc: /api/v1/reference
                       api-catalog: /.well-known/api-catalog
@@ -598,6 +602,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TorrentId'
     get:
+      security:
+        - {}
+        - accessToken: []
+        - nativePlaybackToken: []
       operationId: getTorrent
       summary: Read a torrent
       description: >-
@@ -689,6 +697,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TorrentId'
     get:
+      security:
+        - {}
+        - accessToken: []
+        - nativePlaybackToken: []
       operationId: getTorrentConfiguration
       summary: Read a torrent's configuration
       description: Returns the writable configuration of a torrent.
@@ -1138,6 +1150,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TorrentId'
     get:
+      security:
+        - {}
+        - accessToken: []
+        - nativePlaybackToken: []
       operationId: listTorrentFiles
       summary: List a torrent's files
       description: >-
@@ -1192,6 +1208,10 @@ paths:
       - $ref: '#/components/parameters/TorrentId'
       - $ref: '#/components/parameters/FileId'
     get:
+      security:
+        - {}
+        - accessToken: []
+        - nativePlaybackToken: []
       operationId: getTorrentFile
       summary: Read a file
       description: Returns a file's metadata and links.
@@ -1252,6 +1272,7 @@ paths:
       security:
         - {}
         - accessToken: []
+        - nativePlaybackToken: []
         - playbackToken: []
       parameters:
         - $ref: '#/components/parameters/Range'
@@ -1357,6 +1378,7 @@ paths:
       security:
         - {}
         - accessToken: []
+        - nativePlaybackToken: []
         - playbackToken: []
       parameters:
         - $ref: '#/components/parameters/Range'
@@ -1414,6 +1436,10 @@ paths:
       - $ref: '#/components/parameters/TorrentId'
       - $ref: '#/components/parameters/FileId'
     get:
+      security:
+        - {}
+        - accessToken: []
+        - nativePlaybackToken: []
       operationId: listFilePreloads
       summary: List a file's preloads
       description: >-
@@ -1471,6 +1497,10 @@ paths:
         '503':
           $ref: '#/components/responses/EngineUnavailable'
     post:
+      security:
+        - {}
+        - accessToken: []
+        - nativePlaybackToken: []
       operationId: createFilePreload
       summary: Preload part of a file
       description: >-
@@ -1589,6 +1619,10 @@ paths:
       - $ref: '#/components/parameters/FileId'
       - $ref: '#/components/parameters/PreloadId'
     get:
+      security:
+        - {}
+        - accessToken: []
+        - nativePlaybackToken: []
       operationId: getFilePreload
       summary: Read a preload
       description: >-
@@ -1667,6 +1701,10 @@ paths:
         '503':
           $ref: '#/components/responses/EngineUnavailable'
     delete:
+      security:
+        - {}
+        - accessToken: []
+        - nativePlaybackToken: []
       operationId: deleteFilePreload
       summary: Cancel a preload
       description: >-
@@ -2336,6 +2374,7 @@ paths:
                         updated_at: '2026-10-19T20:15:00Z'
                         links:
                           self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                          snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                           profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                           torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                           file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2363,7 +2402,9 @@ paths:
       summary: Read a file's progress
       description: >-
         Returns the profile's progress of the file, which is not-found while
-        none was saved. It is lifecycle-conflict until metadata is available.
+        none was saved. For a known file and person profile with no saved progress, the
+        response links to its progress snapshot. It is lifecycle-conflict
+        until metadata is available.
       tags: [Progress]
       parameters:
         - $ref: '#/components/parameters/IfNoneMatch'
@@ -2392,6 +2433,7 @@ paths:
                     updated_at: '2026-10-19T20:15:00Z'
                     links:
                       self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                       profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2399,7 +2441,24 @@ paths:
         '304':
           $ref: '#/components/responses/NotModified'
         '404':
-          $ref: '#/components/responses/NotFound'
+          description: The file, profile, or saved progress was not found.
+          headers:
+            Link:
+              description: On a known file and person profile with no saved progress, links to the snapshot with the relation tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot.
+              schema:
+                type: string
+              example: '</api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot>; rel="tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot"'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                no_progress:
+                  value:
+                    type: tag:skunkie.github.io,2026:torrplay/problems/not-found
+                    title: Not found
+                    status: 404
+                    detail: The file has no saved progress for this profile.
         '409':
           $ref: '#/components/responses/LifecycleConflict'
         '500':
@@ -2407,11 +2466,24 @@ paths:
         '503':
           $ref: '#/components/responses/EngineUnavailable'
     put:
+      security:
+        - {}
+        - accessToken: []
+        - nativePlaybackToken: []
       operationId: setFileProgress
       summary: Save a file's progress
       description: >-
         Replaces the profile's progress of the file. Players save it as they
-        play. Without a precondition the last write wins. If-Match compares
+        play. A checkpoint request compares the snapshot revision before
+        saving and returns the committed revision. An identical checkpoint
+        retry succeeds while that checkpoint is current and the request's
+        HTTP preconditions still hold. The server evaluates If-Match and
+        If-None-Match before checking for an identical retry. A final
+        checkpoint may also name one preceding checkpoint
+        from the same baseline, so it can commit if that checkpoint just won.
+        A different current revision receives 409. A native playback
+        credential requires a checkpoint request. For an ordinary
+        ProgressUpdate without HTTP preconditions, the last write wins. If-Match compares
         against the current progress before replacing it. If-None-Match: *
         creates progress only when the file has none. A position
         at or past 90% of the duration marks the file viewed and resets the
@@ -2425,7 +2497,6 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ProgressIfMatch'
         - $ref: '#/components/parameters/ProgressIfNoneMatch'
-        - $ref: '#/components/parameters/ProgressWritePermit'
       requestBody:
         description: >-
           The position, duration, and viewed mark, in a JSON body of at most
@@ -2435,7 +2506,9 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ProgressUpdate'
+              anyOf:
+                - $ref: '#/components/schemas/ProgressUpdate'
+                - $ref: '#/components/schemas/ProgressCheckpointRequest'
             examples:
               playing:
                 summary: A position during playback
@@ -2443,6 +2516,15 @@ paths:
                   position_seconds: 1325.5
                   duration_seconds: 5400.0
                   viewed: false
+              checkpoint:
+                summary: Save against the revision read when playback started
+                value:
+                  expected_revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
+                  checkpoint_id: 90c04bfe73814e9f87dccd528cd1bbdd
+                  progress:
+                    position_seconds: 1325.5
+                    duration_seconds: 5400.0
+                    viewed: false
               mark_viewed:
                 summary: Mark the file viewed without playing it
                 value:
@@ -2469,6 +2551,7 @@ paths:
                     updated_at: '2026-10-19T20:15:00Z'
                     links:
                       self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                       profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2495,18 +2578,25 @@ paths:
                     updated_at: '2026-10-19T20:15:00Z'
                     links:
                       self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                       profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
                       content: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content
         '400':
           $ref: '#/components/responses/MalformedRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '408':
           $ref: '#/components/responses/RequestTimeout'
         '409':
-          $ref: '#/components/responses/LifecycleConflict'
+          description: The checkpoint revision is stale or progress is unavailable for this file or profile.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '412':
           $ref: '#/components/responses/ProgressPreconditionFailed'
         '413':
@@ -2536,44 +2626,27 @@ paths:
         '503':
           $ref: '#/components/responses/EngineUnavailable'
 
-  /api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/write-permit:
+  /api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/snapshot:
     parameters:
       - $ref: '#/components/parameters/ProfileId'
       - $ref: '#/components/parameters/TorrentId'
       - $ref: '#/components/parameters/FileId'
-    post:
-      operationId: issueProgressWritePermit
-      summary: Issue a single-use permit for a file progress save
+    get:
+      security:
+        - {}
+        - accessToken: []
+        - nativePlaybackToken: []
+      operationId: getFileProgressSnapshot
+      summary: Read file progress and its write revision
       description: >-
-        Invalidates the previous permit and returns current progress and its revision in one
-        operation. A save made with a permit consumes the permit and sets the revision to that
-        permit's ID. Other progress changes, including expiration of temporary progress,
-        invalidate the permit and assign a new revision.
-        Recovery after an uncertain response issues a new permit and compares the revision to
-        the old permit ID and to the revision seen when that permit was issued. An equal old
-        permit ID confirms the save. An equal original revision means the save did not commit
-        and the client may retry with the new permit. A different revision supersedes the save.
-        Permit state belongs to the profile, info hash, and file ID across temporary re-adds
-        and promotion. Temporary state follows progress retention. Only person profiles can
-        issue permits.
+        Reads a person profile's committed progress and write revision in
+        one snapshot. A file without progress has a revision and a null
+        progress value. Follow its progress link to submit checkpoints using
+        the returned revision. Reading a snapshot leaves progress unchanged.
       tags: [Progress]
       responses:
         '200':
-          description: The single-use permit and the current progress snapshot.
-          headers:
-            Cache-Control:
-              $ref: '#/components/headers/NoStore'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProgressWritePermit'
-              examples:
-                no_progress:
-                  summary: A file with no saved progress
-                  value:
-                    permit: 90c04bfe73814e9f87dccd528cd1bbdd
-                    revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
-                    progress: null
+          $ref: '#/components/responses/FileProgressSnapshot'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -2582,6 +2655,7 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/EngineUnavailable'
+
 
   /api/v1/profiles/{profile_id}/title-progress:
     parameters:
@@ -3591,10 +3665,8 @@ paths:
       summary: Set or change the password
       description: >-
         Sets the password, which turns authentication on, or changes it.
-        While no password is set, a client on a local network may set one,
-        as it may use every operation, and clients elsewhere are forbidden.
-        Changing it needs an access token, as every request then does, and
-        the current password. Access tokens keep working across a change
+        While no password is set, only a client on a local network may set one.
+        Changing it needs an api access token and the current password. Access tokens keep working across a change
         unless the request revokes them. The password is stored only as an Argon2id hash before
         this returns, and no operation returns it.
       tags: [Authentication]
@@ -3863,6 +3935,181 @@ paths:
         '503':
           $ref: '#/components/responses/EngineUnavailable'
 
+  /api/v1/native-playback-grants:
+    post:
+      operationId: createNativePlaybackGrant
+      summary: Issue a single-use grant for a desktop player handoff
+      description: >-
+        Authorizes one selected video and person profile for exchange with this
+        service. A browser with an API access token can request a grant without
+        resubmitting the password. A passwordless service uses its existing
+        local-network access policy. The grant expires after 30 seconds, can
+        only be exchanged once, and is invalidated when the issuing
+        authorization ends. Send it only to the desktop playback bridge.
+        The service holds up to 512 unexpired, unused grants. When full,
+        it returns 503. Retry after a grant expires or is exchanged.
+      tags: [Authentication]
+      requestBody:
+        description: The video and person profile selected in the web session.
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NativePlaybackTarget'
+            examples:
+              selected_video:
+                value:
+                  torrent_id: trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+                  file_id: fil_xfuperelxpqq4qhvgmtq62qwv4
+                  profile_id: prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+      responses:
+        '200':
+          description: The handoff grant. The response must not be cached.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativePlaybackGrant'
+              examples:
+                handoff:
+                  value:
+                    grant: tpg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '409':
+          $ref: '#/components/responses/LifecycleConflict'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
+
+  /api/v1/native-playback-sessions:
+    post:
+      operationId: exchangeNativePlaybackGrant
+      summary: Exchange a grant for a scoped desktop playback credential
+      description: >-
+        The service holds up to 512 active native playback sessions. When
+        full, it returns 503 without consuming the grant. Retry while the
+        grant is valid after a session ends. Otherwise the service consumes
+        the grant and rechecks its issuer, person profile and video. A
+        grant whose target is no longer valid receives 401. The
+        resulting bearer credential expires at the earlier of issuer expiry
+        and twelve hours after exchange. Its scope covers the authorized
+        torrent's metadata, video content, preloads, and the selected person
+        profile's progress and snapshots for that torrent.
+        It also authorizes checking or ending this session. It cannot be used
+        in URLs or to issue credentials. Issuer revocation, a password change,
+        a backup restore, or a restart invalidates the session. A canceled
+        handoff must discard the credential and attempt to end its session.
+      tags: [Authentication]
+      security: []
+      requestBody:
+        description: The single-use grant issued for this playback handoff.
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NativePlaybackExchange'
+            examples:
+              handoff:
+                value:
+                  grant: tpg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      responses:
+        '201':
+          description: The desktop playback session and its scoped bearer credential.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativePlaybackSession'
+              examples:
+                authorized_session:
+                  value:
+                    token: tpn_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba
+                    target:
+                      torrent_id: trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+                      file_id: fil_xfuperelxpqq4qhvgmtq62qwv4
+                      profile_id: prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+                    issuer_access_token_id: null
+                    expires_at: '2026-10-20T08:15:00Z'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
+
+  /api/v1/native-playback-sessions/current:
+    get:
+      operationId: checkNativePlaybackSession
+      summary: Check the desktop playback credential's authorization
+      description: >-
+        Requires the native playback bearer credential. This check is safe
+        and does not extend the credential's lifetime.
+      tags: [Authentication]
+      security:
+        - nativePlaybackToken: []
+      responses:
+        '204':
+          description: The desktop playback session is authorized.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: endNativePlaybackSession
+      summary: End the desktop playback session
+      description: Revokes the native playback bearer credential sent with this request.
+      tags: [Authentication]
+      security:
+        - nativePlaybackToken: []
+      responses:
+        '204':
+          description: The native playback credential was revoked.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /api/v1/playback-tokens:
     post:
       operationId: createPlaybackToken
@@ -4002,6 +4249,12 @@ paths:
 
 components:
   securitySchemes:
+    nativePlaybackToken:
+      type: http
+      scheme: bearer
+      description: >-
+        The scoped bearer credential from exchangeNativePlaybackGrant. Its
+        own session, authorized torrent, and person profile limit its scope.
     accessToken:
       type: http
       scheme: bearer
@@ -4302,17 +4555,6 @@ components:
       schema:
         type: string
       example: '"set-2"'
-    ProgressWritePermit:
-      name: Progress-Write-Permit
-      in: header
-      description: >-
-        A single-use ID from issueProgressWritePermit. A used, superseded, expired,
-        or differently scoped permit receives 412. Omitting this header saves
-        progress normally and invalidates any outstanding permit for the file.
-      schema:
-        type: string
-        pattern: '^[0-9a-f]{32}$'
-      example: 90c04bfe73814e9f87dccd528cd1bbdd
     ProgressIfMatch:
       name: If-Match
       in: header
@@ -4601,6 +4843,25 @@ components:
       example: bytes */1073740800
 
   responses:
+    Unauthorized:
+      headers:
+        WWW-Authenticate:
+          description: Bearer challenge for the required credential.
+          required: true
+          schema:
+            type: string
+          example: 'Bearer realm="TorrPlay"'
+      description: The required credential or single-use grant is missing, expired, consumed, or revoked.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: The caller is outside the service's access policy or the credential lacks the required scope.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
     NotModified:
       description: The representation matches the ETag the client holds.
       headers:
@@ -4862,6 +5123,24 @@ components:
                   position_seconds: 140.0
                   updated_at: '2026-10-19T21:05:00Z'
                   viewed: false
+    FileProgressSnapshot:
+      description: The committed file progress and its write revision.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FileProgressSnapshot'
+          examples:
+            no_progress:
+              summary: A file with no saved progress
+              value:
+                revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
+                progress: null
+                links:
+                  self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                  progress: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
     ProgressPreconditionFailed:
       description: The progress does not satisfy the write precondition.
       content:
@@ -5203,8 +5482,9 @@ components:
                 request_id: req_hxw3rjpt5yc4ula7ndq4m2kzb4
     EngineUnavailable:
       description: >-
-        The torrent engine cannot serve the request right now, or, after a
-        start, the stored torrents are still being restored.
+        The torrent engine cannot serve the request right now, stored
+        torrents are still being restored, or the native playback grant
+        or session limit has been reached.
       headers:
         Retry-After:
           $ref: '#/components/headers/RetryAfter'
@@ -5237,7 +5517,7 @@ components:
         links:
           type: object
           description: Links to the top-level resources, the OpenAPI document, and the API reference.
-          required: [self, torrents, torrent_previews, profiles, cache_statistics, statistics, system, log_records, metrics, settings, backup, password, access_tokens, playback_tokens, service-desc, service-doc, api-catalog]
+          required: [self, torrents, torrent_previews, profiles, cache_statistics, statistics, system, log_records, metrics, settings, backup, password, access_tokens, playback_tokens, native_playback_grants, native_playback_sessions, service-desc, service-doc, api-catalog]
           properties:
             self:
               type: string
@@ -5309,6 +5589,16 @@ components:
               format: uri-reference
               description: Where clients get playback tokens.
               examples: [/api/v1/playback-tokens]
+            native_playback_grants:
+              type: string
+              format: uri-reference
+              description: Where the web client requests a native playback grant.
+              examples: [/api/v1/native-playback-grants]
+            native_playback_sessions:
+              type: string
+              format: uri-reference
+              description: Where the desktop exchanges a grant for a native playback session.
+              examples: [/api/v1/native-playback-sessions]
             service-desc:
               type: string
               format: uri-reference
@@ -8270,6 +8560,12 @@ components:
           readOnly: true
           description: When the progress was last saved, in UTC.
           examples: ['2026-10-19T20:15:00Z']
+        revision:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          readOnly: true
+          description: The committed revision, returned for a file progress checkpoint.
+          examples: [3fd20cfbe76a49c0a2a5ade27fe9f69c]
         links:
           type: object
           readOnly: true
@@ -8281,6 +8577,11 @@ components:
               format: uri-reference
               description: This progress.
               examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4]
+            snapshot:
+              type: string
+              format: uri-reference
+              description: The current progress snapshot and write revision. Omitted for device profiles.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot]
             profile:
               type: string
               format: uri-reference
@@ -8302,16 +8603,12 @@ components:
               description: The file's content, to resume streaming.
               examples: [/api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content]
 
-    ProgressWritePermit:
+    FileProgressSnapshot:
       type: object
-      description: A single-use progress write permit and a snapshot for recovering a prior save.
+      description: A committed progress record and its write revision.
       additionalProperties: false
-      required: [permit, revision, progress]
+      required: [revision, progress, links]
       properties:
-        permit:
-          type: string
-          pattern: '^[0-9a-f]{32}$'
-          examples: [90c04bfe73814e9f87dccd528cd1bbdd]
         revision:
           type: string
           pattern: '^[0-9a-f]{32}$'
@@ -8321,6 +8618,49 @@ components:
           oneOf:
             - $ref: '#/components/schemas/Progress'
             - type: 'null'
+        links:
+          type: object
+          description: Links for the current progress snapshot.
+          required: [self, progress]
+          properties:
+            self:
+              type: string
+              format: uri-reference
+              description: The current progress snapshot.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot]
+            progress:
+              type: string
+              format: uri-reference
+              description: The file progress resource.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4]
+    ProgressCheckpointRequest:
+      description: A checkpoint and the file revision it was based on.
+      type: object
+      additionalProperties: false
+      required: [expected_revision, checkpoint_id, progress]
+      properties:
+        expected_revision:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          examples: [3fd20cfbe76a49c0a2a5ade27fe9f69c]
+        checkpoint_id:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: A fresh random ID for each distinct checkpoint. Reuse it only to retry an identical request.
+          examples: [90c04bfe73814e9f87dccd528cd1bbdd]
+        progress:
+          $ref: '#/components/schemas/ProgressUpdate'
+        after:
+          description: The immediately preceding checkpoint from the same baseline, if its outcome is unknown.
+          type: object
+          additionalProperties: false
+          required: [checkpoint_id, progress]
+          properties:
+            checkpoint_id:
+              type: string
+              pattern: '^[0-9a-f]{32}$'
+            progress:
+              $ref: '#/components/schemas/ProgressUpdate'
     ProgressUpdate:
       type: object
       description: >-
@@ -8758,10 +9098,11 @@ components:
     AccessTokenScope:
       type: string
       description: >-
-        What an access token allows. An api token allows every operation. A
-        playback token allows only reading torrents' file content and
-        posters and profiles' avatars, and may travel in a URL's token query
-        parameter. A metrics
+        What an access token allows. An api token allows all operations except
+        checking and ending a native playback session. A
+        playback token allows only reading torrent file content, posters,
+        profile avatars, and Stremio addon resources. It may travel in a
+        URL's token query parameter or in a Stremio path. A metrics
         token allows only reading the metrics, the system resource, and the
         application's and the piece cache's statistics, for a monitoring
         scraper; it travels only as a bearer token.
@@ -8897,6 +9238,68 @@ components:
               format: uri-reference
               description: The next page of access tokens, omitted on the last page.
               examples: ['/api/v1/access-tokens?cursor=aedohmgeikmpyhauaaaaaadk2ydeaaaaaaagc5dll42w26tcgzug4zbuojvha5bvpfrti5lmmezww4jxpb2q']
+
+    NativePlaybackTarget:
+      description: The torrent, video file, and person profile selected for a desktop handoff.
+      type: object
+      additionalProperties: false
+      required: [torrent_id, file_id, profile_id]
+      properties:
+        torrent_id:
+          type: string
+          description: The torrent containing the selected video.
+          examples: [trr_7ndq4m2kzb6hxw3rjpt5yc4ula]
+        file_id:
+          type: string
+          description: The selected video file.
+          examples: [fil_xfuperelxpqq4qhvgmtq62qwv4]
+        profile_id:
+          type: string
+          description: The person profile whose progress the desktop player uses.
+          examples: [prf_3kq7xw2mzb6hnd4rjpt5yc4ula]
+
+    NativePlaybackGrant:
+      description: The single-use grant the web session passes to the desktop playback bridge.
+      type: object
+      required: [grant]
+      properties:
+        grant:
+          description: Opaque single-use handoff secret.
+          type: string
+          examples: [tpg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]
+
+    NativePlaybackExchange:
+      description: A request to exchange a handoff grant for a desktop playback session.
+      type: object
+      additionalProperties: false
+      required: [grant]
+      properties:
+        grant:
+          type: string
+          description: The single-use grant for the selected video and person profile.
+          examples: [tpg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]
+
+    NativePlaybackSession:
+      description: A scoped desktop playback credential and its authorization details.
+      type: object
+      required: [token, target, issuer_access_token_id, expires_at]
+      properties:
+        token:
+          description: Bearer credential scoped to this desktop playback session.
+          type: string
+          examples: [tpn_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba]
+        target:
+          $ref: '#/components/schemas/NativePlaybackTarget'
+        issuer_access_token_id:
+          type: [string, 'null']
+          description: ID of the web sign-in that issued the grant, or null when no password is configured.
+          pattern: '^atk_[a-z2-7]{26}$'
+          examples: [null, atk_aaaaaaaaaaaaaaaaaaaaaaaaaa]
+        expires_at:
+          type: string
+          format: date-time
+          description: When the playback credential expires, in UTC.
+          examples: ['2026-10-20T08:15:00Z']
 
     PlaybackTokenCreation:
       type: object

@@ -174,7 +174,9 @@ install_client_package() {
   [[ -x /usr/libexec/torrplay-client/torrplayer && -x /usr/libexec/torrplay-client/torrplay-mpv-surface ]] ||
     fail "the client package did not install the TorrPlayer executables"
   /usr/libexec/torrplay-client/torrplayer --surface-version
-  desktop-file-validate /usr/share/applications/org.torrplay.client.desktop "$client_help_launcher"
+  desktop-file-validate /usr/share/applications/org.torrplay.client{,.help,.player}.desktop
+  cmp -s "$scripts/../desktop/icons/torrplayer.png" /usr/share/icons/hicolor/128x128/apps/org.torrplay.client.player.png ||
+    fail "the installed player does not use the TorrPlayer icon"
   grep -Fxq "Exec=torrplay-client --offline-help" "$client_help_launcher" ||
     fail "the Help launcher does not start the installed viewer"
   if ! grep -Fxq 'Icon=org.torrplay.client.help' "$client_help_launcher" ||

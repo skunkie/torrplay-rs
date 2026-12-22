@@ -4,16 +4,20 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
+  import { onDestroy } from "svelte";
+
   import { Actions } from "../lib/action.svelte";
   import type { AccessToken, Password } from "../lib/backend";
   import { useBackend } from "../lib/context";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
   import { changePlaybackIdentity } from "../lib/player/choice.svelte";
   import { resetProfiles } from "../lib/profile.svelte";
-  import { session, signIn, signOut } from "../lib/session.svelte";
+  import { beginSignIn, session, signOut } from "../lib/session.svelte";
   import SecurityView, { type SecurityFailure } from "./SecurityView.svelte";
 
   const backend = useBackend();
+  let pendingLogin: ReturnType<typeof beginSignIn> | undefined;
+  onDestroy(() => pendingLogin?.cancel());
 
   let password = $state.raw<Password>();
   let tokens = $state.raw<AccessToken[]>();
@@ -45,7 +49,7 @@ SPDX-License-Identifier: MIT
   ownToken={session.tokenId}
   {loadError}
   failure={actions.failure}
-  busy={actions.busy}
+  busy={actions.busy || session.signingOut}
   {secret}
   onretry={load}
   onsetpassword={(entry) =>
@@ -59,18 +63,19 @@ SPDX-License-Identifier: MIT
       // This device now needs a token, or lost the one it had, and already
       // knows the password, so asking for it again would help no one.
       if (entry.current === undefined || entry.revoke) {
-        await changePlaybackIdentity(async () => {
-          await setPassword();
-          try {
-            signIn(await backend.signIn(entry.password, t().signIn.tokenName));
-            resetProfiles();
-          } catch {
-            // The password is saved all the same, so reading the page again
-            // will ask the viewer to sign in.
-          }
-        });
+        const attempt = beginSignIn();
+        pendingLogin = attempt;
+        await changePlaybackIdentity(setPassword, true);
+        // A delayed token response must not keep menu sign-out queued.
+        try {
+          const token = await backend.signIn(entry.password, t().signIn.tokenName);
+          if (attempt.accept(token)) resetProfiles();
+        } catch {
+          // The password is saved. Reloading will ask for a valid sign-in.
+        }
       } else {
-        await setPassword();
+        // Native sessions expire on a password change even when API tokens survive.
+        await changePlaybackIdentity(setPassword, true);
       }
     })}
   onremovepassword={() =>
@@ -80,7 +85,7 @@ SPDX-License-Identifier: MIT
         // The token is revoked, and avatars need no playback token now.
         signOut();
         resetProfiles();
-      }),
+      }, true),
     )}
   oncreate={(creation) =>
     actions.run("token", async () => {
@@ -89,7 +94,7 @@ SPDX-License-Identifier: MIT
   onrevoke={(token) =>
     void actions.run("token", () => {
       const revoke = () => backend.deleteAccessToken(token.id);
-      return token.id === session.tokenId ? changePlaybackIdentity(revoke) : revoke();
+      return token.id === session.tokenId ? changePlaybackIdentity(revoke, true) : revoke();
     })}
   ondismiss={() => (secret = undefined)}
 />

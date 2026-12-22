@@ -30,9 +30,11 @@ use torrplay_api::{PlaybackToken, PlaybackTokenCreation, ProgressUpdate, Torrent
 use crate::player_session::{
     Companion, EpisodeNavigation, EpisodeOrder, FilePlayback, SessionAction, SessionControl,
 };
-use crate::progress_recovery::{NativeMediaUrl, ProgressIdentity, ProgressKey, ProgressRecovery};
+use crate::progress_recovery::{
+    BuiltInVisit, JournalVersion, NativeMediaUrl, ProgressIdentity, ProgressKey, ProgressRecovery,
+};
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Player {
     #[default]
@@ -60,14 +62,177 @@ impl TorrPlayerBuffer {
     }
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
+const PREFERENCES_FORMAT: u32 = 1;
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Preferences {
+    format_version: u32,
     player: Player,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    remote_players: HashMap<String, Player>,
     application_id: Option<String>,
     #[serde(default)]
     torrplayer_buffer: TorrPlayerBuffer,
     #[serde(skip)]
     revision: u64,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            format_version: PREFERENCES_FORMAT,
+            player: Player::default(),
+            remote_players: HashMap::new(),
+            application_id: None,
+            torrplayer_buffer: TorrPlayerBuffer::default(),
+            revision: 0,
+        }
+    }
+}
+
+impl Preferences {
+    fn load(path: &Path) -> Result<Self> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(error).context("opening player settings"),
+        };
+        crate::preferences::check_version(&bytes, "player.json", PREFERENCES_FORMAT)?;
+        serde_json::from_slice(&bytes).context("reading player settings")
+    }
+}
+
+/// One publisher per desktop app, including when a remote window opens first.
+/// Readers never wait on the writer's filesystem work.
+pub(crate) struct PreferenceStore {
+    path: PathBuf,
+    writer: Mutex<()>,
+    published: watch::Sender<Arc<Preferences>>,
+}
+
+impl PreferenceStore {
+    fn open(path: PathBuf) -> Result<Self> {
+        let initial = Preferences::load(&path)?;
+        Ok(Self {
+            path,
+            writer: Mutex::new(()),
+            published: watch::Sender::new(Arc::new(initial)),
+        })
+    }
+
+    pub(crate) fn shared(app: &AppHandle) -> Result<Arc<Self>> {
+        if let Some(store) = app.try_state::<Arc<Self>>() {
+            return Ok(store.inner().clone());
+        }
+        let store = Self::open(app.path().app_config_dir()?.join("player.json"))?;
+        // Concurrent window initialization keeps the first registered store.
+        app.manage(Arc::new(store));
+        Ok(app.state::<Arc<Self>>().inner().clone())
+    }
+
+    fn snapshot(&self) -> Arc<Preferences> {
+        self.published.borrow().clone()
+    }
+
+    fn update(
+        &self,
+        edit: impl FnOnce(&mut Preferences) -> Result<()>,
+    ) -> Result<Arc<Preferences>> {
+        self.commit(
+            edit,
+            #[cfg(unix)]
+            File::sync_all,
+        )
+    }
+
+    fn commit(
+        &self,
+        edit: impl FnOnce(&mut Preferences) -> Result<()>,
+        #[cfg(unix)] sync: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> Result<Arc<Preferences>> {
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("player settings are unavailable"))?;
+        let previous = self.snapshot();
+        // Base each edit on the last complete file. Preserve unrelated fields
+        // changed since startup and never overwrite a damaged file.
+        let mut next = Preferences::load(&self.path)?;
+        next.revision = previous.revision;
+        edit(&mut next)?;
+        write_preferences(
+            &self.path,
+            &next,
+            #[cfg(unix)]
+            sync,
+        )?;
+        if next == *previous {
+            return Ok(previous);
+        }
+        next.revision += 1;
+        let next = Arc::new(next);
+        self.published.send_replace(next.clone());
+        Ok(next)
+    }
+
+    #[cfg(any(feature = "service-player", target_os = "macos"))]
+    pub(crate) fn remote(&self, origin: &str, available: bool) -> (Player, u64) {
+        let snapshot = self.snapshot();
+        let selected = snapshot
+            .remote_players
+            .get(origin)
+            .copied()
+            .unwrap_or(snapshot.player);
+        let player = if available && selected == Player::Torrplay {
+            Player::Torrplay
+        } else {
+            Player::BuiltIn
+        };
+        (player, snapshot.revision)
+    }
+
+    #[cfg(any(feature = "service-player", target_os = "macos"))]
+    pub(crate) fn set_remote(
+        &self,
+        origin: String,
+        player: Player,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            player != Player::Installed,
+            "installed players are unavailable remotely"
+        );
+        self.update(|next| {
+            admit()?;
+            next.remote_players.insert(origin, player);
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+fn write_preferences(
+    path: &Path,
+    preferences: &Preferences,
+    #[cfg(unix)] sync_directory: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<()> {
+    let directory = path.parent().context("locating player settings")?;
+    fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    let directory_handle =
+        File::open(directory).context("opening the player settings directory")?;
+    let file = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(file.as_file(), preferences)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    #[cfg(unix)]
+    if let Err(error) = sync_directory(&directory_handle) {
+        tracing::warn!(%error, "player settings were updated but their directory could not be synced");
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -85,6 +250,9 @@ pub(crate) struct Options {
     torrplay_starting: bool,
     installed_starting: bool,
     installed_active: bool,
+    recovery_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_progress_version: Option<u32>,
     unconfirmed: bool,
 }
 
@@ -137,6 +305,8 @@ pub(crate) enum Choice {
     },
     SaveBuiltIn {
         target: PlayTarget,
+        visit: BuiltInVisit,
+        expected_revision: String,
         sample: ProgressUpdate,
         terminal: bool,
     },
@@ -148,6 +318,14 @@ const SESSION_WRITE_WAIT: Duration = Duration::from_millis(100);
 const PRELOAD_TTL: Duration = Duration::from_secs(130);
 const MAX_LAUNCH_FOLLOWERS: usize = 32;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryStatus {
+    Deferred,
+    Drained,
+    Unretained,
+    Remaining,
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum ChoiceResponse {
@@ -156,6 +334,9 @@ pub(crate) enum ChoiceResponse {
     LaunchFailed {
         launch_error: String,
         unconfirmed: bool,
+    },
+    SavingSuspended {
+        suspended_writer: u64,
     },
     Acknowledged,
 }
@@ -613,10 +794,11 @@ impl LaunchIdentity {
 pub(crate) struct NativePlayers {
     origin: Url,
     capability_key: String,
-    settings: PathBuf,
-    preferences: Mutex<Preferences>,
-    // Launches read the saved preset at dispatch without waiting on settings I/O.
-    torrplayer_buffer: watch::Sender<TorrPlayerBuffer>,
+    preferences: Arc<PreferenceStore>,
+    background_recovery: AsyncMutex<()>,
+    recovery_status: Mutex<RecoveryStatus>,
+    journal_version: JournalVersion,
+    journal_warning_shown: AtomicBool,
     recovery: Arc<AsyncMutex<ProgressRecovery>>,
     session: RwLock<Option<LiveSession>>,
     reservations: Mutex<LaunchReservations>,
@@ -627,7 +809,8 @@ pub(crate) struct NativePlayers {
     installed_playback: Mutex<Option<InstalledPlayback>>,
     launch_identity: Arc<LaunchIdentity>,
     progress_identity: ProgressIdentity,
-    unconfirmed: Arc<AtomicBool>,
+    watch_document: AtomicU64,
+    native_unconfirmed: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
@@ -635,17 +818,78 @@ type InstalledPlayback = (tempfile::TempPath, NativeMediaUrl);
 #[cfg(all(target_os = "linux", feature = "service-player"))]
 type InstalledPlayback = NativeMediaUrl;
 
+#[derive(Default)]
+struct NativePlayersSlot(Mutex<Option<Arc<NativePlayers>>>);
+
 impl NativePlayers {
+    pub(crate) fn current(app: &AppHandle) -> Option<Arc<Self>> {
+        app.try_state::<NativePlayersSlot>()?.0.lock().ok()?.clone()
+    }
+
+    pub(crate) fn for_window(app: &AppHandle, origin: &Url) -> Option<Arc<Self>> {
+        Self::current(app)
+            .filter(|players| players.origin == *origin && !players.launch_identity.is_stopping())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clear(app: &AppHandle) {
+        if let Some(slot) = app.try_state::<NativePlayersSlot>()
+            && let Ok(mut players) = slot.0.lock()
+        {
+            players.take();
+        }
+    }
+
+    #[cfg(feature = "service-player")]
+    pub(crate) async fn retire_service_origin(app: &AppHandle, origin: &Url) -> Result<bool> {
+        let Some(players) = Self::current(app)
+            .filter(|players| players.origin != *origin || players.launch_identity.is_stopping())
+        else {
+            return Ok(false);
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        players.shutdown(tokio::time::sleep_until(deadline)).await?;
+        // A final command from the closed page can still own this journal.
+        // Do not let a new local state write until the old writer has left.
+        drop(
+            tokio::time::timeout_at(deadline, players.recovery.lock())
+                .await
+                .context("waiting for progress from the previous local service")?,
+        );
+        let slot = app.state::<NativePlayersSlot>();
+        let mut active = slot
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("native player choices state"))?;
+        if active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &players))
+        {
+            active.take();
+        }
+        Ok(true)
+    }
+
     pub fn attach(app: &AppHandle, origin: Url, data_dir: &Path) -> Result<()> {
+        if Self::current(app).is_some_and(|players| players.origin == origin) {
+            return Ok(());
+        }
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
         let capability_key = URL_SAFE_NO_PAD.encode(secret);
-        let settings = app.path().app_config_dir()?.join("player.json");
-        let preferences = match fs::read(&settings) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("reading player settings")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Preferences::default(),
-            Err(error) => return Err(error).context("opening player settings"),
-        };
+        let preferences = PreferenceStore::shared(app).inspect_err(|error| {
+            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+            // No local bridge is installed on failure, so Settings cannot report it.
+            if let Some(message) =
+                startup_settings_warning(error, crate::window::locale().as_deref())
+            {
+                app.dialog()
+                    .message(message)
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| {});
+            }
+        })?;
         app.add_capability(
             serde_json::json!({
                 "identifier": "local-native-player",
@@ -664,29 +908,119 @@ impl NativePlayers {
             recovery.require_local_service()?;
             recovery
         };
+        let journal_version = recovery.journal_version();
         let recovery = Arc::new(AsyncMutex::new(recovery));
+        app.manage(NativePlayersSlot::default());
+        let slot = app.state::<NativePlayersSlot>();
+        let mut players = slot
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("native player choices state"))?;
         ensure!(
-            app.manage(Self {
-                origin,
-                capability_key,
-                settings,
-                torrplayer_buffer: watch::Sender::new(preferences.torrplayer_buffer),
-                preferences: Mutex::new(preferences),
-                recovery,
-                session: RwLock::new(None),
-                reservations: Mutex::new(LaunchReservations::default()),
-                installed_active: AtomicBool::new(false),
-                #[cfg(target_os = "macos")]
-                installed_playlist: Mutex::new(None),
-                #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
-                installed_playback: Mutex::new(None),
-                launch_identity: Arc::default(),
-                progress_identity: ProgressIdentity::default(),
-                unconfirmed: Arc::new(AtomicBool::new(false)),
-            }),
-            "native player choices were already initialized",
+            players.is_none(),
+            "native player choices were already initialized"
         );
+        *players = Some(Arc::new(Self {
+            origin,
+            capability_key,
+            preferences,
+            background_recovery: AsyncMutex::new(()),
+            recovery_status: Mutex::new(RecoveryStatus::Deferred),
+            journal_version,
+            journal_warning_shown: AtomicBool::new(false),
+            recovery,
+            session: RwLock::new(None),
+            reservations: Mutex::new(LaunchReservations::default()),
+            installed_active: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            installed_playlist: Mutex::new(None),
+            #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
+            installed_playback: Mutex::new(None),
+            launch_identity: Arc::default(),
+            progress_identity: ProgressIdentity::default(),
+            watch_document: AtomicU64::new(0),
+            native_unconfirmed: Arc::new(AtomicBool::new(false)),
+        }));
         Ok(())
+    }
+
+    fn take_journal_warning(&self) -> Option<u32> {
+        let required = self.journal_version.required();
+        if self
+            .journal_warning_shown
+            .swap(required.is_some(), Ordering::AcqRel)
+        {
+            return None;
+        }
+        required
+    }
+
+    fn recovery_status(&self) -> MutexGuard<'_, RecoveryStatus> {
+        self.recovery_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn recover_background(
+        &self,
+        profile_id: &str,
+        credential: Option<&str>,
+    ) -> Result<Option<u64>> {
+        let authority = self.progress_identity.authority();
+        // A skipped poll still needs a retry. Keep any known backlog visible.
+        {
+            let mut status = self.recovery_status();
+            if *status == RecoveryStatus::Drained {
+                *status = RecoveryStatus::Deferred;
+            }
+        }
+        let Ok(_background) = self.background_recovery.try_lock() else {
+            return Ok(None);
+        };
+        let Ok(mut recovery) = self.recovery.try_lock() else {
+            return Ok(None);
+        };
+        let remaining = recovery
+            .recover_pending(profile_id, credential, || {
+                authority.admits_write() && !self.launch_identity.is_stopping()
+            })
+            .await;
+        {
+            let mut status = self.recovery_status();
+            ensure!(authority.admits_write(), "playback identity changed");
+            *status = match remaining {
+                Ok(0) if recovery.has_unretained_final(profile_id) => RecoveryStatus::Unretained,
+                Ok(0) => RecoveryStatus::Drained,
+                _ => RecoveryStatus::Remaining,
+            };
+            // The next options poll carries the actionable warning. A generic
+            // rejection here would briefly show the wrong message first.
+            if self.journal_version.required().is_some() {
+                return Ok(None);
+            }
+            remaining?;
+            self.native_unconfirmed.store(false, Ordering::Release);
+        }
+        Ok(recovery
+            .suspended_built_in_writer(profile_id, self.watch_document.load(Ordering::Acquire)))
+    }
+
+    // Wait for a background retry, but never queue behind a native player
+    // that owns recovery for the entire playback session.
+    async fn built_in_recovery(&self) -> Result<tokio::sync::MutexGuard<'_, ProgressRecovery>> {
+        let _background = self.background_recovery.lock().await;
+        self.recovery
+            .try_lock()
+            .context("a player handoff is in progress")
+    }
+
+    pub(crate) fn prepare_watch_document(&self, window: &WebviewWindow) {
+        let document = self.watch_document.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Err(error) = window.eval(format!(
+            "window.__TORRPLAY_PLAYER_CHOICE__?.setWatchDocument({document})"
+        )) {
+            tracing::warn!(%error, "could not bind the local player to the loaded page");
+        }
     }
 
     pub fn initialization_script(&self) -> String {
@@ -694,6 +1028,18 @@ impl NativePlayers {
             "if (window === window.top && location.origin === {} &&
                 location.pathname !== '/demo' && !location.pathname.startsWith('/demo/')) {{
                 const key = {};
+                let documentId = 0;
+                let documentLoaded;
+                // A stalled page load or failed binding must not block the save queue.
+                let documentReady;
+                async function waitForDocument() {{
+                    documentReady ??= new Promise(resolve => {{
+                        const timer = setTimeout(resolve, 2000);
+                        documentLoaded = () => {{ clearTimeout(timer); resolve(); }};
+                    }});
+                    await documentReady;
+                    if (!documentId) throw new DOMException('Playback document unavailable', 'TimeoutError');
+                }}
                 const send = (choice) => window.__TAURI_INTERNALS__.invoke('player_choice', {{ key, choice }});
                 const playTarget = ({{ profile_id, torrent_id, file_id, credential }}) =>
                     ({{ profile_id, torrent_id, file_id, credential }});
@@ -716,6 +1062,7 @@ impl NativePlayers {
                         case 'save_built_in': {{
                             const {{ position_seconds, duration_seconds, viewed }} = choice.sample;
                             return {{ action, target: playTarget(choice.target), terminal: choice.terminal,
+                                visit: {{ document: documentId, number: choice.visit }}, expected_revision: choice.expected_revision,
                                 sample: {{ position_seconds, duration_seconds, viewed }} }};
                         }}
                         case 'launch':
@@ -753,6 +1100,7 @@ impl NativePlayers {
                     }}
                 }};
                 const bridge = async (request, before) => {{
+                    if (request.action === 'save_built_in' && !documentId) await waitForDocument();
                     const choice = snapshot(request);
                     if (['launch', 'pick_application', 'clear_application'].includes(choice.action) &&
                         !navigator.userActivation?.isActive) {{
@@ -760,6 +1108,10 @@ impl NativePlayers {
                     }}
                     return invoke(choice, before);
                 }};
+                Object.defineProperty(bridge, 'setWatchDocument', {{ value: (id) => {{
+                    documentId = Math.max(documentId, id);
+                    documentLoaded?.();
+                }} }});
                 Object.defineProperty(bridge, 'playbackAction', {{ value: () => {{
                     if (!navigator.userActivation?.isActive) return;
                     let used = false;
@@ -778,99 +1130,51 @@ impl NativePlayers {
         )
     }
 
-    fn change(
-        &self,
-        preferences: &Preferences,
-        #[cfg(unix)] sync_directory: impl FnOnce(&File) -> std::io::Result<()>,
-    ) -> Result<()> {
-        let directory = self.settings.parent().context("locating player settings")?;
-        fs::create_dir_all(directory)?;
-        #[cfg(unix)]
-        let directory_handle =
-            File::open(directory).context("opening the player settings directory")?;
-        let file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(file.as_file(), preferences)?;
-        file.as_file().sync_all()?;
-        file.persist(&self.settings)?;
-        // The new file is already visible. Publish the same preferences in
-        // memory even if the rename cannot be confirmed durable.
-        #[cfg(unix)]
-        if let Err(error) = sync_directory(&directory_handle) {
-            tracing::warn!(%error, "player settings were updated but their directory could not be synced");
-        }
-        Ok(())
-    }
-
-    fn preferences(&self) -> Result<MutexGuard<'_, Preferences>> {
-        self.preferences
-            .lock()
-            .map_err(|_| anyhow::anyhow!("player settings are unavailable"))
-    }
-
     /// Called on a blocking worker. Inspect external bundles without
     /// holding the settings lock, then recheck the ID before saving.
     fn preference_options(&self, choice: Choice, picked: Option<String>) -> Result<Options> {
-        let checked_application = match choice {
-            Choice::Set {
-                player: Player::Installed,
-            } => {
-                let id = self.preferences()?.application_id.clone();
-                ensure!(
-                    id.as_deref().and_then(installed_player_name).is_some(),
-                    "the selected player is unavailable"
-                );
-                id
-            }
-            Choice::Set {
-                player: Player::Torrplay,
-            } => {
-                ensure!(
-                    configured_player().is_some(),
-                    "the selected player is unavailable"
-                );
-                None
-            }
-            _ => None,
-        };
-
-        let snapshot = {
-            let mut preferences = self.preferences()?;
-            let mut next = preferences.clone();
-            match choice {
-                Choice::Set { player } => {
-                    if matches!(player, Player::Installed) {
-                        ensure!(
-                            preferences.application_id == checked_application,
-                            "the selected application changed"
-                        );
-                    }
+        let snapshot = match choice {
+            Choice::Set { player } => {
+                let application = self.preferences.snapshot().application_id.clone();
+                match player {
+                    Player::Installed => ensure!(
+                        application
+                            .as_deref()
+                            .and_then(installed_player_name)
+                            .is_some(),
+                        "the selected player is unavailable"
+                    ),
+                    Player::Torrplay => ensure!(
+                        configured_player().is_some(),
+                        "the selected player is unavailable"
+                    ),
+                    Player::BuiltIn => {}
+                }
+                self.preferences.update(|next| {
+                    ensure!(
+                        player != Player::Installed || next.application_id == application,
+                        "the selected application changed"
+                    );
                     next.player = player;
-                }
-                Choice::SetTorrplayerBuffer { preset } => next.torrplayer_buffer = preset,
-                Choice::PickApplication if picked.is_some() => next.application_id = picked,
-                Choice::ClearApplication => {
-                    next.application_id = None;
-                    if matches!(next.player, Player::Installed) {
-                        next.player = Player::BuiltIn;
-                    }
-                }
-                _ => {
-                    drop(preferences);
-                    return Ok(self.options(&next));
-                }
+                    Ok(())
+                })?
             }
-            #[cfg(unix)]
-            self.change(&next, File::sync_all)?;
-            #[cfg(windows)]
-            self.change(&next)?;
-            if *preferences != next {
-                next.revision += 1;
-            }
-            if preferences.torrplayer_buffer != next.torrplayer_buffer {
-                self.torrplayer_buffer.send_replace(next.torrplayer_buffer);
-            }
-            *preferences = next.clone();
-            next
+            Choice::SetTorrplayerBuffer { preset } => self.preferences.update(|next| {
+                next.torrplayer_buffer = preset;
+                Ok(())
+            })?,
+            Choice::PickApplication if picked.is_some() => self.preferences.update(|next| {
+                next.application_id = picked;
+                Ok(())
+            })?,
+            Choice::ClearApplication => self.preferences.update(|next| {
+                next.application_id = None;
+                if next.player == Player::Installed {
+                    next.player = Player::BuiltIn;
+                }
+                Ok(())
+            })?,
+            _ => self.preferences.snapshot(),
         };
         Ok(self.options(&snapshot))
     }
@@ -919,6 +1223,9 @@ impl NativePlayers {
                 installed_starting,
             )
         };
+        let recovery = *self.recovery_status();
+        let native_unconfirmed = self.native_unconfirmed.load(Ordering::Acquire);
+        let required_progress_version = self.journal_version.required();
         Options {
             player: preferences.player,
             generation: self.launch_identity.generation(),
@@ -928,7 +1235,19 @@ impl NativePlayers {
             installed,
             installed_configured: preferences.application_id.is_some(),
             installed_active,
-            unconfirmed: self.unconfirmed.load(Ordering::Acquire),
+            recovery_pending: required_progress_version.is_none()
+                && (native_unconfirmed
+                    || matches!(
+                        recovery,
+                        RecoveryStatus::Deferred | RecoveryStatus::Remaining
+                    )),
+            required_progress_version,
+            unconfirmed: required_progress_version.is_some()
+                || native_unconfirmed
+                || matches!(
+                    recovery,
+                    RecoveryStatus::Unretained | RecoveryStatus::Remaining
+                ),
             external,
             torrplay_active,
             launch_pending,
@@ -949,7 +1268,7 @@ impl NativePlayers {
             "only external playback can be reserved"
         );
         let application_id = if matches!(request.player, Player::Installed) {
-            self.preferences()?.application_id.clone()
+            self.preferences.snapshot().application_id.clone()
         } else {
             None
         };
@@ -1241,6 +1560,7 @@ impl NativePlayers {
             self.invalidate_pending_launches(|| {
                 if action == SessionAction::Cancel {
                     self.progress_identity.invalidate();
+                    *self.recovery_status() = RecoveryStatus::Deferred;
                 }
             });
         }
@@ -1286,8 +1606,15 @@ impl NativePlayers {
             active.context("a pending player launch did not settle before forced shutdown")?;
         #[cfg(any(windows, all(target_os = "linux", feature = "service-player")))]
         self.withdraw_installed_playback();
-        if let Some(session) = active.take() {
-            session.stop(SessionAction::Finish).await?;
+        if let Some(session) = active.as_mut() {
+            let _ = session.action.send(SessionAction::Finish);
+            let result = tokio::select! {
+                biased;
+                result = &mut session.task => result,
+                () = &mut hurry => anyhow::bail!("TorrPlayer did not finish before forced shutdown"),
+            };
+            active.take();
+            result?;
         }
         Ok(())
     }
@@ -1383,9 +1710,15 @@ impl NativePlayers {
                 let (current_file, file) = watch::channel(target.file_id.clone());
                 let origin = self.origin.clone();
                 let identity = self.launch_identity.clone();
-                let unconfirmed = self.unconfirmed.clone();
+                {
+                    let mut status = self.recovery_status();
+                    if *status == RecoveryStatus::Unretained {
+                        *status = RecoveryStatus::Deferred;
+                    }
+                }
+                let unconfirmed = self.native_unconfirmed.clone();
                 let recovery = self.recovery.clone();
-                let torrplayer_buffer = self.torrplayer_buffer.subscribe();
+                let preferences = self.preferences.clone();
                 let requested = target.clone();
                 let task = tokio::spawn(async move {
                     let mut recovery = tokio::select! {
@@ -1418,14 +1751,18 @@ impl NativePlayers {
                     if *stop.borrow() != SessionAction::Play || !identity.admits(generation) {
                         return;
                     }
+                    recovery.begin_local_playback();
                     // Recovery may be writing the journal on a blocking worker.
                     // Keep its lock until that operation has settled.
                     let recovered = recovery
-                        .recover_while(&playback.key, &playback.torrent_id, credential, || {
+                        .resume(&playback.key, &playback.torrent_id, credential, || {
                             authority.admits_write() && *stop.borrow() == SessionAction::Play
                         })
                         .await;
-                    unconfirmed.store(recovered.is_err(), Ordering::Release);
+                    unconfirmed.store(
+                        recovered.is_err() || recovery.resume_unconfirmed(&playback.key),
+                        Ordering::Release,
+                    );
                     let start_at = playback
                         .start_at
                         .or(recovered
@@ -1467,8 +1804,9 @@ impl NativePlayers {
                             let _dispatch = identity.dispatch_lock();
                             ensure!(identity.admits(generation), "playback identity changed");
                             submission.check_deadline()?;
-                            let buffer = torrplayer_buffer.borrow();
-                            command.env("TORRPLAY_BUFFER_PRESET", buffer.as_str());
+                            let buffer = preferences.published.borrow();
+                            command
+                                .env("TORRPLAY_BUFFER_PRESET", buffer.torrplayer_buffer.as_str());
                             let child = command.spawn().context("starting TorrPlayer")?;
                             drop(buffer);
                             submission.unconfirmed.store(true, Ordering::Release);
@@ -1503,6 +1841,7 @@ impl NativePlayers {
                                 action: stop,
                                 focus: focus_requests,
                                 ready: report,
+                                allow_startup_recovery: true,
                                 unconfirmed,
                                 authority,
                             },
@@ -1542,7 +1881,7 @@ impl NativePlayers {
     }
 }
 
-fn valid_id(id: &str, prefix: &str) -> bool {
+pub(crate) fn valid_id(id: &str, prefix: &str) -> bool {
     id.strip_prefix(prefix).is_some_and(|value| {
         value.len() == 26
             && value
@@ -1566,6 +1905,13 @@ pub(crate) async fn playback_url(
     origin: &Url,
     playback: &FilePlayback,
 ) -> Result<NativeMediaUrl> {
+    #[cfg(any(
+        feature = "service-player",
+        all(feature = "engine", target_os = "macos")
+    ))]
+    if recovery.is_remote() {
+        return crate::remote::playback::retry_media(recovery, origin, playback).await;
+    }
     let credential = playback.credential.as_deref();
     let mut url = origin.join(&format!(
         "/api/v1/torrents/{}/files/{}/content",
@@ -1646,7 +1992,7 @@ pub(super) fn executable(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn configured_player() -> Option<PathBuf> {
+pub(crate) fn configured_player() -> Option<PathBuf> {
     if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
         return None;
     }
@@ -1675,7 +2021,7 @@ fn bundled_linux_client_player(launcher: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn configured_player() -> Option<PathBuf> {
+pub(crate) fn configured_player() -> Option<PathBuf> {
     bundled_player(&std::env::current_exe().ok()?)
 }
 
@@ -1697,7 +2043,7 @@ fn bundled_player(launcher: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn configured_player() -> Option<PathBuf> {
+pub(crate) fn configured_player() -> Option<PathBuf> {
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return None;
     }
@@ -1716,7 +2062,7 @@ fn bundled_windows_player(launcher: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn windows_player_lease(player: &Path) -> std::io::Result<(fs::File, Option<fs::File>)> {
+pub(crate) fn windows_player_lease(player: &Path) -> std::io::Result<(fs::File, Option<fs::File>)> {
     use std::io::ErrorKind::WouldBlock;
     use std::os::windows::fs::OpenOptionsExt as _;
 
@@ -1907,15 +2253,39 @@ async fn pick_application(window: &WebviewWindow) -> Result<Option<String>> {
     receive.await.context("opening the application chooser")
 }
 
+fn startup_settings_warning(error: &anyhow::Error, locale: Option<&str>) -> Option<String> {
+    let required = error
+        .downcast_ref::<crate::preferences::UnsupportedVersion>()?
+        .required;
+    Some(if locale.is_some_and(|locale| locale.starts_with("ru")) {
+        format!(
+            "Для player.json нужна версия формата {required}. Чтобы сбросить настройки плеера, закройте TorrPlay и переименуйте или удалите файл."
+        )
+    } else {
+        format!(
+            "TorrPlay requires format version {required} for player.json. Quit TorrPlay and rename or delete the file to reset your player settings."
+        )
+    })
+}
+
+pub(crate) fn required_player_settings_version(error: &anyhow::Error) -> Option<u32> {
+    let version = error.downcast_ref::<crate::preferences::UnsupportedVersion>()?;
+    (version.file == "player.json").then_some(version.required)
+}
+
+pub(crate) fn settings_version_error(error: &anyhow::Error) -> Option<serde_json::Value> {
+    required_player_settings_version(error)
+        .map(|required| serde_json::json!({"required_player_settings_version": required}))
+}
+
 #[tauri::command]
 pub(crate) async fn player_choice(
     window: WebviewWindow,
     key: String,
     choice: Choice,
-) -> std::result::Result<ChoiceResponse, String> {
+) -> std::result::Result<ChoiceResponse, serde_json::Value> {
     async {
-        let state = window
-            .try_state::<NativePlayers>()
+        let state = NativePlayers::current(window.app_handle())
             .context("player choices are unavailable")?;
         ensure!(
             window.label() == crate::window::MAIN_WINDOW
@@ -1936,6 +2306,22 @@ pub(crate) async fn player_choice(
                 "the TorrPlay service no longer owns its listen address"
             );
         }
+        if matches!(choice, Choice::Options)
+            && let Some(required) = state.take_journal_warning()
+        {
+            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+            let message = crate::progress_recovery::journal_warning(
+                required,
+                None,
+                crate::window::locale().as_deref(),
+            );
+            window
+                .dialog()
+                .message(message)
+                .parent(&window)
+                .kind(MessageDialogKind::Warning)
+                .show(|_| {});
+        }
         let picked: Option<String> = match choice {
             #[cfg(any(target_os = "linux", windows))]
             Choice::PickApplication => pick_application(&window).await?,
@@ -1955,57 +2341,81 @@ pub(crate) async fn player_choice(
                 ref profile_id,
                 ref credential,
             } => {
-                let authority = state.progress_identity.authority();
-                if let Ok(mut recovery) = state.recovery.try_lock() {
-                    let pending = recovery
-                        .recover_pending(profile_id, credential.as_deref(), || {
-                            authority.admits_write() && !state.launch_identity.is_stopping()
-                        })
-                        .await;
-                    ensure!(authority.admits_write(), "playback identity changed");
-                    state.unconfirmed.store(
-                        pending.as_ref().map_or(true, |pending| !pending.is_empty()),
-                        Ordering::Release,
-                    );
-                    pending?;
-                }
-                None
+                return Ok(
+                    match state
+                        .recover_background(profile_id, credential.as_deref())
+                        .await?
+                    {
+                        Some(suspended_writer) => {
+                            ChoiceResponse::SavingSuspended { suspended_writer }
+                        }
+                        None => ChoiceResponse::Acknowledged,
+                    },
+                );
             }
             Choice::SaveBuiltIn {
                 ref target,
+                visit,
+                ref expected_revision,
                 ref sample,
                 terminal,
             } => {
                 let authority = state.progress_identity.authority();
-                let may_submit =
-                    || authority.admits_write() && !state.launch_identity.is_stopping();
-                let mut recovery = state
-                    .recovery
-                    .try_lock()
-                    .map_err(|_| anyhow::anyhow!("a player handoff is in progress"))?;
-                let playback = file_playback(&recovery, target.clone()).await?;
-                let settled = recovery
-                    .recover_if_pending(
-                        &playback.key,
-                        &playback.torrent_id,
-                        playback.credential.as_deref(),
-                        may_submit,
-                    )
-                    .await;
-                if !terminal {
-                    settled?;
-                }
+                let may_submit = || {
+                    visit.document != 0
+                        && state.watch_document.load(Ordering::Acquire) == visit.document
+                        && authority.admits_write()
+                        && !state.launch_identity.is_stopping()
+                };
+                let mut recovery = state.built_in_recovery().await?;
                 ensure!(may_submit(), "playback identity changed");
-                recovery
-                    .save(
-                        &playback.key,
-                        &playback.torrent_id,
-                        playback.credential.as_deref(),
-                        sample.clone(),
-                        terminal,
-                        may_submit,
-                    )
-                    .await?;
+                recovery.begin_built_in_visit(visit)?;
+                let playback = file_playback(&recovery, target.clone()).await?;
+                let result: Result<()> = async {
+                    recovery
+                        .pin_built_in_baseline(
+                            &playback.key,
+                            &playback.torrent_id,
+                            playback.credential.as_deref(),
+                            expected_revision,
+                            may_submit,
+                        )
+                        .await?;
+                    let settled = recovery
+                        .recover_if_pending(
+                            &playback.key,
+                            &playback.torrent_id,
+                            playback.credential.as_deref(),
+                            may_submit,
+                        )
+                        .await;
+                    if !terminal {
+                        settled?;
+                    }
+                    ensure!(may_submit(), "playback identity changed");
+                    recovery
+                        .save(
+                            &playback.key,
+                            &playback.torrent_id,
+                            playback.credential.as_deref(),
+                            sample.clone(),
+                            terminal,
+                            may_submit,
+                        )
+                        .await
+                        .result?;
+                    Ok(())
+                }
+                .await;
+                if result.is_err() && may_submit() {
+                    *state.recovery_status() = RecoveryStatus::Remaining;
+                }
+                if recovery.saving_suspended(&playback.key) {
+                    return Ok(ChoiceResponse::SavingSuspended {
+                        suspended_writer: visit.number,
+                    });
+                }
+                result?;
                 return Ok(ChoiceResponse::Acknowledged);
             }
             Choice::ReserveLaunch {
@@ -2078,9 +2488,8 @@ pub(crate) async fn player_choice(
             }
             _ => None,
         };
-        let app = window.app_handle().clone();
         tokio::task::spawn_blocking(move || {
-            app.state::<NativePlayers>()
+            state
                 .preference_options(choice, picked)
                 .map(ChoiceResponse::Options)
         })
@@ -2088,7 +2497,9 @@ pub(crate) async fn player_choice(
         .context("reading player preferences")?
     }
     .await
-    .map_err(|error: anyhow::Error| error.to_string())
+    .map_err(|error: anyhow::Error| {
+        settings_version_error(&error).unwrap_or_else(|| error.to_string().into())
+    })
 }
 
 #[cfg(test)]
@@ -2221,34 +2632,181 @@ mod tests {
             (Player::Torrplay, "torrplay"),
         ] {
             let directory = tempfile::tempdir()?;
+            let preferences = Preferences {
+                player,
+                application_id: Some("no-longer-installed.desktop".into()),
+                ..Preferences::default()
+            };
+            fs::write(
+                directory.path().join("player.json"),
+                serde_json::to_vec(&preferences)?,
+            )?;
             let players = test_players(directory.path())?;
-            let mut preferences = players.preferences()?;
-            preferences.player = player;
-            preferences.application_id = Some("no-longer-installed.desktop".into());
-            assert!(players.options(&preferences).installed_configured);
-            drop(preferences);
+            assert!(
+                players
+                    .preference_options(Choice::Options, None)?
+                    .installed_configured
+            );
 
             let options = players.preference_options(Choice::ClearApplication, None)?;
             assert_eq!(options.preferences_revision, 1);
             assert!(!options.installed_configured);
             assert!(options.installed.is_none());
             assert_eq!(serde_json::to_value(options.player)?, expected);
-            let saved: serde_json::Value = serde_json::from_slice(&fs::read(&players.settings)?)?;
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&players.preferences.path)?)?;
             assert_eq!(saved["player"], expected);
             assert!(saved["application_id"].is_null());
         }
         Ok(())
     }
 
+    #[cfg(any(feature = "service-player", target_os = "macos"))]
     #[test]
-    fn defaults_the_buffer_for_existing_preferences_and_saves_the_selected_preset() -> Result<()> {
-        let old: Preferences =
-            serde_json::from_str(r#"{"player":"installed","application_id":"test.desktop"}"#)?;
-        assert_eq!(old.torrplayer_buffer, TorrPlayerBuffer::Standard);
+    fn local_and_remote_preference_edits_publish_one_snapshot() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let players = test_players(directory.path())?;
-        *players.preferences()? = old;
-        let launch_buffer = players.torrplayer_buffer.subscribe();
+        let store = &players.preferences;
+        let initial = store.snapshot();
+        store.set_remote("one".into(), Player::BuiltIn, || Ok(()))?;
+        store.update(|next| {
+            next.player = Player::Torrplay;
+            Ok(())
+        })?;
+        assert_eq!(initial.player, Player::BuiltIn);
+        assert_eq!(store.remote("one", true), (Player::BuiltIn, 2));
+        assert_eq!(store.remote("two", true), (Player::Torrplay, 2));
+        assert_eq!(store.remote("two", false), (Player::BuiltIn, 2));
+        assert!(
+            store
+                .set_remote("two".into(), Player::BuiltIn, || anyhow::bail!("stale"))
+                .is_err()
+        );
+        assert_eq!(store.remote("two", true), (Player::Torrplay, 2));
+        let reopened = PreferenceStore::open(store.path.clone())?;
+        assert_eq!(reopened.remote("one", true).0, Player::BuiltIn);
+        assert_eq!(reopened.remote("two", true).0, Player::Torrplay);
+        reopened.set_remote("three".into(), Player::BuiltIn, || Ok(()))?;
+        let updated = players.preference_options(
+            Choice::SetTorrplayerBuffer {
+                preset: TorrPlayerBuffer::Larger,
+            },
+            None,
+        )?;
+        assert_eq!(updated.preferences_revision, 3);
+        assert_eq!(store.remote("three", true), (Player::BuiltIn, 3));
+        fs::write(&store.path, b"invalid")?;
+        assert!(PreferenceStore::open(store.path.clone()).is_err());
+        assert!(
+            store
+                .set_remote("two".into(), Player::BuiltIn, || Ok(()))
+                .is_err()
+        );
+        assert_eq!(store.remote("two", true), (Player::Torrplay, 3));
+        assert_eq!(fs::read(&store.path)?, b"invalid");
+        Ok(())
+    }
+
+    #[cfg(any(feature = "service-player", target_os = "macos"))]
+    #[test]
+    fn a_blocked_writer_leaves_both_windows_on_the_last_snapshot() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let store = &players.preferences;
+        std::thread::scope(|scope| -> Result<()> {
+            let (started, ready) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let writer = scope.spawn(move || {
+                store.set_remote("one".into(), Player::Torrplay, || {
+                    started.send(())?;
+                    wait.recv_timeout(Duration::from_secs(3))?;
+                    Ok(())
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(3))?;
+            assert_eq!(store.remote("one", true), (Player::BuiltIn, 0));
+            assert_eq!(
+                players
+                    .preference_options(Choice::Options, None)?
+                    .preferences_revision,
+                0
+            );
+            release.send(())?;
+            writer.join().unwrap()?;
+            assert_eq!(store.remote("one", true), (Player::Torrplay, 1));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn player_preferences_require_version_one() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("player.json");
+        assert_eq!(Preferences::load(&path)?.format_version, 1);
+        for unsupported in [
+            r#"{"player":"built_in"}"#,
+            r#"{"format_version":0,"player":"built_in"}"#,
+            r#"{"format_version":2,"player":"built_in"}"#,
+        ] {
+            fs::write(&path, unsupported)?;
+            let error = Preferences::load(&path).err().expect("unsupported format");
+            assert_eq!(
+                settings_version_error(&error),
+                Some(serde_json::json!({"required_player_settings_version": 1}))
+            );
+            assert_eq!(fs::read_to_string(&path)?, unsupported);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_settings_on_cold_start_explain_recovery_without_rewriting() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("player.json");
+        let contents = r#"{"format_version":2}"#;
+        fs::write(&path, contents)?;
+        let error = PreferenceStore::open(path.clone())
+            .err()
+            .expect("unsupported version");
+        let warning = startup_settings_warning(&error, None).unwrap();
+        assert!(warning.contains("format version 1 for player.json"));
+        assert!(warning.contains("Quit TorrPlay and rename or delete"));
+        assert!(
+            startup_settings_warning(&error, Some("ru-RU"))
+                .unwrap()
+                .contains("версия формата 1")
+        );
+        assert_eq!(fs::read_to_string(path)?, contents);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_player_data_is_not_a_version_error() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("player.json");
+        for invalid in ["invalid", r#"{"format_version":1,"player":"unknown"}"#] {
+            fs::write(&path, invalid)?;
+            let error = Preferences::load(&path).err().expect("invalid settings");
+            assert!(settings_version_error(&error).is_none());
+            assert!(startup_settings_warning(&error, None).is_none());
+            assert_eq!(fs::read_to_string(&path)?, invalid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn defaults_the_buffer_for_version_one_preferences_and_saves_the_selected_preset() -> Result<()>
+    {
+        let initial =
+            r#"{"format_version":1,"player":"installed","application_id":"test.desktop"}"#;
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("player.json"), initial)?;
+        let players = test_players(directory.path())?;
+        assert_eq!(
+            players.preferences.snapshot().torrplayer_buffer,
+            TorrPlayerBuffer::Standard
+        );
+        let launch_buffer = players.preferences.published.subscribe();
 
         for (preset, name, revision) in [
             (TorrPlayerBuffer::Larger, "larger", 1),
@@ -2260,8 +2818,9 @@ mod tests {
                 players.preference_options(Choice::SetTorrplayerBuffer { preset }, None)?;
             assert_eq!(options.torrplayer_buffer, preset);
             assert_eq!(options.preferences_revision, revision);
-            assert_eq!(*launch_buffer.borrow(), preset);
-            let saved: Preferences = serde_json::from_slice(&fs::read(&players.settings)?)?;
+            assert_eq!(launch_buffer.borrow().torrplayer_buffer, preset);
+            let saved: Preferences = serde_json::from_slice(&fs::read(&players.preferences.path)?)?;
+            assert_eq!(saved.format_version, 1);
             assert_eq!(saved.torrplayer_buffer, preset);
             assert_eq!(saved.revision, 0);
             assert_eq!(saved.torrplayer_buffer.as_str(), name);
@@ -2299,10 +2858,10 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(
-            *players.torrplayer_buffer.borrow(),
+            players.preferences.snapshot().torrplayer_buffer,
             TorrPlayerBuffer::Larger
         );
-        let saved: Preferences = serde_json::from_slice(&fs::read(&players.settings)?)?;
+        let saved: Preferences = serde_json::from_slice(&fs::read(&players.preferences.path)?)?;
         assert_eq!(saved.torrplayer_buffer, TorrPlayerBuffer::Larger);
         Ok(())
     }
@@ -2318,29 +2877,30 @@ mod tests {
             ..Preferences::default()
         };
 
-        let result = players.change(&preferences, |_| {
-            Err(std::io::Error::other("synthetic directory sync failure"))
-        });
-        let saved: Preferences = serde_json::from_slice(&fs::read(&players.settings)?)?;
-        assert_eq!(saved.torrplayer_buffer, TorrPlayerBuffer::Largest);
-        assert!(
-            result.is_ok(),
-            "the preset was already replaced: {result:?}"
+        let result = players.preferences.commit(
+            |next| {
+                *next = preferences;
+                Ok(())
+            },
+            |_| Err(std::io::Error::other("synthetic directory sync failure")),
         );
+        let saved: Preferences = serde_json::from_slice(&fs::read(&players.preferences.path)?)?;
+        assert_eq!(saved.torrplayer_buffer, TorrPlayerBuffer::Largest);
+        assert!(result.is_ok(), "the preset was already replaced");
         Ok(())
     }
 
     fn test_players(directory: &Path) -> Result<NativePlayers> {
         let origin = Url::parse("http://127.0.0.1:12345/")?;
+        let recovery = ProgressRecovery::new(origin.clone(), directory)?;
         Ok(NativePlayers {
             capability_key: String::new(),
-            settings: directory.join("player.json"),
-            preferences: Mutex::new(Preferences::default()),
-            torrplayer_buffer: watch::Sender::new(TorrPlayerBuffer::Standard),
-            recovery: Arc::new(AsyncMutex::new(ProgressRecovery::new(
-                origin.clone(),
-                directory,
-            )?)),
+            preferences: Arc::new(PreferenceStore::open(directory.join("player.json"))?),
+            background_recovery: AsyncMutex::new(()),
+            recovery_status: Mutex::new(RecoveryStatus::Deferred),
+            journal_version: recovery.journal_version(),
+            journal_warning_shown: AtomicBool::new(false),
+            recovery: Arc::new(AsyncMutex::new(recovery)),
             origin,
             session: RwLock::new(None),
             reservations: Mutex::new(LaunchReservations::default()),
@@ -2351,8 +2911,242 @@ mod tests {
             installed_playback: Mutex::new(None),
             launch_identity: Arc::default(),
             progress_identity: ProgressIdentity::default(),
-            unconfirmed: Arc::new(AtomicBool::new(false)),
+            watch_document: AtomicU64::new(0),
+            native_unconfirmed: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    #[tokio::test]
+    async fn incompatible_journals_report_the_version_and_preserve_the_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let path = directory.path().join("player-progress.json");
+        for original in [
+            r#"{"pending":[]}"#,
+            r#"{"format_version":0}"#,
+            r#"{"format_version":2,"future_field":true}"#,
+        ] {
+            fs::write(&path, original)?;
+            players.native_unconfirmed.store(true, Ordering::Release);
+            players.recover_background("person", None).await?;
+            let options = players.preference_options(Choice::Options, None)?;
+            assert!(options.unconfirmed);
+            assert!(!options.recovery_pending);
+            assert_eq!(
+                serde_json::to_value(options)?["required_progress_version"],
+                1
+            );
+            assert_eq!(fs::read_to_string(&path)?, original);
+        }
+        fs::remove_file(path)?;
+        players.recover_background("person", None).await?;
+        let options = players.preference_options(Choice::Options, None)?;
+        assert!(!options.unconfirmed);
+        assert!(
+            serde_json::to_value(options)?
+                .get("required_progress_version")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_native_journal_read_reports_the_version_while_holding_recovery() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        fs::write(directory.path().join("player-progress.json"), b"{}")?;
+        let session = players.recovery.lock().await;
+        let key = ProgressKey {
+            profile_id: "person".into(),
+            info_hash: "a".repeat(40),
+            file_id: "file".into(),
+        };
+        let error = session.has_pending_final_save(&key).await.unwrap_err();
+        assert!(settings_version_error(&error).is_none());
+        let options = players.preference_options(Choice::Options, None)?;
+        let version = players.take_journal_warning().unwrap();
+        assert_eq!(version, 1);
+        let warning = crate::progress_recovery::journal_warning(version, None, None);
+        assert!(warning.contains("format version 1 for player-progress.json"));
+        assert!(warning.contains("Unsynced playback positions may be lost"));
+        assert!(!warning.contains("remote-player-progress"));
+        assert_eq!(players.take_journal_warning(), None);
+        assert_eq!(options.required_progress_version, Some(1));
+        assert!(options.unconfirmed && !options.recovery_pending);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_journal_read_keeps_recovery_scheduled_until_it_drains() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let path = directory.path().join("player-progress.json");
+        fs::write(&path, b"broken")?;
+        assert!(players.recover_background("person", None).await.is_err());
+        let failed = players.preference_options(Choice::Options, None)?;
+        assert!(failed.recovery_pending && failed.unconfirmed);
+        assert_eq!(failed.required_progress_version, None);
+        assert_eq!(fs::read(&path)?, b"broken");
+        fs::write(&path, br#"{"format_version":1,"pending":[]}"#)?;
+        players.recover_background("person", None).await?;
+        let drained = players.preference_options(Choice::Options, None)?;
+        assert!(!drained.recovery_pending && !drained.unconfirmed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_busy_poll_defers_the_new_profile_without_warning() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        players.recover_background("previous", None).await?;
+        assert!(
+            !players
+                .preference_options(Choice::Options, None)?
+                .recovery_pending
+        );
+        let (recovery, server) =
+            crate::progress_recovery::two_pending_files(directory.path(), false).await?;
+        *players.recovery.lock().await = recovery;
+        let old_poll = players.background_recovery.lock().await;
+        players.progress_identity.invalidate();
+        players.recover_background("person", None).await?;
+        drop(old_poll);
+        let status = || {
+            let options = players.options(&Preferences::default());
+            (options.recovery_pending, options.unconfirmed)
+        };
+        assert_eq!(status(), (true, false));
+        players.recover_background("person", None).await?;
+        assert_eq!(status(), (true, true));
+        players.recover_background("person", None).await?;
+        assert_eq!(status(), (false, false));
+        server.await??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn draining_an_empty_journal_cannot_confirm_a_lost_native_close() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let journal = directory.path().join("player-progress.json");
+        fs::create_dir(&journal)?;
+        let player = directory.path().join("player");
+        fs::write(
+            &player,
+            r#"#!/bin/sh
+read -r url
+printf '%s\n' '{"event":"position","position":17,"duration":100}' '{"event":"closed","position":31,"duration":100,"completed":false}'
+"#,
+        )?;
+        fs::set_permissions(&player, fs::Permissions::from_mode(0o700))?;
+        let origin = players.origin.clone();
+        let companion = crate::progress_recovery::start_test_companion(&player, &origin).await?;
+        let (_action, action) = watch::channel(SessionAction::Play);
+        let (_focus, focus) = mpsc::channel(1);
+        let (ready, started) = oneshot::channel();
+        let mut recovery = players.recovery.lock().await;
+        let media = recovery.native_media_url(origin.clone())?;
+        let result = companion
+            .run(
+                &mut recovery,
+                FilePlayback {
+                    key: ProgressKey {
+                        profile_id: "person".into(),
+                        info_hash: "a".repeat(40),
+                        file_id: "episode".into(),
+                    },
+                    torrent_id: "torrent".into(),
+                    credential: None,
+                    start_at: Some(17.0),
+                    series: false,
+                    title: None,
+                },
+                media,
+                EpisodeNavigation::new(
+                    EpisodeOrder::default(),
+                    origin,
+                    watch::channel("episode".into()).0,
+                ),
+                SessionControl {
+                    action,
+                    focus,
+                    ready,
+                    allow_startup_recovery: true,
+                    unconfirmed: players.native_unconfirmed.clone(),
+                    authority: players.progress_identity.authority(),
+                },
+            )
+            .await;
+        started.await??;
+        assert!(
+            result.is_err_and(|error| error.is::<crate::player_session::UnconfirmedProgress>())
+        );
+        drop(recovery);
+        fs::remove_dir(journal)?;
+        for profile in ["person", "person", "other", "person"] {
+            players.recover_background(profile, None).await?;
+            let options = players.options(&Preferences::default());
+            assert_eq!(options.unconfirmed, profile == "person");
+            assert!(!options.recovery_pending);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_clean_native_exit_does_not_cancel_outstanding_background_recovery() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let preferences = Preferences::default();
+        let session = players.recovery.lock().await;
+        players.recover_background("person", None).await?;
+        assert!(
+            !players.options(&preferences).unconfirmed,
+            "a busy player alone is not a failed save"
+        );
+        drop(session);
+
+        let (recovery, server) =
+            crate::progress_recovery::two_pending_files(directory.path(), false).await?;
+        *players.recovery.lock().await = recovery;
+        players.recover_background("person", None).await?;
+        let session = players.recovery.lock().await;
+        players.native_unconfirmed.store(false, Ordering::Release);
+        drop(session);
+        assert!(players.options(&preferences).unconfirmed);
+        players.recover_background("person", None).await?;
+        server.await??;
+        assert!(!players.options(&preferences).unconfirmed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn built_in_save_waits_only_for_background_recovery() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let background = players.background_recovery.lock().await;
+        let recovery = players.recovery.lock().await;
+        let save = players.built_in_recovery();
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            _ = &mut save => panic!("the save must wait for background recovery"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(recovery);
+        drop(background);
+        let writer = tokio::time::timeout(Duration::from_secs(1), save).await??;
+        assert!(players.recovery.try_lock().is_err());
+        drop(writer);
+
+        let _native = players.recovery.lock().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), players.built_in_recovery())
+                .await?
+                .is_err()
+        );
+        Ok(())
     }
 
     fn reserve(players: &NativePlayers, request: LaunchRequest) -> Result<Reservation> {
@@ -2388,7 +3182,10 @@ mod tests {
     async fn an_options_read_does_not_block_an_installed_player_reservation() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let players = test_players(directory.path())?;
-        players.preferences()?.application_id = Some("invented.desktop".into());
+        players.preferences.update(|next| {
+            next.application_id = Some("invented.desktop".into());
+            Ok(())
+        })?;
 
         // Hold the same session access as an overlapping options poll.
         let options_session = players.session.try_read()?;
@@ -2431,7 +3228,10 @@ mod tests {
     async fn switching_to_built_in_does_not_clear_an_overlapping_installed_launch() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let players = test_players(directory.path())?;
-        players.preferences()?.application_id = Some("invented.desktop".into());
+        players.preferences.update(|next| {
+            next.application_id = Some("invented.desktop".into());
+            Ok(())
+        })?;
         players.installed_active.store(true, Ordering::Release);
         let leader = reserve(
             &players,
@@ -2475,7 +3275,10 @@ mod tests {
         for succeeds in [true, false] {
             let directory = tempfile::tempdir()?;
             let players = test_players(directory.path())?;
-            players.preferences()?.application_id = Some("invented.desktop".into());
+            players.preferences.update(|next| {
+                next.application_id = Some("invented.desktop".into());
+                Ok(())
+            })?;
             let leader = reserve(&players, installed_request(0))?;
             let prepared = reserve(&players, installed_request(0))?;
             assert!(!leader.joined);
@@ -2536,7 +3339,10 @@ mod tests {
     async fn other_players_files_identities_and_applications_cannot_join() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let players = test_players(directory.path())?;
-        players.preferences()?.application_id = Some("invented.desktop".into());
+        players.preferences.update(|next| {
+            next.application_id = Some("invented.desktop".into());
+            Ok(())
+        })?;
         let leader = reserve(&players, installed_request(0))?;
 
         let mut other_profile = installed_request(0);
@@ -2559,7 +3365,10 @@ mod tests {
         }
 
         let follower = reserve(&players, installed_request(0))?;
-        players.preferences()?.application_id = Some("replacement.desktop".into());
+        players.preferences.update(|next| {
+            next.application_id = Some("replacement.desktop".into());
+            Ok(())
+        })?;
         assert!(matches!(
             players.reserve_launch(installed_request(0))?,
             ReserveOutcome::Busy
@@ -2580,7 +3389,10 @@ mod tests {
     async fn canceling_one_follower_does_not_cancel_the_installed_launch() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let players = test_players(directory.path())?;
-        players.preferences()?.application_id = Some("invented.desktop".into());
+        players.preferences.update(|next| {
+            next.application_id = Some("invented.desktop".into());
+            Ok(())
+        })?;
         let leader = reserve(&players, installed_request(0))?;
         let follower = reserve(&players, installed_request(0))?;
         players.launch_reservations().cancel(Some(follower.id));
@@ -2774,6 +3586,45 @@ mod tests {
         );
         repeated?;
         players.stop(SessionAction::Finish).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_deadline_keeps_the_finishing_session_available_to_join() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let players = test_players(directory.path())?;
+        let target = launch_request(0).target;
+        let (_, file) = watch::channel(target.file_id.clone());
+        let (action, finish_requested) = watch::channel(SessionAction::Play);
+        let (focus, _focus_requests) = mpsc::channel(1);
+        let (_report_ready, ready) = watch::channel(Some(true));
+        let (allow_finish, finished) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = finished.await;
+        });
+        *players.session.write().await = Some(LiveSession {
+            target,
+            file,
+            action,
+            focus,
+            ready,
+            task,
+        });
+
+        let forced = tokio::time::timeout(
+            Duration::from_secs(1),
+            players.shutdown(std::future::ready(())),
+        )
+        .await?;
+        assert!(forced.is_err());
+        assert!(*finish_requested.borrow() == SessionAction::Finish);
+        assert!(players.session.read().await.is_some());
+
+        allow_finish
+            .send(())
+            .map_err(|_| anyhow::anyhow!("finishing session was lost"))?;
+        players.shutdown(std::future::pending()).await?;
+        assert!(players.session.read().await.is_none());
         Ok(())
     }
 

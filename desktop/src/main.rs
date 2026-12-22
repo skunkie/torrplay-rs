@@ -33,6 +33,8 @@ compile_error!("native playback in the service client requires Linux or Windows"
 mod application;
 #[cfg(feature = "client")]
 mod client;
+#[cfg(any(feature = "engine", feature = "client"))]
+mod client_language;
 #[cfg(any(
     windows,
     all(target_os = "macos", any(feature = "engine", feature = "macos-help")),
@@ -84,9 +86,22 @@ mod player_session;
         feature = "engine",
         any(target_os = "linux", target_os = "macos", windows)
     ),
+    all(feature = "client", any(target_os = "linux", windows))
+))]
+mod preferences;
+#[cfg(any(
+    all(
+        feature = "engine",
+        any(target_os = "linux", target_os = "macos", windows)
+    ),
     feature = "service-player"
 ))]
 mod progress_recovery;
+#[cfg(any(
+    all(feature = "client", any(target_os = "linux", windows)),
+    all(feature = "engine", target_os = "macos")
+))]
+mod remote;
 #[cfg(feature = "service-player")]
 mod service_playback;
 #[cfg(any(feature = "engine", feature = "client"))]

@@ -5,6 +5,7 @@
 import { fireEvent, within } from "@testing-library/svelte";
 import { vi } from "vitest";
 
+import type { Schemas } from "./lib/api/http";
 import type {
   Backend,
   CacheStatistics,
@@ -355,4 +356,18 @@ export function progress(of: TorrentFile, ratio: number | "viewed"): Progress {
     updated_at: "2026-10-31T00:00:00Z",
     links: { self: "", profile: "", torrent: "", file: "", content: "" },
   };
+}
+
+export function progressSnapshot(
+  request: Request,
+  revision: string,
+  progress: Progress | null = null,
+): Response {
+  const self = new URL(request.url).pathname;
+  if (!self.endsWith("/snapshot")) throw new Error("Expected a progress snapshot");
+  return Response.json({
+    revision,
+    progress,
+    links: { self, progress: self.slice(0, -"/snapshot".length) },
+  } satisfies Schemas["FileProgressSnapshot"]);
 }

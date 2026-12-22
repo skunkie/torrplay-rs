@@ -103,9 +103,10 @@ pub struct App<E> {
     restoring: AtomicBool,
     shutting_down: AtomicBool,
     credentials: Credentials,
+    pub(crate) native_playback: Mutex<crate::native_playback::Sessions>,
     /// Serializes changes to the credentials and password checks, so one
     /// password is hashed at a time.
-    credential_writes: tokio::sync::Mutex<()>,
+    credential_writes: Arc<tokio::sync::Mutex<()>>,
     limiter: Mutex<AttemptLimiter>,
     allowed_hosts: AllowedHosts,
     clock: Clock,
@@ -225,7 +226,8 @@ impl<E: Engine> App<E> {
             restoring: AtomicBool::new(true),
             shutting_down: AtomicBool::new(false),
             credentials: Credentials::empty(),
-            credential_writes: tokio::sync::Mutex::new(()),
+            native_playback: Mutex::default(),
+            credential_writes: Arc::default(),
             limiter: Mutex::new(AttemptLimiter::default()),
             allowed_hosts: AllowedHosts::default(),
             clock: Arc::new(SystemTime::now),
@@ -374,8 +376,8 @@ impl<E: Engine> App<E> {
     }
 
     /// Takes the lane of credential changes and password checks.
-    pub(crate) async fn credential_lane(&self) -> LaneGuard<'_, ()> {
-        self.credential_writes.lock().await
+    pub(crate) async fn credential_lane(&self) -> OwnedMutexGuard<()> {
+        self.credential_writes.clone().lock_owned().await
     }
 
     pub(crate) fn limiter(&self) -> MutexGuard<'_, AttemptLimiter> {
@@ -709,6 +711,18 @@ impl<E: Engine> App<E> {
         Ok(playback)
     }
 
+    fn temporary_info_hashes(&self) -> HashSet<InfoHashV1> {
+        self.temporaries
+            .ids()
+            .into_iter()
+            .filter_map(|id| {
+                self.registry
+                    .get(id.as_str())
+                    .map(|record| record.info_hash)
+            })
+            .collect()
+    }
+
     /// Deletes the progress of temporary torrents' files last saved more
     /// than `retention` before `now`.
     async fn expire_temporary_progress(&self, now: SystemTime, retention: Duration) {
@@ -716,12 +730,27 @@ impl<E: Engine> App<E> {
             return;
         };
         if !self.viewing.has_temporary_progress_before(cutoff) {
-            return;
+            match self
+                .store
+                .has_prunable_progress_revisions(cutoff, self.temporary_info_hashes())
+                .await
+            {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "temporary progress revisions could not be checked");
+                    return;
+                }
+            }
         }
         let _lane = self.write_lane().await;
         // The store goes first, so a failed write leaves both as they were,
         // to try again on the next sweep.
-        match self.store.expire_temporary_progress(cutoff).await {
+        match self
+            .store
+            .expire_temporary_progress(cutoff, now, self.temporary_info_hashes())
+            .await
+        {
             Ok(()) => {
                 for (profile, hash, file) in self.viewing.expire_temporary_progress(cutoff) {
                     crate::titles::file_progress_changed(self, &profile, hash, &file);
@@ -1200,7 +1229,15 @@ impl<E: Engine> App<E> {
             .await
             .map_err(store_failed)?;
         self.restoring.store(true, Ordering::SeqCst);
-        self.restore_generation.fetch_add(1, Ordering::SeqCst);
+        {
+            // Admission checks the generation under this same registry lock.
+            let mut native = self
+                .native_playback
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.restore_generation.fetch_add(1, Ordering::SeqCst);
+            native.clear();
+        }
         self.inference.reset();
         for record in self.registry.list() {
             self.registry.remove(record.id.as_str());
@@ -1894,6 +1931,24 @@ mod tests {
         assert_eq!(before.observed_state(), ObservedState::Failed);
         assert_eq!(after.record.storage_mode, StorageMode::Memory);
         assert!(after.failure.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_idle_temporary_progress_sweep_does_not_acquire_the_write_lane() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let app = App::new(Arc::new(FakeEngine::with_catalog()), store);
+        let lane = app.write_lane().await;
+        let retention = Duration::from_secs(60);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(120);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            app.expire_temporary_progress(now, retention),
+        )
+        .await
+        .expect("an idle check must finish while the write lane is held");
+        drop(lane);
+        app.close_store().await.unwrap();
     }
 
     #[tokio::test]

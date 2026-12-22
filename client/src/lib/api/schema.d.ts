@@ -696,12 +696,12 @@ export interface paths {
         };
         /**
          * Read a file's progress
-         * @description Returns the profile's progress of the file, which is not-found while none was saved. It is lifecycle-conflict until metadata is available.
+         * @description Returns the profile's progress of the file, which is not-found while none was saved. For a known file and person profile with no saved progress, the response links to its progress snapshot. It is lifecycle-conflict until metadata is available.
          */
         get: operations["getFileProgress"];
         /**
          * Save a file's progress
-         * @description Replaces the profile's progress of the file. Players save it as they play. Without a precondition the last write wins. If-Match compares against the current progress before replacing it. If-None-Match: * creates progress only when the file has none. A position at or past 90% of the duration marks the file viewed and resets the position to 0, which the response shows, as docs/lifecycle.md describes. Progress needs no engine and is stored before this returns. A temporary torrent's progress is kept by its info hash for the temporary_progress_seconds setting after it was last saved. It is lifecycle-conflict until metadata is available, and always in the device profile, whose progress only the application infers.
+         * @description Replaces the profile's progress of the file. Players save it as they play. A checkpoint request compares the snapshot revision before saving and returns the committed revision. An identical checkpoint retry succeeds while that checkpoint is current and the request's HTTP preconditions still hold. The server evaluates If-Match and If-None-Match before checking for an identical retry. A final checkpoint may also name one preceding checkpoint from the same baseline, so it can commit if that checkpoint just won. A different current revision receives 409. A native playback credential requires a checkpoint request. For an ordinary ProgressUpdate without HTTP preconditions, the last write wins. If-Match compares against the current progress before replacing it. If-None-Match: * creates progress only when the file has none. A position at or past 90% of the duration marks the file viewed and resets the position to 0, which the response shows, as docs/lifecycle.md describes. Progress needs no engine and is stored before this returns. A temporary torrent's progress is kept by its info hash for the temporary_progress_seconds setting after it was last saved. It is lifecycle-conflict until metadata is available, and always in the device profile, whose progress only the application infers.
          */
         put: operations["setFileProgress"];
         post?: never;
@@ -715,7 +715,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/write-permit": {
+    "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/snapshot": {
         parameters: {
             query?: never;
             header?: never;
@@ -738,13 +738,13 @@ export interface paths {
             };
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
-         * Issue a single-use permit for a file progress save
-         * @description Invalidates the previous permit and returns current progress and its revision in one operation. A save made with a permit consumes the permit and sets the revision to that permit's ID. Other progress changes, including expiration of temporary progress, invalidate the permit and assign a new revision. Recovery after an uncertain response issues a new permit and compares the revision to the old permit ID and to the revision seen when that permit was issued. An equal old permit ID confirms the save. An equal original revision means the save did not commit and the client may retry with the new permit. A different revision supersedes the save. Permit state belongs to the profile, info hash, and file ID across temporary re-adds and promotion. Temporary state follows progress retention. Only person profiles can issue permits.
+         * Read file progress and its write revision
+         * @description Reads a person profile's committed progress and write revision in one snapshot. A file without progress has a revision and a null progress value. Follow its progress link to submit checkpoints using the returned revision. Reading a snapshot leaves progress unchanged.
          */
-        post: operations["issueProgressWritePermit"];
+        get: operations["getFileProgressSnapshot"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1064,7 +1064,7 @@ export interface paths {
         get: operations["getPassword"];
         /**
          * Set or change the password
-         * @description Sets the password, which turns authentication on, or changes it. While no password is set, a client on a local network may set one, as it may use every operation, and clients elsewhere are forbidden. Changing it needs an access token, as every request then does, and the current password. Access tokens keep working across a change unless the request revokes them. The password is stored only as an Argon2id hash before this returns, and no operation returns it.
+         * @description Sets the password, which turns authentication on, or changes it. While no password is set, only a client on a local network may set one. Changing it needs an api access token and the current password. Access tokens keep working across a change unless the request revokes them. The password is stored only as an Argon2id hash before this returns, and no operation returns it.
          */
         put: operations["setPassword"];
         post?: never;
@@ -1127,6 +1127,70 @@ export interface paths {
          * @description Revokes the access token durably, with every playback token it issued. A client may revoke the token it sends, which signs it out.
          */
         delete: operations["deleteAccessToken"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-playback-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Issue a single-use grant for a desktop player handoff
+         * @description Authorizes one selected video and person profile for exchange with this service. A browser with an API access token can request a grant without resubmitting the password. A passwordless service uses its existing local-network access policy. The grant expires after 30 seconds, can only be exchanged once, and is invalidated when the issuing authorization ends. Send it only to the desktop playback bridge. The service holds up to 512 unexpired, unused grants. When full, it returns 503. Retry after a grant expires or is exchanged.
+         */
+        post: operations["createNativePlaybackGrant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-playback-sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange a grant for a scoped desktop playback credential
+         * @description The service holds up to 512 active native playback sessions. When full, it returns 503 without consuming the grant. Retry while the grant is valid after a session ends. Otherwise the service consumes the grant and rechecks its issuer, person profile and video. A grant whose target is no longer valid receives 401. The resulting bearer credential expires at the earlier of issuer expiry and twelve hours after exchange. Its scope covers the authorized torrent's metadata, video content, preloads, and the selected person profile's progress and snapshots for that torrent. It also authorizes checking or ending this session. It cannot be used in URLs or to issue credentials. Issuer revocation, a password change, a backup restore, or a restart invalidates the session. A canceled handoff must discard the credential and attempt to end its session.
+         */
+        post: operations["exchangeNativePlaybackGrant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-playback-sessions/current": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Check the desktop playback credential's authorization
+         * @description Requires the native playback bearer credential. This check is safe and does not extend the credential's lifetime.
+         */
+        get: operations["checkNativePlaybackSession"];
+        put?: never;
+        post?: never;
+        /**
+         * End the desktop playback session
+         * @description Revokes the native playback bearer credential sent with this request.
+         */
+        delete: operations["endNativePlaybackSession"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1304,6 +1368,18 @@ export interface components {
                  * @example /api/v1/playback-tokens
                  */
                 playback_tokens: string;
+                /**
+                 * Format: uri-reference
+                 * @description Where the web client requests a native playback grant.
+                 * @example /api/v1/native-playback-grants
+                 */
+                native_playback_grants: string;
+                /**
+                 * Format: uri-reference
+                 * @description Where the desktop exchanges a grant for a native playback session.
+                 * @example /api/v1/native-playback-sessions
+                 */
+                native_playback_sessions: string;
                 /**
                  * Format: uri-reference
                  * @description The OpenAPI document, under its RFC 8631 relation name.
@@ -3615,6 +3691,11 @@ export interface components {
              * @example 2026-10-19T20:15:00Z
              */
             readonly updated_at: string;
+            /**
+             * @description The committed revision, returned for a file progress checkpoint.
+             * @example 3fd20cfbe76a49c0a2a5ade27fe9f69c
+             */
+            readonly revision?: string;
             /** @description Links from a file's progress. */
             readonly links: {
                 /**
@@ -3623,6 +3704,12 @@ export interface components {
                  * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
                  */
                 self: string;
+                /**
+                 * Format: uri-reference
+                 * @description The current progress snapshot and write revision. Omitted for device profiles.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                 */
+                snapshot?: string;
                 /**
                  * Format: uri-reference
                  * @description The profile the progress belongs to.
@@ -3649,14 +3736,43 @@ export interface components {
                 content: string;
             };
         };
-        /** @description A single-use progress write permit and a snapshot for recovering a prior save. */
-        ProgressWritePermit: {
-            /** @example 90c04bfe73814e9f87dccd528cd1bbdd */
-            permit: string;
+        /** @description A committed progress record and its write revision. */
+        FileProgressSnapshot: {
             /** @example 3fd20cfbe76a49c0a2a5ade27fe9f69c */
             revision: string;
             /** @example null */
             progress: components["schemas"]["Progress"] | null;
+            /** @description Links for the current progress snapshot. */
+            links: {
+                /**
+                 * Format: uri-reference
+                 * @description The current progress snapshot.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                 */
+                self: string;
+                /**
+                 * Format: uri-reference
+                 * @description The file progress resource.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                progress: string;
+            };
+        };
+        /** @description A checkpoint and the file revision it was based on. */
+        ProgressCheckpointRequest: {
+            /** @example 3fd20cfbe76a49c0a2a5ade27fe9f69c */
+            expected_revision: string;
+            /**
+             * @description A fresh random ID for each distinct checkpoint. Reuse it only to retry an identical request.
+             * @example 90c04bfe73814e9f87dccd528cd1bbdd
+             */
+            checkpoint_id: string;
+            progress: components["schemas"]["ProgressUpdate"];
+            /** @description The immediately preceding checkpoint from the same baseline, if its outcome is unknown. */
+            after?: {
+                checkpoint_id: string;
+                progress: components["schemas"]["ProgressUpdate"];
+            };
         };
         /** @description Playback progress values to save for a file or title. The position must not exceed the duration. */
         ProgressUpdate: {
@@ -3997,7 +4113,7 @@ export interface components {
             revoke_access_tokens: boolean;
         };
         /**
-         * @description What an access token allows. An api token allows every operation. A playback token allows only reading torrents' file content and posters and profiles' avatars, and may travel in a URL's token query parameter. A metrics token allows only reading the metrics, the system resource, and the application's and the piece cache's statistics, for a monitoring scraper; it travels only as a bearer token.
+         * @description What an access token allows. An api token allows all operations except checking and ending a native playback session. A playback token allows only reading torrent file content, posters, profile avatars, and Stremio addon resources. It may travel in a URL's token query parameter or in a Stremio path. A metrics token allows only reading the metrics, the system resource, and the application's and the piece cache's statistics, for a monitoring scraper; it travels only as a bearer token.
          * @example api
          * @enum {string}
          */
@@ -4102,6 +4218,61 @@ export interface components {
                 next?: string;
             };
         };
+        /** @description The torrent, video file, and person profile selected for a desktop handoff. */
+        NativePlaybackTarget: {
+            /**
+             * @description The torrent containing the selected video.
+             * @example trr_7ndq4m2kzb6hxw3rjpt5yc4ula
+             */
+            torrent_id: string;
+            /**
+             * @description The selected video file.
+             * @example fil_xfuperelxpqq4qhvgmtq62qwv4
+             */
+            file_id: string;
+            /**
+             * @description The person profile whose progress the desktop player uses.
+             * @example prf_3kq7xw2mzb6hnd4rjpt5yc4ula
+             */
+            profile_id: string;
+        };
+        /** @description The single-use grant the web session passes to the desktop playback bridge. */
+        NativePlaybackGrant: {
+            /**
+             * @description Opaque single-use handoff secret.
+             * @example tpg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+             */
+            grant: string;
+        };
+        /** @description A request to exchange a handoff grant for a desktop playback session. */
+        NativePlaybackExchange: {
+            /**
+             * @description The single-use grant for the selected video and person profile.
+             * @example tpg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+             */
+            grant: string;
+        };
+        /** @description A scoped desktop playback credential and its authorization details. */
+        NativePlaybackSession: {
+            /**
+             * @description Bearer credential scoped to this desktop playback session.
+             * @example tpn_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba
+             */
+            token: string;
+            target: components["schemas"]["NativePlaybackTarget"];
+            /**
+             * @description ID of the web sign-in that issued the grant, or null when no password is configured.
+             * @example null
+             * @example atk_aaaaaaaaaaaaaaaaaaaaaaaaaa
+             */
+            issuer_access_token_id: string | null;
+            /**
+             * Format: date-time
+             * @description When the playback credential expires, in UTC.
+             * @example 2026-10-20T08:15:00Z
+             */
+            expires_at: string;
+        };
         /** @description The scope and lifetime of a playback token to issue. */
         PlaybackTokenCreation: {
             /**
@@ -4148,6 +4319,29 @@ export interface components {
         };
     };
     responses: {
+        /** @description The required credential or single-use grant is missing, expired, consumed, or revoked. */
+        Unauthorized: {
+            headers: {
+                /**
+                 * @description Bearer challenge for the required credential.
+                 * @example Bearer realm="TorrPlay"
+                 */
+                "WWW-Authenticate": string;
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description The caller is outside the service's access policy or the credential lacks the required scope. */
+        Forbidden: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
         /** @description The representation matches the ETag the client holds. */
         NotModified: {
             headers: {
@@ -4258,6 +4452,16 @@ export interface components {
             };
             content: {
                 "application/json": components["schemas"]["TitleEstimateState"];
+            };
+        };
+        /** @description The committed file progress and its write revision. */
+        FileProgressSnapshot: {
+            headers: {
+                "Cache-Control": components["headers"]["NoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["FileProgressSnapshot"];
             };
         };
         /** @description The progress does not satisfy the write precondition. */
@@ -4438,7 +4642,7 @@ export interface components {
                 "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description The torrent engine cannot serve the request right now, or, after a start, the stored torrents are still being restored. */
+        /** @description The torrent engine cannot serve the request right now, stored torrents are still being restored, or the native playback grant or session limit has been reached. */
         EngineUnavailable: {
             headers: {
                 "Retry-After": components["headers"]["RetryAfter"];
@@ -4597,11 +4801,6 @@ export interface components {
          * @example "set-2"
          */
         SettingsIfMatch: string;
-        /**
-         * @description A single-use ID from issueProgressWritePermit. A used, superseded, expired, or differently scoped permit receives 412. Omitting this header saves progress normally and invalidates any outstanding permit for the file.
-         * @example 90c04bfe73814e9f87dccd528cd1bbdd
-         */
-        ProgressWritePermit: string;
         /**
          * @description A strong ETag returned by reading file progress, a list of those tags, or * to require existing progress. A failed condition receives 412.
          * @example "progress-5f1c0a9e2b7d4c3a8e6f1b2d"
@@ -6503,7 +6702,20 @@ export interface operations {
                 };
             };
             304: components["responses"]["NotModified"];
-            404: components["responses"]["NotFound"];
+            /** @description The file, profile, or saved progress was not found. */
+            404: {
+                headers: {
+                    /**
+                     * @description On a known file and person profile with no saved progress, links to the snapshot with the relation tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot.
+                     * @example </api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot>; rel="tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot"
+                     */
+                    Link?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             409: components["responses"]["LifecycleConflict"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
@@ -6523,11 +6735,6 @@ export interface operations {
                  * @example *
                  */
                 "If-None-Match"?: components["parameters"]["ProgressIfNoneMatch"];
-                /**
-                 * @description A single-use ID from issueProgressWritePermit. A used, superseded, expired, or differently scoped permit receives 412. Omitting this header saves progress normally and invalidates any outstanding permit for the file.
-                 * @example 90c04bfe73814e9f87dccd528cd1bbdd
-                 */
-                "Progress-Write-Permit"?: components["parameters"]["ProgressWritePermit"];
             };
             path: {
                 /**
@@ -6551,7 +6758,7 @@ export interface operations {
         /** @description The position, duration, and viewed mark, in a JSON body of at most 16384 bytes. Larger bodies are content-too-large, and a body that does not arrive within 30 seconds is request-timeout. */
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ProgressUpdate"];
+                "application/json": components["schemas"]["ProgressUpdate"] | components["schemas"]["ProgressCheckpointRequest"];
             };
         };
         responses: {
@@ -6575,9 +6782,18 @@ export interface operations {
                 };
             };
             400: components["responses"]["MalformedRequest"];
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["RequestTimeout"];
-            409: components["responses"]["LifecycleConflict"];
+            /** @description The checkpoint revision is stale or progress is unavailable for this file or profile. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             412: components["responses"]["ProgressPreconditionFailed"];
             413: components["responses"]["ContentTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
@@ -6624,7 +6840,7 @@ export interface operations {
             503: components["responses"]["EngineUnavailable"];
         };
     };
-    issueProgressWritePermit: {
+    getFileProgressSnapshot: {
         parameters: {
             query?: never;
             header?: never;
@@ -6649,16 +6865,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The single-use permit and the current progress snapshot. */
-            200: {
-                headers: {
-                    "Cache-Control": components["headers"]["NoStore"];
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProgressWritePermit"];
-                };
-            };
+            200: components["responses"]["FileProgressSnapshot"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["LifecycleConflict"];
             500: components["responses"]["InternalError"];
@@ -7561,6 +7768,122 @@ export interface operations {
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    createNativePlaybackGrant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description The video and person profile selected in the web session. */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NativePlaybackTarget"];
+            };
+        };
+        responses: {
+            /** @description The handoff grant. The response must not be cached. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativePlaybackGrant"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["RequestTimeout"];
+            409: components["responses"]["LifecycleConflict"];
+            413: components["responses"]["ContentTooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
+            422: components["responses"]["ValidationFailed"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    exchangeNativePlaybackGrant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description The single-use grant issued for this playback handoff. */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NativePlaybackExchange"];
+            };
+        };
+        responses: {
+            /** @description The desktop playback session and its scoped bearer credential. */
+            201: {
+                headers: {
+                    Location: components["headers"]["Location"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativePlaybackSession"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            408: components["responses"]["RequestTimeout"];
+            413: components["responses"]["ContentTooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
+            422: components["responses"]["ValidationFailed"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["EngineUnavailable"];
+        };
+    };
+    checkNativePlaybackSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The desktop playback session is authorized. */
+            204: {
+                headers: {
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    endNativePlaybackSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The native playback credential was revoked. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
         };
     };
     createPlaybackToken: {

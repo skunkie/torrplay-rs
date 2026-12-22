@@ -17,10 +17,11 @@ SPDX-License-Identifier: MIT
   import SelectField from "./SelectField.svelte";
 
   let busy = $state(false);
-  let failed = $state(false);
+  let failure = $state<"generic" | number>();
   let chooseApplication = $state<HTMLButtonElement>();
   const options = $derived(playerChoice.options);
   const players = $derived(availablePlayers());
+  const warning = $derived(options?.required_player_settings_version ?? failure);
   const bufferPresets = [
     { value: "standard", seconds: 5, mebibytes: 64 },
     { value: "larger", seconds: 10, mebibytes: 96 },
@@ -34,16 +35,24 @@ SPDX-License-Identifier: MIT
         ? document.activeElement
         : undefined;
     busy = true;
-    failed = false;
+    failure = undefined;
     try {
       await updateChoice(choice);
-    } catch {
-      failed = true;
+    } catch (error) {
+      failure =
+        error &&
+        typeof error === "object" &&
+        "required_player_settings_version" in error &&
+        typeof error.required_player_settings_version === "number"
+          ? error.required_player_settings_version
+          : "generic";
     } finally {
       busy = false;
     }
     const focusTarget =
-      choice.action === "clear_application" && !failed ? chooseApplication : bufferTrigger;
+      choice.action === "clear_application" && failure === undefined
+        ? chooseApplication
+        : bufferTrigger;
     if (focusTarget) {
       await tick();
       if (document.activeElement === document.body) focusTarget.focus({ preventScroll: true });
@@ -78,68 +87,74 @@ SPDX-License-Identifier: MIT
             : []),
           ...players.map((value) => ({ value, label: playerLabel(value) })),
         ]}
-        disabled={busy}
+        disabled={busy || options.required_player_settings_version !== undefined}
         onchange={(player) => update({ action: "set", player })}
       />
     </div>
-    <div class="flex flex-wrap items-center gap-2">
-      <button
-        type="button"
-        class="btn btn-secondary"
-        bind:this={chooseApplication}
-        disabled={busy}
-        onclick={() => update({ action: "pick_application" })}
-      >
-        {t().playerChoice.chooseApplication}
-      </button>
-      {#if options.installed}
-        <span class="min-w-0 text-meta wrap-break-word text-text-muted">{options.installed}</span>
-      {/if}
-      {#if options.installed_configured}
+    {#if !playerChoice.remote}
+      <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
           class="btn btn-secondary"
+          bind:this={chooseApplication}
           disabled={busy}
-          onclick={() => update({ action: "clear_application" })}
+          onclick={() => update({ action: "pick_application" })}
         >
-          {t().playerChoice.removeApplication}
+          {t().playerChoice.chooseApplication}
         </button>
-      {/if}
-    </div>
-    {#if options.torrplay}
-      <details>
-        <summary class="w-fit cursor-pointer py-2 text-sm font-semibold">
-          {t().playerChoice.advanced}
-        </summary>
-        <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
-          <div class="flex min-w-0 flex-col gap-1">
-            <label for="torrplayer-buffer" class="font-semibold">{t().playerChoice.buffer}</label>
-            <p id="torrplayer-buffer-hint" class="text-meta text-text-muted">
-              {t().playerChoice.bufferHint}
-            </p>
-          </div>
-          <SelectField
-            id="torrplayer-buffer"
-            label={t().playerChoice.buffer}
-            describedBy="torrplayer-buffer-hint"
-            class="field max-w-full self-start"
-            value={options.torrplayer_buffer}
-            options={bufferPresets.map(({ value, seconds, mebibytes }) => ({
-              value,
-              label: t().playerChoice.bufferPreset(
-                t().playerChoice.bufferPresets[value],
-                formatDuration(seconds),
-                formatBytes(mebibytes * 1024 ** 2),
-              ),
-            }))}
+        {#if options.installed}
+          <span class="min-w-0 text-meta wrap-break-word text-text-muted">{options.installed}</span>
+        {/if}
+        {#if options.installed_configured}
+          <button
+            type="button"
+            class="btn btn-secondary"
             disabled={busy}
-            onchange={(preset) => update({ action: "set_torrplayer_buffer", preset })}
-          />
-        </div>
-      </details>
+            onclick={() => update({ action: "clear_application" })}
+          >
+            {t().playerChoice.removeApplication}
+          </button>
+        {/if}
+      </div>
+      {#if options.torrplay}
+        <details>
+          <summary class="w-fit cursor-pointer py-2 text-sm font-semibold">
+            {t().playerChoice.advanced}
+          </summary>
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
+            <div class="flex min-w-0 flex-col gap-1">
+              <label for="torrplayer-buffer" class="font-semibold">{t().playerChoice.buffer}</label>
+              <p id="torrplayer-buffer-hint" class="text-meta text-text-muted">
+                {t().playerChoice.bufferHint}
+              </p>
+            </div>
+            <SelectField
+              id="torrplayer-buffer"
+              label={t().playerChoice.buffer}
+              describedBy="torrplayer-buffer-hint"
+              class="field max-w-full self-start"
+              value={options.torrplayer_buffer}
+              options={bufferPresets.map(({ value, seconds, mebibytes }) => ({
+                value,
+                label: t().playerChoice.bufferPreset(
+                  t().playerChoice.bufferPresets[value],
+                  formatDuration(seconds),
+                  formatBytes(mebibytes * 1024 ** 2),
+                ),
+              }))}
+              disabled={busy}
+              onchange={(preset) => update({ action: "set_torrplayer_buffer", preset })}
+            />
+          </div>
+        </details>
+      {/if}
     {/if}
-    {#if failed}
-      <p role="alert" class="alert text-arriving-text">{t().playerChoice.settingsFailed}</p>
+    {#if warning !== undefined}
+      <p role="alert" class="alert text-arriving-text">
+        {warning === "generic"
+          ? t().playerChoice.settingsFailed
+          : t().playerChoice.settingsVersion(warning)}
+      </p>
     {/if}
   </section>
 {/if}

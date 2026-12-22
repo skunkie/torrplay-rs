@@ -300,12 +300,20 @@ def check_man(directory, distribution, version, cli, client):
         check_man_header(roff, name, version)
         check_names(man_terms(roff), names, f"{distribution} {name}")
         pages[name] = " ".join(man_text(roff).split())
+    check_connection_menu(pages["torrplay-client.1"], "en")
     service = pages["torrplay.1"]
     settings = pages["torrplay.env.5"]
     if distribution == "debian":
         assert "sudo ufw allow torrplay" in service and "file when it is purged" in settings
     else:
         check_fedora_man_content(service, settings)
+
+
+def check_connection_menu(text, language):
+    window, action = (("локального окна", "Подключиться к серверу") if language == "ru"
+                      else ("local window", "Connect to Server"))
+    if not re.search(rf"{window}[^.]*{action}", text):
+        raise ValueError(f"{language}: explain where to connect from the local window")
 
 
 def check_html_file(path, title, label, version, sections, language):
@@ -370,6 +378,8 @@ def check_html(directory, target, title, label, sections, names, version, *, ove
     for path in ("help/index.html", "help/ru/index.html"):
         assert (first / path).read_bytes() == (second / path).read_bytes(), (target, path)
     for page, parsed in check_html_pair(first / "help/index.html", title, label, version, sections):
+        if edition in {"client", "service"}:
+            check_connection_menu(" ".join(page.split()), parsed.language)
         if edition == "application" or platform != "linux":
             settings_links = {"allowed-hosts", "download-directory", "listen-address", "log-format"}
             assert settings_links <= parsed.body_links, f"{target}: missing setting cross-links"

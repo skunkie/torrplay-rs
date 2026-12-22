@@ -37,6 +37,50 @@ pub enum Request {
     OtherFile(PathBuf),
 }
 
+// Bound forwarded work even while the last window is draining a player.
+// Charge each argument separately so lists of empty strings also cost space.
+#[cfg(any(
+    all(
+        feature = "client",
+        any(target_os = "linux", feature = "service-player")
+    ),
+    all(feature = "engine", target_os = "macos")
+))]
+pub(crate) mod launches {
+    use super::Request;
+    pub(crate) const MAX_COUNT: usize = 8192;
+    pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    pub(crate) fn request_bytes(requests: &[Request]) -> usize {
+        requests
+            .iter()
+            .map(|request| {
+                32 + match request {
+                    Request::File(path) | Request::OtherFile(path) => path.as_os_str().len(),
+                    Request::Magnet(uri) => uri.len(),
+                }
+            })
+            .sum()
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct Budget {
+        count: usize,
+        bytes: usize,
+    }
+
+    impl Budget {
+        pub(crate) fn admit(&mut self, bytes: usize) -> bool {
+            if self.count >= MAX_COUNT || bytes > MAX_BYTES - self.bytes {
+                return false;
+            }
+            self.bytes += bytes;
+            self.count += 1;
+            true
+        }
+    }
+}
+
 /// The options in `usage`, a usage text, that take a value as the next argument, so
 /// that a value ending in `.torrent` stays with its option.
 #[cfg(feature = "engine")]

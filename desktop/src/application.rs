@@ -11,12 +11,21 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 
 use anyhow::{Context, anyhow};
+#[cfg(not(target_os = "macos"))]
+use tauri::RunEvent;
+#[cfg(any(not(target_os = "macos"), test))]
+use tauri::WebviewWindow;
 #[cfg(target_os = "macos")]
 use tauri::menu::{HELP_SUBMENU_ID, Menu, MenuItem};
-use tauri::{AppHandle, Manager, RunEvent, WebviewWindow};
+use tauri::{AppHandle, Manager};
+#[cfg(not(target_os = "macos"))]
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tokio::sync::oneshot;
 use torrplay::{Command, Config, EngineDidNotStart, LogFormat};
+
+#[cfg(target_os = "macos")]
+#[path = "application_macos.rs"]
+mod macos;
 
 #[cfg(target_os = "macos")]
 use crate::help;
@@ -82,9 +91,13 @@ fn serve(
                     {
                         // Native Quit can wait for this server thread on the
                         // main thread. Queue the UI work and never wait for it.
+                        macos::remember_origin(&opener, own.clone());
                         let application = opener.clone();
                         opener.run_on_main_thread(move || {
                             if application.state::<Shell>().stage() != Stage::Stopping
+                                && application
+                                    .get_webview_window(window::MAIN_WINDOW)
+                                    .is_none()
                                 && let Err(error) = window::open_window(&application, own)
                             {
                                 window_failed(&application, error);
@@ -107,8 +120,7 @@ fn serve(
                     profiler_stop.cancel();
                     stopping.state::<Shell>().advance(Stage::Stopping);
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                    if let Some(players) =
-                        stopping.try_state::<crate::player_choice::NativePlayers>()
+                    if let Some(players) = crate::player_choice::NativePlayers::current(&stopping)
                         && let Err(error) = players
                             .shutdown(async {
                                 let _ = force_player_wait.wait_for(|forced| *forced).await;
@@ -187,13 +199,13 @@ fn failure_notice(stage: Stage, error: &anyhow::Error) -> Option<Notice> {
 const HELP_ITEM_ID: &str = "torrplay-offline-help";
 
 #[cfg(target_os = "macos")]
-fn macos_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+pub(crate) fn macos_menu_base(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::default(app)?;
     if help::macos_help_candidate().is_some()
         && let Some(entry) = menu.get(HELP_SUBMENU_ID)
         && let Some(submenu) = entry.as_submenu()
     {
-        let (title, label) = help::help_labels(sys_locale::get_locale().as_deref());
+        let (title, label) = help::help_labels(window::locale().as_deref());
         submenu.set_text(title)?;
         submenu.append(&MenuItem::with_id(
             app,
@@ -207,9 +219,23 @@ fn macos_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn refresh_help_menu(app: &AppHandle) {
+    if let Some(menu) = app.menu()
+        && let Some(entry) = menu.get(HELP_SUBMENU_ID)
+        && let Some(submenu) = entry.as_submenu()
+        && let Some(entry) = submenu.get(HELP_ITEM_ID)
+        && let Some(item) = entry.as_menuitem()
+    {
+        let (title, label) = help::help_labels(window::locale().as_deref());
+        let _ = submenu.set_text(title);
+        let _ = item.set_text(label);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn help_location() -> Option<String> {
     let path = help::bundled_help()?;
-    let (_, label) = help::help_labels(sys_locale::get_locale().as_deref());
+    let (_, label) = help::help_labels(window::locale().as_deref());
     Some(format!("{label}: {}", path.display()))
 }
 
@@ -224,13 +250,10 @@ fn report_startup_error(error: impl std::fmt::Display, usage: bool) {
     }
 }
 
-/// Logs why the application is ending and, with a `notice`, says so in a dialog, since
-/// nothing shows standard error to someone who opened it from a menu. The window goes
-/// first, since its server has gone and it would only show a blank page behind this.
-fn report_failure(app: &AppHandle, error: &anyhow::Error, notice: Option<Notice>) {
+fn log_failure(error: &anyhow::Error, _notice: Option<Notice>) -> String {
     let message = format!("{error:#}");
     #[cfg(target_os = "macos")]
-    let message = if notice == Some(Notice::CouldNotStart)
+    let message = if _notice == Some(Notice::CouldNotStart)
         && let Some(location) = help_location()
     {
         format!("{message}\n\n{location}")
@@ -239,6 +262,13 @@ fn report_failure(app: &AppHandle, error: &anyhow::Error, notice: Option<Notice>
     };
     tracing::error!(error = %message, "torrplay failed");
     eprintln!("torrplay-desktop: {message}");
+    message
+}
+
+/// Reports a failure after hiding the window whose service has stopped.
+#[cfg(not(target_os = "macos"))]
+fn report_failure(app: &AppHandle, error: &anyhow::Error, notice: Option<Notice>) {
+    let message = log_failure(error, notice);
     if let Some(notice) = notice {
         if let Some(window) = app.get_webview_window(window::MAIN_WINDOW)
             && let Err(error) = window.hide()
@@ -247,10 +277,7 @@ fn report_failure(app: &AppHandle, error: &anyhow::Error, notice: Option<Notice>
         }
         app.dialog()
             .message(message)
-            .title(window::notice_text(
-                notice,
-                sys_locale::get_locale().as_deref(),
-            ))
+            .title(window::notice_text(notice, window::locale().as_deref()))
             .kind(MessageDialogKind::Error)
             .blocking_show();
     }
@@ -263,22 +290,36 @@ struct Shell {
     stage: Mutex<Stage>,
     /// What someone asked to open by launching the application again while it was
     /// stopping, once there was such a launch: a new run opens it.
+    #[cfg(any(not(target_os = "macos"), test))]
     relaunch: Mutex<Option<Vec<Request>>>,
     /// This run's options, which a new run keeps.
+    #[cfg(any(not(target_os = "macos"), test))]
     options: Vec<String>,
     /// Why the window could not open.
     window_failure: Mutex<Option<anyhow::Error>>,
 }
 
 impl Shell {
-    fn new(stop: oneshot::Sender<()>, options: Vec<String>) -> Self {
+    fn new(stop: oneshot::Sender<()>, _options: Vec<String>) -> Self {
         Self {
             stop: Mutex::new(Some(stop)),
             stage: Mutex::new(Stage::Starting),
+            #[cfg(any(not(target_os = "macos"), test))]
             relaunch: Mutex::new(None),
-            options,
+            #[cfg(any(not(target_os = "macos"), test))]
+            options: _options,
             window_failure: Mutex::new(None),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_start(&self, stop: oneshot::Sender<()>) -> bool {
+        let (Ok(mut stage), Ok(mut sender)) = (self.stage.lock(), self.stop.lock()) else {
+            return false;
+        };
+        *stage = Stage::Starting;
+        *sender = Some(stop);
+        true
     }
 
     /// Stops the server, if that has not been asked already.
@@ -313,6 +354,7 @@ impl Shell {
     /// What a second launch does, returning what to open now: while this process is
     /// stopping, a new run starts when it has, whatever window it still shows, and opens
     /// `requests`. Otherwise the window comes forward, or is on its way.
+    #[cfg(any(not(target_os = "macos"), test))]
     fn second_launch(&self, window: Option<WebviewWindow>, requests: Vec<Request>) -> Vec<Request> {
         if self.stage() == Stage::Stopping {
             if let Ok(mut relaunch) = self.relaunch.lock() {
@@ -327,6 +369,7 @@ impl Shell {
     }
 
     /// The command line of a new run, if a launch asked for one.
+    #[cfg(any(not(target_os = "macos"), test))]
     fn relaunch_arguments(&self) -> Option<Vec<std::ffi::OsString>> {
         let requests = self.relaunch.lock().ok()?.take()?;
         let program = std::env::args_os().next().unwrap_or_default();
@@ -402,21 +445,39 @@ fn with_startup_settings(
 
 /// The application's entry point.
 pub fn main() -> ExitCode {
-    #[cfg(feature = "heap-profiling")]
-    let profiler = {
-        let settings = torrplay::ProfilerSettings::from_environment();
-        settings.enable_startup_sampling();
-        settings
-    };
-    let listen_variable = std::env::var_os(torrplay::LISTEN_VARIABLE)
-        .map(|value| value.to_string_lossy().into_owned());
+    #[cfg(target_os = "macos")]
+    {
+        macos::main()
+    }
+    #[cfg(not(target_os = "macos"))]
+    local_main()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn local_main() -> ExitCode {
     let directory = std::env::current_dir().unwrap_or_default();
     let (options, requests) = opening::split_arguments(
         std::env::args().skip(1),
         &directory,
         &opening::options_with_values(torrplay::USAGE),
     );
-    let mut config = match torrplay::parse_args(options.clone(), listen_variable) {
+    let config = match local_config(options.clone()) {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
+    match run(config, options, requests) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            report_startup_error(format_args!("{error:#}"), false);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn local_config(options: Vec<String>) -> Result<Config, ExitCode> {
+    let listen_variable = std::env::var_os(torrplay::LISTEN_VARIABLE)
+        .map(|value| value.to_string_lossy().into_owned());
+    let mut config = match torrplay::parse_args(options, listen_variable) {
         Ok(Command::Run(config)) => config,
         Ok(Command::Help) => {
             println!(
@@ -428,35 +489,42 @@ pub fn main() -> ExitCode {
             print!("{}", torrplay::USAGE);
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             println!("\nDesktop option:\n{}", crate::help_viewer::USAGE_OPTION);
-            return ExitCode::SUCCESS;
+            #[cfg(target_os = "macos")]
+            println!(
+                "  --server ORIGIN  Connect to a remote TorrPlay server\n  --allow-lan-http  Remember approval for the private HTTP origin"
+            );
+            #[cfg(target_os = "macos")]
+            crate::remote::print_cli_disclosure();
+            return Err(ExitCode::SUCCESS);
         }
         Ok(Command::Version) => {
             println!("torrplay-desktop {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+            return Err(ExitCode::SUCCESS);
         }
         Ok(_) => {
             eprintln!("torrplay-desktop: only the `torrplay` executable has this command");
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
         Err(error) => {
             report_startup_error(error, true);
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
     #[cfg(feature = "heap-profiling")]
     {
-        config.profiler = profiler;
+        config.profiler = torrplay::ProfilerSettings::from_environment();
+        config.profiler.enable_startup_sampling();
     }
     if let Some(value) = std::env::var_os(torrplay::ALLOWED_HOSTS_VARIABLE)
         && let Err(error) = config.add_allowed_hosts(&value.to_string_lossy())
     {
         report_startup_error(error, true);
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
     let download_dir_variable = std::env::var_os(torrplay::DOWNLOAD_DIR_VARIABLE);
     if let Err(error) = config.apply_download_dir_variable(download_dir_variable) {
         report_startup_error(format_args!("{error:#}"), true);
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
     if let Some(value) = std::env::var_os(torrplay::LOG_FORMAT_VARIABLE) {
         match torrplay::log_format(
@@ -467,23 +535,16 @@ pub fn main() -> ExitCode {
             Ok(format) => config.log_format = Some(format),
             Err(error) => {
                 report_startup_error(error, true);
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
         }
     }
-    match run(config, options, requests) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            report_startup_error(format_args!("{error:#}"), false);
-            ExitCode::FAILURE
-        }
-    }
+    Ok(config)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::Result<()> {
     let (stop, stopped) = oneshot::channel();
-    #[cfg(target_os = "macos")]
-    let (server_finished, server_done) = std::sync::mpsc::channel();
     let app = tauri::Builder::default()
         // First, so a second launch ends before the rest of it starts anything.
         .plugin(tauri_plugin_single_instance::init(
@@ -509,34 +570,30 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
     let app = app.plugin(tauri_plugin_shell::init());
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let app = app.invoke_handler(tauri::generate_handler![
+        crate::client_language::set_client_language,
         crate::player_choice::player_choice,
         opening::pick_torrent_file
     ]);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let app = app.invoke_handler(tauri::generate_handler![opening::pick_torrent_file]);
-    #[cfg(target_os = "macos")]
-    let app = app.menu(macos_menu).on_menu_event(|app, event| {
-        if event.id() == HELP_ITEM_ID {
-            help::open_help(app);
-        }
-    });
+    let app = app.invoke_handler(tauri::generate_handler![
+        crate::client_language::set_client_language,
+        opening::pick_torrent_file
+    ]);
     let app = app
         .setup(move |app| {
             let handle = app.handle().clone();
+            crate::client_language::restore(&handle);
             for request in requests {
                 window::open_request(&handle, request);
             }
             // The window opens from here once the server listens.
             std::thread::spawn(move || {
                 let result = catching_panic(|| {
-                    #[cfg(any(windows, target_os = "macos"))]
+                    #[cfg(windows)]
                     let config = {
                         let directory = handle.path().app_config_dir()?;
                         let path = directory.join(torrplay_settings_file::FILE_NAME);
                         let load = || {
-                            #[cfg(target_os = "macos")]
-                            let settings = read_startup_settings(&directory)?;
-                            #[cfg(windows)]
                             let settings = torrplay_settings_file::SettingsFile::read(&path)?
                                 .unwrap_or_default();
                             with_startup_settings(config, &settings)
@@ -550,22 +607,13 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
                     )?;
                     serve(&config, format, &handle, stopped)
                 });
-                #[cfg(target_os = "macos")]
-                let _ = server_finished.send(());
                 let shell = handle.state::<Shell>();
                 let code = if let Some(error) = shell.take_window_failure() {
                     report_failure(&handle, &error, Some(Notice::CouldNotStart));
                     1
                 } else if let Err(error) = result {
                     report_failure(&handle, &error, failure_notice(shell.stage(), &error));
-                    let code = 1;
-                    #[cfg(target_os = "macos")]
-                    let code = if error.is::<torrplay::ArgsError>() {
-                        2
-                    } else {
-                        code
-                    };
-                    code
+                    1
                 } else {
                     0
                 };
@@ -588,24 +636,7 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
         // The new run starts here, once the single instance's lock is let go, which Tauri
         // does only on cleaning up after this event.
         RunEvent::Exit => {
-            #[cfg(target_os = "macos")]
-            {
-                // AppKit's applicationWillTerminate can reach this event
-                // directly for Quit from the menu or Dock. The player and
-                // server stop on the server thread, before its UI cleanup.
-                app.state::<Shell>().request_stop();
-                // Allow the full server drain after the native handoff or
-                // progress save settles, then let the server runtime stop.
-                let wait = std::time::Duration::from_secs(15)
-                    + torrplay::SHUTDOWN_TIMEOUT_DEFAULT
-                    + torrplay::RUNTIME_SHUTDOWN;
-                if server_done.recv_timeout(wait).is_err() {
-                    tracing::warn!("macOS quit could not wait for server shutdown");
-                }
-                if let Some(players) = app.try_state::<crate::player_choice::NativePlayers>() {
-                    players.withdraw_installed_playlist_on_exit();
-                }
-            }
+            crate::client_language::finish(app);
             if let Some(arguments) = app.state::<Shell>().relaunch_arguments() {
                 app.cleanup_before_exit();
                 let mut env = tauri::Env::default();
@@ -613,17 +644,13 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
                 tauri::process::restart(&env);
             }
         }
-        // How macOS asks an application to open something, rather than a command line.
-        #[cfg(target_os = "macos")]
-        RunEvent::Opened { urls } => {
-            for request in urls.iter().filter_map(opening::request_of_url) {
-                window::open_request(app, request);
-            }
-        }
         _ => {}
     });
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{defer_remote_launch, exit_after_remote_failure};
 
 #[cfg(test)]
 mod tests {

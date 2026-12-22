@@ -196,7 +196,7 @@ def fixture_player_environment(work, result):
     settings = config / "org.torrplay.client" / "player.json"
     settings.parent.mkdir(parents=True)
     settings.write_text(
-        json.dumps({"player": "built_in", "application_id": application_id}),
+        json.dumps({"format_version": 1, "player": "built_in", "application_id": application_id}),
         encoding="utf-8",
     )
     data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
@@ -221,6 +221,7 @@ def check_relay_range(driver, address, path, media, result):
             try {
                 const bridge = window.__TORRPLAY_PLAYER_CHOICE__;
                 const launch = bridge.playbackAction();
+                if (!launch) throw new Error('Missing user activation for relay test');
                 const { generation } = await bridge({ action: 'options' });
                 await launch({ action: 'launch', player: 'installed', generation,
                                stopped_installed: false, target }, async (_, preparation) => {
@@ -233,8 +234,10 @@ def check_relay_range(driver, address, path, media, result):
             }
         };
         document.body.append(button);
+        button.focus();
     """, profile["id"], torrent, file)
-    driver.click("//button[@id='relay-range']")
+    # WebKit's element click can dispatch onclick without transient user activation.
+    driver.press_key("\ue007")  # Enter
 
     def received():
         error = driver.script("return document.getElementById('relay-range')?.dataset.error;")

@@ -154,7 +154,7 @@ fetch "plugin-$arch" \
   "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-$arch.AppImage" \
   "$work/pinned-appimage-plugin.AppImage"
 # linuxdeploy invokes its output plugin after selecting the main desktop entry
-# and copying the native files. Add the Help entry and native notices then.
+# and copying the native files. Add the companion entries and native notices then.
 cat >"$tools/linuxdeploy-plugin-appimage.AppImage" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -165,6 +165,10 @@ prepare_appdir() {
     "$appdir/usr/share/applications/org.torrplay.desktop.help.desktop"
   install -Dm644 "$TORRPLAY_APPIMAGE_ROOT/desktop/icons/help.png" \
     "$appdir/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.help.png"
+  install -Dm644 "$TORRPLAY_APPIMAGE_ROOT/packaging/linux/org.torrplay.desktop.player.desktop" \
+    "$appdir/usr/share/applications/org.torrplay.desktop.player.desktop"
+  install -Dm644 "$TORRPLAY_APPIMAGE_ROOT/desktop/icons/torrplayer.png" \
+    "$appdir/usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.player.png"
   python3 "$TORRPLAY_APPIMAGE_NOTICES" "$appdir"
 }
 while (( $# )); do

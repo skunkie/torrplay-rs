@@ -953,6 +953,8 @@ fn run(
             response
         });
     let app = builder.build(context)?;
+    #[cfg(target_os = "linux")]
+    crate::linux_title_bar::set_desktop_id(LINUX_HELP_DESKTOP_ID);
     let startup_error = std::rc::Rc::new(std::cell::RefCell::new(None));
     let error = std::rc::Rc::clone(&startup_error);
     #[cfg(target_os = "macos")]
@@ -1060,10 +1062,6 @@ fn run_with_setup_guard(
 }
 
 pub(crate) fn main() -> ExitCode {
-    // GTK 3 uses the program name for the Wayland app ID. Keep this stable
-    // for desktop icon lookup while Tauri uses a separate per-guide instance ID.
-    #[cfg(target_os = "linux")]
-    gtk::glib::set_prgname(Some(LINUX_HELP_DESKTOP_ID));
     #[cfg(windows)]
     let english = crate::help::windows_help_candidate();
     #[cfg(not(windows))]
