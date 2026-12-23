@@ -324,11 +324,15 @@ impl Shell {
         }
     }
 
-    /// What a second launch does, returning what to open now: while this process is
-    /// stopping, a new run starts when it has, whatever window it still shows, and opens
-    /// `requests`. Otherwise the window comes forward, or is on its way.
-    fn second_launch(&self, window: Option<WebviewWindow>, requests: Vec<Request>) -> Vec<Request> {
-        if self.stage() == Stage::Stopping {
+    /// Route launches to the next run as soon as the window starts closing.
+    /// The server stays up until the page has submitted its final playback sample.
+    fn second_launch(
+        &self,
+        window: Option<WebviewWindow>,
+        closing: bool,
+        requests: Vec<Request>,
+    ) -> Vec<Request> {
+        if closing || self.stage() == Stage::Stopping {
             if let Ok(mut relaunch) = self.relaunch.lock() {
                 relaunch.get_or_insert_default().extend(requests);
             }
@@ -507,9 +511,17 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
                     std::path::Path::new(&directory),
                     &opening::options_with_values(torrplay::USAGE),
                 );
-                let now = app
-                    .state::<Shell>()
-                    .second_launch(app.get_webview_window(window::MAIN_WINDOW), requests);
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                let closing = app
+                    .try_state::<crate::player_choice::NativePlayers>()
+                    .is_some_and(|players| players.closing_window());
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                let closing = false;
+                let now = app.state::<Shell>().second_launch(
+                    app.get_webview_window(window::MAIN_WINDOW),
+                    closing,
+                    requests,
+                );
                 for request in now {
                     window::open_request(app, request);
                 }
@@ -756,19 +768,39 @@ mod tests {
     }
 
     #[test]
-    fn a_second_launch_starts_a_new_run_only_while_stopping() {
+    fn launches_during_the_final_save_wait_for_the_next_run_without_stopping_the_server() {
+        for requests in [vec![], vec![Request::Magnet("magnet:?invented".into())]] {
+            let (stop, mut stopped) = oneshot::channel();
+            let shell = Shell::new(stop, vec![]);
+            shell.advance(Stage::Running);
+            assert!(shell.second_launch(None, true, requests.clone()).is_empty());
+            assert_eq!(shell.stage(), Stage::Running);
+            assert_eq!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            shell.request_stop();
+            let arguments = shell.relaunch_arguments().expect("a new run was requested");
+            let expected = if requests.is_empty() {
+                vec![]
+            } else {
+                vec![std::ffi::OsString::from("magnet:?invented")]
+            };
+            assert_eq!(&arguments[1..], expected);
+        }
+    }
+
+    #[test]
+    fn a_second_launch_routes_by_server_stage_when_the_window_is_not_closing() {
         let (stop, _stopped) = oneshot::channel();
         let shell = Shell::new(stop, vec!["--no-dht".to_owned()]);
         let request = || vec![Request::Magnet("magnet:?invented".to_owned())];
         assert_eq!(
-            shell.second_launch(None, request()),
+            shell.second_launch(None, false, request()),
             request(),
             "opened now"
         );
         assert!(shell.relaunch_arguments().is_none(), "the window is coming");
         shell.advance(Stage::Stopping);
         assert!(
-            shell.second_launch(None, request()).is_empty(),
+            shell.second_launch(None, false, request()).is_empty(),
             "kept for the new run"
         );
         let arguments = shell.relaunch_arguments().unwrap_or_default();

@@ -13,6 +13,7 @@ import {
   playbackAction,
   playerChoice,
   preservingOutgoingPlayback,
+  resumeBuiltIn,
   saveBuiltIn,
   selectPlaybackPlayer,
   updateChoice,
@@ -26,6 +27,9 @@ afterEach(() => {
   playerChoice.supported = false;
   playerChoice.options = undefined;
   playerChoice.failed = false;
+  playerChoice.unconfirmed = false;
+  playerChoice.previousSaveFailed = false;
+  playerChoice.suspendedWriter = undefined;
   playerChoice.reservingVisit = undefined;
   playerChoice.holdAfterFailure = false;
   vi.unstubAllGlobals();
@@ -62,6 +66,7 @@ it.each([
       torrplay_starting: false,
       installed_starting: false,
       unconfirmed: false,
+      saving_stopped: false,
     };
     const invoke: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
       async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
@@ -113,6 +118,7 @@ it("requests launch for the newly picked player after a poll captured old settin
     torrplay_starting: false,
     installed_starting: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const available = {
     ...unavailable,
@@ -173,6 +179,7 @@ it("closes the old player before a credential mutation and blocks a new launch m
         torrplay_starting: false,
         installed_starting: false,
         unconfirmed: false,
+        saving_stopped: false,
       };
     },
     { playbackAction: () => undefined },
@@ -183,7 +190,7 @@ it("closes the old player before a credential mutation and blocks a new launch m
     observed.push("replace credentials");
   });
   expect(explicitPlayback("/watch/torrent/file", "torrplay")).toBe(true);
-  saveBuiltIn("torrent", "file", { position: 30, duration: 100 }, location.visit);
+  saveBuiltIn("torrent", "file", { position: 30, duration: 100 }, location.visit, 1);
   await vi.waitFor(() => expect(observed).toEqual(["invalidate"]));
   closed.open();
   await changed;
@@ -206,6 +213,7 @@ it("reserves external playback before releasing the preload and dispatches after
     torrplay_starting: false,
     installed_starting: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const save = gate();
   const reservation = gate();
@@ -234,7 +242,7 @@ it("reserves external playback before releasing the preload and dispatches after
   playerChoice.supported = true;
   playerChoice.options = status;
 
-  saveBuiltIn("torrent", "file", { position: 30, duration: 100 }, location.visit);
+  saveBuiltIn("torrent", "file", { position: 30, duration: 100 }, location.visit, 1);
   const releasePreload = vi.fn(() => release.pending);
   expect(
     explicitPlayback(
@@ -285,6 +293,7 @@ it.each(["the deadline passes", "the viewer leaves"])(
       torrplay_starting: false,
       installed_starting: false,
       unconfirmed: false,
+      saving_stopped: false,
     };
     window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
       async (
@@ -345,6 +354,7 @@ it("retains a temporary torrent when a deferred Play action dispatches externall
     torrplay_starting: false,
     installed_starting: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const dispatched: string[] = [];
   const bridge = vi.fn(async () => {
@@ -379,6 +389,7 @@ it("honors the first Play click while the saved default is still loading", async
     torrplay_starting: false,
     installed_starting: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const options = gate();
   const launch = vi.fn(async () => status);
@@ -423,6 +434,7 @@ it("forwards a repeated TorrPlayer request during startup while built-in recover
     torrplay_starting: true,
     installed_starting: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const bridge = vi.fn(async () => ({ ...status, torrplay_starting: false }));
   window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(bridge, { playbackAction: () => undefined });
@@ -455,6 +467,7 @@ it("joins a pending installed launch without repeating the outgoing handoff", as
     torrplay_starting: false,
     installed_starting: true,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const bridge = vi.fn(
     async (_choice: unknown, before?: (joined?: boolean) => Promise<unknown>) => {
@@ -502,6 +515,7 @@ it("ignores a busy response for a different file without consuming its one-time 
     torrplay_starting: false,
     installed_starting: true,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const bridge = vi.fn(async () => null);
   window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(bridge, { playbackAction: () => undefined });
@@ -539,6 +553,7 @@ it("refreshes the installed-player handoff before allowing recovery from a launc
     torrplay_starting: false,
     installed_starting: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const bridge: NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]> = Object.assign(
     async (
@@ -579,6 +594,7 @@ it("ignores a native options response from before identity invalidation", async 
     installed_starting: false,
     external: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   playerChoice.supported = true;
   playerChoice.options = current;
@@ -606,6 +622,7 @@ it("keeps a completed installed-player handoff when an older poll returns", asyn
     installed_starting: false,
     external: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   playerChoice.supported = true;
   playerChoice.options = inactive;
@@ -664,6 +681,7 @@ function externalLaunch(
     torrplay_starting: false,
     installed_starting: false,
     unconfirmed: false,
+    saving_stopped: false,
   };
   const submitted = vi.fn();
   const begin = vi.fn(async () => {});
@@ -846,6 +864,30 @@ it("cancels a late creation reply after navigation invalidates the launch", asyn
   }
 });
 
+it.each(["stale", "unconfirmed"])(
+  "preloads committed progress when the handoff save is %s",
+  async (failure) => {
+    vi.useFakeTimers();
+    const flow = externalLaunch("torrplay");
+    flow.ready();
+    flow.launch();
+    try {
+      if (failure === "stale") playerChoice.suspendedWriter = 1;
+      else playerChoice.unconfirmed = true;
+      flow.release.open();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(flow.create).toHaveBeenCalledExactlyOnceWith({
+        expires_in_seconds: 120,
+        offset_bytes: 200,
+      });
+      expect(flow.submitted).toHaveBeenCalledExactlyOnceWith(undefined);
+    } finally {
+      playerChoice.suspendedWriter = undefined;
+      playerChoice.unconfirmed = false;
+    }
+  },
+);
+
 it("preloads near the saved position for a TorrPlayer Resume action", async () => {
   vi.useFakeTimers();
   const flow = externalLaunch("torrplay", { useSavedProgress: true });
@@ -868,3 +910,236 @@ it("launches a playable file after a missing preload and cancels if the OS rejec
   expect(flow.submitted).toHaveBeenCalledOnce();
   expect(flow.cancel).toHaveBeenCalledOnce();
 });
+
+it("keeps only the latest unsent sample, then suspends a superseded writer until the next watch", async () => {
+  const gateSave = gate();
+  const writes: number[] = [];
+  let writer = 0;
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "resume_built_in") return { progress: null, writer: ++writer };
+      if (choice.action === "save_built_in") {
+        writes.push(choice.sample.position_seconds);
+        if (writes.length === 1) await gateSave.pending;
+        else return { progress: null, writer: null };
+      }
+      return null;
+    },
+    { playbackAction: () => undefined },
+  );
+  const resume = () => resumeBuiltIn("profile", "torrent", "file", location.visit);
+  const save = (position: number) =>
+    saveBuiltIn("torrent", "file", { position, duration: 100 }, location.visit, 1);
+  expect((await resume()).writer).toBe(1);
+  save(10);
+  await vi.waitFor(() => expect(writes).toEqual([10]));
+  save(20);
+  save(30);
+  gateSave.open();
+  await vi.waitFor(() => expect(playerChoice.suspendedWriter).toBe(1));
+  save(40);
+  expect((await resume()).writer).toBe(2);
+  expect(writes).toEqual([10, 30]);
+  expect(playerChoice.suspendedWriter).toBeUndefined();
+});
+
+it("keeps the viewed mark when a seek and close overtake a queued 95% save", async () => {
+  const blocked = gate();
+  const calls: Extract<
+    Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0],
+    { action: "save_built_in" }
+  >[] = [];
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "save_built_in") {
+        calls.push(choice);
+        if (calls.length === 1) await blocked.pending;
+      }
+      return null;
+    },
+    { playbackAction: () => undefined },
+  );
+  const save = (position: number, final = false) =>
+    saveBuiltIn("torrent", "file", { position, duration: 100 }, location.visit, 34, final);
+  try {
+    save(10);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    save(95);
+    save(15, true);
+    expect(calls.at(-1)?.sample.position_seconds).toBe(15);
+    expect(calls.at(-1)?.preceding).toMatchObject({ position_seconds: 95, duration_seconds: 100 });
+  } finally {
+    blocked.open();
+  }
+});
+
+it("carries the completion when replay closes before the EOF reply", async () => {
+  const blocked = gate();
+  const calls: Extract<
+    Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0],
+    { action: "save_built_in" }
+  >[] = [];
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "save_built_in") {
+        calls.push(choice);
+        if (calls.length === 1) await blocked.pending;
+      }
+      return null;
+    },
+    { playbackAction: () => undefined },
+  );
+  try {
+    saveBuiltIn("torrent", "file", { position: 100, duration: 100 }, location.visit, 12);
+    saveBuiltIn("torrent", "file", { position: 0, duration: 100 }, location.visit, 12, true);
+    expect(calls).toHaveLength(1);
+    saveBuiltIn("torrent", "file", { position: 5, duration: 100 }, location.visit, 12, true, true);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.preceding).toMatchObject({
+      sequence: calls[0]?.sequence,
+      duration_seconds: 100,
+    });
+    saveBuiltIn(
+      "torrent",
+      "file",
+      { position: 95, duration: 100 },
+      location.visit,
+      12,
+      false,
+      true,
+    );
+    saveBuiltIn("torrent", "file", { position: 15, duration: 100 }, location.visit, 12, true, true);
+    expect(calls.at(-1)?.preceding).toMatchObject({
+      sequence: calls[0]?.sequence,
+      position_seconds: 100,
+    });
+  } finally {
+    blocked.open();
+  }
+});
+it("dispatches completion while a periodic save is blocked and skips the queued position", async () => {
+  const blocked = gate();
+  const writes: number[] = [];
+  const sequences: number[] = [];
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "save_built_in") {
+        writes.push(choice.sample.position_seconds);
+        sequences.push(choice.sequence);
+        if (!choice.terminal) {
+          await blocked.pending;
+          throw new Error("interrupted");
+        }
+        return { progress: null, writer: null };
+      }
+      return null;
+    },
+    { playbackAction: () => undefined },
+  );
+  const save = (position: number) =>
+    saveBuiltIn("torrent", "file", { position, duration: 100 }, location.visit, 9);
+  save(10);
+  await vi.waitFor(() => expect(writes).toEqual([10]));
+  save(20);
+  save(100);
+  try {
+    await vi.waitFor(() => expect(writes).toEqual([10, 100]));
+    const [periodic = 0, final = 0] = sequences;
+    expect(periodic).toBeGreaterThan(0);
+    expect(final).toBeGreaterThan(periodic);
+    await vi.waitFor(() => expect(playerChoice.suspendedWriter).toBe(9));
+  } finally {
+    blocked.open();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(writes).toEqual([10, 100]);
+  expect(playerChoice.unconfirmed).toBe(false);
+});
+
+it.each([42, null])(
+  "keeps a stale background save visible after recovery for writer %s",
+  async (writer) => {
+    playerChoice.supported = true;
+    playerChoice.unconfirmed = true;
+    const recover = { action: "recover", profile_id: "profile", credential: undefined } as const;
+    await updateChoice(recover, undefined, async () => ({
+      recovery: { pending: false, previous_failed: writer === null, suspended_writer: writer },
+    }));
+    expect(playerChoice.unconfirmed).toBe(false);
+    expect(playerChoice.suspendedWriter).toBe(writer ?? undefined);
+    expect(playerChoice.previousSaveFailed).toBe(writer === null);
+  },
+);
+
+it("keeps a late suspension from replacing the next watch's progress warning", async () => {
+  playerChoice.supported = true;
+  const delayed = gate();
+  const recovery = updateChoice(
+    { action: "recover", profile_id: "profile", credential: undefined },
+    undefined,
+    async () => {
+      await delayed.pending;
+      return { recovery: { pending: false, previous_failed: false, suspended_writer: 1 } };
+    },
+  );
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(async () => ({ progress: null, writer: 2 }), {
+    playbackAction: () => undefined,
+  });
+  await resumeBuiltIn("profile", "torrent", "next", location.visit);
+  playerChoice.suspendedWriter = 2;
+  playerChoice.unconfirmed = true;
+  delayed.open();
+  await recovery;
+  expect(playerChoice.previousSaveFailed).toBe(true);
+  expect(playerChoice.suspendedWriter).toBe(2);
+  expect(playerChoice.unconfirmed).toBe(true);
+});
+
+it("ignores a recovery report for another profile", async () => {
+  playerChoice.supported = true;
+  playerChoice.unconfirmed = true;
+  await updateChoice(
+    { action: "recover", profile_id: "other", credential: undefined },
+    undefined,
+    async () => ({ recovery: { pending: false, previous_failed: true, suspended_writer: 42 } }),
+  );
+  expect(playerChoice.unconfirmed).toBe(true);
+  expect(playerChoice.suspendedWriter).toBeUndefined();
+});
+
+it("keeps a failed final visible after a later empty recovery poll", async () => {
+  playerChoice.supported = true;
+  for (const previous_failed of [true, false]) {
+    await updateChoice(
+      { action: "recover", profile_id: "profile", credential: undefined },
+      undefined,
+      async () => ({
+        recovery: { pending: false, previous_failed, suspended_writer: null },
+      }),
+    );
+    expect(playerChoice.previousSaveFailed).toBe(true);
+  }
+});
+
+it.each(["stale", "error"])(
+  "ignores a late %s save response after identity invalidation",
+  async (outcome) => {
+    const blocked = gate();
+    playerChoice.supported = true;
+    window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+      async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+        if (choice.action !== "save_built_in") return null;
+        await blocked.pending;
+        if (outcome === "error") throw new Error("lost reply");
+        return { progress: null, writer: null };
+      },
+      { playbackAction: () => undefined },
+    );
+    saveBuiltIn("torrent", "file", { position: 30, duration: 100 }, location.visit, 10, true);
+    await changePlaybackIdentity(async () => {});
+    blocked.open();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(playerChoice.suspendedWriter).toBeUndefined();
+    expect(playerChoice.unconfirmed).toBe(false);
+  },
+);

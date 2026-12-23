@@ -38,6 +38,7 @@ SPDX-License-Identifier: MIT
       | { previous: string | undefined; next: { href: string; label: string } | undefined }
       | undefined;
     playerControls?: Snippet;
+    progressNotice?: string | undefined;
     waitingForPlayer?: boolean;
     launchFailed?: boolean;
     error: string | undefined;
@@ -47,10 +48,12 @@ SPDX-License-Identifier: MIT
     /** Why the torrent could not join the library. */
     libraryError: string | undefined;
     onaddtolibrary: () => void;
+    /** Playback restarted after reaching the end of the file. */
+    onreplay?: () => void;
     /** Playback moved on, as it does several times a second. */
     onplayed: (sample: Sample) => void;
     /** Playback paused or ended, or the page is closing (`closing`). */
-    onflush: (sample: Sample, closing: boolean) => void;
+    onflush: (sample: Sample, closing: boolean, hidden?: boolean) => void;
     /** The file's audio tracks, by label, offered when there are several. */
     tracks: string[];
     /** The index of the audio track playing. */
@@ -89,12 +92,14 @@ SPDX-License-Identifier: MIT
     onskippreload,
     episodeNavigation,
     playerControls,
+    progressNotice,
     waitingForPlayer = false,
     launchFailed = false,
     error,
     library,
     libraryError,
     onaddtolibrary,
+    onreplay,
     onplayed,
     onflush,
     tracks,
@@ -275,12 +280,14 @@ SPDX-License-Identifier: MIT
     if (!media) return;
     const closing = () => onflush(sampleOf(media), true);
     const hidden = () => {
-      if (document.visibilityState === "hidden") closing();
+      if (document.visibilityState === "hidden") onflush(sampleOf(media), false, true);
     };
     window.addEventListener("pagehide", closing);
+    window.addEventListener("torrplay-close", closing);
     document.addEventListener("visibilitychange", hidden);
     return () => {
       window.removeEventListener("pagehide", closing);
+      window.removeEventListener("torrplay-close", closing);
       document.removeEventListener("visibilitychange", hidden);
       // Leaving the page within the client saves where playback stopped.
       closing();
@@ -412,6 +419,7 @@ SPDX-License-Identifier: MIT
       ontimeupdate={(event) => onplayed(sampleOf(event.currentTarget))}
       onpause={(event) => onflush(sampleOf(event.currentTarget), false)}
       onplay={() => {
+        if (ended) onreplay?.();
         ended = false;
         staying = false;
       }}
@@ -668,8 +676,11 @@ SPDX-License-Identifier: MIT
     {/if}
 
     <!-- After the end of an episode's screen, which offers the library too. -->
-    {#if subtitlesFailed || trackFailed || libraryError}
+    {#if progressNotice || subtitlesFailed || trackFailed || libraryError}
       <div class="absolute inset-x-0 top-20 flex flex-col items-center gap-2 px-4 md:top-24">
+        {#if progressNotice}
+          <p role="status" class="alert bg-surface">{progressNotice}</p>
+        {/if}
         {#if subtitlesFailed}
           <p role="status" class="alert bg-surface">{t().subtitles.failed}</p>
         {/if}

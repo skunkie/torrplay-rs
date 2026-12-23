@@ -72,8 +72,8 @@ fn through(schema: &str, example: &Value) -> Option<Result<Value, String>> {
         "ProfilePatch" => round_trip::<api::ProfilePatch>(example),
         "Progress" => round_trip::<api::Progress>(example),
         "ProgressPage" => round_trip::<api::ProgressPage>(example),
+        "FileProgressSnapshot" => round_trip::<api::FileProgressSnapshot>(example),
         "ProgressUpdate" => round_trip::<api::ProgressUpdate>(example),
-        "ProgressWritePermit" => round_trip::<api::ProgressWritePermit>(example),
         "SavedTitleEstimateState" => round_trip::<api::SavedTitleEstimateState>(example),
         "Settings" => round_trip::<api::Settings>(example),
         "SettingsPatch" => round_trip::<api::SettingsPatch>(example),
@@ -174,5 +174,49 @@ fn every_component_example_round_trips_through_its_generated_type() {
             }
             Err(error) => panic!("{location} does not deserialize as {schema}: {error}"),
         }
+    }
+}
+
+// setFileProgress uses an inline anyOf rather than a direct component reference.
+#[test]
+fn file_progress_examples_round_trip_through_both_request_variants() {
+    let document: Value = serde_saphyr::from_str(DOCUMENT).unwrap();
+    let path = "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}";
+    let examples =
+        &document["paths"][path]["put"]["requestBody"]["content"]["application/json"]["examples"];
+    let mut ordinary = false;
+    let mut checkpoint = false;
+    for example in examples.as_object().unwrap().values() {
+        let body = &example["value"];
+        let request: api::SetFileProgressRequest = serde_json::from_value(body.clone()).unwrap();
+        match &request {
+            api::SetFileProgressRequest::ProgressUpdate(_) => {
+                ordinary = true;
+                assert!(body.get("expected_revision").is_none());
+                assert_eq!(round_trip::<api::ProgressUpdate>(body).unwrap(), *body);
+            }
+            api::SetFileProgressRequest::ProgressCheckpointRequest(_) => {
+                checkpoint = true;
+                assert!(body.get("expected_revision").is_some());
+                assert_eq!(
+                    round_trip::<api::ProgressCheckpointRequest>(body).unwrap(),
+                    *body
+                );
+            }
+        }
+        assert_eq!(serde_json::to_value(request).unwrap(), *body);
+    }
+    assert!(ordinary, "missing ordinary progress example");
+    assert!(checkpoint, "missing checkpoint example");
+    for status in ["200", "201"] {
+        let response =
+            &document["paths"][path]["put"]["responses"][status]["content"]["application/json"];
+        let saved: api::Progress =
+            serde_json::from_value(response["examples"]["checkpoint"]["value"].clone()).unwrap();
+        let expected = saved.position_seconds / saved.duration_seconds;
+        assert!(
+            (saved.completion_ratio - expected).abs() < f64::EPSILON,
+            "checkpoint response {status}"
+        );
     }
 }

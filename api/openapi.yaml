@@ -2330,12 +2330,13 @@ paths:
                       - file_id: fil_xfuperelxpqq4qhvgmtq62qwv4
                         position_seconds: 1325.5
                         duration_seconds: 5400.0
-                        completion_ratio: 0.2455
+                        completion_ratio: 0.24546296296296297
                         viewed: false
                         viewed_at: null
                         updated_at: '2026-10-19T20:15:00Z'
                         links:
                           self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                          snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                           profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                           torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                           file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2363,7 +2364,9 @@ paths:
       summary: Read a file's progress
       description: >-
         Returns the profile's progress of the file, which is not-found while
-        none was saved. It is lifecycle-conflict until metadata is available.
+        none was saved. For a known file and person profile with no saved progress, the
+        response links to its progress snapshot. It is lifecycle-conflict
+        until metadata is available.
       tags: [Progress]
       parameters:
         - $ref: '#/components/parameters/IfNoneMatch'
@@ -2386,12 +2389,13 @@ paths:
                     file_id: fil_xfuperelxpqq4qhvgmtq62qwv4
                     position_seconds: 1325.5
                     duration_seconds: 5400.0
-                    completion_ratio: 0.2455
+                    completion_ratio: 0.24546296296296297
                     viewed: false
                     viewed_at: null
                     updated_at: '2026-10-19T20:15:00Z'
                     links:
                       self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                       profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2399,7 +2403,24 @@ paths:
         '304':
           $ref: '#/components/responses/NotModified'
         '404':
-          $ref: '#/components/responses/NotFound'
+          description: The file, profile, or saved progress was not found.
+          headers:
+            Link:
+              description: On a known file and person profile with no saved progress, links to the snapshot with the relation tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot.
+              schema:
+                type: string
+              example: '</api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot>; rel="tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot"'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                no_progress:
+                  value:
+                    type: tag:skunkie.github.io,2026:torrplay/problems/not-found
+                    title: Not found
+                    status: 404
+                    detail: The profile has no progress of this file.
         '409':
           $ref: '#/components/responses/LifecycleConflict'
         '500':
@@ -2411,7 +2432,29 @@ paths:
       summary: Save a file's progress
       description: >-
         Replaces the profile's progress of the file. Players save it as they
-        play. Without a precondition the last write wins. If-Match compares
+        play. A checkpoint request compares the snapshot revision before
+        saving and returns the committed revision. An identical checkpoint
+        retry succeeds without another mutation while that checkpoint
+        remains current. Match the expected revision, checkpoint ID and
+        validated millisecond values and viewed flag before normalization
+        within the same profile, file and registration. A retained temporary
+        registration may have a new torrent ID. Return current links.
+        A stale revision returns 409 stale-progress-save. Pending registration
+        for the same info hash or missing metadata returns 409 lifecycle-conflict.
+        Retrying against a fresh persisted registration also returns
+        409 lifecycle-conflict if the checkpoint or its expected revision
+        is still current on a separate retained temporary registration.
+        Keep the checkpoint for temporary re-addition. Do not discard
+        pending checkpoints on lifecycle-conflict or an ambiguous 404.
+        Confirm permanent removal with a not-found
+        response from getProfile or, for a persisted registration, getTorrent.
+        A non-temporary snapshot or an observed successful promotion
+        establishes persistence. After promotion, use the promoted torrent ID
+        for pending temporary checkpoints with the same info hash. A separate
+        persisted registration with that hash does not establish promotion.
+        Mixing a checkpoint with If-Match or If-None-Match
+        returns 400 malformed-request before any mutation. For an ordinary
+        ProgressUpdate without HTTP preconditions, the last write wins. If-Match compares
         against the current progress before replacing it. If-None-Match: *
         creates progress only when the file has none. A position
         at or past 90% of the duration marks the file viewed and resets the
@@ -2425,7 +2468,6 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ProgressIfMatch'
         - $ref: '#/components/parameters/ProgressIfNoneMatch'
-        - $ref: '#/components/parameters/ProgressWritePermit'
       requestBody:
         description: >-
           The position, duration, and viewed mark, in a JSON body of at most
@@ -2435,7 +2477,9 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ProgressUpdate'
+              anyOf:
+                - $ref: '#/components/schemas/ProgressUpdate'
+                - $ref: '#/components/schemas/ProgressCheckpointRequest'
             examples:
               playing:
                 summary: A position during playback
@@ -2443,6 +2487,15 @@ paths:
                   position_seconds: 1325.5
                   duration_seconds: 5400.0
                   viewed: false
+              checkpoint:
+                summary: Save against the revision read when playback started
+                value:
+                  expected_revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
+                  checkpoint_id: 90c04bfe73814e9f87dccd528cd1bbdd
+                  progress:
+                    position_seconds: 1325.5
+                    duration_seconds: 5400.0
+                    viewed: false
               mark_viewed:
                 summary: Mark the file viewed without playing it
                 value:
@@ -2451,24 +2504,26 @@ paths:
                   viewed: true
       responses:
         '200':
-          description: The progress was replaced.
+          description: The progress was replaced or the current checkpoint was confirmed.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Progress'
               examples:
-                partway:
-                  summary: A file a quarter through
+                checkpoint:
+                  summary: The committed checkpoint with its revision
                   value:
                     file_id: fil_xfuperelxpqq4qhvgmtq62qwv4
+                    revision: 36e982f966b11af696cc2f85fc399ec9
                     position_seconds: 1325.5
                     duration_seconds: 5400.0
-                    completion_ratio: 0.2455
+                    completion_ratio: 0.24546296296296297
                     viewed: false
                     viewed_at: null
                     updated_at: '2026-10-19T20:15:00Z'
                     links:
                       self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                       profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2483,18 +2538,20 @@ paths:
               schema:
                 $ref: '#/components/schemas/Progress'
               examples:
-                partway:
-                  summary: A file a quarter through
+                checkpoint:
+                  summary: The committed checkpoint with its revision
                   value:
                     file_id: fil_xfuperelxpqq4qhvgmtq62qwv4
+                    revision: 36e982f966b11af696cc2f85fc399ec9
                     position_seconds: 1325.5
                     duration_seconds: 5400.0
-                    completion_ratio: 0.2455
+                    completion_ratio: 0.24546296296296297
                     viewed: false
                     viewed_at: null
                     updated_at: '2026-10-19T20:15:00Z'
                     links:
                       self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                      snapshot: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
                       profile: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula
                       torrent: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula
                       file: /api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4
@@ -2506,7 +2563,26 @@ paths:
         '408':
           $ref: '#/components/responses/RequestTimeout'
         '409':
-          $ref: '#/components/responses/LifecycleConflict'
+          description: The checkpoint revision is stale or progress is unavailable for this file or profile.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                stale:
+                  summary: Stop saving for this watch
+                  value:
+                    type: tag:skunkie.github.io,2026:torrplay/problems/stale-progress-save
+                    title: Stale progress save
+                    status: 409
+                    detail: The expected playback progress revision is no longer current.
+                registering:
+                  summary: Retry the same checkpoint after registration
+                  value:
+                    type: tag:skunkie.github.io,2026:torrplay/problems/lifecycle-conflict
+                    title: Lifecycle conflict
+                    status: 409
+                    detail: The torrent is still being registered.
         '412':
           $ref: '#/components/responses/ProgressPreconditionFailed'
         '413':
@@ -2522,7 +2598,9 @@ paths:
     delete:
       operationId: deleteFileProgress
       summary: Clear a file's progress
-      description: Removes the profile's progress of the file, viewed mark included.
+      description: >-
+        Removes the profile's progress of the file, viewed mark included.
+        Pending registration for the same info hash returns 409 lifecycle-conflict.
       tags: [Progress]
       responses:
         '204':
@@ -2536,44 +2614,24 @@ paths:
         '503':
           $ref: '#/components/responses/EngineUnavailable'
 
-  /api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/write-permit:
+  /api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/snapshot:
     parameters:
       - $ref: '#/components/parameters/ProfileId'
       - $ref: '#/components/parameters/TorrentId'
       - $ref: '#/components/parameters/FileId'
-    post:
-      operationId: issueProgressWritePermit
-      summary: Issue a single-use permit for a file progress save
+    get:
+      operationId: getFileProgressSnapshot
+      summary: Read file progress and its write revision
       description: >-
-        Invalidates the previous permit and returns current progress and its revision in one
-        operation. A save made with a permit consumes the permit and sets the revision to that
-        permit's ID. Other progress changes, including expiration of temporary progress,
-        invalidate the permit and assign a new revision.
-        Recovery after an uncertain response issues a new permit and compares the revision to
-        the old permit ID and to the revision seen when that permit was issued. An equal old
-        permit ID confirms the save. An equal original revision means the save did not commit
-        and the client may retry with the new permit. A different revision supersedes the save.
-        Permit state belongs to the profile, info hash, and file ID across temporary re-adds
-        and promotion. Temporary state follows progress retention. Only person profiles can
-        issue permits.
+        Reads a person profile's committed progress and write revision in
+        one snapshot. A file without progress has a revision and a null
+        progress value. Follow its progress link to submit checkpoints using
+        the returned revision. Reading a snapshot leaves progress unchanged.
+        Pending registration for the same info hash returns 409 lifecycle-conflict.
       tags: [Progress]
       responses:
         '200':
-          description: The single-use permit and the current progress snapshot.
-          headers:
-            Cache-Control:
-              $ref: '#/components/headers/NoStore'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProgressWritePermit'
-              examples:
-                no_progress:
-                  summary: A file with no saved progress
-                  value:
-                    permit: 90c04bfe73814e9f87dccd528cd1bbdd
-                    revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
-                    progress: null
+          $ref: '#/components/responses/FileProgressSnapshot'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -4302,17 +4360,6 @@ components:
       schema:
         type: string
       example: '"set-2"'
-    ProgressWritePermit:
-      name: Progress-Write-Permit
-      in: header
-      description: >-
-        A single-use ID from issueProgressWritePermit. A used, superseded, expired,
-        or differently scoped permit receives 412. Omitting this header saves
-        progress normally and invalidates any outstanding permit for the file.
-      schema:
-        type: string
-        pattern: '^[0-9a-f]{32}$'
-      example: 90c04bfe73814e9f87dccd528cd1bbdd
     ProgressIfMatch:
       name: If-Match
       in: header
@@ -4862,6 +4909,25 @@ components:
                   position_seconds: 140.0
                   updated_at: '2026-10-19T21:05:00Z'
                   viewed: false
+    FileProgressSnapshot:
+      description: The committed file progress and its write revision.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FileProgressSnapshot'
+          examples:
+            no_progress:
+              summary: A file with no saved progress
+              value:
+                revision: 3fd20cfbe76a49c0a2a5ade27fe9f69c
+                temporary: false
+                progress: null
+                links:
+                  self: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                  progress: /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
     ProgressPreconditionFailed:
       description: The progress does not satisfy the write precondition.
       content:
@@ -5647,6 +5713,10 @@ components:
         the pause and cache eviction succeed. Removal discards its library
         members and poster, including on grace expiry or restart. Its files'
         progress is kept by info hash for temporary_progress_seconds.
+        The server stores the info hash and a registration identifier even
+        without playback, including on engine refusal. Their retention
+        period starts when cleanup observes the torrent absent and lasts
+        temporary_progress_seconds, until a subsequent cleanup removes them.
         Changing it to persisted keeps the torrent with its ID, library
         members, and poster. A persisted torrent cannot become temporary.
         Clients must handle values added later.
@@ -8253,7 +8323,7 @@ components:
           maximum: 1
           readOnly: true
           description: The position as a fraction of the duration, from 0.0 to 1.0.
-          examples: [0.2455]
+          examples: [0.24546296296296297]
         viewed:
           type: boolean
           description: Whether the file was viewed to 90% or marked viewed.
@@ -8270,6 +8340,12 @@ components:
           readOnly: true
           description: When the progress was last saved, in UTC.
           examples: ['2026-10-19T20:15:00Z']
+        revision:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          readOnly: true
+          description: The committed revision, returned for a file progress checkpoint.
+          examples: [3fd20cfbe76a49c0a2a5ade27fe9f69c]
         links:
           type: object
           readOnly: true
@@ -8281,6 +8357,11 @@ components:
               format: uri-reference
               description: This progress.
               examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4]
+            snapshot:
+              type: string
+              format: uri-reference
+              description: The current progress snapshot and write revision. Omitted for device profiles.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot]
             profile:
               type: string
               format: uri-reference
@@ -8302,30 +8383,64 @@ components:
               description: The file's content, to resume streaming.
               examples: [/api/v1/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/files/fil_xfuperelxpqq4qhvgmtq62qwv4/content]
 
-    ProgressWritePermit:
+    FileProgressSnapshot:
       type: object
-      description: A single-use progress write permit and a snapshot for recovering a prior save.
+      description: A committed progress record and its write revision.
       additionalProperties: false
-      required: [permit, revision, progress]
+      required: [revision, progress, temporary, links]
       properties:
-        permit:
-          type: string
-          pattern: '^[0-9a-f]{32}$'
-          examples: [90c04bfe73814e9f87dccd528cd1bbdd]
         revision:
           type: string
           pattern: '^[0-9a-f]{32}$'
           examples: [3fd20cfbe76a49c0a2a5ade27fe9f69c]
+        temporary:
+          type: boolean
+          description: Whether the torrent is temporary at the time of the snapshot.
+          examples: [false]
         progress:
           examples: [null]
           oneOf:
             - $ref: '#/components/schemas/Progress'
             - type: 'null'
+        links:
+          type: object
+          description: Links for the current progress snapshot.
+          required: [self, progress]
+          properties:
+            self:
+              type: string
+              format: uri-reference
+              description: The current progress snapshot.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot]
+            progress:
+              type: string
+              format: uri-reference
+              description: The file progress resource.
+              examples: [/api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4]
+    ProgressCheckpointRequest:
+      description: A checkpoint and the file revision it was based on.
+      type: object
+      additionalProperties: false
+      required: [expected_revision, checkpoint_id, progress]
+      properties:
+        expected_revision:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          examples: [3fd20cfbe76a49c0a2a5ade27fe9f69c]
+        checkpoint_id:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: A fresh random ID for each distinct checkpoint. Reuse it only to retry an identical request.
+          examples: [90c04bfe73814e9f87dccd528cd1bbdd]
+        progress:
+          $ref: '#/components/schemas/ProgressUpdate'
     ProgressUpdate:
       type: object
       description: >-
         Playback progress values to save for a file or title.
-        The position must not exceed the duration.
+        Check the numeric bounds before rounding. Round both times to the
+        nearest millisecond. The rounded position must not
+        exceed the rounded duration.
       additionalProperties: false
       required: [position_seconds, duration_seconds, viewed]
       properties:
@@ -8339,7 +8454,7 @@ components:
         duration_seconds:
           type: number
           format: double
-          exclusiveMinimum: 0
+          minimum: 0.0005
           maximum: 1000000
           description: The playback duration, rounded to the millisecond.
           examples: [5400.0]
@@ -8531,7 +8646,9 @@ components:
       type: object
       description: >-
         A title's progress as a player saves it, replacing the saved
-        progress. The position must not exceed the duration. torrent_id and
+        progress. Check the numeric bounds before rounding. Round both
+        times to the nearest millisecond. The rounded
+        position must not exceed the rounded duration. torrent_id and
         file_id come together and must name an existing file.
       additionalProperties: false
       required: [position_seconds, duration_seconds, viewed]
@@ -8546,7 +8663,7 @@ components:
         duration_seconds:
           type: number
           format: double
-          exclusiveMinimum: 0
+          minimum: 0.0005
           maximum: 1000000
           description: The title's playback duration, rounded to the millisecond.
           examples: [2760.0]

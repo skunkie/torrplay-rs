@@ -17,6 +17,8 @@
 // The generator's builders mark methods returning a `#[must_use]` builder
 // as `#[must_use]` again.
 #[allow(clippy::double_must_use)]
+// Keep the generator's formatting so its freshness check can compare files.
+#[rustfmt::skip]
 mod generated;
 
 pub use generated::*;

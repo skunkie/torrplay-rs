@@ -696,18 +696,18 @@ export interface paths {
         };
         /**
          * Read a file's progress
-         * @description Returns the profile's progress of the file, which is not-found while none was saved. It is lifecycle-conflict until metadata is available.
+         * @description Returns the profile's progress of the file, which is not-found while none was saved. For a known file and person profile with no saved progress, the response links to its progress snapshot. It is lifecycle-conflict until metadata is available.
          */
         get: operations["getFileProgress"];
         /**
          * Save a file's progress
-         * @description Replaces the profile's progress of the file. Players save it as they play. Without a precondition the last write wins. If-Match compares against the current progress before replacing it. If-None-Match: * creates progress only when the file has none. A position at or past 90% of the duration marks the file viewed and resets the position to 0, which the response shows, as docs/lifecycle.md describes. Progress needs no engine and is stored before this returns. A temporary torrent's progress is kept by its info hash for the temporary_progress_seconds setting after it was last saved. It is lifecycle-conflict until metadata is available, and always in the device profile, whose progress only the application infers.
+         * @description Replaces the profile's progress of the file. Players save it as they play. A checkpoint request compares the snapshot revision before saving and returns the committed revision. An identical checkpoint retry succeeds without another mutation while that checkpoint remains current. Match the expected revision, checkpoint ID and validated millisecond values and viewed flag before normalization within the same profile, file and registration. A retained temporary registration may have a new torrent ID. Return current links. A stale revision returns 409 stale-progress-save. Pending registration for the same info hash or missing metadata returns 409 lifecycle-conflict. Retrying against a fresh persisted registration also returns 409 lifecycle-conflict if the checkpoint or its expected revision is still current on a separate retained temporary registration. Keep the checkpoint for temporary re-addition. Do not discard pending checkpoints on lifecycle-conflict or an ambiguous 404. Confirm permanent removal with a not-found response from getProfile or, for a persisted registration, getTorrent. A non-temporary snapshot or an observed successful promotion establishes persistence. After promotion, use the promoted torrent ID for pending temporary checkpoints with the same info hash. A separate persisted registration with that hash does not establish promotion. Mixing a checkpoint with If-Match or If-None-Match returns 400 malformed-request before any mutation. For an ordinary ProgressUpdate without HTTP preconditions, the last write wins. If-Match compares against the current progress before replacing it. If-None-Match: * creates progress only when the file has none. A position at or past 90% of the duration marks the file viewed and resets the position to 0, which the response shows, as docs/lifecycle.md describes. Progress needs no engine and is stored before this returns. A temporary torrent's progress is kept by its info hash for the temporary_progress_seconds setting after it was last saved. It is lifecycle-conflict until metadata is available, and always in the device profile, whose progress only the application infers.
          */
         put: operations["setFileProgress"];
         post?: never;
         /**
          * Clear a file's progress
-         * @description Removes the profile's progress of the file, viewed mark included.
+         * @description Removes the profile's progress of the file, viewed mark included. Pending registration for the same info hash returns 409 lifecycle-conflict.
          */
         delete: operations["deleteFileProgress"];
         options?: never;
@@ -715,7 +715,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/write-permit": {
+    "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/snapshot": {
         parameters: {
             query?: never;
             header?: never;
@@ -738,13 +738,13 @@ export interface paths {
             };
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
-         * Issue a single-use permit for a file progress save
-         * @description Invalidates the previous permit and returns current progress and its revision in one operation. A save made with a permit consumes the permit and sets the revision to that permit's ID. Other progress changes, including expiration of temporary progress, invalidate the permit and assign a new revision. Recovery after an uncertain response issues a new permit and compares the revision to the old permit ID and to the revision seen when that permit was issued. An equal old permit ID confirms the save. An equal original revision means the save did not commit and the client may retry with the new permit. A different revision supersedes the save. Permit state belongs to the profile, info hash, and file ID across temporary re-adds and promotion. Temporary state follows progress retention. Only person profiles can issue permits.
+         * Read file progress and its write revision
+         * @description Reads a person profile's committed progress and write revision in one snapshot. A file without progress has a revision and a null progress value. Follow its progress link to submit checkpoints using the returned revision. Reading a snapshot leaves progress unchanged. Pending registration for the same info hash returns 409 lifecycle-conflict.
          */
-        post: operations["issueProgressWritePermit"];
+        get: operations["getFileProgressSnapshot"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1585,7 +1585,7 @@ export interface components {
          */
         CreationDesiredState: "started" | "paused";
         /**
-         * @description Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server. A healthy temporary torrent with metadata enters grace after temporary_idle_seconds unwatched if grace is enabled and the pause and cache eviction succeed. Removal discards its library members and poster, including on grace expiry or restart. Its files' progress is kept by info hash for temporary_progress_seconds. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
+         * @description Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server. A healthy temporary torrent with metadata enters grace after temporary_idle_seconds unwatched if grace is enabled and the pause and cache eviction succeed. Removal discards its library members and poster, including on grace expiry or restart. Its files' progress is kept by info hash for temporary_progress_seconds. The server stores the info hash and a registration identifier even without playback, including on engine refusal. Their retention period starts when cleanup observes the torrent absent and lasts temporary_progress_seconds, until a subsequent cleanup removes them. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
          * @example temporary
          * @enum {string}
          */
@@ -3595,7 +3595,7 @@ export interface components {
             /**
              * Format: double
              * @description The position as a fraction of the duration, from 0.0 to 1.0.
-             * @example 0.2455
+             * @example 0.24546296296296297
              */
             readonly completion_ratio: number;
             /**
@@ -3615,6 +3615,11 @@ export interface components {
              * @example 2026-10-19T20:15:00Z
              */
             readonly updated_at: string;
+            /**
+             * @description The committed revision, returned for a file progress checkpoint.
+             * @example 3fd20cfbe76a49c0a2a5ade27fe9f69c
+             */
+            readonly revision?: string;
             /** @description Links from a file's progress. */
             readonly links: {
                 /**
@@ -3623,6 +3628,12 @@ export interface components {
                  * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
                  */
                 self: string;
+                /**
+                 * Format: uri-reference
+                 * @description The current progress snapshot and write revision. Omitted for device profiles.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                 */
+                snapshot?: string;
                 /**
                  * Format: uri-reference
                  * @description The profile the progress belongs to.
@@ -3649,16 +3660,45 @@ export interface components {
                 content: string;
             };
         };
-        /** @description A single-use progress write permit and a snapshot for recovering a prior save. */
-        ProgressWritePermit: {
-            /** @example 90c04bfe73814e9f87dccd528cd1bbdd */
-            permit: string;
+        /** @description A committed progress record and its write revision. */
+        FileProgressSnapshot: {
             /** @example 3fd20cfbe76a49c0a2a5ade27fe9f69c */
             revision: string;
+            /**
+             * @description Whether the torrent is temporary at the time of the snapshot.
+             * @example false
+             */
+            temporary: boolean;
             /** @example null */
             progress: components["schemas"]["Progress"] | null;
+            /** @description Links for the current progress snapshot. */
+            links: {
+                /**
+                 * Format: uri-reference
+                 * @description The current progress snapshot.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot
+                 */
+                self: string;
+                /**
+                 * Format: uri-reference
+                 * @description The file progress resource.
+                 * @example /api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4
+                 */
+                progress: string;
+            };
         };
-        /** @description Playback progress values to save for a file or title. The position must not exceed the duration. */
+        /** @description A checkpoint and the file revision it was based on. */
+        ProgressCheckpointRequest: {
+            /** @example 3fd20cfbe76a49c0a2a5ade27fe9f69c */
+            expected_revision: string;
+            /**
+             * @description A fresh random ID for each distinct checkpoint. Reuse it only to retry an identical request.
+             * @example 90c04bfe73814e9f87dccd528cd1bbdd
+             */
+            checkpoint_id: string;
+            progress: components["schemas"]["ProgressUpdate"];
+        };
+        /** @description Playback progress values to save for a file or title. Check the numeric bounds before rounding. Round both times to the nearest millisecond. The rounded position must not exceed the rounded duration. */
         ProgressUpdate: {
             /**
              * Format: double
@@ -3829,7 +3869,7 @@ export interface components {
             /** @description Whether the title was marked viewed. */
             viewed: boolean;
         };
-        /** @description A title's progress as a player saves it, replacing the saved progress. The position must not exceed the duration. torrent_id and file_id come together and must name an existing file. */
+        /** @description A title's progress as a player saves it, replacing the saved progress. Check the numeric bounds before rounding. Round both times to the nearest millisecond. The rounded position must not exceed the rounded duration. torrent_id and file_id come together and must name an existing file. */
         TitleProgressUpdate: {
             /**
              * Format: double
@@ -4260,6 +4300,16 @@ export interface components {
                 "application/json": components["schemas"]["TitleEstimateState"];
             };
         };
+        /** @description The committed file progress and its write revision. */
+        FileProgressSnapshot: {
+            headers: {
+                "Cache-Control": components["headers"]["NoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["FileProgressSnapshot"];
+            };
+        };
         /** @description The progress does not satisfy the write precondition. */
         ProgressPreconditionFailed: {
             headers: {
@@ -4597,11 +4647,6 @@ export interface components {
          * @example "set-2"
          */
         SettingsIfMatch: string;
-        /**
-         * @description A single-use ID from issueProgressWritePermit. A used, superseded, expired, or differently scoped permit receives 412. Omitting this header saves progress normally and invalidates any outstanding permit for the file.
-         * @example 90c04bfe73814e9f87dccd528cd1bbdd
-         */
-        ProgressWritePermit: string;
         /**
          * @description A strong ETag returned by reading file progress, a list of those tags, or * to require existing progress. A failed condition receives 412.
          * @example "progress-5f1c0a9e2b7d4c3a8e6f1b2d"
@@ -6503,7 +6548,20 @@ export interface operations {
                 };
             };
             304: components["responses"]["NotModified"];
-            404: components["responses"]["NotFound"];
+            /** @description The file, profile, or saved progress was not found. */
+            404: {
+                headers: {
+                    /**
+                     * @description On a known file and person profile with no saved progress, links to the snapshot with the relation tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot.
+                     * @example </api/v1/profiles/prf_3kq7xw2mzb6hnd4rjpt5yc4ula/torrents/trr_7ndq4m2kzb6hxw3rjpt5yc4ula/progress/fil_xfuperelxpqq4qhvgmtq62qwv4/snapshot>; rel="tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot"
+                     */
+                    Link?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             409: components["responses"]["LifecycleConflict"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
@@ -6523,11 +6581,6 @@ export interface operations {
                  * @example *
                  */
                 "If-None-Match"?: components["parameters"]["ProgressIfNoneMatch"];
-                /**
-                 * @description A single-use ID from issueProgressWritePermit. A used, superseded, expired, or differently scoped permit receives 412. Omitting this header saves progress normally and invalidates any outstanding permit for the file.
-                 * @example 90c04bfe73814e9f87dccd528cd1bbdd
-                 */
-                "Progress-Write-Permit"?: components["parameters"]["ProgressWritePermit"];
             };
             path: {
                 /**
@@ -6551,11 +6604,11 @@ export interface operations {
         /** @description The position, duration, and viewed mark, in a JSON body of at most 16384 bytes. Larger bodies are content-too-large, and a body that does not arrive within 30 seconds is request-timeout. */
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ProgressUpdate"];
+                "application/json": components["schemas"]["ProgressUpdate"] | components["schemas"]["ProgressCheckpointRequest"];
             };
         };
         responses: {
-            /** @description The progress was replaced. */
+            /** @description The progress was replaced or the current checkpoint was confirmed. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -6577,7 +6630,15 @@ export interface operations {
             400: components["responses"]["MalformedRequest"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["RequestTimeout"];
-            409: components["responses"]["LifecycleConflict"];
+            /** @description The checkpoint revision is stale or progress is unavailable for this file or profile. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             412: components["responses"]["ProgressPreconditionFailed"];
             413: components["responses"]["ContentTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
@@ -6624,7 +6685,7 @@ export interface operations {
             503: components["responses"]["EngineUnavailable"];
         };
     };
-    issueProgressWritePermit: {
+    getFileProgressSnapshot: {
         parameters: {
             query?: never;
             header?: never;
@@ -6649,16 +6710,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The single-use permit and the current progress snapshot. */
-            200: {
-                headers: {
-                    "Cache-Control": components["headers"]["NoStore"];
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProgressWritePermit"];
-                };
-            };
+            200: components["responses"]["FileProgressSnapshot"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["LifecycleConflict"];
             500: components["responses"]["InternalError"];

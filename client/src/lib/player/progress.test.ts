@@ -71,8 +71,26 @@ it("saves nothing it cannot or need not", () => {
   expect(saved).toHaveLength(1);
 });
 
+it.each([0.0005, 0.0008, 0.001])("saves a %s second clip as one millisecond", (duration) => {
+  const { subject, saved } = saver();
+  subject.flush({ position: duration, duration }, true);
+  expect(saved).toEqual([[{ position: 0.001, duration: 0.001 }, true]]);
+});
+
 it("keeps a position within the duration", () => {
   const { subject, saved } = saver();
   subject.flush({ position: 100.2, duration: 100 }, false);
   expect(saved[0]?.[0]).toEqual({ position: 100, duration: 100 });
+});
+
+it("skips samples outside checkpoint bounds without suppressing the next valid save", () => {
+  const { subject, saved } = saver();
+  for (const sample of [
+    { position: -1, duration: 30 },
+    { position: 1, duration: 0.0001 },
+    { position: 1, duration: 1_000_001 },
+  ])
+    subject.flush(sample, true);
+  subject.flush({ position: 1, duration: 1_000_000 }, true);
+  expect(saved).toEqual([[{ position: 1, duration: 1_000_000 }, true]]);
 });

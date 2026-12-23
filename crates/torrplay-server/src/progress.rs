@@ -9,13 +9,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use torrplay_api as api;
 use torrplay_core::engine::Engine;
 use torrplay_core::id::{FileId, InfoHashV1, TorrentId};
@@ -26,17 +26,19 @@ use torrplay_core::pagination::{
 use torrplay_core::profiles::{
     self, DURATION_MAX_MS, Profile, ProfileKind, Progress, ProgressUpdate,
 };
-use torrplay_store::{StoreError, StoredProgress, StoredTemporaryProgress};
+use torrplay_store::{ProgressRevisionKey, StoreError, StoredProgress, StoredTemporaryProgress};
 
 use crate::app::{App, store_failed};
 use crate::body::{JSON_MAX_BYTES, read_limited};
 use crate::files::with_metadata;
 use crate::headers::{EntityTags, MediaType, negotiate};
-use crate::problem::{InvalidValue, Problem, ProblemType};
+use crate::problem::{InvalidValue, Location, Problem, ProblemType};
 use crate::profiles as profile_routes;
 use crate::query::{Paging, Query, page_error, reject};
-use crate::representation::{self, JSON, NO_CACHE, NO_STORE, json, progress_path};
-use crate::torrents::{self, not_modified, object, parse_json, unknown_member, with_etag};
+use crate::representation::{
+    self, JSON, NO_CACHE, NO_STORE, file_progress_path, json, progress_path,
+};
+use crate::torrents::{self, not_modified, parse_json, unknown_member, with_etag};
 
 /// Maps a store failure, where an unknown profile or torrent was deleted
 /// meanwhile.
@@ -62,12 +64,57 @@ struct Resolved {
 }
 
 impl Resolved {
+    fn revision_key(&self, info_hash: InfoHashV1, file: &FileId) -> ProgressRevisionKey {
+        ProgressRevisionKey {
+            profile: self.profile.id.clone(),
+            info_hash,
+            file: file.clone(),
+            torrent: self.torrent.clone(),
+        }
+    }
+
+    fn person(&self) -> Result<(), Problem> {
+        if self.profile.kind == ProfileKind::Device {
+            return Err(profile_routes::device_conflict());
+        }
+        Ok(())
+    }
+
+    fn snapshot(
+        &self,
+        file: &FileId,
+        revision: String,
+        progress: Option<Progress>,
+    ) -> api::FileProgressSnapshot {
+        let path = file_progress_path(&self.profile.id, &self.torrent, file);
+        api::FileProgressSnapshot {
+            revision,
+            temporary: self.temporary.is_some(),
+            progress: progress
+                .as_ref()
+                .map(|sample| representation::progress(&self.profile, &self.torrent, file, sample)),
+            links: api::FileProgressSnapshotLinks {
+                self_field: format!("{path}/snapshot"),
+                progress: path,
+            },
+        }
+    }
+
     /// Refreshes the write target inside the write lane after resolving metadata.
     fn refresh<E: Engine>(&mut self, app: &App<E>) -> Result<InfoHashV1, Problem> {
         let record = app
             .registry()?
             .get(self.torrent.as_str())
             .ok_or_else(torrents::not_found)?;
+        // The registry exposes uploaded metadata before the engine accepts
+        // the add. Never consume a receipt or publish a revision in that gap.
+        // The write lane prevents a new registration after this check.
+        let _admitted = app.add_lanes.try_claim(&record.info_hash).ok_or_else(|| {
+            Problem::new(
+                ProblemType::LifecycleConflict,
+                "The torrent is still being registered.",
+            )
+        })?;
         self.temporary = app
             .temporaries()
             .contains(&record.id)
@@ -154,9 +201,7 @@ pub(crate) async fn list<E: Engine>(
         items: page
             .items
             .iter()
-            .map(|(_, file, progress)| {
-                representation::progress(&profile.id, &torrent, file, progress)
-            })
+            .map(|(_, file, progress)| representation::progress(&profile, &torrent, file, progress))
             .collect(),
         links: api::ProgressPageLinks {
             next: page
@@ -181,12 +226,22 @@ pub(crate) async fn get<E: Engine>(
     negotiate(&headers, JSON)?;
     let resolved = resolve(&app, &profile, &torrent).await?;
     let file = file(&resolved.metadata, &file_id)?;
-    let progress = resolved
-        .saved(&app)?
-        .get(&file)
-        .copied()
-        .ok_or_else(no_progress)?;
-    let body = representation::progress(&resolved.profile.id, &resolved.torrent, &file, &progress);
+    let Some(progress) = resolved.saved(&app)?.get(&file).copied() else {
+        let problem = no_progress();
+        if resolved.profile.kind != ProfileKind::Person {
+            return Err(problem);
+        }
+        let snapshot =
+            representation::progress_snapshot_path(&resolved.profile.id, &resolved.torrent, &file);
+        let link = HeaderValue::try_from(format!(
+            "<{snapshot}>; rel=\"tag:skunkie.github.io,2026:torrplay/relations/progress-snapshot\""
+        ))
+        .map_err(|_| Problem::internal())?;
+        return Err(problem
+            .with_header(header::LINK, link)
+            .with_header(header::CACHE_CONTROL, NO_CACHE));
+    };
+    let body = representation::progress(&resolved.profile, &resolved.torrent, &file, &progress);
     let etag = representation::body_etag("progress", &body)?;
     let mut response = match not_modified(&headers, &etag) {
         Some(response) => response,
@@ -210,7 +265,7 @@ fn require_write_preconditions(
     let current = previous
         .map(|progress| {
             let body =
-                representation::progress(&resolved.profile.id, &resolved.torrent, file, progress);
+                representation::progress(&resolved.profile, &resolved.torrent, file, progress);
             representation::body_etag("progress", &body)
         })
         .transpose()?;
@@ -241,93 +296,131 @@ fn require_write_preconditions(
     Ok(())
 }
 
-const WRITE_PERMIT_HEADER: &str = "progress-write-permit";
+fn invalid_checkpoint(path: &str, detail: &str) -> Problem {
+    Problem::invalid_body(vec![InvalidValue::pointer(path, detail)])
+}
 
-fn write_permit(headers: &HeaderMap) -> Result<Option<String>, Problem> {
-    let mut values = headers.get_all(WRITE_PERMIT_HEADER).iter();
-    let Some(value) = values.next() else {
-        return Ok(None);
-    };
-    let value = value.to_str().ok().filter(|value| {
-        value.len() == 32
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    });
-    match (value, values.next()) {
-        (Some(value), None) => Ok(Some(value.to_owned())),
-        _ => Err(Problem::new(
-            ProblemType::MalformedRequest,
-            "The Progress-Write-Permit header must be one 32-digit lowercase hexadecimal value.",
-        )),
+fn checkpoint_hex(value: &Value, path: &str) -> Result<String, Problem> {
+    value
+        .as_str()
+        .filter(|text| progress_hex(text, 32))
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_checkpoint(path, "Must be 32 lowercase hexadecimal digits."))
+}
+
+fn checkpoint_sample(mut value: Value) -> Result<(String, ProgressUpdate), Problem> {
+    let members = value
+        .as_object_mut()
+        .ok_or_else(|| invalid_checkpoint("", "Must be an object."))?;
+    let id = checkpoint_hex(
+        &members.remove("checkpoint_id").unwrap_or_default(),
+        "/checkpoint_id",
+    )?;
+    let sample = update_at(members.remove("progress").unwrap_or_default(), "/progress")?;
+    if let Some(extra) = members.keys().next() {
+        return Err(invalid_checkpoint(
+            &torrents::pointer(extra),
+            "Unknown member.",
+        ));
     }
+    Ok((id, sample))
 }
 
-fn expired_permit() -> Problem {
-    Problem::new(
-        ProblemType::PreconditionFailed,
-        "The file's progress write permit is no longer current.",
-    )
+// Hash the checkpoint so an identical retry can be recognized while it is current.
+fn checkpoint_revision(base: &str, id: &str, sample: &ProgressUpdate) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"torrplay-progress-checkpoint")
+        .chain_update(base.as_bytes())
+        .chain_update(id.as_bytes())
+        .chain_update(sample.position_ms.to_be_bytes())
+        .chain_update(sample.duration_ms.to_be_bytes())
+        .chain_update([u8::from(sample.viewed)])
+        .finalize();
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
-pub(crate) async fn issue_write_permit<E: Engine>(
-    State(app): State<Arc<App<E>>>,
-    Path((profile, torrent, file_id)): Path<(String, String, String)>,
-    headers: HeaderMap,
+fn progress_hex(text: &str, length: usize) -> bool {
+    text.len() == length
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn progress_response(
+    status: StatusCode,
+    body: &impl serde::Serialize,
 ) -> Result<Response, Problem> {
-    let generation = app.restore_generation();
-    negotiate(&headers, JSON)?;
-    let _mutation = app.mutation(generation)?;
-    let mut resolved = resolve(&app, &profile, &torrent).await?;
-    let file = file(&resolved.metadata, &file_id)?;
-    if resolved.profile.kind == ProfileKind::Device {
-        return Err(profile_routes::device_conflict());
-    }
-    app.require_running()?;
-    let _lane = app.write_lane().await;
-    let info_hash = resolved.refresh(&app)?;
-    let now = app.now();
-    let cutoff = now
-        .checked_sub(app.effective_settings().temporary_progress)
-        .unwrap_or(UNIX_EPOCH);
-    let progress = resolved.saved(&app)?.get(&file).map(|progress| {
-        representation::progress(&resolved.profile.id, &resolved.torrent, &file, progress)
-    });
-    let issued = app
-        .store()
-        .issue_progress_write_permit(&resolved.profile.id, info_hash, &file, now, cutoff)
-        .await
-        .map_err(stored)?;
-    let body = api::ProgressWritePermit {
-        permit: issued.permit,
-        revision: issued.revision,
-        progress,
-    };
-    let mut response = json(StatusCode::OK, &body)?;
+    let mut response = json(status, body)?;
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, NO_STORE);
     Ok(response)
 }
 
+pub(crate) async fn snapshot<E: Engine>(
+    State(app): State<Arc<App<E>>>,
+    Path((profile, torrent, file_id)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
+    let generation = app.restore_generation();
+    negotiate(&headers, JSON)?;
+    let mut resolved = resolve(&app, &profile, &torrent).await?;
+    resolved.person()?;
+    let file = file(&resolved.metadata, &file_id)?;
+    let _restore = app.lifecycle()?;
+    if generation != app.restore_generation() {
+        return Err(crate::app::lifecycle_busy());
+    }
+    let _lane = app.write_lane().await;
+    let info_hash = resolved.refresh(&app)?;
+    let key = resolved.revision_key(info_hash, &file);
+    let revision = app.store().progress_revision(key).await.map_err(stored)?;
+    let progress = resolved.saved(&app)?.get(&file).copied();
+    progress_response(
+        StatusCode::OK,
+        &resolved.snapshot(&file, revision, progress),
+    )
+}
+
 /// Converts seconds to whole milliseconds, if they are a number within
 /// bounds.
 fn milliseconds(value: &Value) -> Option<u64> {
-    let seconds = value
-        .as_f64()
-        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)?;
-    let milliseconds = (seconds * 1000.0).round();
-    (milliseconds <= DURATION_MAX_MS as f64).then_some(milliseconds as u64)
+    let seconds = value.as_f64()?;
+    (0.0..=DURATION_MAX_MS as f64 / 1000.0)
+        .contains(&seconds)
+        .then(|| (seconds * 1000.0).round() as u64)
 }
 
 /// Reads a progress update: a position, a duration, and a viewed mark.
 fn update(value: Value) -> Result<ProgressUpdate, Problem> {
-    let members = object(value)?;
+    update_at(value, "")
+}
+
+fn update_at(value: Value, prefix: &str) -> Result<ProgressUpdate, Problem> {
+    let Value::Object(members) = value else {
+        return Err(Problem::invalid_body(vec![InvalidValue::pointer(
+            prefix,
+            "Must be an object.",
+        )]));
+    };
     let mut errors = Vec::new();
-    match update_of(&members, &[], &mut errors) {
-        Some(update) if errors.is_empty() => Ok(update),
-        _ => Err(Problem::invalid_body(errors)),
+    let update = update_of(&members, &[], &mut errors);
+    if let Some(update) = update
+        && errors.is_empty()
+    {
+        return Ok(update);
     }
+    if !prefix.is_empty() {
+        for error in &mut errors {
+            if let Location::Pointer(pointer) = &mut error.location {
+                pointer.insert_str(0, prefix);
+            }
+        }
+    }
+    Err(Problem::invalid_body(errors))
 }
 
 /// Reads a progress update from `members`, adding what is invalid to
@@ -351,7 +444,7 @@ pub(crate) fn update_of(
                 Some(found) => duration = Some(found),
                 None => errors.push(InvalidValue::pointer(
                     "/duration_seconds",
-                    "Must be a number above 0, to the millisecond, and at most 1000000.",
+                    "Must be a number from 0.0005 to 1000000.",
                 )),
             },
             "viewed" => match value.as_bool() {
@@ -399,9 +492,7 @@ pub(crate) async fn set<E: Engine>(
     negotiate(&headers, JSON)?;
     let mut resolved = resolve(&app, &profile, &torrent).await?;
     let file = file(&resolved.metadata, &file_id)?;
-    if resolved.profile.kind == ProfileKind::Device {
-        return Err(profile_routes::device_conflict());
-    }
+    resolved.person()?;
     if MediaType::of_request(&headers).is_none_or(|media| media.essence != JSON) {
         return Err(Problem::new(
             ProblemType::UnsupportedMediaType,
@@ -417,12 +508,32 @@ pub(crate) async fn set<E: Engine>(
         app.body_timeout(),
     )
     .await?;
-    let update = update(parse_json(&bytes)?)?;
-    let permit = write_permit(&headers)?;
+    let mut value = parse_json(&bytes)?;
+    let (checkpoint, update) = if let Some(fields) = value.as_object_mut()
+        && ["expected_revision", "checkpoint_id", "progress"]
+            .iter()
+            .any(|field| fields.contains_key(*field))
+    {
+        if headers.contains_key(header::IF_MATCH) || headers.contains_key(header::IF_NONE_MATCH) {
+            return Err(Problem::new(
+                ProblemType::MalformedRequest,
+                "Use only expected_revision for a checkpoint.",
+            ));
+        }
+        let base = checkpoint_hex(
+            &fields.remove("expected_revision").unwrap_or_default(),
+            "/expected_revision",
+        )?;
+        let (id, sample) = checkpoint_sample(value)?;
+        let revision = checkpoint_revision(&base, &id, &sample);
+        (Some((base, revision)), sample)
+    } else {
+        (None, update(value)?)
+    };
     let mutation = app.mutation(generation)?;
     // Once accepted, finish updating both the store and the in-memory view
     // even if the HTTP client disconnects before receiving its response.
-    let (resolved, file, progress, created) = tokio::spawn(async move {
+    let (resolved, file, progress, created, revision) = tokio::spawn(async move {
         let _mutation = mutation;
         let _lane = app.write_lane().await;
         app.require_running()?;
@@ -432,54 +543,81 @@ pub(crate) async fn set<E: Engine>(
         let viewing = app.viewing()?;
         let previous = resolved.saved(&app)?.get(&file).copied();
         require_write_preconditions(&headers, &resolved, &file, previous.as_ref())?;
+        let revision = if let Some((expected, revision)) = checkpoint {
+            let current = app
+                .store()
+                .progress_revision(resolved.revision_key(info_hash, &file))
+                .await
+                .map_err(stored)?;
+            if current == revision
+                && let Some(progress) = previous
+            {
+                return Ok((resolved, file, progress, false, Some(revision)));
+            }
+            if current != expected {
+                if resolved.temporary.is_none()
+                    && let Some(retained) = app
+                        .store()
+                        .retained_temporary_revision(resolved.revision_key(info_hash, &file))
+                        .await
+                        .map_err(stored)?
+                    && (retained == expected || retained == revision)
+                {
+                    return Err(Problem::new(
+                        ProblemType::LifecycleConflict,
+                        "This checkpoint belongs to a separate temporary torrent.",
+                    ));
+                }
+                return Err(Problem::new(
+                    ProblemType::StaleProgressSave,
+                    "The expected playback progress revision is no longer current.",
+                ));
+            }
+            Some(revision)
+        } else {
+            None
+        };
         let progress = profiles::apply_update(previous.as_ref(), update, app.now());
         let (profile, torrent) = (&resolved.profile, &resolved.torrent);
         match resolved.temporary {
             Some(info_hash) => {
-                let saved = app
-                    .store()
-                    .save_temporary_progress(
+                app.store()
+                    .set_temporary_progress_at_revision(
                         &StoredTemporaryProgress {
                             profile: profile.id.clone(),
                             info_hash,
                             file: file.clone(),
                             progress,
                         },
-                        permit.as_deref(),
+                        revision.clone(),
                     )
                     .await
                     .map_err(stored)?;
-                if !saved {
-                    return Err(expired_permit());
-                }
                 viewing.set_temporary_progress(&profile.id, info_hash, &file, progress);
             }
             None => {
-                let saved = app
-                    .store()
-                    .save_progress(
+                app.store()
+                    .set_progress_at_revision(
                         &StoredProgress {
                             profile: profile.id.clone(),
                             torrent: torrent.clone(),
                             file: file.clone(),
                             progress,
                         },
-                        permit.as_deref(),
+                        revision.clone(),
                     )
                     .await
                     .map_err(stored)?;
-                if !saved {
-                    return Err(expired_permit());
-                }
                 viewing.set_progress(&profile.id, torrent, &file, progress);
             }
         }
         crate::titles::file_progress_changed(&app, &profile.id, info_hash, &file);
-        Ok::<_, Problem>((resolved, file, progress, previous.is_none()))
+        Ok::<_, Problem>((resolved, file, progress, previous.is_none(), revision))
     })
     .await
     .map_err(|_| Problem::internal())??;
-    let body = representation::progress(&resolved.profile.id, &resolved.torrent, &file, &progress);
+    let mut body = representation::progress(&resolved.profile, &resolved.torrent, &file, &progress);
+    body.revision = revision;
     if !created {
         return json(StatusCode::OK, &body);
     }
@@ -510,14 +648,14 @@ pub(crate) async fn delete<E: Engine>(
         match &resolved.temporary {
             Some(info_hash) => {
                 app.store()
-                    .delete_temporary_progress(&profile.id, info_hash, &file)
+                    .delete_temporary_progress(&profile.id, info_hash, &file, app.now())
                     .await
                     .map_err(stored)?;
                 viewing.remove_temporary_progress(&profile.id, info_hash, &file);
             }
             None => {
                 app.store()
-                    .delete_progress(&profile.id, &torrent, &file)
+                    .delete_progress(&profile.id, &torrent, &file, app.now())
                     .await
                     .map_err(stored)?;
                 viewing.remove_progress(&profile.id, &torrent, &file);

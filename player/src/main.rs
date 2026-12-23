@@ -509,39 +509,48 @@ impl ProgressReporter {
     }
 
     fn sample(&self, state: PlaybackState) -> io::Result<()> {
+        if let Some((event, state)) = self.sample_event(state, Instant::now()) {
+            self.report(event, state)?;
+        }
+        Ok(())
+    }
+
+    fn sample_event(
+        &self,
+        state: PlaybackState,
+        now: Instant,
+    ) -> Option<(&'static str, PlaybackState)> {
         if state.ended {
             if !self.completed.get()
                 && let Some(last) = self.last.get()
                 && let Some(duration) = last.duration
             {
                 self.completed.set(true);
-                self.report(
+                return Some((
                     "completed",
                     PlaybackState {
                         position: duration,
                         ..last
                     },
-                )?;
+                ));
             }
-            return Ok(());
+            return None;
         }
-        let Some(duration) = state.duration else {
-            return Ok(());
-        };
+        let duration = state.duration?;
         if !state.seekable
             || !state.position_known
             || (self.last.get().is_none() && state.position + 1.0 < self.start.min(duration))
         {
-            return Ok(());
+            return None;
         }
-        self.completed.set(false);
         self.last.set(Some(state));
-        let now = Instant::now();
-        if now >= self.next_report.get() {
-            self.report("position", state)?;
+        // The desktop needs the first position to distinguish a quick
+        // replay followed by close from the reset that follows EOF.
+        if self.completed.replace(false) || now >= self.next_report.get() {
             self.next_report.set(now + Duration::from_secs(1));
+            return Some(("position", state));
         }
-        Ok(())
+        None
     }
 
     fn finish(&self) -> Result<()> {
@@ -2249,6 +2258,28 @@ impl Render for Player {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replay_reports_its_first_position_inside_the_periodic_interval() {
+        let reporter = super::ProgressReporter::new(0., 0);
+        let now = std::time::Instant::now();
+        let mut state = super::PlaybackState {
+            position: 99.,
+            position_known: true,
+            seekable: true,
+            duration: Some(100.),
+            ..Default::default()
+        };
+        assert_eq!(reporter.sample_event(state, now).unwrap().0, "position");
+        state.ended = true;
+        assert_eq!(reporter.sample_event(state, now).unwrap().0, "completed");
+        state.ended = false;
+        state.position = 5.;
+        let (event, sample) = reporter.sample_event(state, now).unwrap();
+        assert_eq!(event, "position");
+        assert_eq!(sample.position, 5.);
+        assert!(reporter.sample_event(state, now).is_none());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn player_uses_the_launching_editions_desktop_entry() {

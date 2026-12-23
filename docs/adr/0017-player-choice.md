@@ -292,12 +292,11 @@ even if the GPUI window stays open. Capture the sample before the player
 clears its position or duration. Treat each completion as one logical save
 and prevent a later close from overwriting it with an earlier or reset
 sample. Keep the terminal sample in the desktop's recovery record until
-the server confirms the save or newer progress supersedes it. If recovery
-shows it did not commit, or fences an earlier attempt without confirming
-the result, retry the retained sample under the recovered write authority
-when it is still the latest progress for that file. Recovery must avoid
-applying the same completion twice if the first attempt committed. The
-retry must work after a restart or a switch away from the finished file,
+the server confirms the save or newer progress supersedes it. Retry
+the exact checkpoint with its original ID, sample, and expected revision
+as [ADR 21](0021-playback-checkpoints.md) specifies. An identical retry
+confirms a current completion without applying it twice. The retry
+must work after a restart or a switch away from the finished file,
 with no further samples from the player. If the viewer starts a replay,
 resume periodic saves with the confirmed viewed flag. Stop, cancellation,
 and playback failure can save the last valid sample under the usual rules.
@@ -314,24 +313,13 @@ that progress could not be confirmed and let the viewer continue
 playback with saving suspended for that server, profile, and file.
 Resume saving only when TorrPlay receives a definitive outcome or the
 server guarantees that the earlier request can no longer commit.
-A plain position read cannot fence an earlier write. The desktop uses
-the API's single-use progress write permit (`issueProgressWritePermit`
-in [OpenAPI][progress-permit]). Issuing a replacement permit fences the
-old permit and returns the last committed revision and progress.
-Recovery compares that revision with the old permit ID and the revision
-recorded before the save. The old permit ID confirms that specific
-write. The original revision allows a retry with the new permit. The
-desktop uses that authority to retry retained completions. A completion
-queued behind an earlier save can still need a write when either
-revision matches. Any other revision supersedes the retained sample.
-Deleting an idle temporary torrent preserves the recovery state for a
-re-add. [Expiration of saved temporary progress](../lifecycle.md#retention)
-advances the revision and invalidates its permit, superseding the prior
-sample. Resolve retained completions before clearing their records. Use
-this protocol for every TorrPlayer launch that saves profile progress,
-including a one-launch override.
-
-[progress-permit]: ../../api/openapi.yaml
+A plain position read cannot fence an earlier write. Follow
+[ADR 21](0021-playback-checkpoints.md) for revision-guarded checkpoints
+and recovery, including one-launch overrides. Retry the same checkpoint
+after an uncertain reply. Carry the committed revision and viewed flag
+into a queued final save. A stale revision supersedes the retained sample.
+A temporary torrent keeps its progress identity across re-addition and
+promotion. [Expiration](../lifecycle.md#retention) advances its revision.
 
 Release the outgoing built-in reader and preload before starting
 external playback. A failed launch leaves the watch page available for
@@ -799,7 +787,9 @@ that recovery retries the retained sample, marks the finished file
 viewed, and respects newer progress for that file.
 Simulate a save that never reaches the server and a committed save whose
 response is lost. Restart the desktop with each record unresolved and
-verify that saving stays suspended until recovery, then resumes. Deliver
+verify that saving stays suspended for the reopened watch if recovery
+cannot finish before playback resumes. Even if background recovery later
+succeeds, only a new watch may start saving from a fresh snapshot. Deliver
 an old request after a newer save and verify that it cannot overwrite
 the newer position.
 Verify that an explicit external launch creates one preload without a

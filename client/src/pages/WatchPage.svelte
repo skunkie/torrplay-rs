@@ -28,8 +28,10 @@ SPDX-License-Identifier: MIT
     confirmInstalledStop,
     explicitPlayback,
     launchPending,
+    needsFinalSave,
     playerChoice,
     preservingOutgoingPlayback,
+    resumeBuiltIn,
     saveBuiltIn,
     selectedPlaybackPlayer,
     selectPlaybackPlayer,
@@ -70,6 +72,9 @@ SPDX-License-Identifier: MIT
   let libraryError = $state<string>();
   /** Whether the file is viewed, which every save keeps. */
   let viewed = false;
+  let replaying = false;
+  let writer = $state<number | null>(null);
+  let suspended = $state(false);
   let saver: ProgressSaver | undefined;
 
   let preload = $state<PlaybackPreload>();
@@ -107,8 +112,7 @@ SPDX-License-Identifier: MIT
 
   async function playBuiltIn() {
     if (!playerChoice.supported || (!held && !blocked)) {
-      await load();
-      if (!error) playbackRequested = true;
+      await load(profileId, true);
       return;
     }
     if (launchPending() || playerChoice.changingIdentity) return;
@@ -121,9 +125,8 @@ SPDX-License-Identifier: MIT
       selectPlaybackPlayer(choiceKey, undefined);
       playerChoice.failed = false;
       playerChoice.holdAfterFailure = false;
-      await load();
+      await load(profileId, true);
       held = false;
-      if (!error) playbackRequested = true;
     } catch {
       playerChoice.failed = true;
     } finally {
@@ -133,7 +136,7 @@ SPDX-License-Identifier: MIT
 
   function handoff(resumeCurrentFile: boolean) {
     const sample = media && sampleOf(media);
-    if (sample) saver?.flush(sample, false);
+    if (sample) saver?.flush(sample, true, needsFinalSave(writer));
     const outgoing = preload;
     const exit = exitPlaybackFullscreen(media);
     held = true;
@@ -147,7 +150,10 @@ SPDX-License-Identifier: MIT
         }
       });
     };
-    if (!resumeCurrentFile || !sample) return { release, onCancel };
+    // A background retry cannot restore this watch's writer. At EOF the
+    // server resets the position to zero. Use committed progress in both cases.
+    if (!resumeCurrentFile || !sample || writer === null || sample.position >= sample.duration)
+      return { release, onCancel };
     return {
       release,
       onCancel,
@@ -172,30 +178,50 @@ SPDX-License-Identifier: MIT
     );
   }
 
-  async function load(): Promise<void> {
+  let loadGeneration = 0;
+  async function load(profile: string | undefined, startingBuiltIn = false): Promise<void> {
+    const generation = ++loadGeneration;
+    const currentLoad = () =>
+      generation === loadGeneration && watchVisit === location.visit && profile === profileId;
     error = undefined;
     missingTorrent = false;
     try {
-      const [read, listed, held, current] = await Promise.all([
+      const desktop =
+        profile &&
+        playerChoice.supported &&
+        (startingBuiltIn ||
+          (!held &&
+            !playerChoice.pending &&
+            !playerChoice.holdAfterFailure &&
+            !playerChoice.options?.external));
+      const [read, listed, stored, current] = await Promise.all([
         backend.getTorrent(torrentId).catch((failure: unknown) => {
-          missingTorrent = failure instanceof ApiError && failure.status === 404;
+          if (currentLoad()) missingTorrent = failure instanceof ApiError && failure.status === 404;
           throw failure;
         }),
         backend.listFiles(torrentId),
-        profileId ? backend.listProgress(profileId, torrentId) : [],
+        profile && !desktop ? backend.listProgress(profile, torrentId) : [],
         grants.current(),
       ]);
-      if (read.unchanged) return;
+      if (read.unchanged || !currentLoad()) return;
+      const hasFile = listed.some((candidate) => candidate.id === fileId);
+      const resume =
+        desktop && profile && hasFile
+          ? await resumeBuiltIn(profile, torrentId, fileId, watchVisit)
+          : undefined;
+      if (!currentLoad()) return;
+      writer = resume?.writer ?? null;
+      // Late profile recovery cannot safely adopt a revision mid-watch.
+      suspended = resume?.writer === null || (playerChoice.supported && !profile);
       torrent = read.data;
       files = listed;
       grant = current;
-      progress = held.find((entry) => entry.file_id === fileId);
+      progress = resume?.progress ?? stored.find((entry) => entry.file_id === fileId);
       viewed = progress?.viewed ?? false;
-      if (!listed.some((candidate) => candidate.id === fileId)) {
-        error = t().player.fileNotFound;
-      }
+      if (!hasFile) error = t().player.fileNotFound;
+      else if (startingBuiltIn) playbackRequested = true;
     } catch (failure) {
-      error = failureMessage(failure);
+      if (currentLoad()) error = failureMessage(failure);
     }
   }
 
@@ -216,7 +242,9 @@ SPDX-License-Identifier: MIT
     const id = profileId;
     if (!id || error) return;
     if (playerChoice.supported) {
-      if (!held) saveBuiltIn(torrentId, fileId, sample, watchVisit);
+      if (!held && writer !== null)
+        saveBuiltIn(torrentId, fileId, sample, watchVisit, writer, keepalive, replaying);
+      if (sample.position >= sample.duration) replaying = false;
       return;
     }
     backend
@@ -249,11 +277,18 @@ SPDX-License-Identifier: MIT
     }
   }
 
+  // A reloaded window may already have a companion holding the writer.
+  // Wait for its initial status without tracking subsequent poll snapshots.
+  const profileReady = $derived(profiles.people !== undefined || profiles.failed);
+  const playerReady = $derived(
+    !playerChoice.supported || held || playerChoice.options !== undefined,
+  );
   $effect(() => {
-    // Waits for the profiles, or it would start from the file's head and over. Once
-    // read, nothing is read again under the video, even if they arrive only now.
-    const known = profiles.people !== undefined || profiles.failed;
-    if (known && !untrack(() => torrent)) void load();
+    if (!profileReady || !playerReady) return;
+    const profile = profileId;
+    untrack(() => {
+      if (!torrent) void load(profile);
+    });
   });
 
   const startAt = $derived(progress === null ? 0 : startPosition(progress));
@@ -380,6 +415,15 @@ SPDX-License-Identifier: MIT
   });
 
   const subtitle = $derived(playbackSubtitle(torrent, file));
+  const progressNotice = $derived(
+    !playerChoice.supported || !file
+      ? undefined
+      : suspended || playerChoice.suspendedWriter === writer || playerChoice.options?.saving_stopped
+        ? t().playerChoice.progressStopped
+        : playerChoice.unconfirmed || playerChoice.options?.unconfirmed
+          ? t().playerChoice.progressUnconfirmed
+          : undefined,
+  );
 </script>
 
 {#snippet playerControls()}
@@ -411,8 +455,8 @@ SPDX-License-Identifier: MIT
       {#if launchPending() && !playerChoice.preparing}
         <p role="status" class="text-meta text-hero-muted">{t().playerChoice.launching}</p>
       {/if}
-      {#if playerChoice.unconfirmed || playerChoice.options?.unconfirmed}
-        <p role="status" class="alert text-text-muted">{t().playerChoice.progressUnconfirmed}</p>
+      {#if !url && progressNotice}
+        <p role="status" class="alert text-text-muted">{progressNotice}</p>
       {/if}
     </div>
   {:else if waitingForPlay && file && !error}
@@ -431,6 +475,7 @@ SPDX-License-Identifier: MIT
   addHref={missingTorrent ? addPath : undefined}
   {episodeNavigation}
   {playerControls}
+  {progressNotice}
   waitingForPlayer={waiting}
   launchFailed={playerChoice.supported && !!file && playerChoice.failed}
   poster={torrent && posterUrl(torrent, grant)}
@@ -446,8 +491,12 @@ SPDX-License-Identifier: MIT
         : "offered"}
   {libraryError}
   onaddtolibrary={addToLibrary}
+  onreplay={() => {
+    replaying = true;
+  }}
   onplayed={(sample) => saver?.played(sample)}
-  onflush={(sample, closing) => saver?.flush(sample, closing)}
+  onflush={(sample, closing, hidden) =>
+    saver?.flush(sample, closing || (!!hidden && !playerChoice.supported), needsFinalSave(writer))}
   tracks={audio?.tracks.map(trackLabel) ?? []}
   track={audio?.selected ?? 0}
   trackFailed={audio?.failed ?? false}

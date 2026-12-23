@@ -89,8 +89,18 @@ SPDX-License-Identifier: MIT
     }
   }
 
-  let { backend = httpBackend(createHttp({ token: () => session.token, unauthorized })) }: Props =
-    $props();
+  let {
+    backend = httpBackend(
+      createHttp({ token: () => session.token, unauthorized }),
+      playerChoice.supported
+        ? async (torrent_id, info_hash) => {
+            await updateChoice({ action: "promoted", torrent_id, info_hash }).catch(() => {
+              playerChoice.unconfirmed = true;
+            });
+          }
+        : undefined,
+    ),
+  }: Props = $props();
 
   // The backend is chosen once, when the app starts.
   // svelte-ignore state_referenced_locally
@@ -121,7 +131,6 @@ SPDX-License-Identifier: MIT
         ) {
           try {
             await updateChoice({ action: "recover", profile_id, credential: session.token });
-            playerChoice.unconfirmed = false;
           } catch {
             playerChoice.unconfirmed = true;
           }
@@ -148,7 +157,7 @@ SPDX-License-Identifier: MIT
       if (changed) await updateChoice({ action: "invalidate" });
       if (!isCurrent()) return;
       if (profile_id) await updateChoice({ action: "recover", profile_id, credential });
-      if (isCurrent()) playerChoice.unconfirmed = false;
+      else playerChoice.unconfirmed = false;
     })().catch(() => {
       if (isCurrent()) playerChoice.unconfirmed = true;
     });
@@ -479,7 +488,11 @@ SPDX-License-Identifier: MIT
     {#await import("./pages/WatchSession.svelte")}
       <p role="status" class="p-4 text-text-muted md:p-10">{t().common.loading}</p>
     {:then { default: WatchSession }}
-      <WatchSession torrentId={page.params.torrent_id ?? ""} fileId={page.params.file_id ?? ""} />
+      <WatchSession
+        {playbackNotice}
+        torrentId={page.params.torrent_id ?? ""}
+        fileId={page.params.file_id ?? ""}
+      />
     {:catch}
       <!-- As after an upgrade, when an open page asks for what is no longer there. -->
       <div class="flex flex-col items-start gap-4 p-4 md:p-10">
@@ -513,14 +526,38 @@ SPDX-License-Identifier: MIT
 
 {#if page?.name !== "watch"}
   <EngineBanner />
-  {#if !playerChoice.preparing && (launchPending() || playerChoice.unconfirmed || playerChoice.options?.unconfirmed)}
+{/if}
+{#snippet playbackNotice()}
+  {#if !playerChoice.preparing && (playerChoice.previousSaveFailed || (page?.name !== "watch" && (launchPending() || playerChoice.options?.saving_stopped || playerChoice.suspendedWriter !== undefined || playerChoice.unconfirmed || playerChoice.options?.unconfirmed)))}
     <p
       role="status"
       class="fixed right-4 bottom-24 z-20 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4"
     >
-      {launchPending() ? t().playerChoice.launching : t().playerChoice.progressUnconfirmed}
+      {#if launchPending()}
+        {t().playerChoice.launching}
+      {:else if playerChoice.options?.saving_stopped}
+        {t().playerChoice.progressStopped}
+      {:else if playerChoice.previousSaveFailed || playerChoice.suspendedWriter !== undefined}
+        {playerChoice.previousSaveFailed
+          ? t().playerChoice.previousProgressFailed
+          : t().playerChoice.progressStopped}
+        <button
+          type="button"
+          class="btn"
+          onclick={() => {
+            if (playerChoice.previousSaveFailed) playerChoice.previousSaveFailed = false;
+            else playerChoice.suspendedWriter = undefined;
+          }}>{t().demo.dismiss}</button
+        >
+      {:else}
+        {t().playerChoice.progressUnconfirmed}
+      {/if}
     </p>
   {/if}
+{/snippet}
+
+{#if page?.name !== "watch"}
+  {@render playbackNotice()}
 {/if}
 
 {#if playerChoice.preparing}

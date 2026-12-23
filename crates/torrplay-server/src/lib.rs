@@ -197,8 +197,8 @@ pub fn router<E: Engine>(app: Arc<App<E>>) -> Router {
                 .delete(progress::delete::<E>),
         )
         .route(
-            "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/write-permit",
-            post(progress::issue_write_permit::<E>),
+            "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/snapshot",
+            get(progress::snapshot::<E>),
         )
         .route(
             "/api/v1/profiles/{profile_id}/title-progress",

@@ -2,19 +2,20 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Opening the database: connection settings, the file lock, migrations, and
-//! reading the stored torrents.
+//! Opening the database: connection settings, the file lock, schema creation,
+//! migration, and reading the stored torrents.
 //!
-//! `PRAGMA user_version` holds the schema version. Each migration runs in its
-//! own transaction, so a failed one leaves the version before it, and a
-//! database from a newer schema is refused rather than opened. Names follow
-//! ADR 8's schema conventions.
+//! `PRAGMA user_version` holds the schema version. The store initializes an
+//! empty database or migrates an earlier schema in one transaction.
+//! Names follow ADR 8's schema conventions.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
+use url::Url;
 
 use torrplay_core::id::{InfoHashV1, TorrentId};
 use torrplay_core::library::{self, Kind, Library};
@@ -24,8 +25,9 @@ use torrplay_core::settings::{self, Explicit, Stored};
 use crate::images::{self, Images};
 use crate::{StoreError, StoredTorrent};
 
-/// The schema version this build creates and migrates to.
-pub(crate) const VERSION: u32 = 21;
+/// The schema version this build creates and opens.
+pub(crate) const VERSION: i32 = 22;
+const SCHEMA: &str = include_str!("schema.sql");
 
 /// The schema at each version, applied in order to reach the next one.
 const MIGRATIONS: [&str; VERSION as usize] = [
@@ -300,10 +302,55 @@ const MIGRATIONS: [&str; VERSION as usize] = [
         CHECK (temporary_grace_seconds BETWEEN 0 AND 86400);",
     // Version 21: the configured list of extra tracker announce URLs.
     "ALTER TABLE settings ADD COLUMN additional_trackers TEXT NOT NULL DEFAULT '[]';",
+    MIGRATE_FROM_21,
 ];
 
-/// Opens the database at `path`, takes its lock, and migrates it.
+const MIGRATE_FROM_21: &str = "
+    CREATE TABLE progress_revision_epoch (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        epoch BLOB NOT NULL CHECK (length(epoch) = 16)
+    ) STRICT;
+    INSERT INTO progress_revision_epoch (id, epoch) VALUES (1, randomblob(16));
+    CREATE TABLE torrent_progress_epochs (
+        info_hash BLOB PRIMARY KEY CHECK (length(info_hash) = 20),
+        epoch BLOB NOT NULL CHECK (length(epoch) = 16),
+        torrent_id TEXT REFERENCES torrents (id) ON DELETE CASCADE,
+        absent_since_ns INTEGER CHECK (absent_since_ns >= 0)
+    ) STRICT;
+    CREATE INDEX torrent_progress_epochs_torrent_id_absent_since_ns_idx
+        ON torrent_progress_epochs (torrent_id, ifnull(absent_since_ns, -1));
+    CREATE TABLE progress_revisions (
+        profile_id TEXT NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+        info_hash BLOB NOT NULL CHECK (length(info_hash) = 20),
+        file_id TEXT NOT NULL,
+        revision TEXT NOT NULL,
+        touched_at_ns INTEGER NOT NULL CHECK (touched_at_ns >= 0),
+        temporary INTEGER NOT NULL DEFAULT 0 CHECK (temporary IN (0, 1)),
+        PRIMARY KEY (profile_id, info_hash, file_id, temporary)
+    ) STRICT;
+    INSERT INTO progress_revisions
+        SELECT profile_id, info_hash, file_id, revision, touched_at_ns,
+            NOT EXISTS (SELECT 1 FROM torrents WHERE torrents.info_hash = pending.info_hash)
+        FROM progress_write_permits AS pending;
+    DROP TABLE progress_write_permits;
+    CREATE INDEX progress_revisions_info_hash_idx ON progress_revisions (info_hash);
+    CREATE INDEX progress_revisions_touched_at_ns_idx
+        ON progress_revisions (touched_at_ns) WHERE temporary = 1;
+";
+
+/// Opens, initializes, or migrates the database at `path` and takes its lock.
 pub(crate) fn open(path: &Path) -> Result<Connection, StoreError> {
+    let resolved_path = path.canonicalize();
+    let sidecar_base = resolved_path.as_deref().unwrap_or(path);
+    // SQLite may roll back a hot journal before executing its first query.
+    // Reject such a file without permitting that write. TorrPlay uses WAL.
+    if !absent(&sidecar(sidecar_base, "-journal")) {
+        let probe = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        probe.busy_timeout(Duration::ZERO)?;
+        check_version(&probe, path, true)?;
+    }
+    let wal = sidecar(sidecar_base, "-wal");
+    let wal_was_absent = absent(&wal);
     let mut connection = Connection::open(path)?;
     // Nothing else may hold the file, so waiting for it would only delay the
     // failure; rusqlite's default is to wait five seconds.
@@ -312,22 +359,195 @@ pub(crate) fn open(path: &Path) -> Result<Connection, StoreError> {
     // process fails at once instead of waiting. WAL's shared memory then lives
     // in the process, which nothing else needs.
     connection.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    // The committed version may be in the WAL. Reading it must not let
+    // SQLite checkpoint or remove that WAL when a rejected connection closes.
+    connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    if let Err(error) = check_version(&connection, path, true) {
+        if rejected_schema(&error)
+            && wal_was_absent
+            && std::fs::metadata(&wal).is_ok_and(|metadata| metadata.len() == 0)
+        {
+            // SQLite can open a new empty WAL while reading a checkpointed
+            // database. There are no frames to checkpoint in that case.
+            let _ = connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+        }
+        return Err(error);
+    }
     connection
         .pragma_update(None, "journal_mode", "WAL")
-        .map_err(|error| in_use(error, path))?;
+        .map_err(|error| open_failed(error, path))?;
     // Durable once a commit returns, as ADR 8 decides.
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
-    // An exclusive transaction takes the lock now rather than at the first
-    // write.
-    connection
-        .execute_batch("BEGIN EXCLUSIVE; COMMIT;")
-        .map_err(|error| in_use(error, path))?;
-    migrate(&mut connection, path)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Exclusive)
+        .map_err(|error| open_failed(error, path))?;
+    let found = check_version(&transaction, path, true)?;
+    if found == 0 {
+        transaction.execute_batch(SCHEMA)?;
+        transaction.pragma_update(None, "user_version", VERSION)?;
+    }
+    transaction.commit()?;
+    if (1..VERSION).contains(&found) {
+        // The connection retains the exclusive lock across transactions.
+        // VACUUM INTO includes committed WAL data and needs its own transaction.
+        backup_before_migration(&connection, path, found, sync_backup_directory)?;
+        let migration = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        for sql in &MIGRATIONS[found as usize..] {
+            migration.execute_batch(sql)?;
+        }
+        commit_migration(migration)?;
+    }
+    connection.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(connection)
 }
 
-fn in_use(error: rusqlite::Error, path: &Path) -> StoreError {
+fn commit_migration(migration: rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    validate_layout(&migration, VERSION)?;
+    migration.pragma_update(None, "user_version", VERSION)?;
+    migration.commit()?;
+    Ok(())
+}
+
+fn sync_backup_directory(directory: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
+fn backup_before_migration(
+    connection: &Connection,
+    path: &Path,
+    version: i32,
+    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), StoreError> {
+    let backup = sidecar(path, &format!(".v{version}.bak"));
+    let fail = |source| StoreError::MigrationBackup {
+        path: backup.clone(),
+        source,
+    };
+    let directory = backup
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // SQLite can replay a leftover WAL or journal even against a freshly
+    // published main file. Preserve any such files for manual recovery.
+    for suffix in ["-wal", "-journal", "-shm"] {
+        if !absent(&sidecar(&backup, suffix)) {
+            return Err(fail(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the rollback copy has a SQLite {suffix} sidecar"),
+            )));
+        }
+    }
+    // The store holds the exclusive database lock. A crash during VACUUM
+    // can leave a nearly full copy that prevents the next one from fitting.
+    const PREFIX: &str = ".torrplay-migration-";
+    const SUFFIX: &str = ".tmp";
+    const RANDOM_BYTES: usize = 6;
+    for item in std::fs::read_dir(directory).map_err(fail)? {
+        let item = item.map_err(fail)?;
+        if item
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(PREFIX))
+            .and_then(|name| name.strip_suffix(SUFFIX))
+            .is_some_and(|id| {
+                id.len() == RANDOM_BYTES && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            && item.file_type().map_err(fail)?.is_file()
+        {
+            std::fs::remove_file(item.path()).map_err(fail)?;
+        }
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(PREFIX)
+        .rand_bytes(RANDOM_BYTES)
+        .suffix(SUFFIX)
+        .tempfile_in(directory)
+        .map_err(fail)?;
+    // Unix paths are byte strings. Bind the exact filename bytes and let
+    // SQLite interpret them as a filename without a lossy Rust conversion.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        connection.execute(
+            "VACUUM INTO CAST(?1 AS TEXT)",
+            [staging.path().as_os_str().as_bytes()],
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        let target = staging.path().to_str().ok_or_else(|| {
+            fail(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the backup path is not UTF-8",
+            ))
+        })?;
+        connection.execute("VACUUM INTO ?1", [target])?;
+    }
+    if !absent(&backup) {
+        // A symlink target can have its own SQLite sidecars elsewhere.
+        if !std::fs::symlink_metadata(&backup).map_err(fail)?.is_file() {
+            return Err(fail(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the rollback copy must be a regular file",
+            )));
+        }
+        // Compare with a fresh snapshot, including the committed WAL. A
+        // structurally sound SQLite file can belong to another database.
+        fn digest(path: &Path) -> std::io::Result<[u8; 32]> {
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+
+            let mut hash = Sha256::new();
+            let mut file = std::fs::File::open(path)?;
+            let mut buffer = [0; 8192];
+            loop {
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buffer[..n]);
+            }
+            Ok(hash.finalize().into())
+        }
+        if digest(&backup).map_err(fail)? != digest(staging.path()).map_err(fail)? {
+            return Err(fail(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the existing rollback copy differs from the current database",
+            )));
+        }
+    } else {
+        staging.as_file().sync_all().map_err(fail)?;
+        staging
+            .persist_noclobber(&backup)
+            .map_err(|error| fail(error.error))?;
+    }
+    // A previous attempt may have published the name but failed to sync it.
+    sync_directory(directory).map_err(fail)
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_owned();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
+}
+
+fn absent(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn open_failed(error: rusqlite::Error, path: &Path) -> StoreError {
+    if matches!(&error, rusqlite::Error::SqliteFailure(error, _)
+        if error.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
+    {
+        return StoreError::RollbackRecoveryRequired {
+            path: path.to_owned(),
+        };
+    }
     match error.sqlite_error_code() {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => StoreError::InUse {
             path: path.to_owned(),
@@ -336,49 +556,137 @@ fn in_use(error: rusqlite::Error, path: &Path) -> StoreError {
     }
 }
 
-/// The copy of a database taken before migrating it from `version`.
-pub(crate) fn backup_path(path: &Path, version: u32) -> std::path::PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(format!(".v{version}.bak"));
-    path.with_file_name(name)
+fn rejected_schema(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::UnsupportedSchema { .. } | StoreError::IncompatibleSchema { .. }
+    )
 }
 
-fn migrate(connection: &mut Connection, path: &Path) -> Result<(), StoreError> {
-    let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if found > VERSION {
-        return Err(StoreError::TooNew {
-            found,
-            supported: VERSION,
-        });
-    }
-    // A database a release wrote is copied before it changes, so the user can
-    // go back to that release. A copy already there is the older one, from
-    // a migration that did not finish, and is kept.
-    if (1..VERSION).contains(&found) {
-        let backup = backup_path(path, found);
-        if !backup.exists() {
-            let target = backup
-                .to_str()
-                .ok_or_else(|| StoreError::Corrupt("the backup path is not UTF-8".into()))?;
-            connection.execute("VACUUM INTO ?1", [target])?;
+// Compare SQLite's stored DDL so keys, constraints, defaults, index
+// expressions and STRICT flags are checked along with column names.
+// ALTER TABLE quotes renamed tables and inserts commas before added columns.
+// Preserve whitespace inside SQL literals, including escaped quotes.
+fn canonical_ddl(sql: &str) -> String {
+    let mut result = String::new();
+    for (i, part) in sql.split('\'').enumerate() {
+        if i != 0 {
+            result.push('\'');
+        }
+        if i % 2 == 1 {
+            result.push_str(part);
+        } else {
+            let words = part.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            let words = words.replace(" ,", ",").replace(" )", ")");
+            if i == 0
+                && let Some(quoted) = words.strip_prefix("CREATE TABLE \"")
+                && let Some((name, rest)) = quoted.split_once("\" (")
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                result.push_str("CREATE TABLE ");
+                result.push_str(name);
+                result.push_str(" (");
+                result.push_str(rest);
+            } else {
+                result.push_str(&words);
+            }
         }
     }
-    for (version, migration) in (1..).zip(MIGRATIONS).skip(found as usize) {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(migration)?;
-        transaction.pragma_update(None, "user_version", version)?;
-        transaction.commit()?;
+    result
+}
+
+fn validate_layout(connection: &Connection, version: i32) -> Result<(), StoreError> {
+    let reference = Connection::open_in_memory()?;
+    if version == VERSION {
+        reference.execute_batch(SCHEMA)?;
+    } else {
+        for sql in &MIGRATIONS[..version as usize] {
+            reference.execute_batch(sql)?;
+        }
+    }
+    // SQLite owns autoindexes and ANALYZE statistics. The table DDL
+    // already describes the constraints that create autoindexes.
+    const OBJECTS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema
+                          WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name";
+    let mut expected = reference.prepare(OBJECTS)?;
+    let mut actual = connection.prepare(OBJECTS)?;
+    let mut rows = actual.query([])?;
+    let mut definitions = expected.query([])?;
+    let mismatch = || StoreError::IncompatibleSchema { version };
+    while let Some(definition) = definitions.next()? {
+        let row = rows.next()?.ok_or_else(mismatch)?;
+        for i in 0..3 {
+            if row.get_ref(i)? != definition.get_ref(i)? {
+                return Err(mismatch());
+            }
+        }
+        if canonical_ddl(&row.get::<_, String>(3)?)
+            != canonical_ddl(&definition.get::<_, String>(3)?)
+        {
+            return Err(mismatch());
+        }
+    }
+    if rows.next()?.is_some() {
+        return Err(mismatch());
+    }
+    if version == VERSION
+        && !connection.query_row(
+            "SELECT count(*) = 1 AND id = 1 AND typeof(epoch) = 'blob' AND length(epoch) = 16
+         FROM progress_revision_epoch",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(mismatch());
     }
     Ok(())
 }
 
+fn check_version(
+    connection: &Connection,
+    path: &Path,
+    allow_empty: bool,
+) -> Result<i32, StoreError> {
+    let found = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| open_failed(error, path))?;
+    if (1..=VERSION).contains(&found) {
+        validate_layout(connection, found)?;
+        return Ok(found);
+    }
+    if found == 0 && allow_empty {
+        let empty: bool = connection
+            .query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| open_failed(error, path))?;
+        if empty {
+            return Ok(found);
+        }
+    }
+    Err(StoreError::UnsupportedSchema {
+        found,
+        supported: VERSION,
+    })
+}
+
 /// Reads the IDs of torrents that use disk storage or are switching to or from it.
 pub(crate) fn existing_disk_torrent_ids(path: &Path) -> Result<HashSet<TorrentId>, StoreError> {
+    // Even a read-only SQLite connection can create WAL sidecars. When the
+    // version is already known to be unsupported, reject without opening one.
+    if let Some(error) = checkpointed_schema_rejection(path) {
+        return Err(error);
+    }
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(Duration::ZERO)?;
-    let mut statement = connection.prepare(
-        "SELECT id FROM torrents WHERE storage_mode = 'disk' OR desired_storage_mode = 'disk'",
-    )?;
+    let version = check_version(&connection, path, false)?;
+    let mut statement = connection.prepare(if version < 4 {
+        "SELECT id FROM torrents WHERE storage_mode = 'disk'"
+    } else {
+        "SELECT id FROM torrents WHERE storage_mode = 'disk' OR desired_storage_mode = 'disk'"
+    })?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     let mut ids = HashSet::new();
     for row in rows {
@@ -387,6 +695,30 @@ pub(crate) fn existing_disk_torrent_ids(path: &Path) -> Result<HashSet<TorrentId
         }
     }
     Ok(ids)
+}
+
+/// Reads a checkpointed SQLite header for rejection only. SQLite still locks
+/// and validates any database we accept or whose committed version may differ.
+fn checkpointed_schema_rejection(path: &Path) -> Option<StoreError> {
+    let path = path.canonicalize().ok()?;
+    let wal = sidecar(&path, "-wal");
+    let journal = sidecar(&path, "-journal");
+    let no_sidecars = || absent(&wal) && absent(&journal);
+    if !no_sidecars() {
+        return None;
+    }
+    // An immutable probe reads the main file without making sidecars. Keep
+    // the open inside SQLite so it coordinates with existing VFS handles.
+    let mut uri = Url::from_file_path(&path).ok()?;
+    uri.set_query(Some("immutable=1"));
+    let probe = Connection::open_with_flags(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .ok()?;
+    probe.busy_timeout(Duration::ZERO).ok()?;
+    let error = check_version(&probe, &path, false).err()?;
+    (rejected_schema(&error) && no_sidecars()).then_some(error)
 }
 
 /// Reads every stored torrent in creation order, in one transaction.
@@ -731,4 +1063,150 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRACE_VERSION: i32 = 20;
+
+    #[test]
+    fn every_released_development_schema_upgrades_to_the_current_layout() {
+        for version in 1..VERSION {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("torrplay.db");
+            let source = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..version as usize] {
+                source.execute_batch(sql).unwrap();
+            }
+            source.pragma_update(None, "user_version", version).unwrap();
+            drop(source);
+            assert!(existing_disk_torrent_ids(&path).unwrap().is_empty());
+            let upgraded = open(&path).unwrap();
+            validate_layout(&upgraded, VERSION).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_incomplete_migration_rolls_back_before_the_version_changes() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(include_str!("schema20.sql"))
+            .unwrap();
+        let migration = connection.transaction().unwrap();
+        migration.execute_batch(MIGRATIONS[20]).unwrap();
+        migration.execute_batch(MIGRATE_FROM_21).unwrap();
+        migration
+            .execute_batch("DROP INDEX progress_revisions_touched_at_ns_idx")
+            .unwrap();
+        assert!(matches!(
+            commit_migration(migration),
+            Err(StoreError::IncompatibleSchema { version: VERSION })
+        ));
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+                .unwrap(),
+            GRACE_VERSION
+        );
+        validate_layout(&connection, GRACE_VERSION).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_does_not_follow_a_rollback_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("torrplay.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("schema20.sql")).unwrap();
+        backup_before_migration(&db, &path, GRACE_VERSION, sync_backup_directory).unwrap();
+        drop(db);
+        let backup = sidecar(&path, ".v20.bak");
+        let target = directory.path().join("other.db");
+        std::fs::rename(&backup, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &backup).unwrap();
+        std::fs::write(sidecar(&target, "-wal"), b"unrelated").unwrap();
+        assert!(matches!(
+            open(&path),
+            Err(StoreError::MigrationBackup { .. })
+        ));
+        assert!(backup.is_symlink());
+        validate_layout(&Connection::open(path).unwrap(), GRACE_VERSION).unwrap();
+    }
+
+    #[test]
+    fn migration_refuses_rollback_sidecars_before_publication_and_on_retry() {
+        for existing in [false, true] {
+            for suffix in ["-wal", "-journal", "-shm"] {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("torrplay.db");
+                let backup = sidecar(&path, ".v20.bak");
+                let db = Connection::open(&path).unwrap();
+                db.execute_batch(include_str!("schema20.sql")).unwrap();
+                if existing {
+                    backup_before_migration(&db, &path, GRACE_VERSION, sync_backup_directory)
+                        .unwrap();
+                }
+                drop(db);
+                let extra = sidecar(&backup, suffix);
+                std::fs::write(&extra, b"unrelated").unwrap();
+                assert!(matches!(
+                    open(&path),
+                    Err(StoreError::MigrationBackup { .. })
+                ));
+                assert_eq!(backup.exists(), existing);
+                assert_eq!(std::fs::read(extra).unwrap(), b"unrelated");
+                validate_layout(&Connection::open(path).unwrap(), GRACE_VERSION).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn restarting_migration_reclaims_only_abandoned_staging_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("torrplay.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("schema20.sql")).unwrap();
+        backup_before_migration(&db, &path, GRACE_VERSION, sync_backup_directory).unwrap();
+        drop(db);
+        let backup = directory.path().join("torrplay.db.v20.bak");
+        let original = std::fs::read(&backup).unwrap();
+        let orphan = directory.path().join(".torrplay-migration-Ab12Cd.tmp");
+        let unrelated = directory.path().join("backup-migration-report.tmp");
+        std::fs::write(&orphan, b"partial copy").unwrap();
+        std::fs::write(&unrelated, b"notes").unwrap();
+        let _store = open(&path).unwrap();
+        assert!(!orphan.exists());
+        assert_eq!(std::fs::read(backup).unwrap(), original);
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"notes");
+    }
+
+    #[test]
+    fn migration_requires_a_durable_backup_name_even_on_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("torrplay.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(include_str!("schema20.sql"))
+            .unwrap();
+        for _ in 0..2 {
+            let result = backup_before_migration(&connection, &path, GRACE_VERSION, |parent| {
+                assert_eq!(parent, directory.path());
+                assert!(parent.join("torrplay.db.v20.bak").is_file());
+                Err(std::io::Error::other("directory sync failed"))
+            });
+            assert!(
+                matches!(result, Err(StoreError::MigrationBackup { source, .. }) if source.kind() == std::io::ErrorKind::Other)
+            );
+        }
+        drop(connection);
+        let migrated = open(&path).unwrap();
+        assert_eq!(
+            migrated
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+                .unwrap(),
+            VERSION
+        );
+    }
 }

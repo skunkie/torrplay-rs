@@ -1196,6 +1196,121 @@ class PlayerTests(unittest.TestCase):
         finally:
             driver.stop()
 
+    def test_window_close_saves_the_last_built_in_position(self):
+        driver = Driver(self.environment)
+        try:
+            torrent = self.upload_video()
+            with urllib.request.urlopen(ORIGIN + "/api/v1/profiles", timeout=10) as response:
+                profile = next(item for item in json.load(response)["items"] if item["kind"] == "person")
+            files = f"/api/v1/torrents/{torrent['id']}/files"
+            with urllib.request.urlopen(ORIGIN + files, timeout=10) as response:
+                file_id = json.load(response)["items"][0]["id"]
+            target = dict(profile_id=profile["id"], torrent_id=torrent["id"], file_id=file_id)
+
+            def bridge(action, **fields):
+                return driver.script(
+                    "return window.__TORRPLAY_PLAYER_CHOICE__(arguments[0]);",
+                    dict(action=action, target=target, **fields),
+                )
+
+            writer = bridge("resume_built_in")["writer"]
+            self.assertIsNotNone(writer)
+            windows = Windows()
+            self.addCleanup(windows.close_display)
+            [main] = windows.closable()
+            driver.script("""
+                const [target, writer] = arguments;
+                window.addEventListener("torrplay-close", () => {
+                    window.__TORRPLAY_PLAYER_CHOICE__({
+                        action: "save_built_in", target, writer, sequence: 1, terminal: true,
+                        sample: {position_seconds: 42, duration_seconds: 100, viewed: false}
+                    });
+                }, {once: true});
+            """, target, writer)
+            windows.close(main)
+            wait_until(lambda: not listening(), STOP_SECONDS, "the window to close")
+        finally:
+            driver.stop()
+
+        reopened = Driver(self.environment)
+        try:
+            progress = f"/api/v1/profiles/{profile['id']}/torrents/{torrent['id']}/progress/{file_id}"
+            with urllib.request.urlopen(ORIGIN + progress, timeout=10) as response:
+                self.assertEqual(json.load(response)["position_seconds"], 42)
+        finally:
+            reopened.stop()
+
+    def test_replay_close_delivered_before_completion_keeps_the_viewed_mark(self):
+        driver = Driver(self.environment)
+        try:
+            torrent = self.upload_video()
+            with urllib.request.urlopen(ORIGIN + "/api/v1/profiles", timeout=10) as response:
+                profile = next(item for item in json.load(response)["items"] if item["kind"] == "person")
+            files = f"/api/v1/torrents/{torrent['id']}/files"
+            with urllib.request.urlopen(ORIGIN + files, timeout=10) as response:
+                file_id = json.load(response)["items"][0]["id"]
+            target = dict(profile_id=profile["id"], torrent_id=torrent["id"], file_id=file_id)
+
+            def bridge(action, **fields):
+                return driver.script(
+                    "return window.__TORRPLAY_PLAYER_CHOICE__(arguments[0]);",
+                    dict(action=action, target=target, **fields),
+                )
+
+            writer = bridge("resume_built_in")["writer"]
+            self.assertIsNotNone(writer)
+            preceding = dict(sequence=1, position_seconds=100, duration_seconds=100)
+            sample = dict(position_seconds=5, duration_seconds=100, viewed=False)
+            bridge("save_built_in", writer=writer, sequence=2, terminal=True, preceding=preceding, sample=sample)
+            bridge("save_built_in", writer=writer, sequence=1, terminal=True,
+                   sample=dict(sample, position_seconds=100))
+            resumed = bridge("resume_built_in")["progress"]
+            self.assertTrue(resumed["viewed"])
+            self.assertEqual(resumed["position_seconds"], 5)
+        finally:
+            driver.stop()
+
+    def test_built_in_writer_stops_after_a_competing_save(self):
+        driver = Driver(self.environment)
+        try:
+            torrent = self.upload_video()
+            with urllib.request.urlopen(ORIGIN + "/api/v1/profiles", timeout=10) as response:
+                profile = next(item for item in json.load(response)["items"] if item["kind"] == "person")
+            files = f"/api/v1/torrents/{torrent['id']}/files"
+            with urllib.request.urlopen(ORIGIN + files, timeout=10) as response:
+                file_id = json.load(response)["items"][0]["id"]
+            target = dict(profile_id=profile["id"], torrent_id=torrent["id"], file_id=file_id)
+
+            def bridge(action, **fields):
+                return driver.script(
+                    "return window.__TORRPLAY_PLAYER_CHOICE__(arguments[0]);",
+                    dict(action=action, target=target, **fields),
+                )
+
+            writer = bridge("resume_built_in")["writer"]
+            self.assertIsNotNone(writer)
+            sample = dict(position_seconds=12, duration_seconds=100, viewed=False)
+            # Simulate IPC delivering the final sample before an older periodic one.
+            bridge("save_built_in", writer=writer, sequence=2, terminal=True, sample=sample)
+            bridge("save_built_in", writer=writer, sequence=1, terminal=False,
+                   sample=dict(sample, position_seconds=8))
+            progress = f"/api/v1/profiles/{profile['id']}/torrents/{torrent['id']}/progress/{file_id}"
+            with urllib.request.urlopen(ORIGIN + progress, timeout=10) as response:
+                self.assertEqual(json.load(response)["position_seconds"], 12)
+            update = urllib.request.Request(
+                ORIGIN + progress, method="PUT", headers={"Content-Type": "application/json"},
+                data=json.dumps(dict(sample, position_seconds=54)).encode(),
+            )
+            with urllib.request.urlopen(update, timeout=10):
+                pass
+            stale = bridge("save_built_in", writer=writer, sequence=3, terminal=True, sample=sample)
+            self.assertIsNone(stale["writer"])
+            resumed = bridge("resume_built_in")
+            self.assertNotEqual(resumed["writer"], writer)
+            self.assertEqual(resumed["progress"]["position_seconds"], 54)
+        finally:
+            driver.stop()
+
     def test_reloading_while_the_handoff_is_paused_keeps_playback_reserved(self):
         driver = Driver(self.environment)
         try:

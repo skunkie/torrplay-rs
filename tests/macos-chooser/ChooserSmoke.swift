@@ -59,10 +59,14 @@ final class ChooserSmoke: XCTestCase {
         let player = XCUIApplication(url: bundle.appendingPathComponent("Contents/Helpers/TorrPlayer.app"))
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer {
-            if player.state != .notRunning { player.terminate() }
-            if app.state != .notRunning { app.terminate() }
-            try? FileManager.default.removeItem(at: directory)
+        // XCTest can abort the method on a failed assertion without running defer.
+        // The independent Help test needs a stopped main app even in that case.
+        addTeardownBlock {
+            await MainActor.run {
+                if player.state != .notRunning { player.terminate() }
+                if app.state != .notRunning { app.terminate() }
+                try? FileManager.default.removeItem(at: directory)
+            }
         }
 
         let fixture = directory.appendingPathComponent("chooser.torrent")
@@ -88,10 +92,16 @@ final class ChooserSmoke: XCTestCase {
         let option = app.buttons["TorrPlayer"].firstMatch
         XCTAssertTrue(option.waitForExistence(timeout: 10), app.debugDescription)
         option.click()
+        // The open menu and the selected trigger both expose “TorrPlayer”.
+        // Wait for the old trigger to disappear before locating the Play link.
+        XCTAssertTrue(chooser.waitForNonExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.buttons["TorrPlayer"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
         let play = app.links["Play"].firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(player.state, .notRunning)
-        play.click()
+        // External launches require transient WebKit user activation. Target
+        // the center of the link explicitly with the mouse.
+        play.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).click()
         let skip = app.buttons["Play now"].firstMatch
         XCTAssertTrue(skip.waitForExistence(timeout: 15), app.debugDescription)
         skip.click()

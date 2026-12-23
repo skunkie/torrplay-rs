@@ -930,7 +930,7 @@ pub struct TorrentFailure {
     ///An explanation of the failure.
     pub detail: String,
 }
-///Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server. A healthy temporary torrent with metadata enters grace after temporary_idle_seconds unwatched if grace is enabled and the pause and cache eviction succeed. Removal discards its library members and poster, including on grace expiry or restart. Its files' progress is kept by info hash for temporary_progress_seconds. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
+///Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server. A healthy temporary torrent with metadata enters grace after temporary_idle_seconds unwatched if grace is enabled and the pause and cache eviction succeed. Removal discards its library members and poster, including on grace expiry or restart. Its files' progress is kept by info hash for temporary_progress_seconds. The server stores the info hash and a registration identifier even without playback, including on engine refusal. Their retention period starts when cleanup observes the torrent absent and lasts temporary_progress_seconds, until a subsequent cleanup removes them. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum Retention {
     #[default]
@@ -1422,6 +1422,153 @@ pub struct SettingsLinks {
     #[serde(rename = "self")]
     pub self_field: String,
 }
+#[derive(Debug, Clone)]
+pub enum SetFileProgressRequest {
+    ProgressUpdate(ProgressUpdate),
+    ProgressCheckpointRequest(ProgressCheckpointRequest),
+}
+impl Serialize for SetFileProgressRequest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::ProgressUpdate(value) => serde::Serialize::serialize(value, serializer),
+            Self::ProgressCheckpointRequest(value) => {
+                serde::Serialize::serialize(value, serializer)
+            }
+        }
+    }
+}
+impl<'de> Deserialize<'de> for SetFileProgressRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        fn exact_json_integer(number: &serde_json::Number) -> Option<i128> {
+            number.as_i64().map(i128::from).or_else(|| number.as_u64().map(i128::from))
+        }
+        fn json_numbers_have_same_value(
+            encoded: &serde_json::Number,
+            input: &serde_json::Number,
+        ) -> bool {
+            match (exact_json_integer(encoded), exact_json_integer(input)) {
+                (Some(encoded), Some(input)) => encoded == input,
+                (Some(encoded), None) => {
+                    input
+                        .as_f64()
+                        .is_some_and(|input| {
+                            input.is_finite() && input.fract() == 0.0
+                                && input as i128 == encoded
+                        })
+                }
+                (None, Some(input)) => {
+                    encoded
+                        .as_f64()
+                        .is_some_and(|encoded| {
+                            encoded.is_finite() && encoded.fract() == 0.0
+                                && encoded as i128 == input
+                        })
+                }
+                (None, None) => encoded.as_f64() == input.as_f64(),
+            }
+        }
+        /// `nulls_may_be_absent` also accepts an input `null` that the
+        /// branch omits, as a skipped `None` does. Extra encoded
+        /// keys are allowed only by the pre-existing anyOf match.
+        fn preserves_complete_json_input(
+            encoded: &serde_json::Value,
+            input: &serde_json::Value,
+            nulls_may_be_absent: bool,
+            encoded_keys_may_be_extra: bool,
+        ) -> bool {
+            match (encoded, input) {
+                (
+                    serde_json::Value::Object(encoded),
+                    serde_json::Value::Object(input),
+                ) => {
+                    (encoded_keys_may_be_extra
+                        || encoded.keys().all(|key| input.contains_key(key)))
+                        && input
+                            .iter()
+                            .all(|(key, value)| match encoded.get(key) {
+                                Some(encoded_value) => {
+                                    preserves_complete_json_input(
+                                        encoded_value,
+                                        value,
+                                        nulls_may_be_absent,
+                                        encoded_keys_may_be_extra,
+                                    )
+                                }
+                                None => nulls_may_be_absent && value.is_null(),
+                            })
+                }
+                (serde_json::Value::Array(encoded), serde_json::Value::Array(input)) => {
+                    encoded.len() == input.len()
+                        && encoded
+                            .iter()
+                            .zip(input)
+                            .all(|(encoded, input)| {
+                                preserves_complete_json_input(
+                                    encoded,
+                                    input,
+                                    nulls_may_be_absent,
+                                    encoded_keys_may_be_extra,
+                                )
+                            })
+                }
+                (
+                    serde_json::Value::Number(encoded),
+                    serde_json::Value::Number(input),
+                ) => json_numbers_have_same_value(encoded, input),
+                _ => encoded == input,
+            }
+        }
+        let input = <serde_json::Value as Deserialize>::deserialize(deserializer)?;
+        let mut equivalent = None;
+        if let Ok(candidate) = serde_json::from_value::<ProgressUpdate>(input.clone()) {
+            match serde_json::to_value(&candidate) {
+                Ok(
+                    encoded,
+                ) if preserves_complete_json_input(&encoded, &input, false, true) => {
+                    return Ok(Self::ProgressUpdate(candidate));
+                }
+                Ok(
+                    encoded,
+                ) if equivalent.is_none()
+                    && preserves_complete_json_input(&encoded, &input, true, false) => {
+                    equivalent = Some(Self::ProgressUpdate(candidate));
+                }
+                _ => {}
+            }
+        }
+        if let Ok(candidate) = serde_json::from_value::<
+            ProgressCheckpointRequest,
+        >(input.clone()) {
+            match serde_json::to_value(&candidate) {
+                Ok(
+                    encoded,
+                ) if preserves_complete_json_input(&encoded, &input, false, true) => {
+                    return Ok(Self::ProgressCheckpointRequest(candidate));
+                }
+                Ok(
+                    encoded,
+                ) if equivalent.is_none()
+                    && preserves_complete_json_input(&encoded, &input, true, false) => {
+                    equivalent = Some(Self::ProgressCheckpointRequest(candidate));
+                }
+                _ => {}
+            }
+        }
+        equivalent
+            .ok_or_else(|| serde::de::Error::custom(
+                concat!(
+                    "no anyOf branch for ", stringify!(SetFileProgressRequest),
+                    " preserved the complete input",
+                ),
+            ))
+    }
+}
 ///The title progress after an estimate is saved.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SavedTitleEstimateState {
@@ -1444,15 +1591,6 @@ pub struct TitleEstimateProgress {
     ///Whether the title was marked viewed.
     pub viewed: bool,
 }
-///A single-use progress write permit and a snapshot for recovering a prior save.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ProgressWritePermit {
-    ///Constraint: pattern=`^[0-9a-f]{32}$`
-    pub permit: String,
-    pub progress: Option<Progress>,
-    ///Constraint: pattern=`^[0-9a-f]{32}$`
-    pub revision: String,
-}
 ///A page of a torrent's progress for a profile.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProgressPage {
@@ -1471,43 +1609,29 @@ pub struct ProgressPageLinks {
     #[serde(rename = "self")]
     pub self_field: String,
 }
-///Where a profile is in a file. A file is in progress while its position is at least 1% of its duration.
+///A checkpoint and the file revision it was based on.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Progress {
-    ///The position as a fraction of the duration, from 0.0 to 1.0.
-    ///Constraint: minimum=0, maximum=1
-    pub completion_ratio: f64,
-    ///The file's playback duration, to the millisecond.
-    ///Constraint: maximum=1000000, exclusiveMinimum=0
-    pub duration_seconds: f64,
-    ///The file's ID.
-    pub file_id: String,
-    ///Links from a file's progress.
-    pub links: ProgressLinks,
-    ///The playback position, to the millisecond.
-    ///Constraint: minimum=0
-    pub position_seconds: f64,
-    ///When the progress was last saved, in UTC.
-    pub updated_at: chrono::DateTime<chrono::Utc>,
-    ///Whether the file was viewed to 90% or marked viewed.
-    pub viewed: bool,
-    ///When the file was last marked viewed, or null if it is not.
-    pub viewed_at: Option<chrono::DateTime<chrono::Utc>>,
+#[serde(deny_unknown_fields)]
+pub struct ProgressCheckpointRequest {
+    ///A fresh random ID for each distinct checkpoint. Reuse it only to retry an identical request.
+    ///Constraint: pattern=`^[0-9a-f]{32}$`
+    pub checkpoint_id: String,
+    ///Constraint: pattern=`^[0-9a-f]{32}$`
+    pub expected_revision: String,
+    pub progress: ProgressUpdate,
 }
-///Links from a file's progress.
+///Playback progress values to save for a file or title. Check the numeric bounds before rounding. Round both times to the nearest millisecond. The rounded position must not exceed the rounded duration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ProgressLinks {
-    ///The file's content, to resume streaming.
-    pub content: String,
-    ///The file the progress is of.
-    pub file: String,
-    ///The profile the progress belongs to.
-    pub profile: String,
-    ///This progress.
-    #[serde(rename = "self")]
-    pub self_field: String,
-    ///The torrent of the file.
-    pub torrent: String,
+#[serde(deny_unknown_fields)]
+pub struct ProgressUpdate {
+    ///The playback duration, rounded to the millisecond.
+    ///Constraint: minimum=0.0005, maximum=1000000
+    pub duration_seconds: f64,
+    ///The playback position, rounded to the millisecond.
+    ///Constraint: minimum=0, maximum=1000000
+    pub position_seconds: f64,
+    ///Whether playback is marked as viewed. Reaching 90% or marking previously unviewed progress as viewed resets the position to 0. Below 90%, already viewed progress keeps the supplied position, and false clears the mark.
+    pub viewed: bool,
 }
 ///A JSON merge patch of a profile. The name cannot be removed.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -1903,6 +2027,71 @@ impl AsRef<str> for HealthStatus {
     fn as_ref(&self) -> &str {
         self.as_str()
     }
+}
+///A committed progress record and its write revision.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FileProgressSnapshot {
+    ///Links for the current progress snapshot.
+    pub links: FileProgressSnapshotLinks,
+    pub progress: Option<Progress>,
+    ///Constraint: pattern=`^[0-9a-f]{32}$`
+    pub revision: String,
+    ///Whether the torrent is temporary at the time of the snapshot.
+    pub temporary: bool,
+}
+///Where a profile is in a file. A file is in progress while its position is at least 1% of its duration.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Progress {
+    ///The position as a fraction of the duration, from 0.0 to 1.0.
+    ///Constraint: minimum=0, maximum=1
+    pub completion_ratio: f64,
+    ///The file's playback duration, to the millisecond.
+    ///Constraint: maximum=1000000, exclusiveMinimum=0
+    pub duration_seconds: f64,
+    ///The file's ID.
+    pub file_id: String,
+    ///Links from a file's progress.
+    pub links: ProgressLinks,
+    ///The playback position, to the millisecond.
+    ///Constraint: minimum=0
+    pub position_seconds: f64,
+    ///The committed revision, returned for a file progress checkpoint.
+    ///Constraint: pattern=`^[0-9a-f]{32}$`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    ///When the progress was last saved, in UTC.
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    ///Whether the file was viewed to 90% or marked viewed.
+    pub viewed: bool,
+    ///When the file was last marked viewed, or null if it is not.
+    pub viewed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+///Links from a file's progress.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProgressLinks {
+    ///The file's content, to resume streaming.
+    pub content: String,
+    ///The file the progress is of.
+    pub file: String,
+    ///The profile the progress belongs to.
+    pub profile: String,
+    ///This progress.
+    #[serde(rename = "self")]
+    pub self_field: String,
+    ///The current progress snapshot and write revision. Omitted for device profiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    ///The torrent of the file.
+    pub torrent: String,
+}
+///Links for the current progress snapshot.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FileProgressSnapshotLinks {
+    ///The file progress resource.
+    pub progress: String,
+    ///The current progress snapshot.
+    #[serde(rename = "self")]
+    pub self_field: String,
 }
 ///The API's entry point.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2722,23 +2911,11 @@ pub struct PreloadCreation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset_bytes: Option<i64>,
 }
-///Playback progress values to save for a file or title. The position must not exceed the duration.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ProgressUpdate {
-    ///The playback duration, rounded to the millisecond.
-    ///Constraint: maximum=1000000, exclusiveMinimum=0
-    pub duration_seconds: f64,
-    ///The playback position, rounded to the millisecond.
-    ///Constraint: minimum=0, maximum=1000000
-    pub position_seconds: f64,
-    ///Whether playback is marked as viewed. Reaching 90% or marking previously unviewed progress as viewed resets the position to 0. Below 90%, already viewed progress keeps the supplied position, and false clears the mark.
-    pub viewed: bool,
-}
-///A title's progress as a player saves it, replacing the saved progress. The position must not exceed the duration. torrent_id and file_id come together and must name an existing file.
+///A title's progress as a player saves it, replacing the saved progress. Check the numeric bounds before rounding. Round both times to the nearest millisecond. The rounded position must not exceed the rounded duration. torrent_id and file_id come together and must name an existing file.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TitleProgressUpdate {
     ///The title's playback duration, rounded to the millisecond.
-    ///Constraint: maximum=1000000, exclusiveMinimum=0
+    ///Constraint: minimum=0.0005, maximum=1000000
     pub duration_seconds: f64,
     ///The file that played, omitted for none.
     #[serde(skip_serializing_if = "Option::is_none")]

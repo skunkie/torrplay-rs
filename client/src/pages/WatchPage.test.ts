@@ -13,7 +13,12 @@ import { torrentId } from "../lib/demo/fixtures";
 import { location, navigate, navigatePlayback } from "../lib/navigation.svelte";
 import type * as Audio from "../lib/player/audio";
 import type { AudioTrack } from "../lib/player/audio";
-import { playerChoice } from "../lib/player/choice.svelte";
+import {
+  type PlaybackHandoff,
+  playerChoice,
+  selectPlaybackPlayer,
+  updateChoice,
+} from "../lib/player/choice.svelte";
 import type * as Media from "../lib/player/media";
 import { PlaybackPreload } from "../lib/player/preload.svelte";
 import { loadProfiles, resetProfiles } from "../lib/profile.svelte";
@@ -493,6 +498,36 @@ it("waits for Play on a direct temporary watch link", async () => {
   expect(fake.createPreload).toHaveBeenCalledOnce();
 });
 
+it("waits for the latest Play request before using a temporary watch snapshot", async () => {
+  const fake = backend(temporary, [film]);
+  navigate(watchPath(temporary.id, film.id));
+  render(App, { backend: fake });
+  const play = await screen.findByRole("button", { name: /^Play$/ });
+  const read = fake.getTorrent;
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const first = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const second = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  fake.getTorrent = vi
+    .fn()
+    .mockImplementationOnce(() => first.then(() => read(temporary.id)))
+    .mockImplementationOnce(() => second.then(() => read(temporary.id)));
+
+  await fireEvent.click(play);
+  await fireEvent.click(play);
+  releaseFirst();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(fake.createPreload).not.toHaveBeenCalled();
+  expect(document.querySelector("video")).toBeNull();
+  releaseSecond();
+  await video();
+  expect(fake.createPreload).toHaveBeenCalledOnce();
+});
+
 it("plays adjacent temporary episodes without another Play click", async () => {
   const temporaryShow = { ...show, retention: "temporary" as const };
   const fake = backend(temporaryShow, [e1, e2]);
@@ -643,3 +678,291 @@ it("offers no subtitle menu for a file without subtitles", async () => {
   await Promise.resolve();
   expect(menuNamed("Subtitles")).toBeNull();
 });
+
+// The desktop bridge issues a fresh writer for every watch, including replays.
+let nextWriter = 0;
+function openWriter() {
+  return { progress: null, writer: ++nextWriter };
+}
+
+function builtInOptions() {
+  const options: NonNullable<typeof playerChoice.options> = {
+    player: "built_in",
+    torrplay: true,
+    preferences_revision: 0,
+    torrplayer_buffer: "standard",
+    installed: null,
+    installed_configured: false,
+    generation: 0,
+    installed_active: false,
+    launch_pending: false,
+    torrplay_starting: false,
+    installed_starting: false,
+    external: false,
+    unconfirmed: false,
+    saving_stopped: false,
+  };
+  return options;
+}
+
+it("reports a missing desktop file before requesting a progress snapshot", async () => {
+  const options = builtInOptions();
+  const resume = vi.fn();
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "resume_built_in") {
+        resume();
+        throw new Error("Snapshot request failed with 404");
+      }
+      return options;
+    },
+    { playbackAction: () => undefined },
+  );
+  playerChoice.supported = true;
+  playerChoice.options = options;
+  try {
+    navigate(watchPath(show.id, e2.id));
+    render(App, { backend: backend(show, [e1]) });
+    expect(await screen.findByRole("alert", {}, { timeout: 10_000 })).toHaveTextContent(
+      "This file is not in the torrent.",
+    );
+    expect(resume).not.toHaveBeenCalled();
+  } finally {
+    playerChoice.supported = false;
+    playerChoice.options = undefined;
+    delete window.__TORRPLAY_PLAYER_CHOICE__;
+  }
+});
+
+it("warns when profiles recover too late to open a desktop writer", async () => {
+  const fake = backend(show, [e1, e2]);
+  const people = fake.listProfiles;
+  fake.listProfiles = vi.fn(async () => {
+    throw new TypeError("offline");
+  });
+  const options = builtInOptions();
+  const invoke = vi.fn(async () => options);
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(invoke, { playbackAction: () => undefined });
+  playerChoice.supported = true;
+  playerChoice.options = options;
+  try {
+    navigate(watchPath(show.id, e1.id));
+    render(App, { backend: fake });
+    const playing = await video();
+    fake.listProfiles = people;
+    await loadProfiles(fake);
+    await tick();
+    expect(await video()).toBe(playing);
+    const warning = await screen.findByText(/Progress saving stopped/);
+    expect(warning.closest("media-controls")).toBeNull();
+    expect(warning).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith(expect.objectContaining({ action: "resume_built_in" }));
+  } finally {
+    playerChoice.supported = false;
+    playerChoice.options = undefined;
+    delete window.__TORRPLAY_PLAYER_CHOICE__;
+  }
+});
+
+it.each([
+  { active: false, position: 45, expected: undefined },
+  { active: true, position: 45, expected: 45 },
+  { active: true, position: 100, expected: undefined },
+])(
+  "hands off playback at $position seconds with active writer $active",
+  async ({ active, position, expected }) => {
+    const options = builtInOptions();
+    const submitted = vi.fn();
+    const path = watchPath(show.id, e1.id);
+    window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+      async (
+        choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0],
+        before?: PlaybackHandoff,
+      ) => {
+        if (choice.action === "resume_built_in")
+          return active ? openWriter() : { progress: null, writer: null };
+        if (choice.action === "recover")
+          return { recovery: { pending: false, previous_failed: false, suspended_writer: null } };
+        if (choice.action === "launch") submitted(await before?.());
+        return options;
+      },
+      { playbackAction: () => undefined },
+    );
+    playerChoice.supported = true;
+    playerChoice.options = options;
+    try {
+      navigate(path);
+      render(App, { backend: backend(show, [e1, e2]) });
+      const media = await video(100);
+      media.currentTime = position;
+      await updateChoice({ action: "recover", profile_id: ana.id, credential: undefined });
+      expect(playerChoice.unconfirmed).toBe(false);
+      selectPlaybackPlayer(`watch:${path}`, "torrplay");
+      const buttons = await screen.findAllByRole("button", { name: "Resume" });
+      const resume = buttons.find((button) => !button.closest("media-error-dialog"));
+      if (!resume) throw new Error("missing Resume in player controls");
+      await fireEvent.click(resume);
+      await waitFor(() => expect(submitted).toHaveBeenCalledOnce());
+      expect(submitted).toHaveBeenCalledWith(expected);
+    } finally {
+      selectPlaybackPlayer(`watch:${path}`, undefined);
+      playerChoice.supported = false;
+      playerChoice.options = undefined;
+      playerChoice.unconfirmed = false;
+      delete window.__TORRPLAY_PLAYER_CHOICE__;
+    }
+  },
+);
+
+it("waits for desktop status before opening a writer on a reloaded watch", async () => {
+  const fake = backend(show, [e1, e2]);
+  const options = {
+    ...builtInOptions(),
+    external: true,
+    torrplay_starting: true,
+    launch_pending: true,
+  };
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const opened = vi.fn();
+  const polled = vi.fn();
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "options") {
+        polled();
+        await delayed;
+        return options;
+      }
+      if (choice.action === "resume_built_in") {
+        opened();
+        return openWriter();
+      }
+      return null;
+    },
+    { playbackAction: () => undefined },
+  );
+  playerChoice.supported = true;
+  playerChoice.options = undefined;
+  try {
+    navigate(watchPath(show.id, e1.id));
+    render(App, { backend: fake });
+    await waitFor(() => {
+      expect(polled).toHaveBeenCalled();
+      expect(fake.listProfiles).toHaveBeenCalled();
+      expect(document.querySelector("media-container")).not.toBeNull();
+    });
+    await tick();
+    release();
+    expect(await screen.findByText("Opening player…")).toBeInTheDocument();
+    expect(opened).not.toHaveBeenCalled();
+  } finally {
+    release();
+    playerChoice.supported = false;
+    playerChoice.options = undefined;
+    delete window.__TORRPLAY_PLAYER_CHOICE__;
+  }
+});
+
+it("opens one built-in writer when player status refreshes during the initial load", async () => {
+  const options = builtInOptions();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const fake = backend(show, [e1, e2]);
+  const get = fake.getTorrent;
+  fake.getTorrent = vi.fn(async (...args: Parameters<typeof get>) => {
+    await pending;
+    return get(...args);
+  });
+  let resumes = 0;
+  window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+    async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+      if (choice.action === "resume_built_in") {
+        resumes++;
+        return openWriter();
+      }
+      return options;
+    },
+    { playbackAction: () => undefined },
+  );
+  playerChoice.supported = true;
+  playerChoice.options = options;
+  try {
+    navigate(watchPath(show.id, e1.id));
+    render(App, { backend: fake });
+    await waitFor(() => expect(fake.listFiles).toHaveBeenCalled());
+    playerChoice.options = { ...options };
+    await tick();
+    release();
+    await video();
+    expect(resumes).toBe(1);
+    expect(fake.listFiles).toHaveBeenCalledTimes(1);
+  } finally {
+    release();
+    playerChoice.supported = false;
+    playerChoice.options = undefined;
+    delete window.__TORRPLAY_PLAYER_CHOICE__;
+  }
+});
+
+it.each(["home", "episode", "close"])(
+  "promotes an unconfirmed hidden position on leaving via %s",
+  async (destination) => {
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const saves: boolean[] = [];
+    const options = builtInOptions();
+    window.__TORRPLAY_PLAYER_CHOICE__ = Object.assign(
+      async (choice: Parameters<NonNullable<Window["__TORRPLAY_PLAYER_CHOICE__"]>>[0]) => {
+        if (choice.action === "resume_built_in") return openWriter();
+        if (choice.action === "save_built_in") {
+          saves.push(choice.terminal);
+          if (!choice.terminal) await blocked;
+          return choice.terminal ? { progress: null, writer: null } : null;
+        }
+        return options;
+      },
+      { playbackAction: () => undefined },
+    );
+    playerChoice.supported = true;
+    playerChoice.options = options;
+    try {
+      navigate(watchPath(show.id, e1.id));
+      render(App, { backend: backend(show, [e1, e2]) });
+      const media = await video();
+      Object.defineProperty(media, "duration", { value: 100, configurable: true });
+      media.currentTime = 20;
+      const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await waitFor(() => expect(saves).toEqual([false]));
+      hidden.mockRestore();
+      if (destination === "close") {
+        window.dispatchEvent(new Event("torrplay-close"));
+        await waitFor(() => expect(saves).toEqual([false, true]));
+        return;
+      }
+      navigate(destination === "home" ? "/" : watchPath(show.id, e2.id));
+      await waitFor(() => expect(saves).toEqual([false, true]));
+      release();
+      const message =
+        destination === "home" ? /Progress saving stopped/ : /Progress for the previous video/;
+      const notice = await screen.findByText(message);
+      expect(notice).toBeInTheDocument();
+      if (destination === "episode") expect(notice.closest("media-container")).not.toBeNull();
+      await fireEvent.click(screen.getByRole("button", { name: "Got it" }));
+      expect(screen.queryByText(message)).toBeNull();
+    } finally {
+      release();
+      playerChoice.previousSaveFailed = false;
+      playerChoice.suspendedWriter = undefined;
+      playerChoice.options = undefined;
+      playerChoice.supported = false;
+      delete window.__TORRPLAY_PLAYER_CHOICE__;
+    }
+  },
+);

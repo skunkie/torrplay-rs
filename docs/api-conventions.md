@@ -270,6 +270,7 @@ The initial problem types, by name, each appended to the base above:
 | `method-not-allowed` | 405 | The resource does not support the method. |
 | `not-acceptable` | 406 | No supported media type matches `Accept`. |
 | `request-timeout` | 408 | The request body did not arrive within the request body timeout, 30 seconds by default, or, for a backup's restore, stopped arriving for that long. |
+| `stale-progress-save` | 409 | Another change superseded this checkpoint. Stop saving for this watch. |
 | `lifecycle-conflict` | 409 | The resource's current state does not allow the request, such as reading files before metadata is available. |
 | `duplicate-torrent` | 409 | A torrent with the same info hash already exists; the `torrent` extension member holds its URI. |
 | `too-many-preloads` | 409 | Creating a preload would exceed the limit of active preloads per file or in total. |

@@ -315,7 +315,10 @@ function rawBody(value: Blob | FormData) {
 }
 
 /** The backend over the API. */
-export function httpBackend(http: Http): Backend {
+export function httpBackend(
+  http: Http,
+  onPromoted?: (id: string, hash: string) => Promise<void>,
+): Backend {
   async function getConfiguration(torrentId: string) {
     const read = await http.GET("/api/v1/torrents/{torrent_id}/configuration", {
       params: { path: { torrent_id: torrentId } },
@@ -400,16 +403,40 @@ export function httpBackend(http: Http): Backend {
         // A temporary torrent is in memory, so only disk is a change.
         ...(storageMode === "disk" ? { storage_mode: storageMode } : {}),
       };
+      let hash: string | undefined;
       for (const mayRetry of [true, false]) {
         const { data, etag } = await getConfiguration(torrentId);
-        if (data.retention !== "temporary") return;
+        if (data.retention !== "temporary") {
+          // A duplicate can be an independent persisted registration with
+          // the same hash. Only report an observed retention transition.
+          if (mayRetry) return;
+          break;
+        }
+        if (onPromoted && !hash) {
+          // Capture the identity before the promoted torrent can be deleted.
+          const torrent = unwrap(
+            await http.GET("/api/v1/torrents/{torrent_id}", {
+              params: { path: { torrent_id: torrentId } },
+              cache: "no-store",
+            }),
+          );
+          hash = torrent.info_hashes[0]?.value;
+          if (!hash) throw new Error("Missing torrent info hash");
+        }
         try {
           await updateConfiguration(torrentId, patch, etag);
-          return;
         } catch (failure) {
-          if (!mayRetry || !(failure instanceof ApiError) || failure.status !== 412) throw failure;
+          if (mayRetry && failure instanceof ApiError && failure.status === 412) continue;
+          if (failure instanceof ApiError && failure.status < 500 && failure.status !== 412)
+            throw failure;
+          // The PATCH reply can be lost after commit. Verify the same ID
+          // before changing recovery policy. Never repeat an ambiguous write.
+          const confirmed = await getConfiguration(torrentId).catch(() => undefined);
+          if (confirmed?.data.retention !== "persisted") throw failure;
         }
+        break;
       }
+      if (hash) await onPromoted?.(torrentId, hash);
     },
 
     async deleteTorrent(torrentId) {
