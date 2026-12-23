@@ -30,7 +30,7 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const METADATA_POLL: Duration = Duration::from_millis(50);
 
 /// How long a reader waits for metadata before its event fails.
-const METADATA_WAIT: Duration = Duration::from_secs(600);
+const METADATA_WAIT_MAX: Duration = Duration::from_secs(600);
 
 /// A sample of the server and its cache.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
@@ -193,7 +193,7 @@ pub async fn run<T: Target + 'static>(
 }
 
 async fn wait_for_metadata<T: Target>(target: &T, torrent: &T::Torrent) -> anyhow::Result<()> {
-    tokio::time::timeout(METADATA_WAIT, async {
+    tokio::time::timeout(METADATA_WAIT_MAX, async {
         while !target.has_metadata(torrent).await? {
             tokio::time::sleep(METADATA_POLL).await;
         }

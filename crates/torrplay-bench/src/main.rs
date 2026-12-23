@@ -570,14 +570,14 @@ fn is_full_resident_cache(bundle: &[u8], capacity: u64) -> anyhow::Result<bool> 
 
     use std::io::{Cursor, Read};
 
-    const METADATA_BYTES: usize = 8 * 1024;
+    const METADATA_MAX_BYTES: usize = 8 * 1024;
     let mut archive = zip::ZipArchive::new(Cursor::new(bundle))?;
     let file = archive.by_name("metadata.json")?;
     let mut encoded = Vec::new();
-    file.take((METADATA_BYTES + 1) as u64)
+    file.take((METADATA_MAX_BYTES + 1) as u64)
         .read_to_end(&mut encoded)?;
     anyhow::ensure!(
-        encoded.len() <= METADATA_BYTES,
+        encoded.len() <= METADATA_MAX_BYTES,
         "profile metadata exceeds its size limit"
     );
     let metadata: Metadata = serde_json::from_slice(&encoded)?;

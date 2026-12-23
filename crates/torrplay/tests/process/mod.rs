@@ -19,7 +19,7 @@ use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, timeout};
 use torrplay::{ALLOWED_HOSTS_VARIABLE, LogFormat};
 
-const WAIT: Duration = Duration::from_secs(30);
+const PROCESS_WAIT_MAX: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
@@ -82,7 +82,7 @@ impl Process {
             .no_proxy()
             .timeout(Duration::from_secs(5))
             .build()?;
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + PROCESS_WAIT_MAX;
         let mut address = None;
         loop {
             if let Some(status) = child.try_wait()? {
@@ -115,7 +115,7 @@ impl Process {
             }
             if Instant::now() >= deadline {
                 let stderr = read_stderr(stderr.path()).await;
-                timeout(WAIT, child.kill())
+                timeout(PROCESS_WAIT_MAX, child.kill())
                     .await
                     .context("stopping torrplay after the readiness timeout")??;
                 bail!("torrplay did not become ready\n{stderr}");
@@ -146,7 +146,7 @@ impl Process {
     }
 
     pub async fn kill(&mut self) -> Result<()> {
-        timeout(WAIT, self.child.kill())
+        timeout(PROCESS_WAIT_MAX, self.child.kill())
             .await
             .context("stopping torrplay")??;
         Ok(())
@@ -175,7 +175,7 @@ impl Process {
 
     #[cfg(unix)]
     pub async fn wait_for_exit(&mut self) -> Result<()> {
-        let result = timeout(WAIT, self.child.wait()).await;
+        let result = timeout(PROCESS_WAIT_MAX, self.child.wait()).await;
         let status = match result {
             Ok(status) => status?,
             Err(_) => bail!("torrplay did not stop\n{}", self.stderr().await),
@@ -191,7 +191,7 @@ impl Process {
     /// The signal test runs with JSON logs and waits for each shutdown phase.
     #[cfg(unix)]
     pub async fn wait_for_log(&mut self, message: &str) -> Result<()> {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + PROCESS_WAIT_MAX;
         loop {
             if self.records().await?.iter().any(|record| {
                 record["message"]

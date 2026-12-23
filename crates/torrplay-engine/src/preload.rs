@@ -27,7 +27,7 @@ use torrplay_core::id::{PreloadId, TorrentId};
 use torrplay_core::lifecycle::Failure;
 use torrplay_core::metadata::FileIndex;
 use torrplay_core::preload::{
-    self, PRELOAD_MAX_BYTES, PreloadRequest, PreloadState, PreloadStatus, TAIL_BYTES,
+    self, PRELOAD_MAX_BYTES, PreloadRequest, PreloadState, PreloadStatus, TAIL_MIN_BYTES,
 };
 
 use crate::playback::Playback;
@@ -96,7 +96,7 @@ pub(crate) fn coverage(
         // At least one head piece; a single piece is the head alone.
         let tail = match limit {
             1 => 0,
-            _ => TAIL_BYTES.div_ceil(piece_length).clamp(1, limit - 1),
+            _ => TAIL_MIN_BYTES.div_ceil(piece_length).clamp(1, limit - 1),
         };
         let head = limit - tail;
         (first..first + head)

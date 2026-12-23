@@ -347,7 +347,7 @@ mod windows {
             );
         };
         let result = runtime.block_on(torrplay::run_server(&config, startup, listening, stop));
-        runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN);
+        runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN_MAX);
         let code = match result {
             Ok(()) => 0,
             Err(error) => {

@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use crate::{
-    IndexError, POINT_SPACING, Reader, SeekIndex, SeekPoint, Source, TABLE_MAX_BYTES, scaled,
+    IndexError, POINT_SPACING_MIN, Reader, SeekIndex, SeekPoint, Source, TABLE_MAX_BYTES, scaled,
 };
 
 /// The most top-level boxes walked looking for `moov`.
@@ -338,7 +338,7 @@ impl Track {
         self.presentation(units)
     }
 
-    /// The sync samples' times and offsets, at least [`POINT_SPACING`]
+    /// The sync samples' times and offsets, at least [`POINT_SPACING_MIN`]
     /// apart, and the byte range the samples span, None without samples.
     /// Samples are walked chunk by chunk in decode order.
     fn points(&self) -> Result<(Vec<SeekPoint>, Option<Range<u64>>), IndexError> {
@@ -404,7 +404,7 @@ impl Track {
                     let time = self.presentation(decoded);
                     let spaced = points
                         .last()
-                        .is_none_or(|last| time >= last.time + POINT_SPACING);
+                        .is_none_or(|last| time >= last.time + POINT_SPACING_MIN);
                     if spaced {
                         points.push(SeekPoint { time, offset });
                     }

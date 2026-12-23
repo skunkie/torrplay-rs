@@ -32,7 +32,7 @@ use crate::metadata::Metadata;
 /// The number of torrent IDs drawn before registration gives up. A 128-bit
 /// random ID collides with a registered one practically never, so reaching
 /// this bound means the random source is broken.
-const ID_DRAWS: usize = 8;
+const ID_DRAW_LIMIT: usize = 8;
 
 /// The source of torrent ID bytes.
 type IdSource = Box<dyn FnMut() -> Result<[u8; TORRENT_ID_RANDOM_BYTES], RandomnessError> + Send>;
@@ -135,7 +135,7 @@ pub enum RegistryError {
     #[error(transparent)]
     Randomness(#[from] RandomnessError),
     /// Every drawn ID belonged to a registered torrent.
-    #[error("no unused torrent ID was drawn in {ID_DRAWS} attempts")]
+    #[error("no unused torrent ID was drawn in {ID_DRAW_LIMIT} attempts")]
     NoUnusedId,
 }
 
@@ -445,7 +445,7 @@ impl State {
     }
 
     fn draw_unused_id(&mut self) -> Result<TorrentId, RegistryError> {
-        for _ in 0..ID_DRAWS {
+        for _ in 0..ID_DRAW_LIMIT {
             let id = TorrentId::from_random_bytes((self.id_source)()?);
             // Checked against registered torrents only, as ADR 4 says:
             // 128 random bits make reissuing a deleted torrent's ID as

@@ -18,7 +18,7 @@ pub const PROPERTIES: [&str; 8] = [
 ];
 
 // track-list includes mpv's technical metadata for every stream in the file.
-const MAX_MESSAGE_BYTES: usize = 512 * 1024;
+const MESSAGE_MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackKind {
@@ -130,7 +130,7 @@ impl PlaybackEvents {
     pub fn receive(&mut self, bytes: &[u8]) {
         for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
             let complete = segment.ends_with(b"\n");
-            self.discard |= self.pending.len() + segment.len() > MAX_MESSAGE_BYTES;
+            self.discard |= self.pending.len() + segment.len() > MESSAGE_MAX_BYTES;
             if !self.discard {
                 self.pending.extend_from_slice(segment);
             }
@@ -182,7 +182,7 @@ mod tests {
     fn resumes_after_an_oversized_event() {
         let mut events = PlaybackEvents::default();
         for _ in 0..3 {
-            events.receive(&[b'x'; MAX_MESSAGE_BYTES / 2]);
+            events.receive(&[b'x'; MESSAGE_MAX_BYTES / 2]);
         }
         events.receive(b"{\"event\":\"property-change\",\"name\":\"pause\",\"data\":true}\n");
         assert!(!events.state.paused);

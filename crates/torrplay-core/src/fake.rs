@@ -1015,12 +1015,12 @@ fn fake_ranges(size_bytes: u64, offset: Option<u64>) -> Vec<ByteRange> {
     if size_bytes <= limit {
         return ByteRange::new(0, size_bytes).into_iter().collect();
     }
-    let tail = ByteRange::new(size_bytes - preload::TAIL_BYTES, size_bytes);
+    let tail = ByteRange::new(size_bytes - preload::TAIL_MIN_BYTES, size_bytes);
     let head = match offset {
-        None => ByteRange::new(0, limit - preload::TAIL_BYTES),
+        None => ByteRange::new(0, limit - preload::TAIL_MIN_BYTES),
         Some(offset) => {
             let start = offset.min(size_bytes - limit);
-            ByteRange::new(start, start + limit - preload::TAIL_BYTES)
+            ByteRange::new(start, start + limit - preload::TAIL_MIN_BYTES)
         }
     };
     head.into_iter().chain(tail).collect()

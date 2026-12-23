@@ -47,9 +47,11 @@ A constant puts what it qualifies first and the qualifier last:
 A constant named for what a protocol or the contract names keeps that
 name, such as SSDP's `MAX_AGE_SECONDS` and `MIN_LEVEL` for the `min_level`
 query parameter. Associated constants follow Rust's own, such as
-`PageSize::MAX`. `crates/torrplay/tests/naming.rs` refuses constants that
-begin with `MAX_`, `MIN_`, or `DEFAULT_`, and size and duration bounds
-named `_LIMIT` and a unit.
+`PageSize::MAX`. The [naming tests](../crates/torrplay/tests/naming.rs) scan
+handwritten Rust sources in `crates/`, `desktop/`, `player/`, and `bench/`.
+They check leading qualifiers, units placed before `MIN` or `MAX`, and
+`LIMIT` used with a unit or a `Duration`. Review the uses of each constant
+to distinguish a fixed value from a bound.
 
 ## Verbs
 

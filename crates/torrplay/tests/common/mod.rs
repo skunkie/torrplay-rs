@@ -31,16 +31,16 @@ pub const KIB: u64 = 1024;
 pub const MIB: u64 = 1024 * KIB;
 
 /// The longest any single step of a test may take.
-pub const STEP: Duration = Duration::from_secs(30);
+pub const STEP_MAX: Duration = Duration::from_secs(30);
 
-/// Awaits `future`, failing if it takes longer than [`STEP`].
+/// Awaits `future`, failing if it takes longer than [`STEP_MAX`].
 pub async fn bounded<T>(what: &str, future: impl Future<Output = T>) -> anyhow::Result<T> {
-    tokio::time::timeout(STEP, future)
+    tokio::time::timeout(STEP_MAX, future)
         .await
-        .map_err(|_| anyhow::anyhow!("{what} did not finish within {STEP:?}"))
+        .map_err(|_| anyhow::anyhow!("{what} did not finish within {STEP_MAX:?}"))
 }
 
-/// Polls `check` every 20 ms until it returns `Some`, for at most [`STEP`].
+/// Polls `check` every 20 ms until it returns `Some`, for at most [`STEP_MAX`].
 pub async fn eventually<T>(
     what: &str,
     mut check: impl AsyncFnMut() -> anyhow::Result<Option<T>>,

@@ -48,7 +48,7 @@ use crate::retention::{Activity, Grace, Lanes};
 
 /// Interval between retention sweeps and cleanup retries.
 const RETENTION_INTERVAL: Duration = Duration::from_secs(10);
-pub(crate) const LIFECYCLE_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const LIFECYCLE_WAIT_MAX: Duration = Duration::from_secs(5);
 
 pub(crate) fn lifecycle_busy() -> Problem {
     Problem::engine_unavailable("The torrent lifecycle operation is still settling.", None)
@@ -545,7 +545,7 @@ impl<E: Engine> App<E> {
         &self,
         id: &TorrentId,
     ) -> Result<OwnedMutexGuard<()>, Problem> {
-        tokio::time::timeout(LIFECYCLE_WAIT, self.torrent_lanes.lane(id).lock_owned())
+        tokio::time::timeout(LIFECYCLE_WAIT_MAX, self.torrent_lanes.lane(id).lock_owned())
             .await
             .map_err(|_| lifecycle_busy())
     }
@@ -613,7 +613,7 @@ impl<E: Engine> App<E> {
 
     async fn settle_idle(self: &Arc<Self>, id: &TorrentId, duration: Duration, expired: bool) {
         if self.temporaries.in_grace(id) && !expired {
-            let status = tokio::time::timeout(LIFECYCLE_WAIT, self.engine.status(id)).await;
+            let status = tokio::time::timeout(LIFECYCLE_WAIT_MAX, self.engine.status(id)).await;
             match status {
                 Ok(Ok(status)) if status.failure.is_some() => {}
                 Ok(Err(EngineError::UnknownTorrent)) => {}
@@ -631,7 +631,7 @@ impl<E: Engine> App<E> {
                 Ok::<_, Problem>(view.failure.is_none() && view.record.metadata.is_some())
             };
             if matches!(
-                tokio::time::timeout(LIFECYCLE_WAIT, prepared).await,
+                tokio::time::timeout(LIFECYCLE_WAIT_MAX, prepared).await,
                 Ok(Ok(true))
             ) {
                 let started = self.now();
@@ -639,11 +639,13 @@ impl<E: Engine> App<E> {
                 let engine = Arc::clone(&self.engine);
                 let torrent = id.clone();
                 let mut pause = tokio::spawn(async move { engine.pause_for_grace(&torrent).await });
-                match tokio::time::timeout(LIFECYCLE_WAIT, &mut pause).await {
+                match tokio::time::timeout(LIFECYCLE_WAIT_MAX, &mut pause).await {
                     Ok(Ok(Ok(()))) => {
-                        if let Ok(Ok(statistics)) =
-                            tokio::time::timeout(LIFECYCLE_WAIT, self.engine.torrent_statistics(id))
-                                .await
+                        if let Ok(Ok(statistics)) = tokio::time::timeout(
+                            LIFECYCLE_WAIT_MAX,
+                            self.engine.torrent_statistics(id),
+                        )
+                        .await
                         {
                             self.temporaries.set_grace(
                                 id,
@@ -697,7 +699,7 @@ impl<E: Engine> App<E> {
             let task = playback.pending.insert(tokio::spawn(async move {
                 engine.resume_from_grace(&torrent).await
             }));
-            let result = tokio::time::timeout(LIFECYCLE_WAIT, task)
+            let result = tokio::time::timeout(LIFECYCLE_WAIT_MAX, task)
                 .await
                 .map_err(|_| lifecycle_busy())?;
             playback.pending = None;
@@ -872,7 +874,7 @@ impl<E: Engine> App<E> {
         });
         // DELETE has removed the public record even if private cleanup
         // continues. Capacity and same-hash adds still see the reservation.
-        if let Ok(Err(error)) = tokio::time::timeout(LIFECYCLE_WAIT, &mut task).await {
+        if let Ok(Err(error)) = tokio::time::timeout(LIFECYCLE_WAIT_MAX, &mut task).await {
             tracing::error!(%error, "a torrent cleanup task stopped");
         }
         Ok(())
@@ -1166,9 +1168,10 @@ impl<E: Engine> App<E> {
         restored: crate::backup::Restored,
         images: ImageReader,
     ) -> Result<(), Problem> {
-        let restore = tokio::time::timeout(LIFECYCLE_WAIT, self.restore_gate.clone().write_owned())
-            .await
-            .map_err(|_| lifecycle_busy())?;
+        let restore =
+            tokio::time::timeout(LIFECYCLE_WAIT_MAX, self.restore_gate.clone().write_owned())
+                .await
+                .map_err(|_| lifecycle_busy())?;
         let _lane = self.write_lane().await;
         // Another restore, or shutdown, may have begun meanwhile.
         self.require_engine()?;
@@ -1232,14 +1235,17 @@ impl<E: Engine> App<E> {
                             tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                     };
-                    if tokio::time::timeout(LIFECYCLE_WAIT, wait).await.is_err() {
+                    if tokio::time::timeout(LIFECYCLE_WAIT_MAX, wait)
+                        .await
+                        .is_err()
+                    {
                         return Err(EngineError::Unavailable { retry_after: None });
                     }
                     app.engine.remove_all(&keep).await
                 }
             });
             if !matches!(
-                tokio::time::timeout(LIFECYCLE_WAIT, &mut cleanup).await,
+                tokio::time::timeout(LIFECYCLE_WAIT_MAX, &mut cleanup).await,
                 Ok(Ok(Ok(())))
             ) {
                 app.restore_restart_required.store(true, Ordering::SeqCst);
@@ -1769,7 +1775,7 @@ impl<E: Engine> Drop for Playback<E> {
             let _claims = claims;
             let mut unfinished = pending;
             let ready = if let Some(task) = unfinished.as_mut() {
-                match tokio::time::timeout(LIFECYCLE_WAIT, task).await {
+                match tokio::time::timeout(LIFECYCLE_WAIT_MAX, task).await {
                     Ok(result) => {
                         unfinished = None;
                         matches!(result, Ok(Ok(())))
@@ -1783,7 +1789,7 @@ impl<E: Engine> Drop for Playback<E> {
                 let engine = Arc::clone(&app.engine);
                 let torrent = id.clone();
                 let mut pause = tokio::spawn(async move { engine.pause_for_grace(&torrent).await });
-                match tokio::time::timeout(LIFECYCLE_WAIT, &mut pause).await {
+                match tokio::time::timeout(LIFECYCLE_WAIT_MAX, &mut pause).await {
                     Ok(Ok(Ok(()))) => return,
                     Err(_) => unfinished = Some(pause),
                     Ok(_) => {}

@@ -23,9 +23,9 @@ const CACHE_CAPACITY_BYTES: u64 = 16 * 1024 * 1024;
 const RANGE_BYTES: usize = 4 * 1024 * 1024;
 const IDLE_SECONDS: u64 = 60;
 const GRACE_SECONDS: u64 = 1800;
-const IDLE_WAIT: Duration = Duration::from_secs(IDLE_SECONDS + 25);
-const CONTROL_WAIT: Duration = Duration::from_secs(10);
-const TRANSFER_WAIT: Duration = Duration::from_secs(30);
+const IDLE_WAIT_MAX: Duration = Duration::from_secs(IDLE_SECONDS + 25);
+const CONTROL_WAIT_MAX: Duration = Duration::from_secs(10);
+const TRANSFER_WAIT_MAX: Duration = Duration::from_secs(30);
 
 /// The warm-up and same-URL resume of a temporary torrent.
 #[derive(Debug, Serialize)]
@@ -57,7 +57,7 @@ pub async fn run(
     pid: u32,
     fixtures: &FixtureDir,
 ) -> anyhow::Result<GraceRun> {
-    let control = Client::builder().timeout(CONTROL_WAIT).build()?;
+    let control = Client::builder().timeout(CONTROL_WAIT_MAX).build()?;
     let target = Arc::new(TorrPlay::new(control, base));
     target.configure(CACHE_CAPACITY_BYTES).await?;
     target
@@ -90,7 +90,7 @@ pub async fn run(
             .context("warm up the range")?;
         let idle_started = Instant::now();
 
-        tokio::time::timeout(IDLE_WAIT, async {
+        tokio::time::timeout(IDLE_WAIT_MAX, async {
             loop {
                 let view = target.json(&torrent).await.context("wait for grace")?;
                 match view["observed_state"].as_str() {
@@ -160,7 +160,7 @@ fn verify_evicted(statistics: &Value) -> anyhow::Result<()> {
 async fn read_range(client: &Client, url: &str, expected: &[u8]) -> anyhow::Result<Transfer> {
     let mut body = Vec::with_capacity(expected.len());
     let sent = Instant::now();
-    let first = tokio::time::timeout(TRANSFER_WAIT, async {
+    let first = tokio::time::timeout(TRANSFER_WAIT_MAX, async {
         let mut response = client
             .get(url)
             .header(header::RANGE, format!("bytes=0-{}", expected.len() - 1))

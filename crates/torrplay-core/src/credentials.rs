@@ -80,13 +80,13 @@ const PLAYBACK_TAG_BYTES: usize = 16;
 const PLAYBACK_PAYLOAD_BYTES: usize = 1 + TORRENT_ID_RANDOM_BYTES + 8;
 
 /// Wrong passwords tolerated before attempts wait.
-pub const FREE_FAILURES: u32 = 5;
+pub const FREE_FAILURE_LIMIT: u32 = 5;
 
 /// The wait after the last tolerated wrong password.
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 
 /// The longest wait between attempts.
-const LONGEST_WAIT: Duration = Duration::from_secs(60);
+const WAIT_MAX: Duration = Duration::from_secs(60);
 
 /// Why text cannot be a password.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -615,7 +615,7 @@ impl State {
     }
 }
 
-/// The limit on wrong passwords: after [`FREE_FAILURES`] in a row, the next
+/// The limit on wrong passwords: after [`FREE_FAILURE_LIMIT`] in a row, the next
 /// attempt waits a second, and each further failure doubles the wait, up
 /// to a minute. A correct password ends it.
 #[derive(Debug, Default)]
@@ -636,10 +636,10 @@ impl AttemptLimiter {
     /// Records a wrong password at `now`.
     pub fn failed(&mut self, now: Instant) {
         self.failures = self.failures.saturating_add(1);
-        if let Some(beyond) = self.failures.checked_sub(FREE_FAILURES) {
+        if let Some(beyond) = self.failures.checked_sub(FREE_FAILURE_LIMIT) {
             let wait = FIRST_WAIT
                 .checked_mul(1 << beyond.min(6))
-                .map_or(LONGEST_WAIT, |wait| wait.min(LONGEST_WAIT));
+                .map_or(WAIT_MAX, |wait| wait.min(WAIT_MAX));
             self.wait_until = Some(now + wait);
         }
     }
@@ -972,7 +972,7 @@ mod tests {
     fn wrong_passwords_wait_longer_each_time() {
         let start = Instant::now();
         let mut limiter = AttemptLimiter::default();
-        for _ in 0..FREE_FAILURES - 1 {
+        for _ in 0..FREE_FAILURE_LIMIT - 1 {
             limiter.failed(start);
             assert_eq!(limiter.check(start), Ok(()));
         }
@@ -985,7 +985,7 @@ mod tests {
         for _ in 0..10 {
             limiter.failed(later);
         }
-        assert_eq!(limiter.check(later), Err(LONGEST_WAIT));
+        assert_eq!(limiter.check(later), Err(WAIT_MAX));
         limiter.succeeded();
         assert_eq!(limiter.check(later), Ok(()));
     }

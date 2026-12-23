@@ -8,8 +8,8 @@
 //! index and saved in the device profile.
 //!
 //! A *viewing* is the streams of one file with gaps shorter than
-//! [`VIEWING_GAP`]. Its latest stream that starts inside the media data and
-//! has delivered at least [`PROBE_BYTES`] stands for playback; shorter
+//! [`VIEWING_GAP_MAX`]. Its latest stream that starts inside the media data and
+//! has delivered at least [`PLAYBACK_MIN_BYTES`] stands for playback; shorter
 //! streams, and those outside the media data, are a renderer probing the
 //! file's headers and index. Playback runs no faster than real time and no
 //! further than what was delivered, so the position is the stream's start
@@ -43,13 +43,13 @@ use crate::app::Clock;
 pub(crate) const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The least time between two saves of a viewing's progress.
-pub(crate) const SAVE_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const SAVE_INTERVAL_MIN: Duration = Duration::from_secs(15);
 
 /// How long a file goes without a stream before its viewing ends.
-pub(crate) const VIEWING_GAP: Duration = Duration::from_secs(120);
+pub(crate) const VIEWING_GAP_MAX: Duration = Duration::from_secs(120);
 
 /// The least a stream delivers to stand for playback rather than a probe.
-pub(crate) const PROBE_BYTES: u64 = 2 << 20;
+pub(crate) const PLAYBACK_MIN_BYTES: u64 = 2 << 20;
 
 /// How far before its estimate a viewing that ends unviewed is saved, so
 /// resuming never skips what was not seen.
@@ -575,7 +575,7 @@ impl Inference {
 
     /// The positions due to be saved at `now`, ending the viewings past the
     /// gap: each viewing's estimate when it changed, at most every
-    /// [`SAVE_INTERVAL`], and its last one when it ends, backed off by
+    /// [`SAVE_INTERVAL_MIN`], and its last one when it ends, backed off by
     /// [`RESUME_BACK_OFF`] unless it reached the viewed mark.
     pub(crate) fn due(&self, now: SystemTime) -> Vec<Due> {
         let mut state = self.lock();
@@ -599,7 +599,7 @@ impl Inference {
             let ended = !open
                 && now
                     .duration_since(viewing.idle_since)
-                    .is_ok_and(|idle| idle >= VIEWING_GAP);
+                    .is_ok_and(|idle| idle >= VIEWING_GAP_MAX);
             let Some(IndexState::Ready(index)) = indexes.entries.get(key) else {
                 return !ended;
             };
@@ -609,7 +609,7 @@ impl Inference {
             let save_now = ended
                 || viewing.last_saved.is_none_or(|saved| {
                     now.duration_since(saved)
-                        .is_ok_and(|since| since >= SAVE_INTERVAL)
+                        .is_ok_and(|since| since >= SAVE_INTERVAL_MIN)
                 });
             let estimated = estimate(index, &viewing.streams, now)
                 .filter(|position| ended || viewing.last_position != Some(*position));
@@ -658,13 +658,14 @@ fn app_status(viewing: &AppViewing, index: Option<&SeekIndex>, now: SystemTime) 
 
 /// The playback position of the viewing's streams at `now`, from its latest
 /// stream that starts inside the media data and has delivered at least
-/// [`PROBE_BYTES`].
+/// [`PLAYBACK_MIN_BYTES`].
 fn estimate(index: &SeekIndex, streams: &VecDeque<Stream>, now: SystemTime) -> Option<Duration> {
     let media = index.media_range();
     let stream = streams
         .iter()
         .filter(|stream| {
-            media.contains(&stream.start) && stream.delivered.load(Ordering::Relaxed) >= PROBE_BYTES
+            media.contains(&stream.start)
+                && stream.delivered.load(Ordering::Relaxed) >= PLAYBACK_MIN_BYTES
         })
         .max_by_key(|stream| (stream.started_at, stream.number))?;
     let start = index.time_at(stream.start)?;
@@ -745,7 +746,7 @@ impl HttpBody for WatchedBody {
 
 /// The most bytes a read fetches whole into the block it caches, as the
 /// headers a seek index starts from are.
-const SMALL_READ_BYTES: usize = 4 << 10;
+const SMALL_READ_MAX_BYTES: usize = 4 << 10;
 
 /// The block a small read fetches.
 const BLOCK_BYTES: u64 = 64 << 10;
@@ -797,7 +798,7 @@ impl<E: Engine> Source for EngineSource<'_, E> {
 
     async fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         let length = buffer.len() as u64;
-        if buffer.len() > SMALL_READ_BYTES {
+        if buffer.len() > SMALL_READ_MAX_BYTES {
             return self.fetch(offset, buffer).await;
         }
         let cached = self.blocks.iter().find(|(start, block)| {
@@ -1205,7 +1206,7 @@ mod tests {
         let tail = harness.stream(100_001_000);
         deliver(&tail, 50_000);
         let small = harness.stream(90_000_000);
-        deliver(&small, PROBE_BYTES - 1);
+        deliver(&small, PLAYBACK_MIN_BYTES - 1);
         assert_eq!(harness.positions(), [10], "the playing stream stands");
     }
 
@@ -1217,7 +1218,7 @@ mod tests {
         harness.advance(40);
         drop(stream);
         assert_eq!(harness.positions(), [40]);
-        harness.advance(VIEWING_GAP.as_secs() - 1);
+        harness.advance(VIEWING_GAP_MAX.as_secs() - 1);
         assert!(harness.positions().is_empty(), "within the gap, and saved");
         harness.advance(1);
         assert_eq!(harness.positions(), [30], "backed off at the end");
@@ -1230,7 +1231,7 @@ mod tests {
         deliver(&credits, 10_000_000);
         harness.advance(8);
         drop(credits);
-        harness.advance(VIEWING_GAP.as_secs());
+        harness.advance(VIEWING_GAP_MAX.as_secs());
         assert_eq!(harness.positions(), [98], "past 90% it is not backed off");
     }
 

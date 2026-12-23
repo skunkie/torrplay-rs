@@ -237,7 +237,7 @@ mod linux {
     use super::tables::{listening_owners, user_id};
 
     const PROC_NET: &str = "/proc/net";
-    pub(super) const MAX_TABLE_BYTES: u64 = 16 * 1024 * 1024;
+    pub(super) const TABLE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
     pub fn client_uid() -> anyhow::Result<u32> {
         Ok(std::fs::metadata("/proc/self")
@@ -311,11 +311,11 @@ mod linux {
                 Err(error) => return Err(error).context("opening the TCP socket table"),
             };
             let mut contents = String::new();
-            file.take(MAX_TABLE_BYTES + 1)
+            file.take(TABLE_MAX_BYTES + 1)
                 .read_to_string(&mut contents)
                 .context("reading the TCP socket table")?;
             anyhow::ensure!(
-                contents.len() as u64 <= MAX_TABLE_BYTES,
+                contents.len() as u64 <= TABLE_MAX_BYTES,
                 "the TCP socket table has too many entries"
             );
             owners.extend(owners_for(&contents));
@@ -395,11 +395,11 @@ mod windows {
         if !status.success() {
             bail!("netstat failed: {status}");
         }
-        const MAX_TABLE_BYTES: u64 = 16 * 1024 * 1024;
+        const TABLE_MAX_BYTES: u64 = 16 * 1024 * 1024;
         output.seek(SeekFrom::Start(0))?;
         let mut table = Vec::new();
-        output.take(MAX_TABLE_BYTES + 1).read_to_end(&mut table)?;
-        if table.len() as u64 > MAX_TABLE_BYTES {
+        output.take(TABLE_MAX_BYTES + 1).read_to_end(&mut table)?;
+        if table.len() as u64 > TABLE_MAX_BYTES {
             bail!("netstat returned too many socket entries");
         }
         let table = String::from_utf8_lossy(&table);
@@ -499,7 +499,7 @@ mod tests {
         std::fs::create_dir(&tcp6)?;
         assert!(owners().is_err(), "an unreadable IPv6 table is not absent");
         std::fs::remove_dir(&tcp6)?;
-        std::fs::File::create(&tcp6)?.set_len(linux::MAX_TABLE_BYTES + 1)?;
+        std::fs::File::create(&tcp6)?.set_len(linux::TABLE_MAX_BYTES + 1)?;
         assert!(owners().is_err(), "never trust a partial table");
         Ok(())
     }

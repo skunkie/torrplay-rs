@@ -13,15 +13,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-use super::collector::{self, CAPACITY, STACK_DEPTH, Tracker};
+use super::collector::{self, LIVE_SAMPLE_LIMIT, STACK_FRAME_LIMIT, Tracker};
 use super::platform::{self, Mapping};
 
 // At most 11 bytes per frame reference, 27 per distinct mapped location,
 // 16 more per sample and 128 mapping records with 4096-byte paths and
 // 128-byte identifiers. Leave headroom for incompressible DEFLATE blocks.
-const PROTO_BYTES: usize = 3200 * 1024;
-pub const GZIP_BYTES: usize = 3328 * 1024;
-const LOCATION_LIMIT: usize = CAPACITY * STACK_DEPTH;
+const PROTO_MAX_BYTES: usize = 3200 * 1024;
+pub const GZIP_MAX_BYTES: usize = 3328 * 1024;
+const LOCATION_LIMIT: usize = LIVE_SAMPLE_LIMIT * STACK_FRAME_LIMIT;
 const COUNT: u64 = 1;
 const BYTES: u64 = 2;
 const LIVE_OBJECTS: u64 = 3;
@@ -75,9 +75,9 @@ pub(crate) fn capture(
             .iter()
             .map(|m| m.path.len() + m.build_id.len() + 64)
             .sum();
-        let bound = 1024 + live * (38 * STACK_DEPTH + 16) + mapping_bytes;
-        let mut proto = vec![0; bound.min(PROTO_BYTES)];
-        let mut gzip = vec![0; (bound + bound / 32 + 1024).min(GZIP_BYTES)];
+        let bound = 1024 + live * (38 * STACK_FRAME_LIMIT + 16) + mapping_bytes;
+        let mut proto = vec![0; bound.min(PROTO_MAX_BYTES)];
+        let mut gzip = vec![0; (bound + bound / 32 + 1024).min(GZIP_MAX_BYTES)];
         let length = encode(
             snapshot, mappings, captured, &mut proto, &mut gzip, cancelled, deadline,
         )?;
@@ -174,7 +174,7 @@ fn encode(
         field_bytes(&mut output, 6, string.as_bytes())?;
     }
     let comment = format!(
-        "Observed live sample bytes without scaling. Dropped samples since startup: {}. Possibly truncated live stacks at {STACK_DEPTH} frames: {}",
+        "Observed live sample bytes without scaling. Dropped samples since startup: {}. Possibly truncated live stacks at {STACK_FRAME_LIMIT} frames: {}",
         snapshot.dropped_samples(),
         snapshot.possibly_truncated()
     );

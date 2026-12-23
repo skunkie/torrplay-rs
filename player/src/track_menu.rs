@@ -17,7 +17,7 @@ pub const MENU_GAP: f32 = 8.0;
 
 const MENU_PADDING: f32 = 16.0;
 const MENU_ROW: f32 = 44.0;
-const MENU_VISIBLE_ROWS: usize = 6;
+const MENU_VISIBLE_ROW_LIMIT: usize = 6;
 
 #[derive(Clone, Copy)]
 pub struct TrackMenu {
@@ -66,7 +66,8 @@ impl Player {
         } else {
             available
         };
-        px(MENU_PADDING + MENU_ROW * rows.min(MENU_VISIBLE_ROWS) as f32).min(available.max(px(0.0)))
+        px(MENU_PADDING + MENU_ROW * rows.min(MENU_VISIBLE_ROW_LIMIT) as f32)
+            .min(available.max(px(0.0)))
     }
 
     #[cfg(target_os = "linux")]

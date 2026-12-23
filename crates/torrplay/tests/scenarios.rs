@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    KIB, MIB, Running, STEP, alive_tasks, bounded, eventually, expected, json, magnet, read_body,
-    reset_reason, set_desired_state, upload,
+    KIB, MIB, Running, STEP_MAX, alive_tasks, bounded, eventually, expected, json, magnet,
+    read_body, reset_reason, set_desired_state, upload,
 };
 use reqwest::header::{CONTENT_LENGTH, DATE, HeaderMap, RANGE};
 use reqwest::{Client, StatusCode};
@@ -665,7 +665,7 @@ async fn a_hundred_torrents_opened_and_removed_leave_nothing_behind() -> anyhow:
             alive_tasks()
         )
     })?;
-    assert!(started.elapsed() < 10 * STEP);
+    assert!(started.elapsed() < 10 * STEP_MAX);
 
     running.stop().await?;
     seeder.stop().await;

@@ -119,7 +119,7 @@ fn main() -> ExitCode {
     let result = runtime.block_on(run(&config, startup));
     // Shutdown has stopped the engine; blocking work still running must not
     // hold the process.
-    runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN);
+    runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN_MAX);
     let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -317,7 +317,7 @@ fn mcp(config: McpConfig) -> ExitCode {
         }
         anyhow::Ok(())
     });
-    runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN);
+    runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN_MAX);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

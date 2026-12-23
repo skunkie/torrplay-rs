@@ -26,7 +26,7 @@ pub const IMAGE_MAX_BYTES: usize = 1_048_576;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How many redirects a download follows.
-const REDIRECTS_MAX: usize = 5;
+const REDIRECT_LIMIT: usize = 5;
 
 /// The media types the application takes as an image.
 const IMAGE_TYPES: [&str; 5] = [
@@ -150,8 +150,8 @@ fn client(rules: Rules) -> Result<reqwest::Client, reqwest::Error> {
         .referer(false)
         .dns_resolver(std::sync::Arc::new(AllowedAddresses(rules.allows)))
         .redirect(redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= REDIRECTS_MAX {
-                let limit = format!("it redirected more than {REDIRECTS_MAX} times");
+            if attempt.previous().len() >= REDIRECT_LIMIT {
+                let limit = format!("it redirected more than {REDIRECT_LIMIT} times");
                 return attempt.error(limit);
             }
             match rules.refusal(attempt.url()) {

@@ -947,7 +947,7 @@ async fn open_store(data_dir: &Path) -> anyhow::Result<(Store, Contents)> {
 
 /// How long exiting and a panic wait for queued records to reach the log
 /// files.
-const LOG_FLUSH_LIMIT: Duration = Duration::from_secs(2);
+const LOG_FLUSH_MAX: Duration = Duration::from_secs(2);
 
 /// Changes the level of TorrPlay's own log messages after
 /// [`init_logging`], and flushes the log files.
@@ -968,7 +968,7 @@ impl LogControl {
     /// files, as exiting does.
     pub fn flush(&self) {
         if let Some(files) = &self.files {
-            files.flush(LOG_FLUSH_LIMIT);
+            files.flush(LOG_FLUSH_MAX);
         }
     }
 }
@@ -1048,7 +1048,7 @@ pub fn init_logging(
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             tracing::error!(panic = %info, "the application panicked");
-            writer.flush(LOG_FLUSH_LIMIT);
+            writer.flush(LOG_FLUSH_MAX);
             previous(info);
         }));
     }
@@ -1136,7 +1136,7 @@ pub struct EngineDidNotStart;
 
 /// How long exiting waits for blocking tasks still running after shutdown: they
 /// must not hold the process.
-pub const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(1);
+pub const RUNTIME_SHUTDOWN_MAX: Duration = Duration::from_secs(1);
 
 /// Installs the instrumented allocator in each engine-owning executable
 /// that explicitly builds with the heap-profiling feature.

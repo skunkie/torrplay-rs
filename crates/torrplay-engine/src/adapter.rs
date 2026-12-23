@@ -859,15 +859,15 @@ impl LibrqbitEngine {
     /// Copy a bounded set of references before inspecting individual tables.
     /// A busy registry or shard must never delay a heap capture.
     pub fn diagnostic_peer_tables(&self) -> Option<PeerTableDiagnostics> {
-        const ROWS_MAX: usize = 24;
-        const CANDIDATES_MAX: usize = 128;
+        const ROW_LIMIT: usize = 24;
+        const CANDIDATE_LIMIT: usize = 128;
         let (registered, torrents) = {
             let registry = self.torrents.try_lock().ok()?;
             (
                 registry.len(),
                 registry
                     .values()
-                    .take(CANDIDATES_MAX)
+                    .take(CANDIDATE_LIMIT)
                     .cloned()
                     .collect::<Vec<_>>(),
             )
@@ -894,7 +894,7 @@ impl LibrqbitEngine {
                 "rejected_allowlist",
             ],
             registered,
-            truncated: registered > CANDIDATES_MAX,
+            truncated: registered > CANDIDATE_LIMIT,
             rows: Vec::new(),
         };
         for torrent in torrents {
@@ -915,7 +915,7 @@ impl LibrqbitEngine {
                     continue;
                 }
             };
-            if tables.rows.len() == ROWS_MAX {
+            if tables.rows.len() == ROW_LIMIT {
                 tables.truncated = true;
                 break;
             }

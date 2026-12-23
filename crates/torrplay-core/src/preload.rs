@@ -17,7 +17,7 @@ pub const PRELOAD_MAX_BYTES: u64 = 32 << 20;
 
 /// The least of a file's end a head-and-tail preload covers; at least one
 /// piece.
-pub const TAIL_BYTES: u64 = 4 << 20;
+pub const TAIL_MIN_BYTES: u64 = 4 << 20;
 
 /// How long a preload lasts when its request sets no expiry.
 pub const EXPIRES_IN_DEFAULT: Duration = Duration::from_secs(120);
