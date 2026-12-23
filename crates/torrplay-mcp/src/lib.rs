@@ -35,7 +35,7 @@ pub const LISTEN_DEFAULT: SocketAddr =
 pub const HTTP_PATH: &str = "/mcp";
 
 /// How long the HTTP listener waits for requests in flight at shutdown.
-pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+pub const SHUTDOWN_GRACE_MAX: Duration = Duration::from_secs(5);
 
 /// The origins a browser may send the HTTP transport requests from: only
 /// loopback ones, which defeats DNS rebinding.
@@ -101,7 +101,7 @@ impl HttpListener {
     }
 
     /// Serves MCP sessions at [`HTTP_PATH`] until `shutdown` completes, then
-    /// for at most [`SHUTDOWN_GRACE`] while requests finish.
+    /// for at most [`SHUTDOWN_GRACE_MAX`] while requests finish.
     pub async fn serve(
         self,
         server: Server,
@@ -127,7 +127,7 @@ impl HttpListener {
             served = serving.into_future() => served.map_err(Error::Http),
             () = async {
                 let _ = stopped.await;
-                tokio::time::sleep(SHUTDOWN_GRACE).await;
+                tokio::time::sleep(SHUTDOWN_GRACE_MAX).await;
             } => {
                 tracing::warn!("requests were still running after the shutdown grace period");
                 Ok(())

@@ -14,8 +14,8 @@ use image::{Frame, RgbaImage};
 use smol::channel::Sender;
 
 // Each tightly packed BGRA frame starts with little-endian u16 dimensions.
-const LONG_EDGE: u32 = 1280;
-const SHORT_EDGE: u32 = 720;
+const LONG_EDGE_MAX_PIXELS: u32 = 1280;
+const SHORT_EDGE_MAX_PIXELS: u32 = 720;
 
 struct SurfaceFrame {
     width: u32,
@@ -38,7 +38,10 @@ fn read_frame(pipe: &mut impl Read, mut pixels: Vec<u8>) -> Result<Option<Surfac
         .context("read the rest of the libmpv frame header")?;
     let width = u32::from(u16::from_le_bytes([dimensions[0], dimensions[1]]));
     let height = u32::from(u16::from_le_bytes([dimensions[2], dimensions[3]]));
-    if width == 0 || height == 0 || width.max(height) > LONG_EDGE || width.min(height) > SHORT_EDGE
+    if width == 0
+        || height == 0
+        || width.max(height) > LONG_EDGE_MAX_PIXELS
+        || width.min(height) > SHORT_EDGE_MAX_PIXELS
     {
         bail!("invalid libmpv frame dimensions");
     }

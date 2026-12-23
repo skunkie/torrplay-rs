@@ -17,10 +17,10 @@ use std::time::Instant;
 
 const BUCKETS: usize = 256;
 const BUCKET_SIZE: usize = 16;
-pub(super) const CAPACITY: usize = BUCKETS * BUCKET_SIZE;
-pub(super) const STACK_DEPTH: usize = 16;
+pub(super) const LIVE_SAMPLE_LIMIT: usize = BUCKETS * BUCKET_SIZE;
+pub(super) const STACK_FRAME_LIMIT: usize = 16;
 #[cfg(any(feature = "probe", test))]
-const REPORT_BYTES: usize = 1280 * 1024;
+const REPORT_MAX_BYTES: usize = 1280 * 1024;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static TRACKED: LazyLock<Mutex<Tracker>> = LazyLock::new(|| Mutex::new(Tracker::new()));
@@ -39,14 +39,14 @@ thread_local! {
 pub(super) struct Sample {
     address: usize,
     pub(super) bytes: usize,
-    pub(super) frames: [usize; STACK_DEPTH],
+    pub(super) frames: [usize; STACK_FRAME_LIMIT],
 }
 
 impl Sample {
     const EMPTY: Self = Self {
         address: 0,
         bytes: 0,
-        frames: [0; STACK_DEPTH],
+        frames: [0; STACK_FRAME_LIMIT],
     };
 }
 
@@ -104,7 +104,7 @@ impl Tracker {
     // extra frame in the allocator to distinguish that case.
     pub(super) fn possibly_truncated(&self) -> usize {
         self.live_samples()
-            .filter(|sample| sample.frames[STACK_DEPTH - 1] != 0)
+            .filter(|sample| sample.frames[STACK_FRAME_LIMIT - 1] != 0)
             .count()
     }
 
@@ -225,7 +225,7 @@ fn record(pointer: *mut u8, bytes: usize) {
             return;
         }
         suppressed.set(true);
-        let mut frames = [0; STACK_DEPTH];
+        let mut frames = [0; STACK_FRAME_LIMIT];
         let mut depth = 0;
         backtrace::trace(|frame| {
             let Some(slot) = frames.get_mut(depth) else {
@@ -233,7 +233,7 @@ fn record(pointer: *mut u8, bytes: usize) {
             };
             *slot = frame.ip() as usize;
             depth += 1;
-            depth < STACK_DEPTH
+            depth < STACK_FRAME_LIMIT
         });
         suppressed.set(false);
         tracker().insert(Sample {
@@ -248,7 +248,7 @@ fn record(pointer: *mut u8, bytes: usize) {
 pub fn save_text(path: &Path) -> io::Result<()> {
     without_sampling(|| {
         // File writes are outside the cancellable, memory-only capture step.
-        let mut bytes = vec![0; REPORT_BYTES];
+        let mut bytes = vec![0; REPORT_MAX_BYTES];
         let length = capture(
             &mut bytes,
             &AtomicBool::new(false),
@@ -401,21 +401,21 @@ mod tests {
     #[test]
     fn tracking_stays_bounded_and_freed_slots_can_be_reused() {
         let mut tracker = Tracker::new();
-        for address in 1..=CAPACITY * 8 {
+        for address in 1..=LIVE_SAMPLE_LIMIT * 8 {
             tracker.insert(Sample {
                 address,
                 bytes: 64,
-                frames: [address; STACK_DEPTH],
+                frames: [address; STACK_FRAME_LIMIT],
             });
         }
         assert_eq!(tracker.live_samples().count(), 4096);
-        assert_eq!(tracker.dropped, (CAPACITY * 7) as u64);
+        assert_eq!(tracker.dropped, (LIVE_SAMPLE_LIMIT * 7) as u64);
         assert!(tracker.remove(1).is_some());
         assert!(tracker.remove(1).is_none());
         tracker.insert(Sample {
             address: 1,
             bytes: 128,
-            frames: [1; STACK_DEPTH],
+            frames: [1; STACK_FRAME_LIMIT],
         });
         assert_eq!(tracker.remove(1).map(|sample| sample.bytes), Some(128));
     }
@@ -428,7 +428,7 @@ mod tests {
         let sample = |address| Sample {
             address,
             bytes: 1,
-            frames: [1; STACK_DEPTH],
+            frames: [1; STACK_FRAME_LIMIT],
         };
         tracker.insert(sample(first));
         for address in addresses.by_ref().take(BUCKET_SIZE - 1) {
@@ -452,7 +452,7 @@ mod tests {
             [Sample {
                 address: 1,
                 bytes: usize::MAX,
-                frames: [usize::MAX; STACK_DEPTH],
+                frames: [usize::MAX; STACK_FRAME_LIMIT],
             }; BUCKET_SIZE],
         );
         tracker.dropped = u64::MAX;
@@ -466,7 +466,7 @@ mod tests {
                 .kind(),
             io::ErrorKind::WriteZero
         );
-        let mut report = vec![0; REPORT_BYTES];
+        let mut report = vec![0; REPORT_MAX_BYTES];
         tracker
             .write(report.as_mut_slice(), &cancelled, deadline)
             .unwrap();
@@ -497,7 +497,7 @@ mod tests {
         tracker.insert(Sample {
             address: 1,
             bytes: 64,
-            frames: [1; STACK_DEPTH],
+            frames: [1; STACK_FRAME_LIMIT],
         });
         let (done, result) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -560,7 +560,7 @@ mod budget {
             sample.address = i + 1;
             sample.bytes = crate::SAMPLE_BYTES;
             sample.frames = std::array::from_fn(|j| {
-                (i * STACK_DEPTH + j + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize)
+                (i * STACK_FRAME_LIMIT + j + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize)
             });
         }
         let cancelled = AtomicBool::new(false);
@@ -573,7 +573,7 @@ mod budget {
         for (path_length, shared_stack) in [(1024, false), (4096, false), (4096, true)] {
             if shared_stack {
                 for sample in tracker.samples.iter_mut().flatten() {
-                    sample.frames = [0x1000; STACK_DEPTH];
+                    sample.frames = [0x1000; STACK_FRAME_LIMIT];
                 }
             }
             let start = Instant::now();
@@ -583,7 +583,7 @@ mod budget {
             let snapshot = tracker.clone();
             let addresses = platform::sampled_addresses(&snapshot);
             if !shared_stack {
-                assert!(addresses.len() >= CAPACITY * STACK_DEPTH);
+                assert!(addresses.len() >= LIVE_SAMPLE_LIMIT * STACK_FRAME_LIMIT);
             }
             let observation = platform::mappings(&addresses, &cancelled, deadline)?;
             drop(observation);
@@ -600,8 +600,8 @@ mod budget {
                 })
                 .collect();
             let heap = profile::capture(&snapshot, &mappings, captured, &cancelled, deadline)?;
-            assert_eq!(heap.live, CAPACITY);
-            assert_eq!(heap.possibly_truncated, CAPACITY);
+            assert_eq!(heap.live, LIVE_SAMPLE_LIMIT);
+            assert_eq!(heap.possibly_truncated, LIVE_SAMPLE_LIMIT);
             let bytes = report::bundle(
                 heap,
                 &context,

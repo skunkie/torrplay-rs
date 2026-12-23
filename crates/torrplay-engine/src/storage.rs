@@ -43,7 +43,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::cache::{CacheError, EngineTorrent, PieceCache, Reservation, TorrentKey};
 
 /// The maximum eviction rounds before the final attempt to write a block.
-const EVICTION_ROUNDS: usize = 4;
+const EVICTION_ROUND_LIMIT: usize = 4;
 
 /// Creates a [`MemoryStorage`] for each torrent added with it.
 #[derive(Clone)]
@@ -404,7 +404,7 @@ impl TorrentPieces {
         if self.health.fail_writes.load(Ordering::Acquire) {
             anyhow::bail!("an injected storage failure");
         }
-        for _ in 0..EVICTION_ROUNDS {
+        for _ in 0..EVICTION_ROUND_LIMIT {
             match self.cache.write_from_storage(
                 self.key,
                 piece,

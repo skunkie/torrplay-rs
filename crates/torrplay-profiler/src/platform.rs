@@ -14,10 +14,10 @@ use object::read::ReadRef;
 use crate::collector::{Tracker, check_capture};
 
 const MAPPING_LIMIT: usize = 128;
-const PATH_BYTES: usize = 4096;
+const PATH_MAX_BYTES: usize = 4096;
 
 fn mapping_path(path: &str) -> io::Result<String> {
-    if path.len() > PATH_BYTES {
+    if path.len() > PATH_MAX_BYTES {
         return Err(path_limit());
     }
     Ok(path.to_owned())
@@ -26,11 +26,11 @@ fn mapping_path(path: &str) -> io::Result<String> {
 fn path_limit() -> io::Error {
     io::Error::other(MappingLimit {
         resource: "bytes per module path",
-        maximum: PATH_BYTES,
+        maximum: PATH_MAX_BYTES,
     })
 }
 #[cfg(target_os = "macos")]
-const OBJECT_READ_BYTES: u64 = 128 * 1024;
+const OBJECT_READ_MAX_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct MappingLimit {
@@ -275,7 +275,7 @@ fn loaded_macho_identity(address: u64) -> Option<MachoIdentity> {
     let header = Header::parse(prefix.as_slice(), 0).ok()?;
     let commands = header.sizeofcmds(header.endian().ok()?) as usize;
     let length = prefix.len() + commands;
-    if length > OBJECT_READ_BYTES as usize {
+    if length > OBJECT_READ_MAX_BYTES as usize {
         return None;
     }
     let mut bytes = vec![0; length];
@@ -309,8 +309,9 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
 }
 
 pub(crate) fn sampled_addresses(snapshot: &Tracker) -> Vec<u64> {
-    let mut addresses =
-        Vec::with_capacity(crate::collector::CAPACITY * crate::collector::STACK_DEPTH + 1);
+    let mut addresses = Vec::with_capacity(
+        crate::collector::LIVE_SAMPLE_LIMIT * crate::collector::STACK_FRAME_LIMIT + 1,
+    );
     addresses.extend(
         snapshot
             .live_samples()
@@ -375,7 +376,7 @@ fn native_mappings(
                 if name.is_empty() {
                     mapping_path(&context.executable)
                 } else {
-                    if name.to_bytes().len() > PATH_BYTES {
+                    if name.to_bytes().len() > PATH_MAX_BYTES {
                         return Err(path_limit());
                     }
                     mapping_path(&name.to_string_lossy())
@@ -622,7 +623,7 @@ fn native_mappings(
         if length == 0 || length == path.len() {
             continue;
         }
-        if length > PATH_BYTES {
+        if length > PATH_MAX_BYTES {
             return Err(path_limit());
         }
         let path = mapping_path(&String::from_utf16_lossy(&path[..length]))?;
@@ -829,7 +830,7 @@ mod tests {
 
     #[test]
     fn module_path_limit_counts_encoded_bytes_and_reports_overflow() {
-        let mut path = "é".repeat(PATH_BYTES / 2);
+        let mut path = "é".repeat(PATH_MAX_BYTES / 2);
         assert_eq!(mapping_path(&path).unwrap(), path);
         path.push('a');
         let error = mapping_path(&path).unwrap_err();

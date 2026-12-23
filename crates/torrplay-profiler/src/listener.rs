@@ -669,7 +669,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const REPORT: usize = crate::profile::GZIP_BYTES;
+    const REPORT: usize = crate::profile::GZIP_MAX_BYTES;
     const DELIVERY_BUFFER_BYTES: usize = 4096;
 
     #[tokio::test]

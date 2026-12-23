@@ -7,7 +7,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 // Allow for escaped startup URLs and commands entered while the pipe is full.
-const MAX_PENDING_BYTES: usize = 128 * 1024;
+const PENDING_WRITES_MAX_BYTES: usize = 128 * 1024;
 const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
@@ -18,7 +18,7 @@ pub(crate) struct PendingWrites {
 
 impl PendingWrites {
     pub fn enqueue(&mut self, message: &[u8]) -> io::Result<()> {
-        if message.len() > MAX_PENDING_BYTES - self.bytes.len() {
+        if message.len() > PENDING_WRITES_MAX_BYTES - self.bytes.len() {
             return Err(io::Error::other("renderer IPC command queue is full"));
         }
         self.bytes.extend(message);
@@ -110,7 +110,7 @@ mod tests {
     fn rejects_overflow_without_discarding_queued_bytes() -> io::Result<()> {
         let mut pending = PendingWrites::default();
         let now = Instant::now();
-        let message = vec![b'a'; MAX_PENDING_BYTES];
+        let message = vec![b'a'; PENDING_WRITES_MAX_BYTES];
         pending.enqueue(&message)?;
         assert!(pending.enqueue(b"extra").is_err());
         pending.flush(now, |bytes| {

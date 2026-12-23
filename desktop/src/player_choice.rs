@@ -233,10 +233,10 @@ pub(crate) enum Choice {
 }
 
 const RESERVATION_TTL: Duration = Duration::from_secs(20);
-const SESSION_WRITE_WAIT: Duration = Duration::from_millis(100);
+const SESSION_WRITE_WAIT_MAX: Duration = Duration::from_millis(100);
 // Allow the client's 10-second creation wait and 120-second preload lifetime.
 const PRELOAD_TTL: Duration = Duration::from_secs(130);
-const MAX_LAUNCH_FOLLOWERS: usize = 32;
+const LAUNCH_FOLLOWER_LIMIT: usize = 32;
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -322,7 +322,7 @@ impl Default for LaunchReservations {
             pending: None,
             installed: None,
             followers: HashMap::new(),
-            follower_slots: Arc::new(Semaphore::new(MAX_LAUNCH_FOLLOWERS)),
+            follower_slots: Arc::new(Semaphore::new(LAUNCH_FOLLOWER_LIMIT)),
         }
     }
 }
@@ -1629,7 +1629,7 @@ impl NativePlayers {
         };
         // Options reads only take a snapshot. Give them time to release the
         // lock without queuing behind a long-running handoff indefinitely.
-        let mut active = tokio::time::timeout(SESSION_WRITE_WAIT, self.session.write())
+        let mut active = tokio::time::timeout(SESSION_WRITE_WAIT_MAX, self.session.write())
             .await
             .context("another player is starting")?;
         {
@@ -3312,7 +3312,7 @@ mod tests {
         let app = "invented.desktop";
         reservations.reserve(installed_request(0), Some(app.into()), now)?;
         let mut claimed = Vec::new();
-        for _ in 0..MAX_LAUNCH_FOLLOWERS {
+        for _ in 0..LAUNCH_FOLLOWER_LIMIT {
             let Some(ReserveOutcome::Reserved(follower)) =
                 reservations.join_installed(Some(app), &installed_request(0), now)?
             else {

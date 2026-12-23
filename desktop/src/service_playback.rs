@@ -28,8 +28,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tower_service::Service;
 
-const MAX_CONNECTIONS: usize = 32;
-const MAX_MEDIA_URLS: usize = 16;
+const CONNECTION_LIMIT: usize = 32;
+const MEDIA_URL_LIMIT: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 type VerifyPeer = fn(SocketAddr, SocketAddr) -> Result<bool>;
 type RelayBody = UnsyncBoxBody<Bytes, hyper::Error>;
@@ -121,7 +121,7 @@ impl ServicePlayback {
             .lock()
             .map_err(|_| anyhow::anyhow!("opening the playback URL table"))?;
         anyhow::ensure!(
-            media.len() < MAX_MEDIA_URLS,
+            media.len() < MEDIA_URL_LIMIT,
             "too many registered playback URLs"
         );
         media.insert(key.clone(), path);
@@ -152,7 +152,7 @@ fn bind_loopback() -> io::Result<std::net::TcpListener> {
     #[cfg(windows)]
     exclusive_address(&socket)?;
     socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
-    socket.listen(MAX_CONNECTIONS as i32)?;
+    socket.listen(CONNECTION_LIMIT as i32)?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
 }
@@ -327,7 +327,7 @@ async fn serve(listener: std::net::TcpListener, relay: Arc<Relay>) {
     loop {
         tokio::select! {
             _ = connections.join_next(), if !connections.is_empty() => {}
-            client = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+            client = listener.accept(), if connections.len() < CONNECTION_LIMIT => {
                 match client {
                     Ok((socket, _peer)) => {
                         let relay = relay.clone();
@@ -445,7 +445,7 @@ mod tests {
             "http://{address}/api/v1/torrents/example/content?token=service-grant"
         ))?;
         let (playback, active) = relay.media_url(&original)?;
-        for _ in 0..(MAX_MEDIA_URLS + 1) {
+        for _ in 0..(MEDIA_URL_LIMIT + 1) {
             let (_url, _rejected_handoff) = relay.media_url(&original)?;
         }
         assert!(playback.query().is_none());

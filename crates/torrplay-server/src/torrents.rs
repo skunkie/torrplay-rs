@@ -31,7 +31,7 @@ use torrplay_core::registry::{
 use torrplay_core::search::{Query as SearchQuery, SEARCH_MAX_CHARS};
 use torrplay_store::StoredTorrent;
 
-use crate::app::{App, LIFECYCLE_WAIT, TorrentView, lifecycle_busy, store_failed};
+use crate::app::{App, LIFECYCLE_WAIT_MAX, TorrentView, lifecycle_busy, store_failed};
 use crate::body::{FORM_MAX_BYTES, JSON_MAX_BYTES, METAINFO_MAX_BYTES, parse_form, read_limited};
 use crate::headers::{EntityTags, MediaType, negotiate};
 use crate::library::{self, LibraryPatch};
@@ -409,9 +409,10 @@ pub(crate) async fn create<E: Engine>(
         .transpose()?;
     let hash = inspection.info_hash;
     let piece_length = inspection.piece_length;
-    let hash_lane = tokio::time::timeout(LIFECYCLE_WAIT, app.add_lanes.lane(&hash).lock_owned())
-        .await
-        .map_err(|_| lifecycle_busy())?;
+    let hash_lane =
+        tokio::time::timeout(LIFECYCLE_WAIT_MAX, app.add_lanes.lane(&hash).lock_owned())
+            .await
+            .map_err(|_| lifecycle_busy())?;
     tokio::spawn(async move {
         let (_gate, _hash) = (gate, hash_lane);
         register_torrent(&app, creation, hash, metadata, piece_length).await
@@ -451,7 +452,7 @@ async fn register_torrent<E: Engine>(
         None
     };
     let _capacity = if new_temporary {
-        let capacity = tokio::time::timeout(LIFECYCLE_WAIT, app.temporary_adds.lock())
+        let capacity = tokio::time::timeout(LIFECYCLE_WAIT_MAX, app.temporary_adds.lock())
             .await
             .map_err(|_| lifecycle_busy())?;
         make_room_for_temporary(app).await?;

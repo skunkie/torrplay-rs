@@ -11,8 +11,8 @@ use serde_json::json;
 use crate::collector::check_capture;
 use crate::listener::SnapshotProvider;
 
-const METADATA_BYTES: usize = 8 * 1024;
-const REPORT_BYTES: usize = crate::profile::GZIP_BYTES + METADATA_BYTES + 1024;
+const METADATA_MAX_BYTES: usize = 8 * 1024;
+const REPORT_MAX_BYTES: usize = crate::profile::GZIP_MAX_BYTES + METADATA_MAX_BYTES + 1024;
 
 pub(crate) struct Context {
     pub run_id: String,
@@ -42,9 +42,9 @@ pub(crate) fn bundle(
         "sampling": {
             "period_bytes": crate::SAMPLE_BYTES,
             "values": "observed_live_samples",
-            "max_frames": crate::collector::STACK_DEPTH,
+            "max_frames": crate::collector::STACK_FRAME_LIMIT,
             "live_samples": heap.live,
-            "capacity": crate::collector::CAPACITY,
+            "capacity": crate::collector::LIVE_SAMPLE_LIMIT,
             "dropped_since_startup": heap.dropped,
             "possibly_truncated_live_stacks": heap.possibly_truncated,
         },
@@ -54,7 +54,7 @@ pub(crate) fn bundle(
         "allocator": memory.allocator,
     });
     check_capture(cancelled, deadline)?;
-    let mut encoded = [0; METADATA_BYTES];
+    let mut encoded = [0; METADATA_MAX_BYTES];
     let mut json = Cursor::new(encoded.as_mut_slice());
     serde_json::to_writer(&mut json, &metadata).map_err(|error| {
         error
@@ -62,7 +62,7 @@ pub(crate) fn bundle(
             .map_or_else(|| io::Error::other(error), io::Error::from)
     })?;
     let metadata_length = json.position() as usize;
-    let mut output = vec![0; (heap.bytes.len() + metadata_length + 1024).min(REPORT_BYTES)];
+    let mut output = vec![0; (heap.bytes.len() + metadata_length + 1024).min(REPORT_MAX_BYTES)];
     let mut report = zip::ZipWriter::new(Cursor::new(output.as_mut_slice()));
     let stored =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);

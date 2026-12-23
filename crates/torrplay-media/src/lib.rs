@@ -10,7 +10,7 @@
 //! at a file's head or tail, so reading them costs little more than the
 //! pieces a player fetches first. [`read_index`] reads only element headers
 //! until it finds those elements, then reads each of them whole, within
-//! [`READ_BUDGET_BYTES`], and parses them in memory.
+//! [`INDEX_READ_MAX_BYTES`], and parses them in memory.
 //!
 //! A [`SeekIndex`] answers both ways: the playback time at a byte offset,
 //! for inferring how far a client that reports nothing has watched, and the
@@ -34,13 +34,13 @@ mod mp4;
 pub const TABLE_MAX_BYTES: u64 = 16 << 20;
 
 /// The most bytes reading one file's index may read.
-pub const READ_BUDGET_BYTES: u64 = 32 << 20;
+pub const INDEX_READ_MAX_BYTES: u64 = 32 << 20;
 
 /// The most seek points an index keeps.
 pub const POINT_LIMIT: usize = 100_000;
 
 /// The least playback time between kept seek points.
-pub const POINT_SPACING: Duration = Duration::from_secs(1);
+pub const POINT_SPACING_MIN: Duration = Duration::from_secs(1);
 
 /// The bytes of a media file, read at offsets.
 pub trait Source {
@@ -111,7 +111,7 @@ pub struct SeekIndex {
 impl SeekIndex {
     /// An index from what a container lists, keeping the points inside the
     /// media range and the duration, ascending in both offset and time, at
-    /// least [`POINT_SPACING`] apart, and at most [`POINT_LIMIT`]. None
+    /// least [`POINT_SPACING_MIN`] apart, and at most [`POINT_LIMIT`]. None
     /// without a duration, media data, or a point.
     pub fn new(duration: Duration, media: Range<u64>, mut points: Vec<SeekPoint>) -> Option<Self> {
         if duration.is_zero() || media.is_empty() {
@@ -123,7 +123,7 @@ impl SeekIndex {
         for point in points {
             let spaced = kept
                 .last()
-                .is_none_or(|last| point.time >= last.time + POINT_SPACING);
+                .is_none_or(|last| point.time >= last.time + POINT_SPACING_MIN);
             if spaced {
                 kept.push(point);
             }
@@ -284,7 +284,7 @@ pub async fn read_index<S: Source + Send>(
     }
 }
 
-/// Reads from a source within its size and [`READ_BUDGET_BYTES`].
+/// Reads from a source within its size and [`INDEX_READ_MAX_BYTES`].
 pub(crate) struct Reader<'a, S> {
     source: &'a mut S,
     spent: u64,
@@ -306,14 +306,14 @@ impl<'a, S: Source + Send> Reader<'a, S> {
             .filter(|end| *end <= self.size())
             .ok_or(IndexError::Malformed("an element ends past the file"))?;
         let spent = self.spent + (end - offset);
-        if spent > READ_BUDGET_BYTES {
+        if spent > INDEX_READ_MAX_BYTES {
             return Err(IndexError::TooLarge {
-                limit: READ_BUDGET_BYTES,
+                limit: INDEX_READ_MAX_BYTES,
             });
         }
         self.spent = spent;
         let length = usize::try_from(length).map_err(|_| IndexError::TooLarge {
-            limit: READ_BUDGET_BYTES,
+            limit: INDEX_READ_MAX_BYTES,
         })?;
         let mut buffer = vec![0; length];
         self.source.read_at(offset, &mut buffer).await?;
@@ -467,7 +467,7 @@ mod tests {
             Err(IndexError::Malformed(_))
         ));
         assert_eq!(reader.read(0, 64).await.unwrap().len(), 64);
-        reader.spent = READ_BUDGET_BYTES - 1;
+        reader.spent = INDEX_READ_MAX_BYTES - 1;
         assert!(matches!(
             reader.read(0, 2).await,
             Err(IndexError::TooLarge { .. })

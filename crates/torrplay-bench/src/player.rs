@@ -5,10 +5,10 @@
 //! A simulated player: it sends one request, reads its body, and measures it
 //! as the benchmark protocol defines.
 //!
-//! Like a real player, it buffers the first [`PLAYABLE_BYTES`] as fast as
+//! Like a real player, it buffers the first [`PLAYABLE_MIN_BYTES`] as fast as
 //! they arrive and then reads at the trace's playback rate: a later read is
 //! due when playback, starting at the first body byte, reaches it. A stall is
-//! a wait longer than [`STALL_THRESHOLD`] past the time the next bytes were
+//! a wait longer than [`PLAYBACK_WAIT_MAX`] past the time the next bytes were
 //! due, when the player had consumed everything it had received; an unpaced
 //! read is due at once.
 
@@ -21,10 +21,10 @@ use serde::Serialize;
 use crate::trace::{Action, Event, Request};
 
 /// The first bytes a player needs before it can play.
-pub const PLAYABLE_BYTES: u64 = 2 * 1024 * 1024;
+pub const PLAYABLE_MIN_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The shortest wait that counts as a stall.
-pub const STALL_THRESHOLD: Duration = Duration::from_millis(500);
+pub const PLAYBACK_WAIT_MAX: Duration = Duration::from_millis(500);
 
 /// A stall of a player.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
@@ -53,7 +53,7 @@ pub struct RequestRecord {
     pub sent_ms: f64,
     pub status: Option<u16>,
     pub time_to_first_byte_ms: Option<f64>,
-    /// Until the first [`PLAYABLE_BYTES`] arrived.
+    /// Until the first [`PLAYABLE_MIN_BYTES`] arrived.
     pub time_to_first_playable_ms: Option<f64>,
     /// Body bytes read.
     pub body_bytes: u64,
@@ -66,9 +66,9 @@ pub struct RequestRecord {
 }
 
 /// How long playback takes to need `bytes` read, with the first
-/// [`PLAYABLE_BYTES`] buffered at once.
+/// [`PLAYABLE_MIN_BYTES`] buffered at once.
 fn playback(bytes: u64, rate: u64) -> Duration {
-    Duration::from_secs_f64(bytes.saturating_sub(PLAYABLE_BYTES) as f64 / rate as f64)
+    Duration::from_secs_f64(bytes.saturating_sub(PLAYABLE_MIN_BYTES) as f64 / rate as f64)
 }
 
 fn millis(duration: Duration) -> f64 {
@@ -162,7 +162,7 @@ async fn read(
         };
         let arrived = Instant::now();
         let waited_from = due.max(waiting);
-        if first_byte.is_some() && arrived - waited_from > STALL_THRESHOLD {
+        if first_byte.is_some() && arrived - waited_from > PLAYBACK_WAIT_MAX {
             record.stalls.push(Stall {
                 start_ms: millis(waited_from - trace_start),
                 duration_ms: millis(arrived - waited_from),
@@ -174,7 +174,7 @@ async fn read(
         }
         let before = record.body_bytes;
         record.body_bytes = (before + chunk.len() as u64).min(request.consume_bytes);
-        if before < PLAYABLE_BYTES && record.body_bytes >= PLAYABLE_BYTES {
+        if before < PLAYABLE_MIN_BYTES && record.body_bytes >= PLAYABLE_MIN_BYTES {
             record.time_to_first_playable_ms = Some(millis(arrived - sent));
         }
     }
@@ -259,7 +259,7 @@ mod tests {
         // The pause begins as the server hands over the first part, so
         // reading that part takes some of it.
         assert!(
-            stall.duration_ms > STALL_THRESHOLD.as_secs_f64() * 1000.0
+            stall.duration_ms > PLAYBACK_WAIT_MAX.as_secs_f64() * 1000.0
                 && stall.duration_ms < 1500.0,
             "{stall:?}"
         );

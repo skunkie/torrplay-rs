@@ -65,7 +65,7 @@ const BAR_BUTTON_SIZE: f32 = 44.0;
 const SLIDER_HEIGHT: f32 = 24.0;
 const SEEK_TIME_FONT_SIZE: f32 = 13.0;
 // Room for HH:MM:SS at the seek row's text size.
-const SEEK_TIME_MIN_WIDTH: f32 = 64.0;
+const SEEK_TIME_WIDTH_MIN_PX: f32 = 64.0;
 const CONTROL_ROW_GAP: f32 = 4.0;
 const FALLBACK_CONTROLS_HEIGHT: f32 = CONTROLS_HEIGHT + BAR_BUTTON_SIZE + 2.0 * CONTROL_ROW_GAP;
 const SEEK_SECONDS: i32 = 10;
@@ -85,7 +85,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const SURFACE_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const OVERLAY_TIMEOUT: Duration = Duration::from_secs(2);
 const RENDERER_START_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_URL_BYTES: u64 = 16 * 1024;
+const URL_MAX_BYTES: u64 = 16 * 1024;
 const EPISODE_START_TIMEOUT: Duration = Duration::from_secs(12);
 
 type CurrentReporter = Rc<RefCell<Option<Rc<ProgressReporter>>>>;
@@ -204,14 +204,14 @@ fn run() -> Result<()> {
     if managed {
         io::stdin()
             .lock()
-            .take(MAX_URL_BYTES + 1)
+            .take(URL_MAX_BYTES + 1)
             .read_line(&mut input)?;
     } else {
         io::stdin()
-            .take(MAX_URL_BYTES + 1)
+            .take(URL_MAX_BYTES + 1)
             .read_to_string(&mut input)?;
     }
-    if input.len() as u64 > MAX_URL_BYTES {
+    if input.len() as u64 > URL_MAX_BYTES {
         bail!("the playback URL is too long");
     }
     let url = playback_url(input.trim_end_matches(['\r', '\n']))?;
@@ -404,7 +404,7 @@ impl PlaybackOwner {
                     b'b' | b'l' => {
                         message.clear();
                         if (&mut input)
-                            .take(MAX_URL_BYTES + 1024)
+                            .take(URL_MAX_BYTES + 1024)
                             .read_line(&mut message)
                             .is_err()
                             || !message.ends_with('\n')
@@ -1901,7 +1901,7 @@ impl Render for Player {
             .count()
             .saturating_sub("00:00:00".len());
         let seek_time_width =
-            px(SEEK_TIME_MIN_WIDTH + extra_time_digits as f32 * SEEK_TIME_FONT_SIZE);
+            px(SEEK_TIME_WIDTH_MIN_PX + extra_time_digits as f32 * SEEK_TIME_FONT_SIZE);
         let shown_volume = match self.drag {
             Some((Slider::Volume, fraction)) => fraction,
             _ if state.muted => 0.0,

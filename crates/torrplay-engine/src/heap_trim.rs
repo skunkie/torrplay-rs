@@ -18,7 +18,7 @@ mod platform;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const SAMPLE_RETRY: Duration = Duration::from_secs(1);
 const TRIM_COOLDOWN: Duration = Duration::from_millis(500);
-const EXCESS_BYTES_MIN: u64 = 32 * 1024 * 1024;
+const EXCESS_MIN_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Default)]
 struct TrimPolicy {
@@ -40,7 +40,7 @@ impl TrimPolicy {
             return false;
         }
 
-        let threshold_bytes = EXCESS_BYTES_MIN.max(capacity_bytes / 8);
+        let threshold_bytes = EXCESS_MIN_BYTES.max(capacity_bytes / 8);
         if excess_bytes.saturating_sub(self.baseline_bytes) < threshold_bytes {
             self.high_samples = 0;
             return false;

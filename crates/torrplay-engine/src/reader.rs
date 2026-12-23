@@ -31,7 +31,7 @@ use torrplay_core::telemetry::{PieceWaitRecorder, WaitOutcome};
 use crate::scheduler::Reader;
 
 /// Waits at least this long are logged at debug level, for diagnosing stalls.
-const LOGGED_WAIT: Duration = Duration::from_millis(500);
+const LOGGED_WAIT_MIN: Duration = Duration::from_millis(500);
 
 /// A reader of one byte range of a file.
 pub struct RangeReader {
@@ -89,7 +89,7 @@ impl AsyncRead for RangeReader {
         if let (Poll::Ready(outcome), Some(since)) = (&result, waiting_since) {
             let waited = since.elapsed();
             this.waits.end(wait_outcome(outcome), waited);
-            if waited >= LOGGED_WAIT {
+            if waited >= LOGGED_WAIT_MIN {
                 let reader = inner.get_ref();
                 tracing::debug!(
                     file_index = reader.file(),

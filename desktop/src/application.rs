@@ -137,7 +137,7 @@ fn serve(
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         server.await
     });
-    runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN);
+    runtime.shutdown_timeout(torrplay::RUNTIME_SHUTDOWN_MAX);
     log.flush();
     result
 }
@@ -632,7 +632,7 @@ fn run(config: Config, options: Vec<String>, requests: Vec<Request>) -> anyhow::
                 // progress save settles, then let the server runtime stop.
                 let wait = std::time::Duration::from_secs(15)
                     + torrplay::SHUTDOWN_TIMEOUT_DEFAULT
-                    + torrplay::RUNTIME_SHUTDOWN;
+                    + torrplay::RUNTIME_SHUTDOWN_MAX;
                 if server_done.recv_timeout(wait).is_err() {
                     tracing::warn!("macOS quit could not wait for server shutdown");
                 }
