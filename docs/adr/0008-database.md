@@ -49,9 +49,9 @@ The crate's `tests/cases.rs` runs nine cases against each backend, and
   `false` and zero survive a restart, a default added later applies to a
   value never set, a removed value returns to its default, and a change
   the validator refuses leaves the document unchanged.
-- **Migrations:** a schema version 1 database, without the storage mode,
-  opens migrated to version 2 with its torrents in memory, and a database
-  from a newer schema is refused rather than opened.
+- **Migrations:** the spike upgraded its test schema from version 1 to
+  version 2, assigning memory storage to existing torrents. It also
+  rejected newer versions. These numbers belonged to the spike.
 - **A killed write:** a child process stopped right before committing a
   100-torrent batch and killed leaves the five torrents it had committed,
   and the batch can be stored again. A child committing batches of ten
@@ -185,13 +185,20 @@ prevents reconsidering.
 
 ## Migrations
 
-- `PRAGMA user_version` holds the schema version. Opening the database runs
-  all missing migrations in order in one transaction. Validate the full
-  resulting schema before committing the new version. A failure rolls back
-  the entire upgrade as required by [ADR 21](0021-playback-checkpoints.md).
-- A database from a newer schema is refused with an error naming both
-  versions, rather than opened, since an older build cannot know what a
-  newer schema means.
+- [`schema.sql`](../../crates/torrplay-store/src/schema.sql) defines the
+  complete version 1 baseline. Until the first public release, edit it
+  directly. Development builds have no supported upgrade path.
+- Initialize only an empty database with `PRAGMA user_version = 0`.
+  Create the schema, validate it and set the version in one transaction.
+  For an existing database, check both the version and the full layout,
+  including the progress revision epoch. Refuse unsupported versions and
+  incompatible layouts without resetting the database. An earlier
+  development build also used version 1 for a different layout.
+- Freeze the baseline at the first public release. Append one SQL step
+  per subsequent version. Apply all missing steps for a supported database
+  in order in one transaction. Validate the full resulting schema before
+  committing the new version. A failure rolls back the entire upgrade as
+  required by [ADR 21](0021-playback-checkpoints.md).
 - Before migrating an existing database, the store copies it with
   `VACUUM INTO` to `torrplay.db.v{version}.bak` beside the original, where
   `version` is the pre-upgrade schema version. Protect this copy like the
@@ -203,8 +210,7 @@ prevents reconsidering.
   symbolic links because SQLite can read sidecars beside the target.
   The data directory reserves `.torrplay-migration-XXXXXX.tmp` (six
   alphanumeric characters) for staging. A retry removes abandoned copies.
-- Columns a migration adds carry defaults that describe existing rows, as
-  the storage mode's `memory` does for torrents stored before it.
+- When adding a column, define a default appropriate for existing rows.
 
 ## Schema conventions
 

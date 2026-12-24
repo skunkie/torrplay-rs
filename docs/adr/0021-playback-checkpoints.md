@@ -202,11 +202,13 @@ This decision replaces the permit protocol in ADR 17.
    save racing an unconfirmed predecessor until a consumer requires them.
 
 Follow the [development policy](../development.md#development-build-compatibility).
-Migrate the base database in one transaction, retaining saved progress
-and invalidating outstanding permits. Validate the complete resulting
-schema before commit. Roll back on failure. Version the desktop journal
-and reject incompatible files with recovery guidance. Do not replay
-permit records as checkpoints. To downgrade, stop TorrPlay and move the
+The [database baseline](0008-database.md#migrations) includes checkpoint
+storage. Version the desktop journal and reject incompatible files with
+recovery guidance. Do not replay permit records as checkpoints.
+
+Future checkpoint migrations must preserve saved progress and invalidate
+outstanding permits. Validate the complete resulting schema before commit
+and roll back on failure. To undo such an upgrade, stop TorrPlay and move the
 current database and any accompanying `-wal`, `-shm`, and `-journal` files
 aside together. Move the matching [rollback copy](0008-database.md)
 (`torrplay.db.v{version}.bak`) to a secure location outside the data
