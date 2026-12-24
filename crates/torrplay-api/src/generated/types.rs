@@ -355,30 +355,30 @@ pub struct TorrentFileLinks {
     ///Where viewings of the file are created.
     pub viewings: String,
 }
-///A summary of the torrents that match the request's observed_state, kind, and info_hash filters, before its search and its category, uncategorized, and genre filters, so a client's menus list every choice while one is selected.
+///A summary of the torrents matching the retention, observed_state, kind, and info_hash filters, before the search and the category, uncategorized, and genre filters, so a client's menus list every choice while one is selected.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TorrentFacets {
     ///The categories of those torrents with how many have each, ordered by name in Unicode code point order. A torrent counts once in each of its categories, so the counts need not add up to total_count.
     pub categories: Vec<LabelCount>,
     ///The genres of those torrents, counted and ordered as categories are.
     pub genres: Vec<LabelCount>,
+    ///An opaque version of those torrents that changes whenever one of them is added, removed, or changes its representation, observed state and poster included. A client holding the full listing can compare it with the version of a filtered or searched response to tell whether its listing is still current.
+    pub listing_version: String,
     ///The number of those torrents.
     ///Constraint: minimum=0
     pub total_count: i64,
     ///The number of those torrents without categories.
     ///Constraint: minimum=0
-    pub uncategorized: i64,
-    ///An opaque version of those torrents that changes whenever one of them is added, removed, or changes its representation, observed state and poster included. A client holding the full listing can compare it with the version of a filtered or searched response to tell whether its listing is still current.
-    pub version: String,
+    pub uncategorized_count: i64,
 }
 ///A category or genre with the number of torrents that have it.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LabelCount {
-    ///The number of torrents that have it.
-    ///Constraint: minimum=1
-    pub count: i64,
     ///The category or genre.
     pub name: String,
+    ///The number of torrents that have it.
+    ///Constraint: minimum=1
+    pub torrent_count: i64,
 }
 ///The multipart form that creates a torrent from a torrent file. Each member is one part, except categories and genres, which take one part per value; year is a decimal integer.
 #[derive(Debug, Clone, Deserialize, Serialize)]

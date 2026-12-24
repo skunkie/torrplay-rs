@@ -143,7 +143,7 @@ pub(crate) async fn list<E: Engine>(
         .map(|(view, _, _)| representation::torrent(view))
         .collect();
     let facets = facets(&base, &represented)?;
-    let etag = representation::listing_etag(&facets.version, &query);
+    let etag = representation::listing_etag(&facets.listing_version, &query);
     if let Some(response) = not_modified(&headers, &etag) {
         return Ok(response);
     }
@@ -252,11 +252,11 @@ fn facets(
 ) -> Result<api::TorrentFacets, Problem> {
     let mut categories: BTreeMap<&str, u64> = BTreeMap::new();
     let mut genres: BTreeMap<&str, u64> = BTreeMap::new();
-    let mut uncategorized = 0;
+    let mut uncategorized_count = 0;
     for (view, _, _) in base {
         let library = view.record.configuration.library();
         if library.categories.is_empty() {
-            uncategorized += 1;
+            uncategorized_count += 1;
         }
         for category in &library.categories {
             *categories.entry(category).or_default() += 1;
@@ -268,19 +268,19 @@ fn facets(
     let counts = |labels: BTreeMap<&str, u64>| {
         labels
             .into_iter()
-            .map(|(name, count)| api::LabelCount {
+            .map(|(name, torrent_count)| api::LabelCount {
                 name: name.to_owned(),
-                count: representation::count(count),
+                torrent_count: representation::count(torrent_count),
             })
             .collect()
     };
     let torrents: Vec<&api::Torrent> = represented.iter().collect();
     Ok(api::TorrentFacets {
         total_count: representation::count(base.len() as u64),
-        uncategorized: representation::count(uncategorized),
+        uncategorized_count: representation::count(uncategorized_count),
         categories: counts(categories),
         genres: counts(genres),
-        version: representation::listing_version(&torrents)?,
+        listing_version: representation::listing_version(&torrents)?,
     })
 }
 

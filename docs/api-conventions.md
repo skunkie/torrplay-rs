@@ -41,28 +41,32 @@ follow their own specifications instead.
 | Path segment | lowercase with hyphens between words *(linted)*; plural nouns for collections, singular nouns for single resources | `/torrents/{torrent_id}/files`, `/cache/statistics` |
 | Path and query parameter | `snake_case` *(linted)* | `torrent_id`, `page_size` |
 | JSON member | `snake_case` *(linted)*, except link names | `size_bytes` |
-| Enum value | lowercase `snake_case` | `retrieving_metadata` |
+| Enum value | lowercase `snake_case`, except standard image media types | `retrieving_metadata` |
 | Operation ID | lowerCamelCase verb and resource, unique *(linted)* | `listTorrentFiles` |
 | Schema name | PascalCase noun | `Torrent`, `TorrentConfiguration` |
 | Tag | title-case noun *(linted)* | `Torrents` |
 
-- Operation IDs start with `list`, `get`, `create`, `update`, or `delete`
-  for the standard methods on a resource, with `set` for a `PUT` that
-  creates or replaces it, and with `head` for an explicit HEAD operation.
-  Every GET also answers HEAD; the contract declares HEAD explicitly only
-  where clients use it to learn a download's size or validator first:
-  file content, posters, avatars, and metainfo.
+- Start the operation ID with the method's verb followed by the resource
+  in lowerCamelCase. Use `list` or `get` for GET, `head` for HEAD, `create`
+  for POST, `set` for PUT, `update` for PATCH and `delete` for DELETE.
+  The one exception is `saveTitleEstimate`. This guarded POST can create or
+  update title progress using the estimate.
+- Every GET also answers HEAD. The contract declares HEAD explicitly for
+  file content, posters, avatars and metainfo so clients can check size or
+  validators before downloading. It also declares HEAD for the API catalog
+  as specified by RFC 9727.
 - A request body that differs from the resource's representation is named
   after the resource with a purpose suffix: `TorrentCreation` for creation
   input, `TorrentConfigurationPatch` for a merge patch.
-- Members carry their unit in the name when the value has one, and integers
-  use the `int64` format:
+- Members carry their unit in the name when the value has one. Use `int32`
+  or `int64` for integers according to the supported range.
 
   | Quantity | Suffix | Type | Example |
   |---|---|---|---|
   | Size | `_bytes` | integer | `size_bytes` |
   | Rate | `_bytes_per_second` | integer | `download_rate_bytes_per_second` |
-  | Duration | `_seconds` or `_milliseconds` | integer | `uptime_seconds` |
+  | Whole duration | `_seconds` or `_milliseconds` | integer | `uptime_seconds` |
+  | Playback position or duration | `_seconds` | number, `double` | `position_seconds` |
   | Point in time | `_at` | string, `date-time` | `created_at` |
   | Ratio | `_ratio` | number, 0.0 to 1.0 inclusive | `completion_ratio` |
   | Count | `_count` | integer | `piece_count` |
@@ -70,11 +74,31 @@ follow their own specifications instead.
 - Every integer declares its `format` *(linted)*. Timestamps are
   [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339.html) date-times in UTC
   with a `Z` suffix.
-- Booleans are named as adjectives or past participles, without an `is_`
-  prefix: `private`, `verified`.
+- Booleans normally use adjectives or past participles, such as `viewed`,
+  without an `is_` prefix. A one-time request action may use an imperative
+  verb, as in `PasswordChange.revoke_access_tokens`. Keys inside
+  `Settings.overrides` match the settings they identify. The boolean
+  `additional_trackers` marks an override without exposing command-line URLs.
+
+The [API naming tests](../crates/torrplay-api/tests/naming.rs) check method
+verbs, timestamp names, count types, facet keys and boolean prefixes.
+They also check units on numeric fields and parameters, inclusive ratio
+bounds, string IDs and the spelling of enum values. `ImageMediaType` keeps
+standard media types such as `image/jpeg`.
+
+When adding a numeric field, use the unit suffix for its quantity.
+Review unitless integers such as years, sequence numbers and page sizes
+explicitly in the naming tests. Reviewers still need to check that each
+field names the right quantity and that booleans describe their purpose.
+The tests verify the types of `id` and `*_id` fields and match `*Id` parameter
+components to their names. Reviewers must still catch references that lose
+their `_id` suffix or name the wrong resource.
 
 ## Identifiers
 
+- Use `id` for a resource's own ID and `<resource>_id` for references
+  and resource parameters. The parameter component `TorrentId`, for
+  example, declares `torrent_id`.
 - Resource IDs are opaque, server-assigned strings. Clients must not parse
   them or derive them from other values. They are stable for the lifetime of
   the resource and are not reused after deletion: an ID never names another

@@ -19,10 +19,10 @@ function page(items: Torrent[], next?: string): TorrentPage {
     total_count: items.length,
     facets: {
       total_count: items.length,
-      uncategorized: items.length,
+      uncategorized_count: items.length,
       categories: [],
-      genres: [{ name: "Comedy", count: 1 }],
-      version: "lv-1",
+      genres: [{ name: "Comedy", torrent_count: 1 }],
+      listing_version: "lv-1",
     },
     links: { self: "/api/v1/torrents", ...(next ? { next } : {}) },
   };

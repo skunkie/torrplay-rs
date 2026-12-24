@@ -109,7 +109,7 @@ SPDX-License-Identifier: MIT
       {/each}
     </div>
 
-    {#if facets && (query.category || query.uncategorized || facets.categories.length > 0 || facets.uncategorized > 0)}
+    {#if facets && (query.category || query.uncategorized || facets.categories.length > 0 || facets.uncategorized_count > 0)}
       <div class="flex max-w-full items-center gap-2 text-sm">
         <label for="library-category" class="text-text-muted">{t().library.category}</label>
         <SelectField
@@ -118,15 +118,20 @@ SPDX-License-Identifier: MIT
           value={query.uncategorized ? UNCATEGORIZED : (query.category ?? "")}
           options={[
             { value: "", label: t().library.allCount(facets.total_count) },
-            ...facets.categories.map(({ name, count }) => ({
+            ...facets.categories.map(({ name, torrent_count }) => ({
               value: name,
-              label: `${name} (${count})`,
+              label: `${name} (${torrent_count})`,
             })),
             ...(query.category && !facets.categories.some(({ name }) => name === query.category)
               ? [{ value: query.category, label: query.category }]
               : []),
-            ...(facets.uncategorized > 0 || query.uncategorized
-              ? [{ value: UNCATEGORIZED, label: t().library.uncategorized(facets.uncategorized) }]
+            ...(facets.uncategorized_count > 0 || query.uncategorized
+              ? [
+                  {
+                    value: UNCATEGORIZED,
+                    label: t().library.uncategorized(facets.uncategorized_count),
+                  },
+                ]
               : []),
           ]}
           onchange={category}
@@ -144,9 +149,9 @@ SPDX-License-Identifier: MIT
           value={query.genre ?? ""}
           options={[
             { value: "", label: t().library.all },
-            ...facets.genres.map(({ name, count }) => ({
+            ...facets.genres.map(({ name, torrent_count }) => ({
               value: name,
-              label: `${name} (${count})`,
+              label: `${name} (${torrent_count})`,
             })),
             ...(query.genre && !facets.genres.some(({ name }) => name === query.genre)
               ? [{ value: query.genre, label: query.genre }]

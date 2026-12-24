@@ -46,7 +46,7 @@ document that schedules it.
 | Filter torrents by category, genre, kind, and info hash | Query parameters | Verified | LIB-06 |
 | Look up torrents by name | `names` parameter | Verified | SRC-02; by search, since the plan rules out an ad hoc name filter |
 | Search torrents, typo tolerant, with category and genre facets | `search` parameter, `facets` | Verified | SRC-01 to SRC-08 |
-| Listing versions and conditional listing requests | `facets.version`, `ETag` | Verified | SRC-06, SRC-07 |
+| Listing versions and conditional listing requests | `facets.version`, `ETag` | Verified | `facets.listing_version`, SRC-06, SRC-07 |
 | Title, categories, genres, kind, year, and description | `title`, `category` | Verified | LIB-01 to LIB-05, LIB-09, LIB-10 |
 | Posters uploaded and served by the server | `poster` URL or data URI | Verified | LIB-07 to LIB-10 |
 | Preview a torrent file without adding it | `POST /api/v1/torrent-previews` | Verified | API-24, `torrent_previews` |

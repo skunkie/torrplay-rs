@@ -7,7 +7,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import App from "../App.svelte";
 import { ApiError, type Conditional } from "../lib/api/http";
-import type { Backend, Profile, UpNextEntry, UpNextPage } from "../lib/backend";
+import type {
+  Backend,
+  Profile,
+  Torrent,
+  TorrentPage,
+  UpNextEntry,
+  UpNextPage,
+} from "../lib/backend";
 import { location, navigate } from "../lib/navigation.svelte";
 import { loadProfiles, resetProfiles } from "../lib/profile.svelte";
 import { titlePath } from "../lib/routes";
@@ -21,6 +28,27 @@ function upNextPage(items: UpNextEntry[]): Conditional<UpNextPage> {
   return { unchanged: false, data: { items, links: { self: "" } }, etag: '"u"' };
 }
 
+function torrentPage(item?: Torrent): Conditional<TorrentPage> {
+  const items = item ? [item] : [];
+  const version = item?.id ?? "empty";
+  return {
+    unchanged: false,
+    data: {
+      items,
+      total_count: items.length,
+      facets: {
+        total_count: items.length,
+        uncategorized_count: items.length,
+        categories: [],
+        genres: [],
+        listing_version: `lv-${version}`,
+      },
+      links: { self: "" },
+    },
+    etag: `"${version}"`,
+  };
+}
+
 /** A backend with `people` and each profile's up next from `upNextOf`. */
 function backend(
   people: Profile[],
@@ -29,16 +57,9 @@ function backend(
   return fakeBackend({
     listProfiles: vi.fn(async () => people),
     listUpNext: vi.fn(async (profileId: string) => upNextPage(upNextOf(profileId))),
-    listTorrents: vi.fn(async (query) => ({
-      unchanged: false as const,
-      data: {
-        items: query.retention === "temporary" ? [] : [torrent(7)],
-        total_count: 1,
-        facets: { total_count: 1, uncategorized: 1, categories: [], genres: [], version: "" },
-        links: { self: "" },
-      },
-      etag: '"t"',
-    })),
+    listTorrents: vi.fn(async (query) =>
+      torrentPage(query.retention === "temporary" ? undefined : torrent(7)),
+    ),
   });
 }
 
@@ -87,16 +108,7 @@ it("shows temporary torrents between Up next and Recently added until they expir
   let expired = false;
   fake.listTorrents = vi.fn(async (query, request) =>
     query.retention === "temporary"
-      ? {
-          unchanged: false,
-          data: {
-            items: expired ? [] : [temp],
-            total_count: Number(!expired),
-            facets: { total_count: 1, uncategorized: 1, categories: [], genres: [], version: "" },
-            links: { self: "" },
-          },
-          etag: '"temporary"',
-        }
+      ? torrentPage(expired ? undefined : temp)
       : read(query, request),
   );
   render(App, { backend: fake });
@@ -120,7 +132,7 @@ it("shows temporary torrents between Up next and Recently added until they expir
   expect(screen.queryByRole("region", { name: "Temporary torrents" })).not.toBeInTheDocument();
   expect(fake.listTorrents).toHaveBeenCalledWith(
     { retention: "temporary" },
-    { pageSize: 3, etag: '"temporary"' },
+    { pageSize: 3, etag: `"${temp.id}"` },
   );
 });
 

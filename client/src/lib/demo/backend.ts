@@ -70,6 +70,17 @@ const PAGE_SIZE = 24;
 /** The server's limit for uploaded metainfo. */
 const METAINFO_MAX_BYTES = 33 * 1024 * 1024;
 
+/** Match the server's Unicode code point order, independent of locale. */
+function compareLabels(a: string, b: string): number {
+  let offset = 0;
+  for (const point of a) {
+    const difference = (point.codePointAt(0) ?? 0) - (b.codePointAt(offset) ?? -1);
+    if (difference !== 0) return difference;
+    offset += point.length;
+  }
+  return a.length - b.length;
+}
+
 type TorrentOrder = Pick<Torrent, "created_at" | "id">;
 
 function compareTorrentOrder(a: TorrentOrder, b: TorrentOrder): number {
@@ -1264,17 +1275,19 @@ export function demoBackend(now: () => number = Date.now): Backend {
         for (const label of torrents.flatMap(of)) {
           counts.set(label, (counts.get(label) ?? 0) + 1);
         }
-        return [...counts].map(([name, count]) => ({ name, count }));
+        return [...counts]
+          .sort(([a], [b]) => compareLabels(a, b))
+          .map(([name, torrent_count]) => ({ name, torrent_count }));
       };
       const data: TorrentPage = {
         items: structuredClone(visible.map(({ item }) => item)),
         total_count: matches.length,
         facets: {
           total_count: torrents.length,
-          uncategorized: torrents.filter((torrent) => torrent.categories.length === 0).length,
+          uncategorized_count: torrents.filter((torrent) => torrent.categories.length === 0).length,
           categories: labels((torrent) => torrent.categories),
           genres: labels((torrent) => torrent.genres),
-          version: listingVersion,
+          listing_version: listingVersion,
         },
         links: {
           self: "/api/v1/torrents",

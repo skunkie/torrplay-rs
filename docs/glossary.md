@@ -370,7 +370,8 @@ of each.
 
 **Listing version**
 : An opaque digest of the torrents a listing's facets describe, which
-  changes whenever one of them is added, removed, or changes.
+  changes whenever one of them is added, removed, or changes. Torrent
+  pages expose it as `facets.listing_version`.
 
 ## Profiles and progress
 
