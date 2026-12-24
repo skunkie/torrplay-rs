@@ -38,6 +38,7 @@ pub struct RangeReader {
     // Taken by `drop` to park the reader.
     inner: Option<Take<Reader>>,
     failed: bool,
+    parking_enabled: bool,
     piece_wait: Duration,
     // Armed while a read waits for data.
     deadline: Option<Pin<Box<Sleep>>>,
@@ -45,6 +46,11 @@ pub struct RangeReader {
 }
 
 impl RangeReader {
+    pub(crate) fn close_on_drop(mut self) -> Self {
+        self.parking_enabled = false;
+        self
+    }
+
     /// Wraps `inner`, already positioned at the range's start, to yield
     /// `length` bytes, each read waiting at most `piece_wait`, with its
     /// waits recorded in `waits`.
@@ -57,6 +63,7 @@ impl RangeReader {
         Self {
             inner: Some(inner.take(length)),
             failed: false,
+            parking_enabled: true,
             piece_wait,
             deadline: None,
             waits,
@@ -92,7 +99,7 @@ impl AsyncRead for RangeReader {
             if waited >= LOGGED_WAIT_MIN {
                 let reader = inner.get_ref();
                 tracing::debug!(
-                    file_index = reader.file(),
+                    file_index = reader.file_index(),
                     position = reader.position(),
                     waited_ms = waited.as_millis() as u64,
                     failed = outcome.is_err(),
@@ -165,6 +172,7 @@ impl Drop for RangeReader {
             self.waits.end(WaitOutcome::Canceled, since.elapsed());
         }
         if let Some(inner) = self.inner.take()
+            && self.parking_enabled
             && !self.failed
         {
             inner.into_inner().park();

@@ -101,9 +101,15 @@ async fn a_preload_pins_its_head_and_tail_until_canceled() -> anyhow::Result<()>
         "it fetches its ranges, not the file"
     );
 
+    let cancel = tokio::time::Instant::now();
     engine
         .cancel_preload(&id(1), FileIndex(0), &preload_id(1))
         .await?;
+    assert!(
+        engine
+            .last_demand_end(&id(1))
+            .is_some_and(|end| end >= cancel)
+    );
     assert!(engine.preloads(&id(1), FileIndex(0)).await?.is_empty());
     assert!(matches!(
         engine.preload(&id(1), FileIndex(0), &preload_id(1)).await,
@@ -399,11 +405,20 @@ async fn a_preload_expires_at_its_time_to_live() -> anyhow::Result<()> {
     let ended = expired.ended_at.expect("an end time");
     assert!(ended >= created.expires_at);
     assert!(expired.failure.is_none());
+    let end = engine.last_demand_end(&id(1)).expect("expiry ends demand");
     eventually("the pins going", || {
         Ok((pinned_bytes(engine)? == 0).then_some(()))
     })
     .await?;
     assert_eq!(engine.preloads(&id(1), FileIndex(0)).await?.len(), 1);
+    engine
+        .cancel_preload(&id(1), FileIndex(0), &preload_id(1))
+        .await?;
+    assert_eq!(
+        engine.last_demand_end(&id(1)),
+        Some(end),
+        "deleting history is not demand"
+    );
 
     engine.shutdown().await?;
     seeder.stop().await;
@@ -434,6 +449,7 @@ async fn preloads_fail_when_paused_or_stalled() -> anyhow::Result<()> {
         .create_preload(&id(1), FileIndex(0), preload_id(1), request(None))
         .await?;
     let stalled = reaches(engine, &id(1), 1, PreloadState::Failed).await?;
+    assert!(engine.last_demand_end(&id(1)).is_some());
     assert_eq!(
         stalled.failure.map(|failure| failure.detail).as_deref(),
         Some("No data of the preload arrived within the piece wait bound.")
@@ -604,5 +620,53 @@ async fn another_torrent_preload_downloads_after_the_previous_one_expires() -> a
     first_seeder.stop().await;
     second_seeder.stop().await;
     result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_preloads_limit_admission_before_waking_and_release_on_drop() -> anyhow::Result<()>
+{
+    let started = start(vec![], 8 * MIB, Duration::from_secs(30)).await?;
+    let engine = &started.engine;
+    let torrent = id(1);
+    let file = FileIndex(0);
+    engine
+        .defer_memory(&torrent, &upload(&catalog::single_small()))
+        .await?;
+    let ids = (0..16).map(preload_id).collect::<Vec<_>>();
+    let mut slots = Vec::new();
+    for (n, pending) in ids.iter().enumerate() {
+        slots.push(engine.reserve_preload(&torrent, FileIndex(n / 4), pending)?);
+        if n == 3 {
+            assert!(matches!(
+                engine.reserve_preload(&torrent, file, &preload_id(20)),
+                Err(EngineError::TooManyPreloads)
+            ));
+        }
+    }
+    assert!(matches!(
+        engine.reserve_preload(&id(2), file, &preload_id(21)),
+        Err(EngineError::TooManyPreloads)
+    ));
+    assert!(engine.is_deferred(&torrent));
+    drop(slots);
+    let next = preload_id(22);
+    let _slot = engine.reserve_preload(&torrent, file, &next)?;
+    engine
+        .activate_memory(
+            &torrent,
+            catalog::single_small().metainfo().bytes,
+            DesiredState::Started,
+        )
+        .await?;
+    engine
+        .create_preload(&torrent, file, preload_id(22), request(None))
+        .await?;
+    assert!(engine.release_memory(&torrent).await.is_err());
+    engine
+        .cancel_preload(&torrent, file, &preload_id(22))
+        .await?;
+    engine.release_memory(&torrent).await?;
+    engine.shutdown().await?;
     Ok(())
 }

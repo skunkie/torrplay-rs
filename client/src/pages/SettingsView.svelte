@@ -228,8 +228,8 @@ SPDX-License-Identifier: MIT
       }}
     >
       {#each groups as [name, fields] (name)}
-        <section class="flex flex-col">
-          <h2 class="mb-2.5 text-lg font-bold">{groupName(name)}</h2>
+        <section class="flex flex-col" aria-labelledby="settings-group-{name}">
+          <h2 id="settings-group-{name}" class="mb-2.5 text-lg font-bold">{groupName(name)}</h2>
           {#each fields as field (field.key)}
             {@render row(field)}
           {/each}

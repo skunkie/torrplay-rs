@@ -47,6 +47,7 @@ export function stateLabel(torrent: Torrent): string | undefined {
   const state = torrent.observed_state;
   return state === "retrieving_metadata" ||
     state === "paused" ||
+    state === "idle" ||
     state === "in_grace" ||
     state === "failed"
     ? t().states[state]

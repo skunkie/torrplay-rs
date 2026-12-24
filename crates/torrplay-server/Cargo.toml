@@ -52,8 +52,10 @@ memory-stats = "1.2.0"
 http.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 torrplay-contract.workspace = true
 torrplay-core = { workspace = true, features = ["fake"] }
+torrplay-engine = { workspace = true, features = ["test-support"] }
 torrplay-fixtures.workspace = true
 torrplay-media.workspace = true
 torrplay-store = { workspace = true, features = ["test-support"] }

@@ -3956,6 +3956,7 @@ dependencies = [
  "torrplay-contract",
  "torrplay-core",
  "torrplay-dlna",
+ "torrplay-engine",
  "torrplay-fixtures",
  "torrplay-media",
  "torrplay-store",

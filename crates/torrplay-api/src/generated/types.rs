@@ -169,7 +169,7 @@ pub struct TorrentStatistics {
     ///The current download rate.
     ///Constraint: minimum=0
     pub download_rate_bytes_per_second: i64,
-    ///Bytes downloaded from peers since the torrent was created.
+    ///Bytes downloaded from peers in this process for this library entry. The count survives pause, idle release, reactivation and storage changes. Restarting the server or restoring a backup resets it.
     ///Constraint: minimum=0
     pub downloaded_bytes: i64,
     ///Links from a torrent's statistics.
@@ -177,18 +177,18 @@ pub struct TorrentStatistics {
     ///The number of connected peers.
     ///Constraint: minimum=0
     pub peer_count: i64,
-    ///Which of the torrent's pieces are held, or null while the engine cannot tell: before metadata is available, during the torrent's first check or a storage mode transition's swap, and while it has failed. Its bitfields follow the order of the BEP 3 bitfield message, the high bit of the first byte being piece 0, and are written in lowercase hexadecimal, rounded up to whole bytes with the spare low bits 0. In memory storage, an evicted piece counts as not held.
+    ///Which pieces are held, or null when unknown, for example before metadata is available or during the first check. During a storage swap or release, statistics retain the last snapshot until the handoff settles. An idle torrent retains the piece count and has all bits clear. The bitfields follow the BEP 3 bitfield message, the high bit of the first byte being piece 0, and are written in lowercase hexadecimal, rounded up to whole bytes with the spare low bits 0. In memory storage, an evicted piece counts as not held.
     pub pieces: Option<TorrentStatisticsPieces>,
     ///The torrent's readers, in no particular order: its streams in progress and the idle readers kept between range requests, at most the idle_reader_limit_per_torrent setting of those.
     pub readers: Vec<TorrentReader>,
     ///The current upload rate, always 0 in memory storage mode.
     ///Constraint: minimum=0
     pub upload_rate_bytes_per_second: i64,
-    ///Bytes uploaded to peers since the torrent was created. Always 0 in memory storage mode, which does not upload.
+    ///Bytes uploaded to peers in this process for this library entry. Only disk storage uploads. The count survives pause, idle release, reactivation and storage changes. Restarting the server or restoring a backup resets it.
     ///Constraint: minimum=0
     pub uploaded_bytes: i64,
 }
-///Which of the torrent's pieces are held, or null while the engine cannot tell: before metadata is available, during the torrent's first check or a storage mode transition's swap, and while it has failed. Its bitfields follow the order of the BEP 3 bitfield message, the high bit of the first byte being piece 0, and are written in lowercase hexadecimal, rounded up to whole bytes with the spare low bits 0. In memory storage, an evicted piece counts as not held.
+///Which pieces are held, or null when unknown, for example before metadata is available or during the first check. During a storage swap or release, statistics retain the last snapshot until the handoff settles. An idle torrent retains the piece count and has all bits clear. The bitfields follow the BEP 3 bitfield message, the high bit of the first byte being piece 0, and are written in lowercase hexadecimal, rounded up to whole bytes with the spare low bits 0. In memory storage, an evicted piece counts as not held.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TorrentStatisticsPieces {
     ///The pieces not yet verified of which some bytes have been received. A piece is never in both bitfields.
@@ -957,7 +957,7 @@ impl AsRef<str> for Retention {
         self.as_str()
     }
 }
-///The torrent's current state. In grace, a temporary torrent keeps its metadata and URLs while its engine registration is paused and its pieces are evicted. Clients must handle values added later.
+///The torrent's current state. In grace, a temporary torrent keeps its metadata and URLs while its engine registration is paused and its pieces are evicted. An idle torrent is a started, persisted memory torrent with saved metadata. Its engine registration is deferred on restore or released after memory_torrent_idle_seconds without demand. Its library record and URLs remain available indefinitely. Clients must handle values added later.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum ObservedState {
     #[default]
@@ -969,6 +969,8 @@ pub enum ObservedState {
     Paused,
     #[serde(rename = "in_grace")]
     InGrace,
+    #[serde(rename = "idle")]
+    Idle,
     #[serde(rename = "failed")]
     Failed,
 }
@@ -979,6 +981,7 @@ impl ObservedState {
             Self::Downloading => "downloading",
             Self::Paused => "paused",
             Self::InGrace => "in_grace",
+            Self::Idle => "idle",
             Self::Failed => "failed",
         }
     }
@@ -1244,6 +1247,14 @@ pub struct SettingsPatch {
         deserialize_with = "tri_state_serde::deserialize"
     )]
     pub log_level: Option<Option<LogLevel>>,
+    ///Seconds before idle release, zero to disable, or null to reset to 1800.
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub memory_torrent_idle_seconds: Option<Option<i32>>,
     ///The new value, or null for the default, 50.
     ///Constraint: minimum=1, maximum=500
     #[serde(
@@ -1303,7 +1314,7 @@ pub struct Settings {
     ///Whether started torrents in disk storage download the pieces they lack while no reader exists. Applies at once: turned off, torrents request only the pieces readers need, and requests already sent finish; turned on, background downloads resume unless playback is active.
     #[serde(default)]
     pub background_downloads_enabled: bool,
-    ///The capacity of the global piece cache that every torrent in memory storage mode shares. The readahead budget is half of it. It must be at least the piece length of every memory torrent registered in the cache. Applies at once. Growing it admits the pieces waiting for room. Shrinking it evicts verified, unpinned pieces and releases idle readers when nothing else can be evicted. Cache usage can remain above the new capacity while buffers await teardown, partial pieces are in progress, or active readers pin their current pieces. No new piece is admitted while usage exceeds capacity.
+    ///The capacity of the global piece cache that every torrent in memory storage mode shares. The readahead budget is half of it. It must cover the largest piece length of any memory torrent, including pending registrations, idle torrents and layouts reserved for rollback during a storage change. Applies at once. Growing it admits the pieces waiting for room. Shrinking it evicts verified, unpinned pieces and releases idle readers when nothing else can be evicted. Cache usage can remain above the new capacity while buffers await teardown, partial pieces are in progress, or active readers pin their current pieces. No new piece is admitted while usage exceeds capacity.
     ///Constraint: minimum=4194304, maximum=68719476736
     #[serde(default)]
     pub cache_capacity_bytes: i64,
@@ -1336,6 +1347,10 @@ pub struct Settings {
     ///Links from the settings.
     pub links: SettingsLinks,
     pub log_level: LogLevel,
+    ///Seconds without readers or active preloads before releasing a saved memory torrent's peer session and cached pieces. The next sweep counts existing inactivity. Zero disables automatic release. Restore still defers registration until demand.
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(default)]
+    pub memory_torrent_idle_seconds: i32,
     ///The settings that command-line options override in this run, empty when none are. The members above keep the stored values, which a PATCH still changes and which apply once the application runs without those options.
     pub overrides: SettingsOverrides,
     ///The most peers one torrent connects to at a time, connecting ones included. Applies to torrents as they start: when created, started, or restored after a restart.
@@ -2401,6 +2416,10 @@ pub struct BackupSettings {
     pub idle_reader_timeout_seconds: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_level: Option<LogLevel>,
+    ///The memory_torrent_idle_seconds value set explicitly.
+    ///Constraint: minimum=0, maximum=86400
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_torrent_idle_seconds: Option<i32>,
     ///The peer_limit value set explicitly, as Settings names it.
     ///Constraint: minimum=1, maximum=500
     #[serde(skip_serializing_if = "Option::is_none")]

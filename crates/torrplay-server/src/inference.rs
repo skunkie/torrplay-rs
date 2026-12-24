@@ -557,6 +557,11 @@ impl Inference {
             .retain(|key| indexes.entries.contains_key(key));
     }
 
+    fn index_pending(&self, pending: &PendingIndex) -> bool {
+        matches!(self.lock().indexes.entries.get(&pending.key),
+            Some(IndexState::Pending { stream, .. }) if *stream == pending.stream)
+    }
+
     /// Publishes a read only while the activity that requested it still owns
     /// the pending entry.
     pub(crate) fn publish_index(&self, pending: PendingIndex, index: Option<SeekIndex>) {
@@ -758,19 +763,17 @@ const KEPT_BLOCK_LIMIT: usize = 4;
 /// cached blocks, so walking headers opens few readers.
 pub(crate) struct EngineSource<'a, E> {
     engine: &'a E,
-    torrent: TorrentId,
-    file: FileIndex,
-    size: u64,
+    inference: &'a Inference,
+    pending: &'a PendingIndex,
     blocks: VecDeque<(u64, Vec<u8>)>,
 }
 
 impl<'a, E: Engine> EngineSource<'a, E> {
-    pub(crate) fn new(engine: &'a E, torrent: TorrentId, file: FileIndex, size: u64) -> Self {
+    pub(crate) fn new(engine: &'a E, inference: &'a Inference, pending: &'a PendingIndex) -> Self {
         Self {
             engine,
-            torrent,
-            file,
-            size,
+            inference,
+            pending,
             blocks: VecDeque::new(),
         }
     }
@@ -781,9 +784,12 @@ impl<'a, E: Engine> EngineSource<'a, E> {
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
         let range = ByteRange::new(offset, end)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if !self.inference.index_pending(self.pending) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let mut reader = self
             .engine
-            .open_reader(&self.torrent, self.file, range)
+            .open_internal_reader(&self.pending.key.0, self.pending.file, range)
             .await
             .map_err(io::Error::other)?;
         reader.read_exact(buffer).await?;
@@ -793,7 +799,7 @@ impl<'a, E: Engine> EngineSource<'a, E> {
 
 impl<E: Engine> Source for EngineSource<'_, E> {
     fn size(&self) -> u64 {
-        self.size
+        self.pending.size
     }
 
     async fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
@@ -809,7 +815,7 @@ impl<E: Engine> Source for EngineSource<'_, E> {
             buffer.copy_from_slice(&block[at..at + buffer.len()]);
             return Ok(());
         }
-        let block_end = offset.saturating_add(BLOCK_BYTES).min(self.size);
+        let block_end = offset.saturating_add(BLOCK_BYTES).min(self.pending.size);
         if block_end < offset + length {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }

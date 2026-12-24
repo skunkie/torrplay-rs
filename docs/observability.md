@@ -406,8 +406,9 @@ In IPv4-only sessions, `rejected_ipv6` counts an unsupported IPv6
 alternative even when the incoming IPv4 address passes the policy checks.
 
 The capture checks at most 128 registered torrents and includes up to 24
-live tables. `registered` includes inactive torrents. Skipping a paused
-torrent does not make the sample incomplete. Busy tables or limits
+live tables. `registered` includes paused registrations. Deferred memory
+torrents count toward neither the total nor the sample limit. Skipping a
+paused torrent does not make the sample incomplete. Busy tables or limits
 can produce a partial result (`truncated`). A busy registry yields `null`.
 Gauges are read independently and can disagree during transitions.
 

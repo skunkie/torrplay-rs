@@ -95,7 +95,7 @@ milestones. Later milestones keep every scenario passing.
 | API-15 | Every problem response | `application/problem+json`, a `type` under the project's tag URI base, and no credentials, tracker parameters, or internal paths |
 | API-16 | List `many-files` files across pages, then GET a file from the list | Files in metadata order with stable IDs; `next` absent on the last page; the file's `path`, `size_bytes`, `media_type`, and links match the manifest |
 | API-17 | GET a file ID that does not exist in the torrent | `404 not-found` |
-| API-18 | GET torrent statistics and cache statistics while streaming | Counters only grow, `completion_ratio` stays within 0.0 to 1.0, upload statistics stay zero, and cache usage never exceeds capacity (M4) |
+| API-18 | GET torrent statistics and cache statistics while streaming | Counters only grow, `completion_ratio` stays within 0.0 to 1.0, only disk storage increases uploaded bytes, and cache usage never exceeds capacity (M4) |
 | API-19 | GET `/livez` and `/readyz` while running normally | `200` with `status` `ok` |
 | API-20 | Create from `hybrid` fixtures, including one with two padding files of equal length | Torrents that load are v1 torrents with one `sha1` info hash; the spike records which hybrid files fail and how (M2) |
 | API-21 | Create from a magnet URI with a private tracker passkey, then exercise every operation and an error | The passkey appears in no response, problem, or log line |
@@ -130,6 +130,7 @@ milestones. Later milestones keep every scenario passing.
 | LIF-17 | A process writing torrents is killed at moments spread across its commits | The database opens with whole torrents only, keeping every insert reported before the kill (M6) |
 | LIF-18 | A second application opens the same data directory | It fails at startup, naming the database as in use (M6) |
 | LIF-19 | A database read fails for a poster, an avatar, and a torrent's metainfo, with GET and HEAD | `500 internal-error`, and `200` once reads work again |
+| LIF-20 | Leave a saved memory torrent without readers or active preloads, disable automatic release with `memory_torrent_idle_seconds: 0`, then shorten the timeout below elapsed inactivity | The torrent stays registered while disabled, goes idle on the next eligible sweep after the change, and wakes on playback. Resetting the setting restores 1,800 seconds. |
 
 ### Streaming
 

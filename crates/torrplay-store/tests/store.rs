@@ -28,6 +28,7 @@ use torrplay_store::{
     StoredProgress, StoredSettings, StoredTemporaryProgress, StoredTitleProgress, StoredTorrent,
 };
 
+const UNDO_VERSION_23: &str = "ALTER TABLE settings DROP COLUMN memory_torrent_idle_seconds;";
 const UNDO_VERSION_21: &str = "ALTER TABLE settings DROP COLUMN additional_trackers;";
 const UNDO_VERSION_20: &str = "ALTER TABLE settings DROP COLUMN temporary_grace_seconds;";
 const UNDO_PROGRESS_TABLES: &str = "DROP TABLE progress_revisions;
@@ -333,9 +334,9 @@ async fn an_unsupported_schema_is_refused_without_changing_its_database() {
     let current: i32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(current, 22, "a new database uses the ADR 21 schema");
+    assert_eq!(current, 23, "a new database uses the latest schema");
     drop(connection);
-    for unsupported in [-1, 0, 23, i32::MAX] {
+    for unsupported in [-1, 0, 24, i32::MAX] {
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection
             .pragma_update(None, "user_version", unsupported)
@@ -358,6 +359,28 @@ async fn an_unsupported_schema_is_refused_without_changing_its_database() {
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
+}
+
+#[test]
+fn upgrading_schema_22_defaults_the_memory_timeout_and_keeps_temporary_settings() {
+    let dir = TempDir::new().unwrap();
+    drop(open(&dir));
+    let db = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
+    db.execute_batch(&format!(
+        "{UNDO_VERSION_23}
+         INSERT OR REPLACE INTO settings (id, version, temporary_idle_seconds) VALUES (1, 7, 90);
+         PRAGMA user_version = 22;"
+    ))
+    .unwrap();
+    drop(db);
+    let (_store, contents) = Store::open(dir.path()).unwrap();
+    let explicit = contents.settings.explicit;
+    assert_eq!(explicit.temporary_idle_seconds, Some(90));
+    assert_eq!(explicit.memory_torrent_idle_seconds, None);
+    assert_eq!(
+        explicit.effective().memory_torrent_idle,
+        std::time::Duration::from_secs(1800)
+    );
 }
 
 #[tokio::test]
@@ -560,7 +583,7 @@ async fn check_upgrade_in(from: i32, dir: TempDir) {
         migrated
             .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
             .unwrap(),
-        22
+        23
     );
     let revisions = migrated
         .prepare("SELECT temporary FROM progress_revisions ORDER BY temporary")
@@ -687,12 +710,12 @@ fn a_matching_version_with_the_wrong_layout_is_left_untouched() {
             "ALTER TABLE settings ADD COLUMN additional_trackers TEXT NOT NULL DEFAULT '[]'; DROP INDEX profiles_kind_device_key",
         ),
         (
-            22,
+            23,
             include_str!("../src/schema.sql"),
             "CREATE TRIGGER surprise AFTER INSERT ON runs BEGIN DELETE FROM runs; END",
         ),
         (
-            22,
+            23,
             include_str!("../src/schema.sql"),
             "DROP INDEX progress_revisions_info_hash_idx; CREATE INDEX progress_revisions_info_hash_idx ON progress_revisions (file_id)",
         ),
@@ -702,17 +725,17 @@ fn a_matching_version_with_the_wrong_layout_is_left_untouched() {
             "ALTER TABLE settings DROP COLUMN temporary_grace_seconds",
         ),
         (
-            22,
+            23,
             include_str!("../src/schema.sql"),
             "DROP INDEX torrent_progress_epochs_torrent_id_absent_since_ns_idx; ALTER TABLE torrent_progress_epochs DROP COLUMN absent_since_ns",
         ),
         (
-            22,
+            23,
             include_str!("../src/schema.sql"),
             "DELETE FROM progress_revision_epoch",
         ),
         (
-            22,
+            23,
             include_str!("../src/schema.sql"),
             "ALTER TABLE progress_revisions RENAME COLUMN revision TO obsolete",
         ),
@@ -735,12 +758,12 @@ fn a_matching_version_with_the_wrong_layout_is_left_untouched() {
           ALTER TABLE progress_write_permits RENAME TO progress_old",
         ),
         (
-            22,
+            23,
             include_str!("../src/schema.sql"),
             "ALTER TABLE progress_revisions RENAME TO progress_old",
         ),
         (
-            22,
+            23,
             include_str!("../src/schema.sql"),
             "CREATE TABLE progress_unexpected (id INTEGER PRIMARY KEY)",
         ),
@@ -766,7 +789,7 @@ fn a_matching_version_with_the_wrong_layout_is_left_untouched() {
                 matches!(result, Err(StoreError::IncompatibleSchema { version: found }) if found == version)
             );
         }
-        for suffix in ["-wal", "-shm", ".v20.bak", ".v21.bak"] {
+        for suffix in ["-wal", "-shm", ".v20.bak", ".v21.bak", ".v22.bak"] {
             assert!(!dir.path().join(format!("{FILE_NAME}{suffix}")).exists());
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -814,7 +837,7 @@ fn an_unsupported_version_in_the_wal_leaves_the_database_and_wal_untouched() {
         Store::open(dir.path()),
         Err(StoreError::UnsupportedSchema {
             found: i32::MAX,
-            supported: 22
+            supported: 23
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -823,7 +846,7 @@ fn an_unsupported_version_in_the_wal_leaves_the_database_and_wal_untouched() {
         Store::existing_disk_torrent_ids(dir.path()),
         Err(StoreError::UnsupportedSchema {
             found: i32::MAX,
-            supported: 22
+            supported: 23
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -1002,7 +1025,7 @@ async fn a_version_1_database_is_copied_then_migrated() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
                  {UNDO_VERSION_7}
                  DROP TABLE settings;
                  ALTER TABLE torrents DROP COLUMN desired_storage_mode;
@@ -1041,7 +1064,7 @@ async fn a_version_1_database_is_copied_then_migrated() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
                  {UNDO_VERSION_7}
                  DROP TABLE settings;
                  ALTER TABLE torrents DROP COLUMN desired_storage_mode;
@@ -1083,7 +1106,7 @@ async fn settings_from_version_2_keep_their_values_and_lack_the_cache_capacity()
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
                  {UNDO_VERSION_7}
                  ALTER TABLE settings DROP COLUMN cache_capacity_bytes;
                  ALTER TABLE settings DROP COLUMN background_downloads;
@@ -1137,7 +1160,7 @@ async fn settings_from_version_5_lack_the_background_downloads_switch() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
                  {UNDO_VERSION_7}
                  ALTER TABLE settings DROP COLUMN background_downloads;
                  PRAGMA user_version = 5;",
@@ -1168,7 +1191,7 @@ async fn torrents_from_version_3_use_memory_storage() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
                  {UNDO_VERSION_7}
                  ALTER TABLE settings DROP COLUMN background_downloads;
                  ALTER TABLE torrents DROP COLUMN desired_storage_mode;
@@ -1424,7 +1447,7 @@ async fn torrents_from_version_6_have_empty_library_members() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8}
                  {UNDO_VERSION_7} PRAGMA user_version = 6;"
             ))
             .unwrap();
@@ -1448,7 +1471,7 @@ async fn profiles_from_version_12_are_people_and_one_device_profile_is_kept() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} PRAGMA user_version = 12;"
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} PRAGMA user_version = 12;"
             ))
             .unwrap();
     }
@@ -1496,7 +1519,7 @@ async fn title_progress_is_stored_apart_from_torrents() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} PRAGMA user_version = 13;"
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} PRAGMA user_version = 13;"
             ))
             .unwrap();
     }
@@ -1753,7 +1776,7 @@ async fn a_version_7_database_gains_empty_profiles() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8} PRAGMA user_version = 7;"
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} {UNDO_VERSION_8} PRAGMA user_version = 7;"
             ))
             .unwrap();
     }
@@ -1830,7 +1853,7 @@ async fn a_version_15_database_keeps_its_tokens_and_takes_metrics_tokens() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} PRAGMA user_version = 15;"
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} PRAGMA user_version = 15;"
             ))
             .unwrap();
         let refused = connection.execute(
@@ -1951,7 +1974,7 @@ async fn a_version_8_database_gains_credentials_without_a_password() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} PRAGMA user_version = 8;"
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} {UNDO_VERSION_9} PRAGMA user_version = 8;"
             ))
             .unwrap();
     }
@@ -1992,7 +2015,7 @@ async fn a_version_9_database_gains_the_media_server_switch_unset() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} PRAGMA user_version = 9;"
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} {UNDO_VERSION_10} PRAGMA user_version = 9;"
             ))
             .unwrap();
     }
@@ -2005,6 +2028,7 @@ async fn a_version_9_database_gains_the_media_server_switch_unset() {
 async fn the_name_dht_and_log_settings_survive_a_restart() {
     let dir = TempDir::new().unwrap();
     let explicit = Explicit {
+        memory_torrent_idle_seconds: Some(0),
         temporary_idle_seconds: Some(60),
         temporary_grace_seconds: Some(0),
         temporary_torrent_limit: Some(1),
@@ -2066,7 +2090,7 @@ async fn a_version_10_database_gains_the_new_settings_unset() {
         let connection = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} PRAGMA user_version = 10;"
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} {UNDO_VERSION_17} {UNDO_VERSION_16} {UNDO_VERSION_15} {UNDO_VERSION_14} {UNDO_VERSION_13} {UNDO_VERSION_12} {UNDO_VERSION_11} PRAGMA user_version = 10;"
             ))
             .unwrap();
     }
@@ -2139,7 +2163,7 @@ async fn a_version_17_database_takes_the_contract_names() {
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection
             .execute_batch(&format!(
-                "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} PRAGMA user_version = 17;"
+                "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18} PRAGMA user_version = 17;"
             ))
             .unwrap();
         let hex: String = connection
@@ -2179,7 +2203,7 @@ async fn a_version_17_database_takes_the_contract_names() {
 
     connection
         .execute_batch(&format!(
-            "{UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18}
+            "{UNDO_VERSION_23} {UNDO_VERSION_21} {UNDO_VERSION_20} {UNDO_PROGRESS_TABLES} {UNDO_VERSION_18}
              INSERT INTO temporary_progress VALUES
                  ('{}', 'not hexadecimal', 'fil_x', 0, 1, NULL, 0);
              PRAGMA user_version = 17;",

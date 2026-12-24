@@ -112,17 +112,20 @@ pub enum ObservedState {
     Paused,
     /// A temporary torrent paused with its pieces evicted.
     InGrace,
+    /// Saved memory torrent awaiting playback with no live registration.
+    Idle,
     /// Failed; the torrent's failure describes why.
     Failed,
 }
 
 impl ObservedState {
     /// Every observed state, in the contract's order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::RetrievingMetadata,
         Self::Downloading,
         Self::Paused,
         Self::InGrace,
+        Self::Idle,
         Self::Failed,
     ];
 
@@ -148,6 +151,7 @@ impl ObservedState {
             Self::Downloading => "downloading",
             Self::Paused => "paused",
             Self::InGrace => "in_grace",
+            Self::Idle => "idle",
             Self::Failed => "failed",
         }
     }

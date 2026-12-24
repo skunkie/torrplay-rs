@@ -44,7 +44,8 @@ CREATE TABLE settings (
     temporary_torrent_limit INTEGER CHECK (temporary_torrent_limit >= 0),
     temporary_progress_seconds INTEGER CHECK (temporary_progress_seconds >= 0),
     temporary_grace_seconds INTEGER CHECK (temporary_grace_seconds BETWEEN 0 AND 86400),
-    additional_trackers TEXT NOT NULL DEFAULT '[]'
+    additional_trackers TEXT NOT NULL DEFAULT '[]',
+    memory_torrent_idle_seconds INTEGER CHECK (memory_torrent_idle_seconds BETWEEN 0 AND 86400)
 ) STRICT;
 
 CREATE TABLE runs (

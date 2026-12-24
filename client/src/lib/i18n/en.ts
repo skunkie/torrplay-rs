@@ -85,6 +85,7 @@ export const en = {
     groups: {
       memory: "Memory and downloads",
       streaming: "Streaming",
+      library: "Torrents in the library",
       temporary: "Torrents outside the library",
       peers: "Peers",
       dlna: "DLNA",
@@ -121,9 +122,13 @@ export const en = {
         label: "Finish streams when stopping",
         hint: "How long streams may go on after TorrPlay is told to stop. Applies at the next stop.",
       },
+      memory_torrent_idle_seconds: {
+        label: "Idle timeout",
+        hint: "After this long without playback or preloading, TorrPlay unloads torrents stored in memory. They stay in your library. Set to 0 to disable automatic unloading.",
+      },
       temporary_idle_seconds: {
-        label: "Time without playback",
-        hint: "After this long without playback, TorrPlay clears the torrent’s cached pieces or removes the torrent.",
+        label: "Idle timeout",
+        hint: "The timer starts when you add the torrent and resets when playback stops or a preload starts. When it expires, TorrPlay clears cached pieces and starts the grace period. If the grace period is 0, TorrPlay removes the torrent.",
       },
       temporary_grace_seconds: {
         label: "Grace period",
@@ -188,6 +193,7 @@ export const en = {
   states: {
     retrieving_metadata: "Finding files",
     paused: "Paused",
+    idle: "Idle",
     in_grace: "In grace",
     failed: "Failed",
   },

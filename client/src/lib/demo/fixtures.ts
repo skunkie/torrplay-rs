@@ -427,6 +427,7 @@ export function settingsFixture(): Settings {
     drain_period_seconds: 10,
     peer_limit: 50,
     cache_capacity_bytes: 256 * MIB,
+    memory_torrent_idle_seconds: 1800,
     temporary_idle_seconds: 600,
     temporary_grace_seconds: 1800,
     temporary_torrent_limit: 16,

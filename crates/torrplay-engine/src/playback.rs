@@ -362,19 +362,28 @@ impl Playback {
     /// Keeps `reader` idle, releasing whichever idle readers the limits
     /// push out.
     pub(crate) fn park(&self, reader: Reader) {
-        let (scheduler, file, offset) = (reader.scheduler_id(), reader.file(), reader.position());
+        let (scheduler, file_index, offset) = (
+            reader.scheduler_id(),
+            reader.file_index(),
+            reader.position(),
+        );
         let released = self
             .lock()
             .idle
-            .park(Instant::now(), scheduler, file, offset, reader);
+            .park(Instant::now(), scheduler, file_index, offset, reader);
         drop(released);
         self.idle_changed.notify_one();
     }
 
-    /// Takes the idle reader of `file` in the scheduler's torrent nearest to
+    /// Takes the idle reader of `file_index` in the scheduler's torrent nearest to
     /// `offset`, if there is one.
-    pub(crate) fn take_idle(&self, scheduler: u64, file: usize, offset: u64) -> Option<Reader> {
-        let reader = self.lock().idle.take(scheduler, file, offset);
+    pub(crate) fn take_idle(
+        &self,
+        scheduler: u64,
+        file_index: usize,
+        offset: u64,
+    ) -> Option<Reader> {
+        let reader = self.lock().idle.take(scheduler, file_index, offset);
         if reader.is_some() {
             self.idle_changed.notify_one();
         }
@@ -451,7 +460,7 @@ async fn reap(playback: Weak<Playback>, idle_changed: Arc<Notify>, stop: Arc<Not
 
 struct Idle<T> {
     scheduler: u64,
-    file: usize,
+    file_index: usize,
     offset: u64,
     since: Instant,
     item: T,
@@ -495,13 +504,13 @@ impl<T> IdlePool<T> {
         &mut self,
         now: Instant,
         scheduler: u64,
-        file: usize,
+        file_index: usize,
         offset: u64,
         item: T,
     ) -> Vec<T> {
         self.entries.push_back(Idle {
             scheduler,
-            file,
+            file_index,
             offset,
             since: now,
             item,
@@ -562,14 +571,14 @@ impl<T> IdlePool<T> {
         }
     }
 
-    /// Takes the idle reader of `file` in `scheduler` nearest to `offset`,
+    /// Takes the idle reader of `file_index` in `scheduler` nearest to `offset`,
     /// the most recent among equally near ones.
-    pub(crate) fn take(&mut self, scheduler: u64, file: usize, offset: u64) -> Option<T> {
+    pub(crate) fn take(&mut self, scheduler: u64, file_index: usize, offset: u64) -> Option<T> {
         let (index, _) = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, idle)| idle.scheduler == scheduler && idle.file == file)
+            .filter(|(_, idle)| idle.scheduler == scheduler && idle.file_index == file_index)
             .min_by_key(|(index, idle)| (idle.offset.abs_diff(offset), usize::MAX - index))?;
         self.entries.remove(index).map(|idle| idle.item)
     }

@@ -153,6 +153,9 @@ async fn idle_readers_expire_and_end_active_playback() -> anyhow::Result<()> {
     assert_eq!(read, 50_000);
     assert_eq!(stats(engine).idle_readers, 1);
     assert!(*active.borrow(), "an idle reader is still playback");
+    assert!(engine.has_demand(&id(1)));
+    assert_eq!(engine.last_demand_end(&id(1)), None);
+    let parked = tokio::time::Instant::now();
     assert!(engine.cache_statistics().await?.pinned_bytes > 0);
 
     bounded("the idle timeout", async {
@@ -169,6 +172,12 @@ async fn idle_readers_expire_and_end_active_playback() -> anyhow::Result<()> {
         }
     );
     assert_eq!(engine.cache_statistics().await?.pinned_bytes, 0);
+    assert!(!engine.has_demand(&id(1)));
+    assert!(
+        engine
+            .last_demand_end(&id(1))
+            .is_some_and(|end| end >= parked)
+    );
 
     engine.shutdown().await?;
     seeder.stop().await;

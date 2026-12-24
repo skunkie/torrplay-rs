@@ -251,10 +251,11 @@ pub struct TorrentReader {
 /// contract's `TorrentStatistics` without links.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TorrentStatistics {
-    /// Bytes downloaded from peers since the torrent was created.
+    /// Bytes downloaded in this process across pause, idle release and
+    /// storage changes. A restart or backup restore resets the count.
     pub downloaded_bytes: u64,
-    /// Bytes uploaded to peers since the torrent was created; 0 in memory
-    /// storage mode.
+    /// Bytes uploaded from disk in this process, retained across pause,
+    /// idle release and storage changes until restart or backup restore.
     pub uploaded_bytes: u64,
     /// The current download rate.
     pub download_rate_bytes_per_second: u64,
@@ -265,9 +266,8 @@ pub struct TorrentStatistics {
     /// The fraction of the torrent's pieces currently held, or `None` until
     /// metadata is available.
     pub completion_ratio: Option<Ratio>,
-    /// Which pieces are held, or `None` while the engine cannot tell: before
-    /// metadata is available, during the first check or a storage mode
-    /// transition's swap, and while the torrent has failed.
+    /// Held pieces, or `None` when unknown. Storage swaps and idle release
+    /// retain a snapshot until settlement. Idle maps have all bits clear.
     pub pieces: Option<PieceMap>,
     /// The torrent's active and idle readers.
     pub readers: Vec<TorrentReader>,
@@ -436,6 +436,65 @@ pub trait Engine: Send + Sync + 'static {
         desired_state: DesiredState,
         storage_mode: StorageMode,
     ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Restore a validated memory torrent without starting discovery.
+    fn defer_memory(
+        &self,
+        id: &TorrentId,
+        source: &Source,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Whether a memory torrent is awaiting activation.
+    fn is_deferred(&self, id: &TorrentId) -> bool;
+
+    /// Whether a failed memory operation still owns a session registration.
+    fn memory_cleanup_pending(&self, id: &TorrentId) -> bool;
+
+    /// Retry removal of the exact session entry held by the failed operation.
+    fn reconcile_memory(
+        &self,
+        id: &TorrentId,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Playback readers (including parked ones) and nonterminal preloads.
+    /// Internal index readers protect teardown but do not renew user demand.
+    fn has_demand(&self, id: &TorrentId) -> bool;
+
+    /// Most recent departure of a playback reader or nonterminal preload
+    /// on this registration. Consult only after checking for active demand.
+    fn last_demand_end(&self, id: &TorrentId) -> Option<tokio::time::Instant>;
+
+    /// Release the session handle while retaining the identity and cache constraint.
+    fn release_memory(
+        &self,
+        id: &TorrentId,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Install a session handle for this registration from saved metainfo.
+    fn activate_memory(
+        &self,
+        id: &TorrentId,
+        bytes: Vec<u8>,
+        desired: DesiredState,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Open an internal reader that cannot consume or park a playback reader.
+    fn open_internal_reader(
+        &self,
+        id: &TorrentId,
+        file: FileIndex,
+        range: ByteRange,
+    ) -> impl Future<Output = Result<Self::Reader, EngineError>> + Send {
+        self.open_reader(id, file, range)
+    }
+
+    /// Reserve admission before discovery. Dropping an unused reservation cancels it.
+    fn reserve_preload(
+        &self,
+        id: &TorrentId,
+        file: FileIndex,
+        preload: &PreloadId,
+    ) -> Result<impl Send, EngineError>;
 
     /// Gives a torrent without metadata the metadata of an uploaded torrent
     /// file with the same info hash, ending metadata retrieval. The torrent

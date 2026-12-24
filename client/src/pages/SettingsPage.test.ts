@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../lib/api/http";
@@ -35,11 +35,32 @@ it("shows the stored values in their units", async () => {
   show(fakeBackend());
 
   expect(await screen.findByLabelText("Memory for pieces")).toHaveValue("256");
-  expect(screen.getByLabelText("Time without playback")).toHaveValue("10");
+  const library = screen.getByRole("region", { name: "Torrents in the library" });
+  const temporary = screen.getByRole("region", { name: "Torrents outside the library" });
+  expect(within(library).getByLabelText("Idle timeout")).toHaveValue("30");
+  expect(within(temporary).getByLabelText("Idle timeout")).toHaveValue("10");
   expect(screen.getByLabelText("Grace period")).toHaveValue("30");
   expect(screen.getByRole("switch", { name: "Download in the background" })).toHaveAttribute(
     "aria-checked",
     "true",
+  );
+});
+
+it("saves each idle timeout independently in seconds", async () => {
+  const backend = fakeBackend();
+  show(backend);
+  const library = await screen.findByRole("region", { name: "Torrents in the library" });
+  const temporary = screen.getByRole("region", { name: "Torrents outside the library" });
+  await fireEvent.input(within(library).getByLabelText("Idle timeout"), { target: { value: "0" } });
+  await fireEvent.input(within(temporary).getByLabelText("Idle timeout"), {
+    target: { value: "15" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(backend.updateSettings).toHaveBeenCalledWith(
+      { memory_torrent_idle_seconds: 0, temporary_idle_seconds: 900 },
+      '"s"',
+    ),
   );
 });
 

@@ -78,6 +78,14 @@ pub const CACHE_CAPACITY_BYTES: Bounds = Bounds {
     default: 256 << 20,
 };
 
+/// Seconds before releasing an idle persisted memory torrent. Zero disables release.
+pub const MEMORY_TORRENT_IDLE_SECONDS: Bounds = Bounds {
+    name: "memory_torrent_idle_seconds",
+    minimum: 0,
+    maximum: 86_400,
+    default: 1_800,
+};
+
 /// How long a temporary torrent may go without a content stream before
 /// grace or removal, in seconds.
 pub const TEMPORARY_IDLE_SECONDS: Bounds = Bounds {
@@ -180,7 +188,7 @@ impl LogLevel {
 
 /// Every numeric setting, in the order representations list them; the
 /// other settings follow them.
-pub const ALL: [Bounds; 11] = [
+pub const ALL: [Bounds; 12] = [
     PIECE_WAIT_SECONDS,
     IDLE_READER_TIMEOUT_SECONDS,
     IDLE_READER_LIMIT_PER_TORRENT,
@@ -188,6 +196,7 @@ pub const ALL: [Bounds; 11] = [
     DRAIN_PERIOD_SECONDS,
     PEER_LIMIT,
     CACHE_CAPACITY_BYTES,
+    MEMORY_TORRENT_IDLE_SECONDS,
     TEMPORARY_IDLE_SECONDS,
     TEMPORARY_GRACE_SECONDS,
     TEMPORARY_TORRENT_LIMIT,
@@ -242,6 +251,8 @@ pub struct Settings {
     pub peer_limit: usize,
     /// The global piece cache's capacity.
     pub cache_capacity_bytes: u64,
+    /// Idle interval before releasing a persisted memory torrent, or zero to disable.
+    pub memory_torrent_idle: Duration,
     /// How long a temporary torrent may go without a content stream before
     /// grace or removal.
     pub temporary_idle: Duration,
@@ -274,6 +285,7 @@ impl Settings {
         drain_period: Duration::from_secs(DRAIN_PERIOD_SECONDS.default),
         peer_limit: PEER_LIMIT.default as usize,
         cache_capacity_bytes: CACHE_CAPACITY_BYTES.default,
+        memory_torrent_idle: Duration::from_secs(MEMORY_TORRENT_IDLE_SECONDS.default),
         temporary_idle: Duration::from_secs(TEMPORARY_IDLE_SECONDS.default),
         temporary_grace: Duration::from_secs(TEMPORARY_GRACE_SECONDS.default),
         temporary_torrent_limit: TEMPORARY_TORRENT_LIMIT.default as usize,
@@ -335,6 +347,8 @@ pub struct Explicit {
     pub peer_limit: Option<u64>,
     /// [`CACHE_CAPACITY_BYTES`].
     pub cache_capacity_bytes: Option<u64>,
+    /// [`MEMORY_TORRENT_IDLE_SECONDS`].
+    pub memory_torrent_idle_seconds: Option<u64>,
     /// [`TEMPORARY_IDLE_SECONDS`].
     pub temporary_idle_seconds: Option<u64>,
     /// [`TEMPORARY_GRACE_SECONDS`].
@@ -377,6 +391,7 @@ impl Explicit {
             "drain_period_seconds" => &mut self.drain_period_seconds,
             "peer_limit" => &mut self.peer_limit,
             "cache_capacity_bytes" => &mut self.cache_capacity_bytes,
+            "memory_torrent_idle_seconds" => &mut self.memory_torrent_idle_seconds,
             "temporary_idle_seconds" => &mut self.temporary_idle_seconds,
             "temporary_grace_seconds" => &mut self.temporary_grace_seconds,
             "temporary_torrent_limit" => &mut self.temporary_torrent_limit,
@@ -387,7 +402,7 @@ impl Explicit {
 
     /// Each numeric setting's value, explicit or default, in [`ALL`]'s
     /// order.
-    pub fn values(&self) -> [u64; 11] {
+    pub fn values(&self) -> [u64; 12] {
         let value = |explicit: Option<u64>, bounds: Bounds| explicit.unwrap_or(bounds.default);
         [
             value(self.piece_wait_seconds, PIECE_WAIT_SECONDS),
@@ -403,6 +418,10 @@ impl Explicit {
             value(self.drain_period_seconds, DRAIN_PERIOD_SECONDS),
             value(self.peer_limit, PEER_LIMIT),
             value(self.cache_capacity_bytes, CACHE_CAPACITY_BYTES),
+            value(
+                self.memory_torrent_idle_seconds,
+                MEMORY_TORRENT_IDLE_SECONDS,
+            ),
             value(self.temporary_idle_seconds, TEMPORARY_IDLE_SECONDS),
             value(self.temporary_grace_seconds, TEMPORARY_GRACE_SECONDS),
             value(self.temporary_torrent_limit, TEMPORARY_TORRENT_LIMIT),
@@ -478,6 +497,7 @@ impl Explicit {
             drain,
             peers,
             capacity,
+            memory_torrent_idle,
             temporary_idle,
             temporary_grace,
             temporary_limit,
@@ -492,6 +512,7 @@ impl Explicit {
             drain_period: Duration::from_secs(drain),
             peer_limit: peers as usize,
             cache_capacity_bytes: capacity,
+            memory_torrent_idle: Duration::from_secs(memory_torrent_idle),
             temporary_idle: Duration::from_secs(temporary_idle),
             temporary_grace: Duration::from_secs(temporary_grace),
             temporary_torrent_limit: temporary_limit as usize,
@@ -732,7 +753,7 @@ mod tests {
         }
         assert_eq!(
             explicit.values(),
-            [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110]
+            [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111]
         );
         assert!(explicit.slot("readahead_bytes").is_none());
     }

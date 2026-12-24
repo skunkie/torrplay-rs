@@ -36,7 +36,7 @@
 //! librqbit's error text can quote tracker URLs or internal state, so it is
 //! logged redacted and never becomes a failure detail.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -275,7 +275,23 @@ struct Live {
     scheduler: Arc<TorrentScheduler>,
 }
 
+// Only a cache constraint survives session removal. The store owns metainfo.
+struct Deferred {
+    _layout: crate::cache::MemoryAdmission,
+    piece_count: u32,
+}
+
+// Never republish a closed scheduler. Keep the exact handle and the cache
+// attachment until the session confirms removal.
+struct PendingRemoval {
+    handle: Arc<ManagedTorrent>,
+    cached: Option<CachedTorrent>,
+}
+
 struct TorrentState {
+    pending_removal: Option<PendingRemoval>,
+    deferred: Option<Deferred>,
+    handoff: Option<TorrentStatistics>,
     id: TorrentId,
     desired: DesiredState,
     storage_mode: StorageMode,
@@ -288,11 +304,104 @@ struct TorrentState {
     // Metainfo kept while a failed torrent is detached for restart.
     restart: Option<(Arc<[u8]>, u32)>,
     retrieval: Option<JoinHandle<()>>,
-    // Bytes fetched by earlier live states, which pausing ends.
-    downloaded_before: u64,
+    // Transfers from earlier live states, which pausing ends.
+    previously_downloaded_bytes: u64,
+    previously_uploaded_bytes: u64,
+}
+
+// Readers must keep seeing the last live counters while librqbit pauses
+// or replaces the handle. The operations lock serializes this with other handoffs.
+struct TransferSnapshot<'a>(&'a Torrent);
+
+impl Drop for TransferSnapshot<'_> {
+    fn drop(&mut self) {
+        self.0.state().handoff = None;
+    }
+}
+
+// Retain this generation before detaching the handle, but read its final
+// counters only once the session has stopped transferring data.
+fn generation_totals(handle: &ManagedTorrent) -> impl FnOnce() -> (u64, u64) + use<> {
+    let generation = handle.live();
+    move || {
+        generation.map_or((0, 0), |live| {
+            let stats = live.stats_snapshot();
+            (stats.fetched_bytes, stats.uploaded_bytes)
+        })
+    }
 }
 
 impl TorrentState {
+    fn finish_generation(&mut self, (fetched, uploaded): (u64, u64)) {
+        self.previously_downloaded_bytes += fetched;
+        self.previously_uploaded_bytes += uploaded;
+        if let Some(snapshot) = &self.handoff {
+            self.previously_downloaded_bytes = self
+                .previously_downloaded_bytes
+                .max(snapshot.downloaded_bytes);
+            self.previously_uploaded_bytes =
+                self.previously_uploaded_bytes.max(snapshot.uploaded_bytes);
+        }
+    }
+
+    fn transfer_statistics(&self) -> TorrentStatistics {
+        let mut statistics = TorrentStatistics {
+            completion_ratio: self.deferred.as_ref().and_then(|_| Ratio::new(0.0)),
+            pieces: self.deferred.as_ref().map(|d| {
+                let len = bitfield::bitfield_bytes(d.piece_count);
+                PieceMap {
+                    piece_count: d.piece_count,
+                    verified: vec![0; len],
+                    partial: vec![0; len],
+                }
+            }),
+            downloaded_bytes: self.previously_downloaded_bytes,
+            uploaded_bytes: self.previously_uploaded_bytes,
+            ..TorrentStatistics::default()
+        };
+        if let Some(live) = &self.live {
+            let stats = live.handle.stats();
+            if stats.total_bytes > 0 && self.metadata.is_some() {
+                statistics.completion_ratio =
+                    Ratio::new(stats.progress_bytes as f64 / stats.total_bytes as f64);
+            }
+            if let Some(live_stats) = stats.live {
+                let fetched = live_stats.snapshot.fetched_bytes;
+                statistics.downloaded_bytes += match &live.cached {
+                    Some(cached) if cached.has_failed() => cached.failed_downloads(fetched),
+                    _ => fetched,
+                };
+                statistics.uploaded_bytes += live_stats.snapshot.uploaded_bytes;
+                statistics.upload_rate_bytes_per_second = live_stats.upload_speed.as_bytes();
+                statistics.download_rate_bytes_per_second = live_stats.download_speed.as_bytes();
+                statistics.peer_count = u64::from(live_stats.snapshot.peer_stats.live);
+            } else if matches!(stats.state, TorrentStatsState::Error)
+                && let Some(cached) = &live.cached
+            {
+                statistics.downloaded_bytes += cached.failed_downloads(0);
+            }
+        }
+        statistics
+    }
+
+    fn statistics(&self) -> Result<TorrentStatistics, EngineError> {
+        if let Some(snapshot) = &self.handoff {
+            return Ok(snapshot.clone());
+        }
+        let mut statistics = self.transfer_statistics();
+        if self.metadata.is_some()
+            && let Some(live) = &self.live
+            && let Some(layout) = live.scheduler.layout()
+        {
+            statistics.pieces = piece_map(&live.handle, &layout);
+            statistics.readers = live
+                .scheduler
+                .reader_statistics(&layout)
+                .map_err(internal)?;
+        }
+        Ok(statistics)
+    }
+
     fn publish_live(&mut self, live: Live, running: &Running) {
         if let Some(files) = &live.files {
             let disk_failures = running.disk_failures.clone();
@@ -303,6 +412,9 @@ impl TorrentState {
             files.report_failure_with(move || {
                 let _ = disk_failures.send(failure);
             });
+        }
+        if let Some(cached) = &live.cached {
+            cached.track_downloads(&live.handle);
         }
         self.live = Some(live);
     }
@@ -331,8 +443,14 @@ impl Torrent {
     }
 
     fn torrent_transfer_statistics(&self) -> TorrentTransferStatistics {
-        let handle = self.state().live.as_ref().map(|live| live.handle.clone());
-        let Some(live) = handle.and_then(|handle| handle.live()) else {
+        let state = self.state();
+        if let Some(snapshot) = &state.handoff {
+            return TorrentTransferStatistics {
+                peer_count: snapshot.peer_count,
+                download_rate_bytes_per_second: snapshot.download_rate_bytes_per_second,
+            };
+        }
+        let Some(live) = state.live.as_ref().and_then(|l| l.handle.live()) else {
             return TorrentTransferStatistics::default();
         };
         let peers = live.stats_snapshot().peer_stats;
@@ -353,16 +471,39 @@ pub struct PeerTableDiagnostics {
     truncated: bool,
 }
 
+#[derive(Default)]
+struct Torrents {
+    all: HashMap<TorrentId, Arc<Torrent>>,
+    // Keep the diagnostic sample bounded even when the library contains
+    // thousands of deferred entries. Paused registrations still count.
+    registered: BTreeSet<TorrentId>,
+}
+
+impl Torrents {
+    fn remove(&mut self, id: &TorrentId) {
+        self.registered.remove(id);
+        self.all.remove(id);
+    }
+}
+
 /// The [`Engine`] facade over librqbit for memory and disk storage.
 pub struct LibrqbitEngine {
     // The engine itself, for the retrieval tasks it spawns.
     this: Weak<LibrqbitEngine>,
+    #[cfg(test)]
+    fail_memory_removal: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_initialization: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pause_completed: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
+    #[cfg(test)]
+    fail_disk_add: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
     config: EngineConfig,
     /// The configuration's values that settings change while the engine
     /// runs.
     tunables: Mutex<Tunables>,
     phase: Mutex<Phase>,
-    torrents: Mutex<HashMap<TorrentId, Arc<Torrent>>>,
+    torrents: Mutex<Torrents>,
     // Whether disk torrents start from their resume bitfields; not after an
     // unclean shutdown, when a bitfield may be newer than its data.
     trust_bitfields: std::sync::atomic::AtomicBool,
@@ -544,6 +685,14 @@ impl LibrqbitEngine {
     pub fn new(config: EngineConfig) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
+            #[cfg(test)]
+            fail_memory_removal: Default::default(),
+            #[cfg(test)]
+            fail_initialization: Default::default(),
+            #[cfg(test)]
+            pause_completed: Default::default(),
+            #[cfg(test)]
+            fail_disk_add: Default::default(),
             tunables: Mutex::new(Tunables {
                 piece_wait: config.piece_wait,
                 idle_reader_timeout: config.idle_reader_timeout,
@@ -555,7 +704,7 @@ impl LibrqbitEngine {
                 background_downloads_enabled: true,
             }),
             phase: Mutex::new(Phase::Starting),
-            torrents: Mutex::new(HashMap::new()),
+            torrents: Mutex::default(),
             trust_bitfields: std::sync::atomic::AtomicBool::new(true),
             dht_enabled: tokio::sync::Mutex::new(config.network.dht),
             additional_trackers: Mutex::new(config.network.additional_trackers.clone()),
@@ -659,7 +808,7 @@ impl LibrqbitEngine {
         // other references to the running engine outlive this future.
         let evictor = take(&running.evictor);
         let mut scheduler_error = None;
-        let torrents: Vec<_> = self.lock_torrents().values().cloned().collect();
+        let torrents: Vec<_> = self.lock_torrents().all.values().cloned().collect();
         for torrent in torrents {
             let (retrieval, scheduler) = {
                 let mut state = torrent.state();
@@ -724,6 +873,7 @@ impl LibrqbitEngine {
     async fn flush_disk_data(&self) -> anyhow::Result<()> {
         let files: Vec<Arc<DiskFiles>> = self
             .lock_torrents()
+            .all
             .values()
             .filter_map(|torrent| torrent.state().live.as_ref()?.files.clone())
             .collect();
@@ -780,7 +930,7 @@ impl LibrqbitEngine {
     /// ones included, as shutdown does once its drain period ends. Torrents
     /// open no readers afterward.
     pub fn cancel_streams(&self) -> anyhow::Result<()> {
-        let torrents: Vec<_> = self.lock_torrents().values().cloned().collect();
+        let torrents: Vec<_> = self.lock_torrents().all.values().cloned().collect();
         for torrent in torrents {
             let scheduler = torrent
                 .state()
@@ -813,6 +963,7 @@ impl LibrqbitEngine {
     pub fn fail_storage_writes(&self, id: &str) -> Result<(), EngineError> {
         let torrent = self
             .lock_torrents()
+            .all
             .get(id)
             .cloned()
             .ok_or(EngineError::UnknownTorrent)?;
@@ -864,11 +1015,12 @@ impl LibrqbitEngine {
         let (registered, torrents) = {
             let registry = self.torrents.try_lock().ok()?;
             (
-                registry.len(),
+                registry.registered.len(),
                 registry
-                    .values()
+                    .registered
+                    .iter()
                     .take(CANDIDATE_LIMIT)
-                    .cloned()
+                    .filter_map(|id| registry.all.get(id).cloned())
                     .collect::<Vec<_>>(),
             )
         };
@@ -952,7 +1104,7 @@ impl LibrqbitEngine {
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_torrents(&self) -> MutexGuard<'_, HashMap<TorrentId, Arc<Torrent>>> {
+    fn lock_torrents(&self) -> MutexGuard<'_, Torrents> {
         self.torrents.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -982,6 +1134,7 @@ impl LibrqbitEngine {
 
     fn torrent(&self, id: &TorrentId) -> Result<Arc<Torrent>, EngineError> {
         self.lock_torrents()
+            .all
             .get(id)
             .cloned()
             .ok_or(EngineError::UnknownTorrent)
@@ -1098,6 +1251,15 @@ impl LibrqbitEngine {
         scheduler: Option<Arc<TorrentScheduler>>,
     ) -> Result<Live, AddFailure> {
         let storage_mode = torrent.state().storage_mode;
+        #[cfg(test)]
+        if storage_mode == StorageMode::Disk
+            && let Some(entered) = take(&self.fail_disk_add)
+        {
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            let _ = entered.send(resume);
+            let _ = wait.await;
+            return Err(AddFailure::Engine(anyhow::anyhow!("disk add interrupted")));
+        }
         let live = self
             .join_session(
                 running,
@@ -1180,7 +1342,20 @@ impl LibrqbitEngine {
                 (None, Some(files))
             }
         };
-        handle.wait_until_initialized().await?;
+        if torrent.state().deferred.is_some() {
+            #[cfg(test)]
+            anyhow::ensure!(
+                !self
+                    .fail_initialization
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "initialization interrupted"
+            );
+            // A timed-out initialization has already published a handle.
+            // Its caller retains the operations lock and settles that handle.
+            tokio::time::timeout(Duration::from_secs(5), handle.wait_until_initialized()).await??;
+        } else {
+            handle.wait_until_initialized().await?;
+        }
         if let Some(files) = &files {
             files.bitfield().replace(&handle.have_pieces()?)?;
             files.arm_failures();
@@ -1307,6 +1482,18 @@ impl LibrqbitEngine {
                 )
             })
             .map_err(internal)?;
+        // The swap removes the registered layout before the disk add can
+        // succeed. Keep its piece length admissible until rollback is over.
+        let _rollback_layout = match running
+            .cache
+            .reserve_layout(layout.lengths.default_piece_length())
+        {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                torrent.state().live = Some(live);
+                return Err(failed(error.to_string()));
+            }
+        };
         let directory = torrent.directory.clone();
         let copied = match disk::check(&directory, metadata) {
             Err(refusal) => Err(anyhow::Error::new(refusal)),
@@ -1513,9 +1700,10 @@ impl LibrqbitEngine {
         let desired = torrent.state().desired;
         scheduler.begin_swap().map_err(internal)?;
         let result = async {
-            self.leave_session(running, live)
-                .await
-                .map_err(|error| redact(&format!("{error:#}")))?;
+            let totals = generation_totals(&live.handle);
+            let removal = self.leave_session(running, live).await;
+            torrent.state().finish_generation(totals());
+            removal.map_err(|error| redact(&format!("{error:#}")))?;
             torrent.state().storage_mode = storage_mode;
             match self
                 .add_with_scheduler(
@@ -1577,6 +1765,7 @@ impl LibrqbitEngine {
         let running = self.running()?;
         let torrent = self.torrent(id)?;
         let _operations = torrent.operations.lock().await;
+        self.finish_memory_removal(&running, &torrent).await?;
         self.cancel_retrieval(&running, &torrent).await?;
         let (live, storage_mode) = {
             let mut state = torrent.state();
@@ -1668,6 +1857,7 @@ impl LibrqbitEngine {
     fn memory_storage_failed(&self, key: TorrentKey) {
         let torrents: Vec<_> = self
             .lock_torrents()
+            .all
             .iter()
             .map(|(id, torrent)| (id.clone(), torrent.clone()))
             .collect();
@@ -1685,6 +1875,16 @@ impl LibrqbitEngine {
                 &scheduler,
                 "The torrent's storage failed a write.",
             );
+        }
+    }
+
+    #[cfg(test)]
+    async fn hold_after_pause(&self) {
+        let notify = self.pause_completed.lock().unwrap().take();
+        if let Some(notify) = notify {
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            notify.send(resume).unwrap();
+            wait.await.unwrap();
         }
     }
 
@@ -1714,10 +1914,19 @@ impl LibrqbitEngine {
         );
         // librqbit requeues a piece when storage completion fails. Stop
         // the live torrent here so it cannot keep requesting that piece.
-        if let Some(generation) = handle.live() {
+        if handle.live().is_some() {
+            let totals = generation_totals(&handle);
+            let _snapshot = {
+                let mut state = torrent.state();
+                // Reader statistics may be unavailable after storage failure.
+                state.handoff = Some(state.transfer_statistics());
+                TransferSnapshot(&torrent)
+            };
             match running.session.pause(&handle).await {
                 Ok(()) => {
-                    torrent.state().downloaded_before += generation.stats_snapshot().fetched_bytes;
+                    #[cfg(test)]
+                    self.hold_after_pause().await;
+                    torrent.state().finish_generation(totals());
                 }
                 Err(error) if matches!(handle.stats().state, TorrentStatsState::Live) => {
                     tracing::error!(error = %redact(&format!("{error:#}")), "pausing a failed disk torrent failed");
@@ -1784,10 +1993,17 @@ impl LibrqbitEngine {
             state.failure = Some(Failure {
                 detail: ENGINE_FAILURE.to_owned(),
             });
+            if state.live.is_some() {
+                state.handoff = Some(state.transfer_statistics());
+            }
             state.live.take()
         };
         if let Some(live) = live {
-            self.delete_live(running, live).await.map_err(internal)?;
+            let _snapshot = TransferSnapshot(torrent);
+            let totals = generation_totals(&live.handle);
+            let removal = self.delete_live(running, live).await;
+            torrent.state().finish_generation(totals());
+            removal.map_err(internal)?;
         } else {
             // A failed attempt may have joined before its attachment failed.
             self.cancel_retrieval(running, torrent).await?;
@@ -1815,6 +2031,263 @@ impl LibrqbitEngine {
 
 fn oversized_piece(piece_length: u32, capacity: u64) -> String {
     format!("The torrent's {piece_length}-byte pieces exceed the {capacity}-byte cache capacity.")
+}
+
+impl LibrqbitEngine {
+    fn registration(running: &Running, torrent: &Torrent) -> Option<Arc<ManagedTorrent>> {
+        running
+            .session
+            .get(TorrentIdOrHash::Hash(librqbit_core::hash_id::Id20::new(
+                *torrent.info_hash.as_bytes(),
+            )))
+    }
+
+    // The caller owns torrent.operations throughout deletion and settlement.
+    async fn finish_memory_removal(
+        &self,
+        running: &Running,
+        torrent: &Torrent,
+    ) -> Result<(), EngineError> {
+        let Some(handle) = torrent
+            .state()
+            .pending_removal
+            .as_ref()
+            .map(|pending| pending.handle.clone())
+        else {
+            return Ok(());
+        };
+        let totals = generation_totals(&handle);
+        let mut result = Ok(());
+        for delay in [0, 100, 500] {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let Some(current) = Self::registration(running, torrent) else {
+                break;
+            };
+            if !Arc::ptr_eq(&current, &handle) {
+                break;
+            }
+            #[cfg(test)]
+            if self
+                .fail_memory_removal
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                break;
+            }
+            result = delete_registration(running, handle.id()).await;
+            if Self::registration(running, torrent).is_none() {
+                break;
+            }
+        }
+        if Self::registration(running, torrent).is_some() {
+            torrent.state().failure = Some(Failure {
+                detail: ENGINE_FAILURE.to_owned(),
+            });
+            return Err(internal(
+                result
+                    .err()
+                    .unwrap_or_else(|| anyhow::anyhow!("session removal incomplete")),
+            ));
+        }
+        let mut state = torrent.state();
+        let pending = state
+            .pending_removal
+            .take()
+            .ok_or(EngineError::NotStarted)?;
+        state.finish_generation(totals());
+        state.handoff = None;
+        state.failure = None;
+        if let Some(cached) = pending.cached {
+            cached.release().map_err(internal)?;
+        }
+        result.map_err(internal)
+    }
+
+    fn hold_layout(&self, piece_length: u32) -> Result<crate::cache::MemoryAdmission, EngineError> {
+        self.running()?
+            .cache
+            .reserve_layout(piece_length)
+            .map_err(|error| match error {
+                CacheError::CapacityBelowPieceLength { capacity_bytes, .. } => {
+                    SourceRejection::Unsupported {
+                        detail: oversized_piece(piece_length, capacity_bytes),
+                    }
+                    .into()
+                }
+                error => internal(error),
+            })
+    }
+
+    async fn register(
+        &self,
+        id: &TorrentId,
+        source: &Source,
+        desired_state: DesiredState,
+        storage_mode: StorageMode,
+        deferred: bool,
+    ) -> Result<(), EngineError> {
+        let running = self.running()?;
+        let directory = self.config.download_dir.join(id.as_str());
+        let mut deferred_registration = None;
+        let (info_hash, metadata, magnet_uri, initial) = match source {
+            Source::Metainfo(bytes) => {
+                let inspected = inspect::metainfo(bytes)?;
+                self.check_storage(&inspected, storage_mode, &directory)?;
+                if deferred {
+                    deferred_registration = Some(Deferred {
+                        _layout: self.hold_layout(inspected.piece_length)?,
+                        piece_count: inspected.piece_count,
+                    });
+                }
+                let initial = match storage_mode {
+                    StorageMode::Memory => None,
+                    StorageMode::Disk
+                        if self
+                            .trust_bitfields
+                            .load(std::sync::atomic::Ordering::Acquire) =>
+                    {
+                        initial_pieces(&directory, inspected.piece_count).map_err(internal)?
+                    }
+                    // A new directory holds nothing; an existing one is
+                    // checked in full.
+                    StorageMode::Disk => (!directory.exists())
+                        .then(|| vec![0; bitfield::bitfield_bytes(inspected.piece_count)]),
+                };
+                (
+                    inspected.info_hash,
+                    Some(Arc::new(inspected.metadata)),
+                    None,
+                    initial,
+                )
+            }
+            Source::MagnetUri(uri) => (inspect::magnet_uri(uri)?, None, Some(uri.clone()), None),
+        };
+        let torrent = Arc::new(Torrent {
+            info_hash,
+            magnet_uri,
+            directory,
+            operations: tokio::sync::Mutex::new(()),
+            state: Mutex::new(TorrentState {
+                deferred: deferred_registration,
+                pending_removal: None,
+                handoff: None,
+                id: id.clone(),
+                desired: desired_state,
+                storage_mode,
+                metadata,
+                failure: None,
+                engine_error_logged: false,
+                live: None,
+                restart: None,
+                retrieval: None,
+                previously_downloaded_bytes: 0,
+                previously_uploaded_bytes: 0,
+            }),
+        });
+        {
+            let mut torrents = self.lock_torrents();
+            if torrents.all.contains_key(id) {
+                return Err(EngineError::DuplicateTorrent);
+            }
+            torrents.all.insert(id.clone(), Arc::clone(&torrent));
+            if !deferred {
+                torrents.registered.insert(id.clone());
+            }
+        }
+        if deferred {
+            return Ok(());
+        }
+        let _operations = torrent.operations.lock().await;
+        match source {
+            Source::Metainfo(bytes) => {
+                match self
+                    .add_to_session(
+                        &running,
+                        &torrent,
+                        AddTorrent::from_bytes(bytes.clone()),
+                        desired_state,
+                        initial,
+                    )
+                    .await
+                {
+                    Ok(live) => torrent.state().publish_live(live, &running),
+                    Err(failure) => {
+                        self.lock_torrents().remove(id);
+                        return Err(failure.into_engine_error());
+                    }
+                }
+            }
+            Source::MagnetUri(_) => {
+                if desired_state == DesiredState::Started {
+                    self.spawn_retrieval(&torrent);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn reader(
+        &self,
+        id: &TorrentId,
+        file: FileIndex,
+        range: ByteRange,
+        internal_read: bool,
+    ) -> Result<RangeReader, EngineError> {
+        self.running()?;
+        let torrent = self.torrent(id)?;
+        let (handle, scheduler) = {
+            let mut state = torrent.state();
+            let metadata = state
+                .metadata
+                .clone()
+                .ok_or(EngineError::MetadataUnavailable)?;
+            if state.desired != DesiredState::Started
+                || state.failure.is_some()
+                || Self::engine_failure(&mut state).is_some()
+            {
+                return Err(EngineError::NotStarted);
+            }
+            let size_bytes = metadata
+                .files
+                .get(file.0)
+                .ok_or(EngineError::UnknownFile)?
+                .size_bytes;
+            if range.end() > size_bytes {
+                return Err(EngineError::RangeOutOfBounds);
+            }
+            let live = state.live.as_ref().ok_or(EngineError::NotStarted)?;
+            (live.handle.clone(), live.scheduler.clone())
+        };
+        // A torrent without streams may have lost its peers, and librqbit
+        // would reconnect them only after a backoff; this stream needs data
+        // now.
+        handle.reconnect_peers();
+        let mut reader = match if internal_read {
+            None
+        } else {
+            scheduler.take_idle(file.0, range.start())
+        } {
+            Some(reader) => reader,
+            None => scheduler
+                .open_reader(&handle, file.0, internal_read)
+                .await
+                .map_err(|error| match error {
+                    OpenError::Closed => EngineError::NotStarted,
+                    OpenError::Engine(error) => internal(error),
+                })?,
+        };
+        reader
+            .seek(SeekFrom::Start(range.start()))
+            .await
+            .map_err(internal)?;
+        Ok(RangeReader::new(
+            reader,
+            range.len_bytes(),
+            self.tunables().piece_wait,
+            self.piece_waits.clone(),
+        ))
+    }
 }
 
 impl Engine for LibrqbitEngine {
@@ -1929,18 +2402,7 @@ impl Engine for LibrqbitEngine {
     }
 
     fn reserve_memory(&self, piece_length: u32) -> Result<impl Send, EngineError> {
-        self.running()?
-            .cache
-            .reserve_layout(piece_length)
-            .map_err(|error| match error {
-                CacheError::CapacityBelowPieceLength { capacity_bytes, .. } => {
-                    SourceRejection::Unsupported {
-                        detail: oversized_piece(piece_length, capacity_bytes),
-                    }
-                    .into()
-                }
-                error => internal(error),
-            })
+        self.hold_layout(piece_length)
     }
 
     async fn add_in(
@@ -1950,87 +2412,180 @@ impl Engine for LibrqbitEngine {
         desired_state: DesiredState,
         storage_mode: StorageMode,
     ) -> Result<(), EngineError> {
-        let running = self.running()?;
-        let directory = self.config.download_dir.join(id.as_str());
-        let (info_hash, metadata, magnet_uri, initial) = match source {
-            Source::Metainfo(bytes) => {
-                let inspected = inspect::metainfo(bytes)?;
-                self.check_storage(&inspected, storage_mode, &directory)?;
-                let initial = match storage_mode {
-                    StorageMode::Memory => None,
-                    StorageMode::Disk
-                        if self
-                            .trust_bitfields
-                            .load(std::sync::atomic::Ordering::Acquire) =>
-                    {
-                        initial_pieces(&directory, inspected.piece_count).map_err(internal)?
-                    }
-                    // A new directory holds nothing; an existing one is
-                    // checked in full.
-                    StorageMode::Disk => (!directory.exists())
-                        .then(|| vec![0; bitfield::bitfield_bytes(inspected.piece_count)]),
-                };
-                (
-                    inspected.info_hash,
-                    Some(Arc::new(inspected.metadata)),
-                    None,
-                    initial,
-                )
-            }
-            Source::MagnetUri(uri) => (inspect::magnet_uri(uri)?, None, Some(uri.clone()), None),
+        self.register(id, source, desired_state, storage_mode, false)
+            .await
+    }
+
+    async fn defer_memory(&self, id: &TorrentId, source: &Source) -> Result<(), EngineError> {
+        if !matches!(source, Source::Metainfo(_)) {
+            return Err(EngineError::MetadataUnavailable);
+        }
+        self.register(id, source, DesiredState::Started, StorageMode::Memory, true)
+            .await
+    }
+
+    fn is_deferred(&self, id: &TorrentId) -> bool {
+        self.torrent(id).is_ok_and(|t| {
+            let state = t.state();
+            state.deferred.is_some() && (state.handoff.is_none() || state.failure.is_some())
+        })
+    }
+
+    fn has_demand(&self, id: &TorrentId) -> bool {
+        let Ok(running) = self.running() else {
+            return true;
         };
-        let torrent = Arc::new(Torrent {
-            info_hash,
-            magnet_uri,
-            directory,
-            operations: tokio::sync::Mutex::new(()),
-            state: Mutex::new(TorrentState {
-                id: id.clone(),
-                desired: desired_state,
-                storage_mode,
-                metadata,
-                failure: None,
-                engine_error_logged: false,
-                live: None,
-                restart: None,
-                retrieval: None,
-                downloaded_before: 0,
-            }),
-        });
-        {
-            let mut torrents = self.lock_torrents();
-            if torrents.contains_key(id) {
-                return Err(EngineError::DuplicateTorrent);
-            }
-            torrents.insert(id.clone(), Arc::clone(&torrent));
+        if running.preloads.has_demand(id) {
+            return true;
         }
+        self.torrent(id).is_ok_and(|t| {
+            t.state()
+                .live
+                .as_ref()
+                .is_some_and(|live| live.scheduler.has_playback_readers().unwrap_or(true))
+        })
+    }
+
+    fn last_demand_end(&self, id: &TorrentId) -> Option<tokio::time::Instant> {
+        self.torrent(id)
+            .ok()?
+            .state()
+            .live
+            .as_ref()?
+            .scheduler
+            .last_demand_end()
+    }
+
+    async fn release_memory(&self, id: &TorrentId) -> Result<(), EngineError> {
+        let running = self.running()?;
+        let torrent = self.torrent(id)?;
         let _operations = torrent.operations.lock().await;
-        match source {
-            Source::Metainfo(bytes) => {
-                match self
-                    .add_to_session(
-                        &running,
-                        &torrent,
-                        AddTorrent::from_bytes(bytes.clone()),
-                        desired_state,
-                        initial,
-                    )
-                    .await
-                {
-                    Ok(live) => torrent.state().publish_live(live, &running),
-                    Err(failure) => {
-                        self.lock_torrents().remove(id);
-                        return Err(failure.into_engine_error());
-                    }
-                }
+        if !Arc::ptr_eq(&self.torrent(id)?, &torrent) || self.has_demand(id) {
+            return Err(EngineError::NotStarted);
+        }
+        {
+            let mut state = torrent.state();
+            if state.storage_mode != StorageMode::Memory
+                || (state.desired != DesiredState::Paused
+                    && (state.failure.is_some() || Self::engine_failure(&mut state).is_some()))
+            {
+                return Err(EngineError::NotStarted);
             }
-            Source::MagnetUri(_) => {
-                if desired_state == DesiredState::Started {
-                    self.spawn_retrieval(&torrent);
-                }
+            let live = state.live.as_ref().ok_or(EngineError::NotStarted)?;
+            if live.scheduler.readers().map_err(internal)? != 0 {
+                return Err(EngineError::NotStarted);
+            }
+            // Readers of statistics take this same lock. No later sample can
+            // become visible between capture and publication of the snapshot.
+            let snapshot = state.statistics()?;
+            let cached = live.cached.as_ref().ok_or(EngineError::NotStarted)?;
+            let deferred = Deferred {
+                _layout: running
+                    .cache
+                    .reserve_layout(cached.layout.lengths.default_piece_length())
+                    .map_err(internal)?,
+                piece_count: cached.layout.lengths.total_pieces(),
+            };
+            live.scheduler.close().map_err(internal)?;
+            let live = state.live.take().ok_or(EngineError::NotStarted)?;
+            state.handoff = Some(snapshot);
+            state.deferred = Some(deferred);
+            state.pending_removal = Some(PendingRemoval {
+                handle: live.handle,
+                cached: live.cached,
+            });
+        }
+        self.lock_torrents().registered.remove(id);
+        self.finish_memory_removal(&running, &torrent).await
+    }
+
+    fn memory_cleanup_pending(&self, id: &TorrentId) -> bool {
+        self.torrent(id)
+            .is_ok_and(|t| t.state().pending_removal.is_some())
+    }
+
+    async fn reconcile_memory(&self, id: &TorrentId) -> Result<(), EngineError> {
+        let running = self.running()?;
+        let torrent = self.torrent(id)?;
+        let _operations = torrent.operations.lock().await;
+        if !Arc::ptr_eq(&self.torrent(id)?, &torrent) {
+            return Err(EngineError::UnknownTorrent);
+        }
+        self.finish_memory_removal(&running, &torrent).await
+    }
+
+    async fn activate_memory(
+        &self,
+        id: &TorrentId,
+        bytes: Vec<u8>,
+        desired: DesiredState,
+    ) -> Result<(), EngineError> {
+        let running = self.running()?;
+        let torrent = self.torrent(id)?;
+        let _operations = torrent.operations.lock().await;
+        if !Arc::ptr_eq(&self.torrent(id)?, &torrent) {
+            return Err(EngineError::UnknownTorrent);
+        }
+        // Only an explicit staged resume may reconcile a failed entry.
+        if desired == DesiredState::Started && torrent.state().pending_removal.is_some() {
+            return Err(EngineError::NotStarted);
+        }
+        self.finish_memory_removal(&running, &torrent).await?;
+        {
+            let state = torrent.state();
+            if state.deferred.is_none() {
+                return Ok(());
+            }
+            if state.storage_mode != StorageMode::Memory || state.failure.is_some() {
+                return Err(EngineError::NotStarted);
             }
         }
+        if inspect::metainfo(&bytes)?.info_hash != torrent.info_hash {
+            return Err(EngineError::MetadataMismatch);
+        }
+        if Self::registration(&running, &torrent).is_some() {
+            return Err(EngineError::DuplicateTorrent);
+        }
+        let live = match self
+            .add_to_session(
+                &running,
+                &torrent,
+                AddTorrent::from_bytes(bytes),
+                desired,
+                None,
+            )
+            .await
+        {
+            Ok(live) => live,
+            Err(failure) => {
+                // An add can fail after librqbit has published its handle.
+                // Keep the constraint and settle that handle before a retry.
+                if let Some(handle) = Self::registration(&running, &torrent) {
+                    torrent.state().pending_removal = Some(PendingRemoval {
+                        handle,
+                        cached: None,
+                    });
+                    self.finish_memory_removal(&running, &torrent).await?;
+                }
+                return Err(failure.into_engine_error());
+            }
+        };
+        let mut state = torrent.state();
+        state.publish_live(live, &running);
+        state.desired = desired;
+        state.deferred = None;
+        drop(state);
+        self.lock_torrents().registered.insert(id.clone());
         Ok(())
+    }
+
+    fn reserve_preload(
+        &self,
+        id: &TorrentId,
+        file: FileIndex,
+        preload: &PreloadId,
+    ) -> Result<impl Send, EngineError> {
+        self.running()?.preloads.reserve(id, file, preload)
     }
 
     async fn check_storage_mode(
@@ -2068,19 +2623,29 @@ impl Engine for LibrqbitEngine {
                 return Ok(());
             }
             if state.live.is_none() {
+                if state.deferred.is_some() {
+                    return Err(EngineError::NotStarted);
+                }
                 // Metadata retrieval adds it in the new storage mode.
                 state.storage_mode = storage_mode;
                 return Ok(());
             }
-            (state.live.take(), state.metadata.clone())
+            let metadata = state
+                .metadata
+                .clone()
+                .ok_or_else(|| internal(anyhow::anyhow!("a live torrent has no metadata")))?;
+            // Keep statistics visible until the replacement or rollback settles.
+            let snapshot = state.statistics()?;
+            let live = state.live.take().ok_or(EngineError::NotStarted)?;
+            state.handoff = Some(snapshot);
+            (live, metadata)
         };
-        let (Some(live), Some(metadata)) = (live, metadata) else {
-            return Err(internal(anyhow::anyhow!("a live torrent has no metadata")));
-        };
-        match storage_mode {
+        let result = match storage_mode {
             StorageMode::Disk => self.move_to_disk(&running, &torrent, live, &metadata).await,
             StorageMode::Memory => self.move_to_memory(&running, &torrent, live).await,
-        }
+        };
+        torrent.state().handoff = None;
+        result
     }
 
     async fn supply_metadata(&self, id: &TorrentId, metainfo: &[u8]) -> Result<(), EngineError> {
@@ -2137,6 +2702,10 @@ impl Engine for LibrqbitEngine {
         let running = self.running()?;
         let torrent = self.torrent(id)?;
         let _operations = torrent.operations.lock().await;
+        if torrent.state().deferred.is_some() {
+            torrent.state().desired = desired_state;
+            return Ok(());
+        }
         let previous = torrent.state().desired;
         if previous == desired_state {
             return Ok(());
@@ -2151,7 +2720,7 @@ impl Engine for LibrqbitEngine {
                     // when librqbit stops it.
                     let failed = Self::engine_failure(&mut state).is_some();
                     state.live.as_ref().map(|live| {
-                        let generation = live.handle.live();
+                        let totals = generation_totals(&live.handle);
                         let mut closed = live.scheduler.close();
                         if !failed && let Some(cached) = &live.cached {
                             closed = closed.and(cached.set_started(false).map_err(Into::into));
@@ -2159,21 +2728,31 @@ impl Engine for LibrqbitEngine {
                         (
                             live.handle.clone(),
                             closed,
-                            generation,
+                            totals,
                             failed,
                             live.files.is_some(),
                         )
                     })
                 };
-                if let Some((handle, started, generation, failed, uses_disk)) = handle {
+                if let Some((handle, started, totals, failed, uses_disk)) = handle {
                     started.map_err(internal)?;
+                    let _snapshot = {
+                        let mut state = torrent.state();
+                        state.handoff = Some(state.statistics()?);
+                        TransferSnapshot(&torrent)
+                    };
                     // A reported disk failure can precede the engine pause.
                     // Ignore a pause error once a storage or engine failure
                     // has been recorded.
-                    if (!failed || uses_disk)
-                        && !handle.is_paused()
+                    if failed && !uses_disk {
+                        // The failed generation still belongs to this registration
+                        // until restart, a storage change or removal detaches it.
+                        return Ok(());
+                    }
+                    if !handle.is_paused()
                         && matches!(handle.stats().state, TorrentStatsState::Live)
-                        && let Err(error) = {
+                    {
+                        let result = {
                             let session = running.session.clone();
                             let runtime = tokio::runtime::Handle::current();
                             tokio::task::spawn_blocking(move || {
@@ -2181,14 +2760,18 @@ impl Engine for LibrqbitEngine {
                             })
                             .await
                             .map_err(internal)?
+                        };
+                        match result {
+                            Ok(()) => {
+                                #[cfg(test)]
+                                self.hold_after_pause().await;
+                                torrent.state().finish_generation(totals());
+                            }
+                            Err(error) if Self::engine_failure(&mut torrent.state()).is_none() => {
+                                return Err(internal(error));
+                            }
+                            Err(_) => {}
                         }
-                        && Self::engine_failure(&mut torrent.state()).is_none()
-                    {
-                        return Err(internal(error));
-                    }
-                    if let Some(generation) = generation {
-                        torrent.state().downloaded_before +=
-                            generation.stats_snapshot().fetched_bytes;
                     }
                 }
             }
@@ -2216,6 +2799,14 @@ impl Engine for LibrqbitEngine {
                 if let Some((handle, started)) = live {
                     started.map_err(internal)?;
                     running.session.unpause(&handle).await.map_err(internal)?;
+                    if let Some(cached) = torrent
+                        .state()
+                        .live
+                        .as_ref()
+                        .and_then(|live| live.cached.as_ref())
+                    {
+                        cached.track_downloads(&handle);
+                    }
                 }
                 {
                     let mut state = torrent.state();
@@ -2297,7 +2888,7 @@ impl Engine for LibrqbitEngine {
     }
 
     async fn remove_all(&self, keep: &HashSet<TorrentId>) -> Result<(), EngineError> {
-        let ids: Vec<TorrentId> = self.lock_torrents().keys().cloned().collect();
+        let ids: Vec<TorrentId> = self.lock_torrents().all.keys().cloned().collect();
         for id in ids {
             match self.remove_keeping(&id, keep.contains(&id)).await {
                 Ok(()) | Err(EngineError::UnknownTorrent) => {}
@@ -2361,55 +2952,18 @@ impl Engine for LibrqbitEngine {
         file: FileIndex,
         range: ByteRange,
     ) -> Result<RangeReader, EngineError> {
-        self.running()?;
-        let torrent = self.torrent(id)?;
-        let (handle, scheduler) = {
-            let mut state = torrent.state();
-            let metadata = state
-                .metadata
-                .clone()
-                .ok_or(EngineError::MetadataUnavailable)?;
-            if state.desired != DesiredState::Started
-                || state.failure.is_some()
-                || Self::engine_failure(&mut state).is_some()
-            {
-                return Err(EngineError::NotStarted);
-            }
-            let size_bytes = metadata
-                .files
-                .get(file.0)
-                .ok_or(EngineError::UnknownFile)?
-                .size_bytes;
-            if range.end() > size_bytes {
-                return Err(EngineError::RangeOutOfBounds);
-            }
-            let live = state.live.as_ref().ok_or(EngineError::NotStarted)?;
-            (live.handle.clone(), live.scheduler.clone())
-        };
-        // A torrent without streams may have lost its peers, and librqbit
-        // would reconnect them only after a backoff; this stream needs data
-        // now.
-        handle.reconnect_peers();
-        let mut reader = match scheduler.take_idle(file.0, range.start()) {
-            Some(reader) => reader,
-            None => scheduler
-                .open(&handle, file.0)
-                .await
-                .map_err(|error| match error {
-                    OpenError::Closed => EngineError::NotStarted,
-                    OpenError::Engine(error) => internal(error),
-                })?,
-        };
-        reader
-            .seek(SeekFrom::Start(range.start()))
+        self.reader(id, file, range, false).await
+    }
+
+    async fn open_internal_reader(
+        &self,
+        id: &TorrentId,
+        file: FileIndex,
+        range: ByteRange,
+    ) -> Result<RangeReader, EngineError> {
+        self.reader(id, file, range, true)
             .await
-            .map_err(internal)?;
-        Ok(RangeReader::new(
-            reader,
-            range.len_bytes(),
-            self.tunables().piece_wait,
-            self.piece_waits.clone(),
-        ))
+            .map(RangeReader::close_on_drop)
     }
 
     async fn create_preload(
@@ -2505,32 +3059,7 @@ impl Engine for LibrqbitEngine {
         self.running()?;
         let torrent = self.torrent(id)?;
         let state = torrent.state();
-        let mut statistics = TorrentStatistics {
-            downloaded_bytes: state.downloaded_before,
-            ..TorrentStatistics::default()
-        };
-        if let Some(live) = &state.live {
-            let stats = live.handle.stats();
-            if stats.total_bytes > 0 && state.metadata.is_some() {
-                statistics.completion_ratio =
-                    Ratio::new(stats.progress_bytes as f64 / stats.total_bytes as f64);
-            }
-            if let Some(live_stats) = stats.live {
-                statistics.downloaded_bytes += live_stats.snapshot.fetched_bytes;
-                statistics.download_rate_bytes_per_second = live_stats.download_speed.as_bytes();
-                statistics.peer_count = u64::from(live_stats.snapshot.peer_stats.live);
-            }
-            if state.metadata.is_some()
-                && let Some(layout) = live.scheduler.layout()
-            {
-                statistics.pieces = piece_map(&live.handle, &layout);
-                statistics.readers = live
-                    .scheduler
-                    .reader_statistics(&layout)
-                    .map_err(internal)?;
-            }
-        }
-        Ok(statistics)
+        state.statistics()
     }
 
     async fn cache_statistics(&self) -> Result<CacheStatistics, EngineError> {
@@ -2645,6 +3174,244 @@ mod tests {
     use crate::test_support::Seeder;
 
     #[tokio::test]
+    async fn storage_swaps_preserve_downloads_during_and_after_rollback() -> anyhow::Result<()> {
+        check_storage_swap_downloads(false).await?;
+        check_storage_swap_downloads(true).await
+    }
+
+    #[tokio::test]
+    async fn pausing_keeps_downloads_visible_until_accounted() -> anyhow::Result<()> {
+        let (engine, id, _directory, before) = downloaded_torrent().await?;
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        *engine.pause_completed.lock().unwrap() = Some(entered);
+        let mut pause = pin!(engine.set_desired_state(&id, DesiredState::Paused));
+        let resume = tokio::select! {
+            sender = wait => sender?,
+            result = &mut pause => anyhow::bail!("pause not reached: {result:?}"),
+        };
+        let during = engine.torrent_statistics(&id).await?.downloaded_bytes;
+        resume.send(()).unwrap();
+        pause.await?;
+        let paused = engine.torrent_statistics(&id).await?.downloaded_bytes;
+        engine.shutdown().await?;
+        assert_eq!([during, paused], [before; 2]);
+        Ok(())
+    }
+
+    async fn downloaded_torrent()
+    -> anyhow::Result<(Arc<LibrqbitEngine>, TorrentId, tempfile::TempDir, u64)> {
+        let directory = tempfile::tempdir()?;
+        let spec = catalog::single_small();
+        let bytes = spec.metainfo().bytes;
+        let seeder = Seeder::start(&spec, &bytes).await?;
+        let mut config = EngineConfig::new(
+            directory.path().to_owned(),
+            NetworkConfig::isolated(vec![seeder.addr]),
+        );
+        config.idle_reader_timeout = Duration::ZERO;
+        let engine = LibrqbitEngine::new(config);
+        engine.start().await?;
+        let id = TorrentId::from_random_bytes([79; 16]);
+        engine
+            .add(&id, &Source::Metainfo(bytes.clone()), DesiredState::Started)
+            .await?;
+        engine.release_memory(&id).await?;
+        engine
+            .activate_memory(&id, bytes, DesiredState::Started)
+            .await?;
+        let mut reader = engine
+            .open_reader(
+                &id,
+                FileIndex(0),
+                ByteRange::new(0, spec.total_size_bytes()).unwrap(),
+            )
+            .await?;
+        let mut payload = Vec::new();
+        tokio::time::timeout(Duration::from_secs(8), reader.read_to_end(&mut payload)).await??;
+        drop(reader);
+        seeder.stop().await;
+        let before = engine.torrent_statistics(&id).await?.downloaded_bytes;
+        assert!(before > 0);
+        Ok((engine, id, directory, before))
+    }
+
+    async fn check_storage_swap_downloads(rollback: bool) -> anyhow::Result<()> {
+        let (engine, id, _directory, before) = downloaded_torrent().await?;
+        if rollback {
+            let (entered, wait) = tokio::sync::oneshot::channel();
+            *engine.fail_disk_add.lock().unwrap() = Some(entered);
+            let mut transition = pin!(engine.change_storage_mode(&id, StorageMode::Disk));
+            let resume = tokio::select! {
+                sender = wait => sender?,
+                result = &mut transition => anyhow::bail!("disk add not reached: {result:?}"),
+            };
+            let during = engine.torrent_statistics(&id).await?.downloaded_bytes;
+            resume.send(()).unwrap();
+            assert!(matches!(
+                transition.await,
+                Err(EngineError::TransitionFailed { .. })
+            ));
+            let rolled_back = engine.torrent_statistics(&id).await?.downloaded_bytes;
+            assert_eq!([during, rolled_back], [before; 2]);
+        }
+        engine.change_storage_mode(&id, StorageMode::Disk).await?;
+        let disk = engine.torrent_statistics(&id).await?.downloaded_bytes;
+        engine.change_storage_mode(&id, StorageMode::Memory).await?;
+        let memory = engine.torrent_statistics(&id).await?.downloaded_bytes;
+        engine.shutdown().await?;
+        assert_eq!([disk, memory], [before; 2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_disk_add_keeps_memory_rollback_possible_during_cache_shrink()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let engine = LibrqbitEngine::new(EngineConfig::new(
+            directory.path().to_owned(),
+            NetworkConfig::isolated(Vec::new()),
+        ));
+        engine.start().await?;
+        let id = TorrentId::from_random_bytes([78; 16]);
+        let spec = catalog::single_small();
+        let bytes = spec.metainfo().bytes;
+        engine
+            .add(&id, &Source::Metainfo(bytes.clone()), DesiredState::Started)
+            .await?;
+        engine.release_memory(&id).await?;
+        engine
+            .activate_memory(&id, bytes, DesiredState::Paused)
+            .await?;
+        let cache = engine.running()?.cache.clone();
+        let smaller = u64::from(spec.piece_length) - 1;
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        *engine.fail_disk_add.lock().unwrap() = Some(entered);
+        let mut transition = pin!(engine.change_storage_mode(&id, StorageMode::Disk));
+        let resume = tokio::select! {
+            sender = wait => sender?,
+            result = &mut transition => anyhow::bail!("disk add not reached: {result:?}"),
+        };
+        let shrink = cache.set_capacity(smaller);
+        resume.send(()).unwrap();
+        assert!(matches!(
+            transition.await,
+            Err(EngineError::TransitionFailed { .. })
+        ));
+        assert!(matches!(
+            shrink,
+            Err(CacheError::CapacityBelowPieceLength { .. })
+        ));
+        assert!(engine.status(&id).await?.failure.is_none());
+        engine.set_desired_state(&id, DesiredState::Started).await?;
+        engine.change_storage_mode(&id, StorageMode::Disk).await?;
+        cache.set_capacity(smaller)?;
+        engine.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_release_and_orphaned_activation_recover_without_duplicate_handles()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let directory = tempfile::tempdir()?;
+        let engine = LibrqbitEngine::new(EngineConfig::new(
+            directory.path().to_owned(),
+            NetworkConfig::isolated(Vec::new()),
+        ));
+        engine.start().await?;
+        let id = TorrentId::from_random_bytes([77; 16]);
+        let bytes = catalog::single_small().metainfo().bytes;
+        engine
+            .add(&id, &Source::Metainfo(bytes.clone()), DesiredState::Started)
+            .await?;
+        engine.fail_memory_removal.store(true, Relaxed);
+        assert!(engine.release_memory(&id).await.is_err());
+        assert!(engine.memory_cleanup_pending(&id));
+        assert!(engine.status(&id).await?.failure.is_some());
+        assert!(
+            engine
+                .activate_memory(&id, bytes.clone(), DesiredState::Started)
+                .await
+                .is_err()
+        );
+        engine.fail_memory_removal.store(false, Relaxed);
+        engine.reconcile_memory(&id).await?;
+        assert!(engine.status(&id).await?.failure.is_none());
+        assert!(engine.is_deferred(&id));
+        engine.fail_initialization.store(true, Relaxed);
+        engine.fail_memory_removal.store(true, Relaxed);
+        assert!(
+            engine
+                .activate_memory(&id, bytes.clone(), DesiredState::Started)
+                .await
+                .is_err()
+        );
+        assert!(engine.memory_cleanup_pending(&id));
+        engine.set_desired_state(&id, DesiredState::Paused).await?;
+        engine.fail_memory_removal.store(false, Relaxed);
+        engine.fail_initialization.store(false, Relaxed);
+        engine
+            .activate_memory(&id, bytes, DesiredState::Paused)
+            .await?;
+        engine.set_desired_state(&id, DesiredState::Started).await?;
+        assert!(engine.status(&id).await?.failure.is_none());
+        assert!(!engine.memory_cleanup_pending(&id));
+        assert!(!engine.is_deferred(&id));
+        engine.release_memory(&id).await?;
+        engine.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_torrents_do_not_exhaust_peer_diagnostics() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let engine = LibrqbitEngine::new(EngineConfig::new(
+            directory.path().to_owned(),
+            NetworkConfig::isolated(Vec::new()),
+        ));
+        engine.start().await?;
+        let mut spec = catalog::multi_boundary();
+        spec.layout = torrplay_fixtures::Layout::SingleFile { size_bytes: 128 };
+        for index in 0..129 {
+            spec.torrent_name = format!("sample-{index}.bin");
+            engine
+                .defer_memory(
+                    &TorrentId::from_random_bytes([index; 16]),
+                    &Source::Metainfo(spec.metainfo().bytes),
+                )
+                .await?;
+        }
+        let id = TorrentId::from_random_bytes([200; 16]);
+        let bytes = catalog::single_small().metainfo().bytes;
+        engine
+            .add(&id, &Source::Metainfo(bytes.clone()), DesiredState::Started)
+            .await?;
+        let active = engine.diagnostic_peer_tables().unwrap();
+        engine.release_memory(&id).await?;
+        let idle = engine.diagnostic_peer_tables().unwrap();
+        engine
+            .activate_memory(&id, bytes, DesiredState::Started)
+            .await?;
+        let awake = engine.diagnostic_peer_tables().unwrap();
+        engine.remove(&id).await?;
+        let deleted = engine.diagnostic_peer_tables().unwrap();
+        engine.shutdown().await?;
+        for sample in [active, awake] {
+            assert_eq!(
+                (sample.registered, sample.rows.len(), sample.truncated),
+                (1, 1, false)
+            );
+        }
+        for sample in [idle, deleted] {
+            assert_eq!(
+                (sample.registered, sample.rows.len(), sample.truncated),
+                (0, 0, false)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn paused_torrents_do_not_truncate_peer_diagnostics() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let engine = LibrqbitEngine::new(EngineConfig::new(
@@ -2735,7 +3502,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_resume_bitfield_write_failure_stops_playback_and_can_recover_in_memory()
+    async fn disk_failure_keeps_downloads_visible_stops_playback_and_allows_memory_recovery()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let mut config = EngineConfig::new(
@@ -2765,6 +3532,8 @@ mod tests {
         let mut reader = engine
             .open_reader(&id, FileIndex(0), ByteRange::new(0, 1).unwrap())
             .await?;
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        *engine.pause_completed.lock().unwrap() = Some(entered);
         let seeder = Seeder::start_with_peers(
             &spec,
             &spec.metainfo().bytes,
@@ -2775,15 +3544,16 @@ mod tests {
         let mut bytes = Vec::new();
         let read =
             tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut bytes)).await;
-        let paused = tokio::time::timeout(Duration::from_secs(5), async {
-            while !handle.is_paused() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
+        let resume = tokio::time::timeout(Duration::from_secs(5), wait).await??;
+        let during = engine.torrent_statistics(&id).await?.downloaded_bytes;
+        resume.send(()).unwrap();
+        let torrent = engine.torrent(&id)?;
+        drop(tokio::time::timeout(Duration::from_secs(5), torrent.operations.lock()).await?);
+        let after = engine.torrent_statistics(&id).await?.downloaded_bytes;
+        let paused = handle.is_paused();
         let status = engine.status(&id).await?;
         let progress = handle.stats().progress_bytes;
-        let recovered = if paused.is_ok() {
+        let recovered = if paused {
             match engine.change_storage_mode(&id, StorageMode::Memory).await {
                 Ok(()) => engine
                     .open_reader(&id, FileIndex(0), ByteRange::new(0, 1).unwrap())
@@ -2799,7 +3569,9 @@ mod tests {
 
         assert_eq!(read?.unwrap_err().kind(), ErrorKind::ConnectionAborted);
         assert!(bytes.is_empty());
-        paused?;
+        assert!(paused);
+        assert!(during > 0);
+        assert!(after >= during);
         assert!(status.failure.is_some());
         assert_eq!(progress, 0);
         recovered?;

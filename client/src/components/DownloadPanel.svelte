@@ -65,7 +65,7 @@ SPDX-License-Identifier: MIT
   });
   const speedLabel = $derived.by(() => {
     if (state === "paused") return t().download.paused;
-    if (state === "in_grace") return t().states.in_grace;
+    if (state === "in_grace" || state === "idle") return t().states[state];
     if (state === "failed") return "—";
     return t().common.rate(formatBytes(rate));
   });

@@ -286,6 +286,11 @@ of each.
   retrieval and download status. It may lag or differ from the desired
   state.
 
+**Idle torrent**
+: A started, persisted memory torrent with saved metadata and no live
+  engine registration. Playback or an admitted preload wakes it. It has
+  no removal deadline.
+
 **Grace**
 : In the [temporary-torrent lifecycle](adr/0017-player-choice.md#temporary-torrent-grace),
   a configurable period measured from the start of idle pause for a
