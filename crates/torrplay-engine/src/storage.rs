@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::Context;
@@ -73,6 +73,8 @@ struct Unattached {
 #[derive(Default)]
 struct Health {
     failed: AtomicBool,
+    fetched: Mutex<Option<Box<dyn Fn() -> u64 + Send + Sync>>>,
+    failed_downloads: AtomicU64,
     // Makes every later write fail, for tests of storage failure.
     #[cfg(feature = "faults")]
     fail_writes: AtomicBool,
@@ -226,6 +228,32 @@ impl CachedTorrent {
     /// returns how many the engine marked missing.
     pub fn evict(&self, pieces: &[u32]) -> anyhow::Result<usize> {
         self.engine.invalidate(pieces, None)
+    }
+
+    // librqbit discards its live counters after a fatal write. Read the
+    // generation's atomics before returning that error, without locking the
+    // parent handle or keeping its peer session alive.
+    pub(crate) fn track_downloads(&self, handle: &ManagedTorrent) {
+        if let Some(live) = handle.live() {
+            let weak = Arc::downgrade(&live);
+            *self
+                .health
+                .fetched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move || {
+                weak.upgrade()
+                    .map_or(0, |live| live.stats_snapshot().fetched_bytes)
+            }));
+        }
+    }
+
+    // A peer can still deliver a block between the failed write and
+    // librqbit stopping the live generation. Preserve any later observation.
+    pub(crate) fn failed_downloads(&self, observed: u64) -> u64 {
+        self.health
+            .failed_downloads
+            .fetch_max(observed, Ordering::AcqRel)
+            .max(observed)
     }
 
     /// Whether the torrent's storage failed a write, which fails the torrent.
@@ -384,9 +412,19 @@ impl TorrentPieces {
 impl TorrentPieces {
     /// Records a failed write, reporting the torrent the first time.
     fn failed(&self) {
-        if !self.health.failed.swap(true, Ordering::AcqRel)
-            && let Some(failures) = &self.failures
+        let first = !self.health.failed.swap(true, Ordering::AcqRel);
+        if let Some(fetched) = self
+            .health
+            .fetched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
         {
+            self.health
+                .failed_downloads
+                .fetch_max(fetched(), Ordering::Release);
+        }
+        if first && let Some(failures) = &self.failures {
             // A closed channel means the engine is stopping.
             let _ = failures.send(self.key);
         }

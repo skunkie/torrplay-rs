@@ -303,7 +303,7 @@ async function checkPlayable(
   ]);
   if (
     configuration.desired_state !== "started" ||
-    (torrent.observed_state !== "downloading" && torrent.observed_state !== "in_grace")
+    !["downloading", "idle", "in_grace"].includes(torrent.observed_state)
   ) {
     throw new Error("The torrent does not admit playback");
   }

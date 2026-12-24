@@ -220,7 +220,16 @@ impl Entry {
         }
     }
 
+    fn record_demand_end(&self, now: Instant) {
+        if self.is_active()
+            && let Some(scheduler) = self.scheduler.upgrade()
+        {
+            scheduler.record_demand_end(now);
+        }
+    }
+
     fn end(&mut self, state: PreloadState, failure: Option<&str>, now: Instant) {
+        self.record_demand_end(now);
         self.observation_revision += 1;
         self.status.state = state;
         self.status.ended_at = Some(SystemTime::now());
@@ -231,7 +240,22 @@ impl Entry {
     }
 }
 
+pub(crate) struct Reservation {
+    owner: Arc<Preloads>,
+    id: PreloadId,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.owner
+            .lock()
+            .pending
+            .retain(|(id, _, _)| id != &self.id);
+    }
+}
+
 struct State {
+    pending: Vec<(PreloadId, TorrentId, FileIndex)>,
     entries: Vec<Entry>,
     piece_wait: Duration,
 }
@@ -245,7 +269,49 @@ pub struct Preloads {
     changed: Arc<Notify>,
 }
 
+impl State {
+    fn check_limit(&self, torrent: &TorrentId, file: FileIndex) -> Result<(), EngineError> {
+        let active = self
+            .entries
+            .iter()
+            .filter(|e| e.is_active())
+            .map(|e| (&e.torrent, e.status.file));
+        let pending = self.pending.iter().map(|(_, t, f)| (t, *f));
+        let (of_file, total) = active
+            .chain(pending)
+            .fold((0, 0), |(of_file, total), (t, f)| {
+                (of_file + usize::from(t == torrent && f == file), total + 1)
+            });
+        if of_file >= preload::PER_FILE_LIMIT || total >= preload::TOTAL_LIMIT {
+            return Err(EngineError::TooManyPreloads);
+        }
+        Ok(())
+    }
+}
+
 impl Preloads {
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        torrent: &TorrentId,
+        file: FileIndex,
+        id: &PreloadId,
+    ) -> Result<Reservation, EngineError> {
+        let mut state = self.lock();
+        state.check_limit(torrent, file)?;
+        state.pending.push((id.clone(), torrent.clone(), file));
+        Ok(Reservation {
+            owner: self.clone(),
+            id: id.clone(),
+        })
+    }
+
+    pub(crate) fn has_demand(&self, torrent: &TorrentId) -> bool {
+        self.lock()
+            .entries
+            .iter()
+            .any(|e| e.torrent == *torrent && e.is_active())
+    }
+
     /// Creates the preloads of an engine whose readers share `playback`'s
     /// readahead budget, failing stalled preloads after `piece_wait`.
     pub fn new(playback: &Arc<Playback>, piece_wait: Duration) -> Arc<Self> {
@@ -253,6 +319,7 @@ impl Preloads {
             playback: playback.clone(),
             plan_publication: Mutex::new(()),
             state: Mutex::new(State {
+                pending: Vec::new(),
                 entries: Vec::new(),
                 piece_wait,
             }),
@@ -359,14 +426,11 @@ impl Preloads {
             .sum();
         let status = {
             let mut state = self.lock();
-            let active = state.entries.iter().filter(|entry| entry.is_active());
-            let (of_file, total) = active.fold((0, 0), |(of_file, total), entry| {
-                let same = entry.torrent == *torrent && entry.status.file == file;
-                (of_file + usize::from(same), total + 1)
-            });
-            if of_file >= preload::PER_FILE_LIMIT || total >= preload::TOTAL_LIMIT {
-                return Err(EngineError::TooManyPreloads);
-            }
+            // Consume the provisional slot under the same lock as insertion.
+            state
+                .pending
+                .retain(|(key, t, f)| key != &id || t != torrent || *f != file);
+            state.check_limit(torrent, file)?;
             let now = Instant::now();
             let created_at = SystemTime::now();
             let status = PreloadStatus {
@@ -458,14 +522,16 @@ impl Preloads {
     ) -> Result<(), EngineError> {
         {
             let mut state = self.lock();
-            let before = state.entries.len();
-            state.entries.retain(|entry| {
-                !(entry.torrent == *torrent && entry.status.file == file && entry.status.id == *id)
-            });
-            if state.entries.len() == before {
-                return Err(EngineError::UnknownPreload);
-            }
-            self.admit(&mut state, Instant::now());
+            let index = state
+                .entries
+                .iter()
+                .position(|entry| {
+                    entry.torrent == *torrent && entry.status.file == file && entry.status.id == *id
+                })
+                .ok_or(EngineError::UnknownPreload)?;
+            let now = Instant::now();
+            state.entries.remove(index).record_demand_end(now);
+            self.admit(&mut state, now);
         }
         self.reschedule(None);
         Ok(())

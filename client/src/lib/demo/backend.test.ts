@@ -65,6 +65,63 @@ async function playFirstFile(backend: Backend, torrent: string): Promise<() => v
 }
 
 describe("the library", () => {
+  it("keeps an idle memory title available and wakes it for playback and preloads", async () => {
+    const { backend, advance } = start();
+    const { id } = await backend.createTorrent(
+      { magnetUri: MAGNET },
+      { retention: "persisted", storageMode: "memory" },
+    );
+    advance(3000);
+    const [file] = await backend.listFiles(id);
+    advance(1_800_000);
+    expect((await torrentOf(backend, id)).observed_state).toBe("idle");
+    const stop = await playFirstFile(backend, id);
+    expect((await torrentOf(backend, id)).observed_state).toBe("downloading");
+    stop();
+    advance(1_800_000);
+    expect((await torrentOf(backend, id)).observed_state).toBe("idle");
+    if (!file) throw new Error("missing file");
+    await backend.createPreload(id, file.id, undefined);
+    expect((await torrentOf(backend, id)).observed_state).toBe("downloading");
+  });
+  it("keeps configuration and library validators on a repeated pause after idle release", async () => {
+    const { backend, advance } = start();
+    const { id } = await backend.createTorrent(
+      { magnetUri: MAGNET },
+      { retention: "persisted", storageMode: "memory" },
+    );
+    advance(3000);
+    await backend.listFiles(id);
+    advance(1_800_000);
+    expect((await torrentOf(backend, id)).observed_state).toBe("idle");
+    const pause = { desired_state: "paused" } as const;
+    await backend.updateConfiguration(id, pause, (await backend.getConfiguration(id)).etag);
+    const paused = await backend.getConfiguration(id);
+    const listing = await backend.listTorrents({}, {});
+    if (listing.unchanged || !listing.etag) throw new Error("missing listing");
+    await backend.updateConfiguration(id, pause, paused.etag);
+    expect((await backend.getConfiguration(id)).etag).toBe(paused.etag);
+    expect((await backend.listTorrents({}, { etag: listing.etag })).unchanged).toBe(true);
+  });
+
+  it("applies the saved torrent timeout to existing inactivity", async () => {
+    const { backend, advance } = start();
+    const initial = await backend.getSettings();
+    await backend.updateSettings({ memory_torrent_idle_seconds: 0 }, initial.etag);
+    const { id } = await backend.createTorrent(
+      { magnetUri: MAGNET },
+      { retention: "persisted", storageMode: "memory" },
+    );
+    advance(3000);
+    await backend.listFiles(id);
+    advance(1_800_000);
+    expect((await torrentOf(backend, id)).observed_state).toBe("downloading");
+    await backend.updateSettings(
+      { memory_torrent_idle_seconds: 65 },
+      (await backend.getSettings()).etag,
+    );
+    expect((await torrentOf(backend, id)).observed_state).toBe("idle");
+  });
   it("lists persisted torrents, newest first, and not temporary ones", async () => {
     const { backend } = start();
     const { id } = await backend.createTorrent({ magnetUri: MAGNET }, { retention: "temporary" });
@@ -123,10 +180,21 @@ describe("the library", () => {
     ]);
   });
 
+  it("keeps the temporary deadline when resumed without playback", async () => {
+    const { backend, advance } = start();
+    const initial = await backend.getConfiguration(TEMPORARY);
+    await backend.updateConfiguration(TEMPORARY, { desired_state: "paused" }, initial.etag);
+    advance(590_000);
+    const paused = await backend.getConfiguration(TEMPORARY);
+    await backend.updateConfiguration(TEMPORARY, { desired_state: "started" }, paused.etag);
+    advance(10_000);
+    expect((await torrentOf(backend, TEMPORARY)).observed_state).toBe("in_grace");
+  });
+
   it("expires an idle temporary torrent without invalidating the persisted listing", async () => {
     const { backend, advance } = start();
     const { etag } = await backend.getSettings();
-    await backend.updateSettings({ temporary_idle_seconds: 60 }, etag);
+    await backend.updateSettings({ temporary_idle_seconds: 60, temporary_grace_seconds: 60 }, etag);
     const query = { retention: "temporary" } as const;
     const temporary = await backend.listTorrents(query, {});
     const persisted = await backend.listTorrents({}, {});
@@ -729,7 +797,7 @@ describe("a download", () => {
 
     await changeTorrent(backend, id, { storage_mode: "memory" });
     expect(await backend.getTorrentStatistics(id)).toMatchObject({
-      uploaded_bytes: 0,
+      uploaded_bytes: disk.uploaded_bytes,
       upload_rate_bytes_per_second: 0,
     });
     expect((await backend.getStatistics()).uploaded_bytes).toBe(system.uploaded_bytes);
@@ -920,6 +988,24 @@ describe("a download", () => {
 });
 
 describe("a preload", () => {
+  it("starts a full idle interval when the last active preload is canceled", async () => {
+    const { backend, advance } = start();
+    const { id } = await backend.createTorrent(
+      { magnetUri: MAGNET },
+      { retention: "persisted", storageMode: "memory" },
+    );
+    advance(3000);
+    const [file] = await backend.listFiles(id);
+    if (!file) throw new Error("missing file");
+    const preload = await backend.createPreload(id, file.id, undefined);
+    advance(90_000);
+    await backend.deletePreload(id, file.id, preload.id);
+    advance(1_799_999);
+    expect((await torrentOf(backend, id)).observed_state).toBe("downloading");
+    advance(1);
+    expect((await torrentOf(backend, id)).observed_state).toBe("idle");
+  });
+
   it("is immediately ready for a fully downloaded file", async () => {
     const { backend } = start();
     const [video] = await backend.listFiles(GLASS_HARBOR);
@@ -1835,6 +1921,36 @@ describe("progress and up next", () => {
     const page = await backend.listUpNext(profileId, {});
     return page.unchanged ? [] : page.data.items;
   }
+
+  it("refreshes Up Next when only conditional polling observes idle expiry", async () => {
+    const { backend, advance } = start();
+    const { id } = await backend.createTorrent(
+      { magnetUri: MAGNET },
+      { retention: "persisted", storageMode: "memory" },
+    );
+    advance(3000);
+    const [file] = await backend.listFiles(id);
+    if (!file) throw new Error("the saved torrent has no files");
+    await backend.setProgress(FIRST_PROFILE, id, file.id, {
+      position_seconds: 15,
+      duration_seconds: 30,
+      viewed: false,
+    });
+    const first = await backend.listUpNext(FIRST_PROFILE, {});
+    if (first.unchanged || !first.etag) throw new Error("missing initial listing");
+    expect(first.data.items.find((item) => item.torrent.id === id)?.torrent.observed_state).toBe(
+      "downloading",
+    );
+    advance(1_800_000);
+    const next = await backend.listUpNext(FIRST_PROFILE, { etag: first.etag });
+    if (next.unchanged || !next.etag) throw new Error("stale Up Next listing");
+    expect(next.data.items.find((item) => item.torrent.id === id)?.torrent.observed_state).toBe(
+      "idle",
+    );
+    expect(await backend.listUpNext(FIRST_PROFILE, { etag: next.etag })).toEqual({
+      unchanged: true,
+    });
+  });
 
   it("resumes a temporary torrent re-added after expiry until its progress expires", async () => {
     const { backend, advance } = start();

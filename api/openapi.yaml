@@ -743,8 +743,13 @@ paths:
         configuration and ETag are kept in memory and discarded with the
         torrent. Once the server begins storing the change, it can finish even
         if the client disconnects. Pausing closes the torrent's peer connections
-        and cancels its streams. Pausing and then starting retries a torrent
-        that failed at runtime. If the engine could not open a stored torrent,
+        and cancels its streams. Pausing an idle torrent does not contact
+        peers. Repeating started leaves an idle torrent idle. Resuming a
+        paused torrent activates it. Pausing and then starting retries a torrent
+        that failed at runtime. After a permanent metainfo rejection during
+        activation, a disk switch returns lifecycle-conflict until recovery.
+        A paused torrent can resume and switch to disk in the same patch.
+        If the engine could not open a stored torrent during restore,
         changing desired_state or storage_mode returns lifecycle-conflict
         with one exception. When disk space was insufficient, a patch setting
         storage_mode to memory opens the torrent in memory and applies any
@@ -1247,7 +1252,12 @@ paths:
         resumes the same registration if desired_state is started. HEAD,
         conditional hits, and requests rejected before a resume attempt leave
         it idle. If the server cannot confirm a safe resume, it uses
-        ordinary removal.
+        ordinary removal. An idle persisted torrent wakes only for a GET
+        that opens a reader. A full GET of an empty file returns 200
+        with Content-Length 0 without opening a reader. A transient
+        activation failure returns 503 and preserves the record. Missing,
+        invalid, mismatched or unsupported saved metainfo returns 409
+        lifecycle-conflict and marks the torrent failed until recovery.
       tags: [Files]
       security:
         - {}
@@ -1481,7 +1491,10 @@ paths:
         memory storage, the preload holds pins on them. docs/lifecycle.md
         describes what a preload covers, how it queues, pins, and ranks
         against readers, and when it expires or fails. The desired state
-        must be started. A valid request resumes a torrent in grace.
+        must be started. Reserve preload capacity before waking an idle
+        torrent or resuming one in grace. A transient activation failure
+        returns 503. Permanently invalid or missing saved metainfo returns
+        409 lifecycle-conflict and marks the torrent failed until recovery.
       tags: [Preloads]
       requestBody:
         description: >-
@@ -3236,6 +3249,7 @@ paths:
                       downloading: 2
                       paused: 1
                       in_grace: 0
+                      idle: 0
                       failed: 0
                     active_reader_count: 1
                     idle_reader_count: 1
@@ -3387,6 +3401,7 @@ paths:
                     drain_period_seconds: 10
                     peer_limit: 50
                     cache_capacity_bytes: 268435456
+                    memory_torrent_idle_seconds: 1800
                     temporary_idle_seconds: 600
                     temporary_grace_seconds: 1800
                     temporary_torrent_limit: 16
@@ -3410,6 +3425,7 @@ paths:
                     drain_period_seconds: 10
                     peer_limit: 50
                     cache_capacity_bytes: 268435456
+                    memory_torrent_idle_seconds: 1800
                     temporary_idle_seconds: 600
                     temporary_grace_seconds: 1800
                     temporary_torrent_limit: 16
@@ -3488,6 +3504,7 @@ paths:
                     drain_period_seconds: 10
                     peer_limit: 50
                     cache_capacity_bytes: 268435456
+                    memory_torrent_idle_seconds: 1800
                     temporary_idle_seconds: 600
                     temporary_grace_seconds: 1800
                     temporary_torrent_limit: 16
@@ -5477,8 +5494,12 @@ components:
       description: >-
         The torrent's current state. In grace, a temporary torrent keeps its
         metadata and URLs while its engine registration is paused and its
-        pieces are evicted. Clients must handle values added later.
-      enum: [retrieving_metadata, downloading, paused, in_grace, failed]
+        pieces are evicted. An idle torrent is a started, persisted memory
+        torrent with saved metadata. Its engine registration is deferred
+        on restore or released after memory_torrent_idle_seconds without demand. Its
+        library record and URLs remain available indefinitely. Clients
+        must handle values added later.
+      enum: [retrieving_metadata, downloading, paused, in_grace, idle, failed]
       examples: [downloading]
 
     TorrentCreation:
@@ -6285,7 +6306,7 @@ components:
         The application's settings. Each value is the one set, or its default
         while it is unset. Command-line options may override some of them for
         one run, which overrides lists.
-      required: [piece_wait_seconds, idle_reader_timeout_seconds, idle_reader_limit_per_torrent, idle_reader_limit, drain_period_seconds, peer_limit, cache_capacity_bytes, temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit, temporary_progress_seconds, background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, additional_trackers, log_level, overrides, links]
+      required: [piece_wait_seconds, idle_reader_timeout_seconds, idle_reader_limit_per_torrent, idle_reader_limit, drain_period_seconds, peer_limit, cache_capacity_bytes, memory_torrent_idle_seconds, temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit, temporary_progress_seconds, background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, additional_trackers, log_level, overrides, links]
       properties:
         piece_wait_seconds:
           type: integer
@@ -6361,8 +6382,9 @@ components:
           description: >-
             The capacity of the global piece cache that every torrent in
             memory storage mode shares. The readahead budget is half of it. It
-            must be at least the piece length of every memory torrent
-            registered in the cache.
+            must cover the largest piece length of any memory torrent,
+            including pending registrations, idle torrents and layouts
+            reserved for rollback during a storage change.
             Applies at once. Growing it admits the pieces waiting for room.
             Shrinking it evicts verified, unpinned pieces and releases idle
             readers when nothing else can be evicted. Cache usage can remain
@@ -6370,6 +6392,18 @@ components:
             are in progress, or active readers pin their current pieces. No new
             piece is admitted while usage exceeds capacity.
           examples: [268435456]
+        memory_torrent_idle_seconds:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 86400
+          default: 1800
+          description: >-
+            Seconds without readers or active preloads before releasing a saved
+            memory torrent's peer session and cached pieces. The next sweep
+            counts existing inactivity. Zero disables automatic release.
+            Restore still defers registration until demand.
+          examples: [1800, 0]
         temporary_idle_seconds:
           type: integer
           format: int32
@@ -6588,6 +6622,13 @@ components:
           maximum: 68719476736
           description: The new value, or null for the default, 268435456.
           examples: [268435456, null]
+        memory_torrent_idle_seconds:
+          type: [integer, 'null']
+          format: int32
+          minimum: 0
+          maximum: 86400
+          description: Seconds before idle release, zero to disable, or null to reset to 1800.
+          examples: [1800, 0, null]
         temporary_idle_seconds:
           type: [integer, 'null']
           format: int32
@@ -6740,6 +6781,13 @@ components:
               maximum: 68719476736
               examples: [268435456]
               description: The cache_capacity_bytes value set explicitly, as Settings names it.
+            memory_torrent_idle_seconds:
+              type: integer
+              format: int32
+              minimum: 0
+              maximum: 86400
+              examples: [1800, 0]
+              description: The memory_torrent_idle_seconds value set explicitly.
             temporary_idle_seconds:
               type: integer
               format: int32
@@ -7544,15 +7592,20 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Bytes downloaded from peers since the torrent was created.
+          description: >-
+            Bytes downloaded from peers in this process for this library entry.
+            The count survives pause, idle release, reactivation and storage
+            changes. Restarting the server or restoring a backup resets it.
           examples: [536870912]
         uploaded_bytes:
           type: integer
           format: int64
           minimum: 0
           description: >-
-            Bytes uploaded to peers since the torrent was created. Always 0 in
-            memory storage mode, which does not upload.
+            Bytes uploaded to peers in this process for this library entry.
+            Only disk storage uploads. The count survives pause, idle release,
+            reactivation and storage changes. Restarting the server or restoring
+            a backup resets it.
           examples: [0]
         download_rate_bytes_per_second:
           type: integer
@@ -7584,10 +7637,11 @@ components:
         pieces:
           type: [object, 'null']
           description: >-
-            Which of the torrent's pieces are held, or null while the engine
-            cannot tell: before metadata is available, during the torrent's
-            first check or a storage mode transition's swap, and while it has
-            failed. Its bitfields follow the order of the BEP 3 bitfield message,
+            Which pieces are held, or null when unknown, for example before
+            metadata is available or during the first check. During a storage
+            swap or release, statistics retain the last snapshot until the
+            handoff settles. An idle torrent retains the piece count and has
+            all bits clear. The bitfields follow the BEP 3 bitfield message,
             the high bit of the first byte being piece 0, and are written in
             lowercase hexadecimal, rounded up to whole bytes with the spare low
             bits 0. In memory storage, an evicted piece counts as not held.
@@ -7762,6 +7816,7 @@ components:
               downloading: 2
               paused: 1
               in_grace: 0
+              idle: 0
               failed: 0
         active_reader_count:
           type: integer

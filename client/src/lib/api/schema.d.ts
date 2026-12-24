@@ -207,7 +207,7 @@ export interface paths {
         head?: never;
         /**
          * Change a torrent's configuration
-         * @description Applies a JSON merge patch to the configuration. The request must carry If-Match with the configuration's current ETag. If the resulting torrent is persisted, the change is stored before this returns, and the configuration and its ETag survive restarts. A temporary torrent's configuration and ETag are kept in memory and discarded with the torrent. Once the server begins storing the change, it can finish even if the client disconnects. Pausing closes the torrent's peer connections and cancels its streams. Pausing and then starting retries a torrent that failed at runtime. If the engine could not open a stored torrent, changing desired_state or storage_mode returns lifecycle-conflict with one exception. When disk space was insufficient, a patch setting storage_mode to memory opens the torrent in memory and applies any accompanying changes before returning. Other storage mode changes start a transition shown by the torrent's storage_transition. Streams continue after a successful transition or rollback. If adding the replacement fails and rollback also fails, the torrent fails and its streams are canceled. For a reported transition failure, the torrent resource's storage_failure gives the target and cause. TorrPlay attempts to revert the configured storage_mode, with a new ETag when that write succeeds. Changing storage_mode during a transition is lifecycle-conflict. The library members, title through genres, need no engine and change only the configuration and the torrent's representation; docs/lifecycle.md describes how they are normalized.
+         * @description Applies a JSON merge patch to the configuration. The request must carry If-Match with the configuration's current ETag. If the resulting torrent is persisted, the change is stored before this returns, and the configuration and its ETag survive restarts. A temporary torrent's configuration and ETag are kept in memory and discarded with the torrent. Once the server begins storing the change, it can finish even if the client disconnects. Pausing closes the torrent's peer connections and cancels its streams. Pausing an idle torrent does not contact peers. Repeating started leaves an idle torrent idle. Resuming a paused torrent activates it. Pausing and then starting retries a torrent that failed at runtime. After a permanent metainfo rejection during activation, a disk switch returns lifecycle-conflict until recovery. A paused torrent can resume and switch to disk in the same patch. If the engine could not open a stored torrent during restore, changing desired_state or storage_mode returns lifecycle-conflict with one exception. When disk space was insufficient, a patch setting storage_mode to memory opens the torrent in memory and applies any accompanying changes before returning. Other storage mode changes start a transition shown by the torrent's storage_transition. Streams continue after a successful transition or rollback. If adding the replacement fails and rollback also fails, the torrent fails and its streams are canceled. For a reported transition failure, the torrent resource's storage_failure gives the target and cause. TorrPlay attempts to revert the configured storage_mode, with a new ETag when that write succeeds. Changing storage_mode during a transition is lifecycle-conflict. The library members, title through genres, need no engine and change only the configuration and the torrent's representation; docs/lifecycle.md describes how they are normalized.
          */
         patch: operations["updateTorrentConfiguration"];
         trace?: never;
@@ -357,7 +357,7 @@ export interface paths {
         };
         /**
          * Stream a file's content
-         * @description Streams a file's bytes, whole or as a single byte range. Audio, video, raster image, and WebVTT files are served inline with their own media type; every other file is served as application/octet-stream for download. A Range header with more than one range is ignored. The request is a lifecycle-conflict while metadata is unavailable or the torrent is paused or failed. In grace, a GET that would open a reader resumes the same registration if desired_state is started. HEAD, conditional hits, and requests rejected before a resume attempt leave it idle. If the server cannot confirm a safe resume, it uses ordinary removal.
+         * @description Streams a file's bytes, whole or as a single byte range. Audio, video, raster image, and WebVTT files are served inline with their own media type; every other file is served as application/octet-stream for download. A Range header with more than one range is ignored. The request is a lifecycle-conflict while metadata is unavailable or the torrent is paused or failed. In grace, a GET that would open a reader resumes the same registration if desired_state is started. HEAD, conditional hits, and requests rejected before a resume attempt leave it idle. If the server cannot confirm a safe resume, it uses ordinary removal. An idle persisted torrent wakes only for a GET that opens a reader. A full GET of an empty file returns 200 with Content-Length 0 without opening a reader. A transient activation failure returns 503 and preserves the record. Missing, invalid, mismatched or unsupported saved metainfo returns 409 lifecycle-conflict and marks the torrent failed until recovery.
          */
         get: operations["getTorrentFileContent"];
         put?: never;
@@ -398,7 +398,7 @@ export interface paths {
         put?: never;
         /**
          * Preload part of a file
-         * @description Creates a preload of the file, which fetches its head and tail, or with offset_bytes its first and last pieces and a window around that offset, before playback starts. An admitted preload can be returned as ready immediately if all its pieces are already verified and, in memory storage, the preload holds pins on them. docs/lifecycle.md describes what a preload covers, how it queues, pins, and ranks against readers, and when it expires or fails. The desired state must be started. A valid request resumes a torrent in grace.
+         * @description Creates a preload of the file, which fetches its head and tail, or with offset_bytes its first and last pieces and a window around that offset, before playback starts. An admitted preload can be returned as ready immediately if all its pieces are already verified and, in memory storage, the preload holds pins on them. docs/lifecycle.md describes what a preload covers, how it queues, pins, and ranks against readers, and when it expires or fails. The desired state must be started. Reserve preload capacity before waking an idle torrent or resuming one in grace. A transient activation failure returns 503. Permanently invalid or missing saved metainfo returns 409 lifecycle-conflict and marks the torrent failed until recovery.
          */
         post: operations["createFilePreload"];
         delete?: never;
@@ -1414,11 +1414,11 @@ export interface components {
          */
         DesiredState: "started" | "paused";
         /**
-         * @description The torrent's current state. In grace, a temporary torrent keeps its metadata and URLs while its engine registration is paused and its pieces are evicted. Clients must handle values added later.
+         * @description The torrent's current state. In grace, a temporary torrent keeps its metadata and URLs while its engine registration is paused and its pieces are evicted. An idle torrent is a started, persisted memory torrent with saved metadata. Its engine registration is deferred on restore or released after memory_torrent_idle_seconds without demand. Its library record and URLs remain available indefinitely. Clients must handle values added later.
          * @example downloading
          * @enum {string}
          */
-        ObservedState: "retrieving_metadata" | "downloading" | "paused" | "in_grace" | "failed";
+        ObservedState: "retrieving_metadata" | "downloading" | "paused" | "in_grace" | "idle" | "failed";
         /** @description The input that creates a torrent from a magnet URI. */
         TorrentCreation: {
             /**
@@ -2023,11 +2023,19 @@ export interface components {
             peer_limit: number;
             /**
              * Format: int64
-             * @description The capacity of the global piece cache that every torrent in memory storage mode shares. The readahead budget is half of it. It must be at least the piece length of every memory torrent registered in the cache. Applies at once. Growing it admits the pieces waiting for room. Shrinking it evicts verified, unpinned pieces and releases idle readers when nothing else can be evicted. Cache usage can remain above the new capacity while buffers await teardown, partial pieces are in progress, or active readers pin their current pieces. No new piece is admitted while usage exceeds capacity.
+             * @description The capacity of the global piece cache that every torrent in memory storage mode shares. The readahead budget is half of it. It must cover the largest piece length of any memory torrent, including pending registrations, idle torrents and layouts reserved for rollback during a storage change. Applies at once. Growing it admits the pieces waiting for room. Shrinking it evicts verified, unpinned pieces and releases idle readers when nothing else can be evicted. Cache usage can remain above the new capacity while buffers await teardown, partial pieces are in progress, or active readers pin their current pieces. No new piece is admitted while usage exceeds capacity.
              * @default 268435456
              * @example 268435456
              */
             cache_capacity_bytes: number;
+            /**
+             * Format: int32
+             * @description Seconds without readers or active preloads before releasing a saved memory torrent's peer session and cached pieces. The next sweep counts existing inactivity. Zero disables automatic release. Restore still defers registration until demand.
+             * @default 1800
+             * @example 1800
+             * @example 0
+             */
+            memory_torrent_idle_seconds: number;
             /**
              * Format: int32
              * @description How long a temporary torrent may go unwatched before grace or idle removal: with no response streaming its content, counted from its last stream's end, its last preload's creation, or its own creation. Applies at once, to the time each torrent has already gone unwatched.
@@ -2176,6 +2184,14 @@ export interface components {
              * @example null
              */
             cache_capacity_bytes?: number | null;
+            /**
+             * Format: int32
+             * @description Seconds before idle release, zero to disable, or null to reset to 1800.
+             * @example 1800
+             * @example 0
+             * @example null
+             */
+            memory_torrent_idle_seconds?: number | null;
             /**
              * Format: int32
              * @description The new value, or null for the default, 600.
@@ -2393,6 +2409,13 @@ export interface components {
                  * @example 268435456
                  */
                 cache_capacity_bytes?: number;
+                /**
+                 * Format: int32
+                 * @description The memory_torrent_idle_seconds value set explicitly.
+                 * @example 1800
+                 * @example 0
+                 */
+                memory_torrent_idle_seconds?: number;
                 /**
                  * Format: int32
                  * @description The temporary_idle_seconds value set explicitly, as Settings names it.
@@ -2996,13 +3019,13 @@ export interface components {
         TorrentStatistics: {
             /**
              * Format: int64
-             * @description Bytes downloaded from peers since the torrent was created.
+             * @description Bytes downloaded from peers in this process for this library entry. The count survives pause, idle release, reactivation and storage changes. Restarting the server or restoring a backup resets it.
              * @example 536870912
              */
             downloaded_bytes: number;
             /**
              * Format: int64
-             * @description Bytes uploaded to peers since the torrent was created. Always 0 in memory storage mode, which does not upload.
+             * @description Bytes uploaded to peers in this process for this library entry. Only disk storage uploads. The count survives pause, idle release, reactivation and storage changes. Restarting the server or restoring a backup resets it.
              * @example 0
              */
             uploaded_bytes: number;
@@ -3030,7 +3053,7 @@ export interface components {
              * @example 0.5
              */
             completion_ratio: number | null;
-            /** @description Which of the torrent's pieces are held, or null while the engine cannot tell: before metadata is available, during the torrent's first check or a storage mode transition's swap, and while it has failed. Its bitfields follow the order of the BEP 3 bitfield message, the high bit of the first byte being piece 0, and are written in lowercase hexadecimal, rounded up to whole bytes with the spare low bits 0. In memory storage, an evicted piece counts as not held. */
+            /** @description Which pieces are held, or null when unknown, for example before metadata is available or during the first check. During a storage swap or release, statistics retain the last snapshot until the handoff settles. An idle torrent retains the piece count and has all bits clear. The bitfields follow the BEP 3 bitfield message, the high bit of the first byte being piece 0, and are written in lowercase hexadecimal, rounded up to whole bytes with the spare low bits 0. In memory storage, an evicted piece counts as not held. */
             pieces: {
                 /**
                  * Format: int64
@@ -3154,6 +3177,7 @@ export interface components {
              *       "downloading": 2,
              *       "paused": 1,
              *       "in_grace": 0,
+             *       "idle": 0,
              *       "failed": 0
              *     }
              */

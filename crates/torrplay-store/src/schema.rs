@@ -26,7 +26,7 @@ use crate::images::{self, Images};
 use crate::{StoreError, StoredTorrent};
 
 /// The schema version this build creates and opens.
-pub(crate) const VERSION: i32 = 22;
+pub(crate) const VERSION: i32 = 23;
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// The schema at each version, applied in order to reach the next one.
@@ -303,6 +303,7 @@ const MIGRATIONS: [&str; VERSION as usize] = [
     // Version 21: the configured list of extra tracker announce URLs.
     "ALTER TABLE settings ADD COLUMN additional_trackers TEXT NOT NULL DEFAULT '[]';",
     MIGRATE_FROM_21,
+    "ALTER TABLE settings ADD COLUMN memory_torrent_idle_seconds INTEGER CHECK (memory_torrent_idle_seconds BETWEEN 0 AND 86400);",
 ];
 
 const MIGRATE_FROM_21: &str = "
@@ -629,7 +630,7 @@ fn validate_layout(connection: &Connection, version: i32) -> Result<(), StoreErr
     if rows.next()?.is_some() {
         return Err(mismatch());
     }
-    if version == VERSION
+    if version >= 22
         && !connection.query_row(
             "SELECT count(*) = 1 AND id = 1 AND typeof(epoch) = 'blob' AND length(epoch) = 16
          FROM progress_revision_epoch",
@@ -909,7 +910,7 @@ pub(crate) fn settings(connection: &Connection) -> Result<Stored, StoreError> {
         .query_row(
             "SELECT version, piece_wait_seconds, idle_reader_timeout_seconds, idle_reader_limit_per_torrent,
                     idle_reader_limit, drain_period_seconds, peer_limit, cache_capacity_bytes,
-                    temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit, temporary_progress_seconds,
+                    memory_torrent_idle_seconds, temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit, temporary_progress_seconds,
                     background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, log_level, additional_trackers
              FROM settings WHERE id = 1",
             [],
@@ -989,6 +990,7 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
         explicit.drain_period_seconds,
         explicit.peer_limit,
         explicit.cache_capacity_bytes,
+        explicit.memory_torrent_idle_seconds,
         explicit.temporary_idle_seconds,
         explicit.temporary_grace_seconds,
         explicit.temporary_torrent_limit,
@@ -1007,6 +1009,7 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
         drain,
         peers,
         capacity,
+        memory_torrent_idle,
         temporary_idle,
         temporary_grace,
         temporary_limit,
@@ -1016,11 +1019,11 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
         "INSERT INTO settings (id, version, piece_wait_seconds, idle_reader_timeout_seconds,
                                idle_reader_limit_per_torrent, idle_reader_limit,
                                drain_period_seconds, peer_limit, cache_capacity_bytes,
-                               temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit,
+                               memory_torrent_idle_seconds, temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit,
                                temporary_progress_seconds,
                                background_downloads_enabled, dlna_enabled, dlna_name,
                                dht_enabled, log_level, additional_trackers)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT (id) DO UPDATE SET
              version = excluded.version,
              piece_wait_seconds = excluded.piece_wait_seconds,
@@ -1030,6 +1033,7 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
              drain_period_seconds = excluded.drain_period_seconds,
              peer_limit = excluded.peer_limit,
              cache_capacity_bytes = excluded.cache_capacity_bytes,
+             memory_torrent_idle_seconds = excluded.memory_torrent_idle_seconds,
              temporary_idle_seconds = excluded.temporary_idle_seconds,
              temporary_grace_seconds = excluded.temporary_grace_seconds,
              temporary_torrent_limit = excluded.temporary_torrent_limit,
@@ -1049,6 +1053,7 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
             drain,
             peers,
             capacity,
+            memory_torrent_idle,
             temporary_idle,
             temporary_grace,
             temporary_limit,
@@ -1095,8 +1100,9 @@ mod tests {
             .execute_batch(include_str!("schema20.sql"))
             .unwrap();
         let migration = connection.transaction().unwrap();
-        migration.execute_batch(MIGRATIONS[20]).unwrap();
-        migration.execute_batch(MIGRATE_FROM_21).unwrap();
+        for sql in &MIGRATIONS[GRACE_VERSION as usize..] {
+            migration.execute_batch(sql).unwrap();
+        }
         migration
             .execute_batch("DROP INDEX progress_revisions_touched_at_ns_idx")
             .unwrap();

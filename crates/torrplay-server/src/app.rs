@@ -54,6 +54,10 @@ pub(crate) fn lifecycle_busy() -> Problem {
     Problem::engine_unavailable("The torrent lifecycle operation is still settling.", None)
 }
 
+mod idle;
+#[cfg(test)]
+mod idle_preload_tests;
+
 type GraceTask = JoinHandle<Result<(), EngineError>>;
 
 struct Cleanup {
@@ -87,6 +91,9 @@ pub struct App<E> {
     backup_writes: tokio::sync::Mutex<()>,
     restore_gate: Arc<RwLock<()>>,
     restore_generation: AtomicU64,
+    // Subscribers own internal reads, never a restore lock. The writer
+    // cancels and drains them before replacing the library.
+    cancel_indexes: watch::Sender<()>,
     restore_restart_required: AtomicBool,
     torrent_lanes: Lanes<TorrentId>,
     pub(crate) add_lanes: Lanes<InfoHashV1>,
@@ -97,6 +104,7 @@ pub struct App<E> {
     data_free_bytes: Mutex<Option<FreeBytes>>,
     body_timeout: Duration,
     observations: Mutex<Observations>,
+    idle: idle::Admission,
     /// The stored settings, changed under the write lane after the store.
     settings: Mutex<StoredSettings>,
     /// Set until [`App::restore`] has registered the stored torrents.
@@ -150,26 +158,77 @@ pub struct MediaServerSetting {
 /// unavailable.
 #[derive(Default)]
 struct Observations {
+    cursor: u64,
     /// Memory registrations awaiting removal after an uncommitted switch.
     pending_rollbacks: HashSet<TorrentId>,
     torrents: HashMap<TorrentId, Observation>,
     cache_statistics: CacheStatistics,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct Observation {
+    idle_since: Option<tokio::time::Instant>,
+    // A previous metadata failure can remain visible through a transient
+    // resume error. Waiters need the outcome of the attempt they joined.
+    activation_failure: Option<(u64, crate::problem::ProblemType)>,
+    index_claim: Arc<()>,
+    staging: std::sync::Weak<()>,
+    rollback: Option<DesiredState>,
+    metadata_poll: MetadataBackoff,
+    metadata_write: MetadataBackoff,
+    writing_metainfo: std::sync::Weak<()>,
     /// The failure the engine last reported.
     engine_failure: Option<Failure>,
     /// Why retrieved metadata cannot be served. Pausing and starting the
     /// torrent clears it.
     metadata_failure: Option<Failure>,
-    /// The desired state failed to apply after a promotion was committed.
-    promotion_failure: Option<Failure>,
+    /// The engine could not apply the committed desired state.
+    desired_state_failure: Option<Failure>,
     /// The target of the storage mode transition in progress.
     transition: Option<StorageMode>,
     /// The target of the last failed transition and why it failed, until
     /// the next change of storage mode.
     storage_failure: Option<(StorageMode, String)>,
+}
+
+// A read must not clone the index claim or participate in admission.
+#[derive(Default)]
+struct RegistrationView {
+    failure: Option<Failure>,
+    transition: Option<StorageMode>,
+    storage_failure: Option<(StorageMode, String)>,
+}
+
+#[derive(Debug, Default)]
+struct MetadataBackoff {
+    next: Option<tokio::time::Instant>,
+    retry_count: u32,
+}
+
+impl MetadataBackoff {
+    fn pending(&self, now: tokio::time::Instant) -> bool {
+        self.next.is_some_and(|due| due > now)
+    }
+
+    fn defer(&mut self, now: tokio::time::Instant) {
+        self.retry_count = (self.retry_count + 1).min(4);
+        self.next = Some(now + Duration::from_secs(5 << self.retry_count));
+    }
+}
+
+impl Observation {
+    fn view(&self) -> RegistrationView {
+        RegistrationView {
+            failure: self
+                .desired_state_failure
+                .as_ref()
+                .or(self.metadata_failure.as_ref())
+                .or(self.engine_failure.as_ref())
+                .cloned(),
+            transition: self.transition,
+            storage_failure: self.storage_failure.clone(),
+        }
+    }
 }
 
 /// A torrent as the API presents it: its record and its effective failure.
@@ -178,6 +237,7 @@ pub(crate) struct TorrentView {
     pub(crate) record: TorrentRecord,
     pub(crate) failure: Option<Failure>,
     pub(crate) in_grace: bool,
+    pub(crate) idle: bool,
     pub(crate) transition: Option<StorageMode>,
     pub(crate) storage_failure: Option<(StorageMode, String)>,
 }
@@ -186,6 +246,12 @@ impl TorrentView {
     pub(crate) fn observed_state(&self) -> ObservedState {
         if self.in_grace && self.failure.is_none() {
             return ObservedState::InGrace;
+        }
+        if self.idle
+            && self.failure.is_none()
+            && self.record.configuration.desired_state() == DesiredState::Started
+        {
+            return ObservedState::Idle;
         }
         ObservedState::derive(
             self.record.configuration.desired_state(),
@@ -206,6 +272,7 @@ impl<E: Engine> App<E> {
     pub fn with_registry(engine: Arc<E>, registry: Registry, store: Store) -> Self {
         Self {
             engine,
+            idle: idle::Admission::default(),
             registry,
             viewing: Viewing::default(),
             store,
@@ -213,6 +280,7 @@ impl<E: Engine> App<E> {
             backup_writes: tokio::sync::Mutex::new(()),
             restore_gate: Arc::default(),
             restore_generation: AtomicU64::new(0),
+            cancel_indexes: watch::Sender::new(()),
             restore_restart_required: AtomicBool::new(false),
             torrent_lanes: Lanes::default(),
             add_lanes: Lanes::default(),
@@ -405,16 +473,38 @@ impl<E: Engine> App<E> {
     /// [`spawn_inference`](Self::spawn_inference) starts calls it every 5
     /// seconds.
     pub async fn infer_progress(&self) {
-        let Ok(_gate) = self.lifecycle() else {
-            return;
+        let generation = self.restore_generation();
+        let pending_indexes = {
+            let Ok(_gate) = self.mutation(generation) else {
+                return;
+            };
+            self.inference.pending_indexes()
         };
-        for pending in self.inference.pending_indexes() {
-            if !self.temporaries.in_grace(&pending.key.0)
-                && let Ok(index) = self.read_seek_index(&pending).await
-            {
+        for pending in pending_indexes {
+            let (_claim, mut cancel) = {
+                let Ok(_gate) = self.mutation(generation) else {
+                    return;
+                };
+                let Some(claim) = self.claim_index(&pending.key.0) else {
+                    continue;
+                };
+                (claim, self.cancel_indexes.subscribe())
+            };
+            let result = tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                result = self.read_seek_index(&pending) => result,
+            };
+            let Ok(_gate) = self.mutation(generation) else {
+                return;
+            };
+            if let Ok(index) = result {
                 self.inference.publish_index(pending, index);
             }
         }
+        let Ok(_gate) = self.mutation(generation) else {
+            return;
+        };
         let Some(device) = self.viewing().ok().and_then(Viewing::device) else {
             return;
         };
@@ -449,8 +539,7 @@ impl<E: Engine> App<E> {
         if let Some(indexes) = &self.seek_indexes {
             return Ok(indexes(torrent, file));
         }
-        let mut source =
-            EngineSource::new(&*self.engine, torrent.clone(), pending.file, pending.size);
+        let mut source = EngineSource::new(&*self.engine, &self.inference, pending);
         let read = torrplay_media::read_index(&mut source, &pending.name);
         match tokio::time::timeout(INDEX_TIMEOUT, read).await {
             Ok(Ok(index)) => Ok(index),
@@ -674,7 +763,7 @@ impl<E: Engine> App<E> {
         gate: OwnedRwLockReadGuard<()>,
         validate: impl FnOnce() -> Result<(), Problem> + Send,
     ) -> Result<Playback<E>, Problem> {
-        let lane = self.torrent_lane(id).await?;
+        let (lane, slot) = self.activation_lane(id).await?;
         self.require_engine()?;
         let record = self
             .registry()?
@@ -683,7 +772,23 @@ impl<E: Engine> App<E> {
         if record.configuration.desired_state() == DesiredState::Paused {
             return Err(EngineError::NotStarted.into());
         }
+        if self.pending_stage_rollback(id).is_some() {
+            return Err(lifecycle_busy());
+        }
+        let deferred = self.engine.is_deferred(id);
+        if deferred
+            && (self.engine.memory_cleanup_pending(id)
+                || self.observe(record).await?.failure.is_some())
+        {
+            return Err(EngineError::NotStarted.into());
+        }
         validate()?;
+        let (gate, lane) = if deferred {
+            self.activate_claimed(id, DesiredState::Started, gate, lane, slot)
+                .await?
+        } else {
+            (gate, lane)
+        };
         let grace = self.temporaries.in_grace(id);
         let mut playback = Playback {
             app: Arc::clone(self),
@@ -708,6 +813,7 @@ impl<E: Engine> App<E> {
                 return Err(lifecycle_busy());
             }
         }
+        self.require_engine()?;
         Ok(playback)
     }
 
@@ -812,6 +918,7 @@ impl<E: Engine> App<E> {
     pub fn spawn_retention(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let app = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut idle_sweep = tokio::task::JoinSet::new();
             let mut interval = tokio::time::interval(RETENTION_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -823,6 +930,15 @@ impl<E: Engine> App<E> {
                     let pending = app.observations().pending_rollbacks.clone();
                     app.retry_memory_rollbacks(pending).await;
                     app.expire_temporaries().await;
+                    // A slow session removal must not delay temporary expiry.
+                    if let Some(Err(error)) = idle_sweep.try_join_next() {
+                        tracing::error!(%error, "idle sweep stopped");
+                    }
+                    if idle_sweep.is_empty() {
+                        idle_sweep.spawn(async move {
+                            app.release_idle(tokio::time::Instant::now()).await;
+                        });
+                    }
                 }
             }
         })
@@ -1126,6 +1242,7 @@ impl<E: Engine> App<E> {
                 Err(error) => return Err(error),
             };
             let desired_state = stored.configuration.desired_state();
+            let configured_storage = stored.configuration.storage_mode();
             let record = TorrentRecord {
                 id: stored.id.clone(),
                 info_hash: stored.info_hash,
@@ -1144,11 +1261,18 @@ impl<E: Engine> App<E> {
             if refusal.is_none() {
                 // The storage mode in effect: one that a crash kept a
                 // transition from reaching is not in effect yet.
-                match self
-                    .engine
-                    .add_in(&stored.id, &source, desired_state, stored.storage_mode)
-                    .await
+                let restored = if stored.storage_mode == StorageMode::Memory
+                    && configured_storage == StorageMode::Memory
+                    && desired_state == DesiredState::Started
+                    && stored.metainfo.is_some()
                 {
+                    self.engine.defer_memory(&stored.id, &source).await
+                } else {
+                    self.engine
+                        .add_in(&stored.id, &source, desired_state, stored.storage_mode)
+                        .await
+                };
+                match restored {
                     Ok(()) => {}
                     Err(EngineError::Rejected(rejection)) => refusal = Some(rejection.to_string()),
                     Err(error @ EngineError::InsufficientStorage { .. }) => {
@@ -1199,6 +1323,12 @@ impl<E: Engine> App<E> {
             tokio::time::timeout(LIFECYCLE_WAIT_MAX, self.restore_gate.clone().write_owned())
                 .await
                 .map_err(|_| lifecycle_busy())?;
+        // No new index can subscribe under the exclusive restore guard.
+        // An in-flight range must drop its reader before IDs can be reused.
+        self.cancel_indexes.send_replace(());
+        tokio::time::timeout(LIFECYCLE_WAIT_MAX, self.cancel_indexes.closed())
+            .await
+            .map_err(|_| lifecycle_busy())?;
         let _lane = self.write_lane().await;
         // Another restore, or shutdown, may have begun meanwhile.
         self.require_engine()?;
@@ -1328,6 +1458,7 @@ impl<E: Engine> App<E> {
     /// engine are the caller's.
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.cancel_indexes.send_replace(());
     }
 
     pub(crate) fn engine(&self) -> &E {
@@ -1461,7 +1592,17 @@ impl<E: Engine> App<E> {
     pub(crate) async fn observe(&self, record: TorrentRecord) -> Result<TorrentView, Problem> {
         let mut record = record;
         let generation = self.restore_generation.load(Ordering::SeqCst);
-        if !self.temporaries.in_grace(&record.id)
+        // Configuration staging is private. A cleanup failure belongs
+        // to the rejected transaction, not to the persisted torrent.
+        let (stage, rolling_back) = self
+            .observations()
+            .torrents
+            .get(&record.id)
+            .map(|o| (o.staging.clone(), o.rollback.is_some()))
+            .unwrap_or_default();
+        if !rolling_back
+            && stage.strong_count() == 0
+            && !self.temporaries.in_grace(&record.id)
             && self.lifecycle().is_ok()
             && !self.restoring.load(Ordering::SeqCst)
         {
@@ -1483,6 +1624,7 @@ impl<E: Engine> App<E> {
                         let mut metadata_failure = None;
                         if record.metadata.is_none()
                             && let Some(reported) = status.metadata
+                            && let Some(_claim) = self.claim_metadata_write(&record.id)
                         {
                             match Metadata::identify(&reported) {
                                 Ok(metadata) => {
@@ -1511,7 +1653,11 @@ impl<E: Engine> App<E> {
                         if self.registry.get(record.id.as_str()).is_some() {
                             let observation =
                                 observations.torrents.entry(record.id.clone()).or_default();
-                            observation.engine_failure = status.failure;
+                            // Discard a sample that crossed a staging boundary.
+                            if observation.staging.ptr_eq(&stage) && observation.rollback.is_none()
+                            {
+                                observation.engine_failure = status.failure;
+                            }
                             if metadata_failure.is_some() {
                                 observation.metadata_failure = metadata_failure;
                             }
@@ -1522,26 +1668,73 @@ impl<E: Engine> App<E> {
                 }
             }
         }
-        let observation = self
-            .observations()
-            .torrents
-            .get(&record.id)
-            .cloned()
-            .unwrap_or_default();
+        let (observation, idle) =
+            self.registration_view(&record.id, || self.engine.is_deferred(&record.id));
         let failure = record
             .restore_failure
             .as_ref()
             .map(|refusal| refusal.failure.clone())
-            .or(observation.promotion_failure)
-            .or(observation.metadata_failure)
-            .or(observation.engine_failure);
+            .or(observation.failure);
         Ok(TorrentView {
             in_grace: self.temporaries.in_grace(&record.id),
+            idle,
             record,
             failure,
             transition: observation.transition,
             storage_failure: observation.storage_failure,
         })
+    }
+
+    // A paused stage must never look like a live started registration.
+    // Keep the weak identity across the engine read so even a complete
+    // stage and rollback within that read invalidates the sample.
+    fn registration_view(
+        &self,
+        id: &TorrentId,
+        mut deferred: impl FnMut() -> bool,
+    ) -> (RegistrationView, bool) {
+        let mut stage = {
+            let observations = self.observations();
+            let entry = observations.torrents.get(id);
+            if let Some(o) = entry
+                && (o.rollback.is_some() || o.staging.strong_count() != 0)
+            {
+                return (o.view(), true);
+            }
+            entry.map(|o| o.staging.clone()).unwrap_or_default()
+        };
+        loop {
+            let idle = deferred();
+            let observations = self.observations();
+            let Some(entry) = observations.torrents.get(id) else {
+                return (RegistrationView::default(), idle);
+            };
+            if entry.rollback.is_some() || entry.staging.strong_count() != 0 {
+                return (entry.view(), true);
+            }
+            if entry.staging.ptr_eq(&stage) {
+                return (entry.view(), idle);
+            }
+            stage = entry.staging.clone();
+        }
+    }
+
+    // Claim before deriving file IDs and copying the metainfo. Cancellation
+    // releases the claim without holding the observations lock across I/O.
+    fn claim_metadata_write(&self, id: &TorrentId) -> Option<Arc<()>> {
+        let mut observations = self.observations();
+        if self.registry.get(id.as_str())?.metadata.is_some() {
+            return None;
+        }
+        let entry = observations.torrents.entry(id.clone()).or_default();
+        if entry.metadata_write.pending(tokio::time::Instant::now())
+            || entry.writing_metainfo.strong_count() != 0
+        {
+            return None;
+        }
+        let claim = Arc::new(());
+        entry.writing_metainfo = Arc::downgrade(&claim);
+        Some(claim)
     }
 
     /// Stores the torrent file of metadata the engine retrieved, then records
@@ -1574,28 +1767,36 @@ impl<E: Engine> App<E> {
         if !self.temporaries.record_metainfo(id, metainfo.clone())
             && let Err(error) = self.store.set_metainfo(id, metainfo).await
         {
+            if let Some(entry) = self.observations().torrents.get_mut(id) {
+                entry.metadata_write.defer(tokio::time::Instant::now());
+            }
             tracing::error!(%error, torrent_id = %id, "retrieved metadata could not be stored");
             return Ok(false);
         }
-        Ok(self
+        let saved = self
             .registry
             .record_metadata(id.as_str(), Arc::clone(metadata))
-            .unwrap_or(false))
+            .unwrap_or(false);
+        if saved {
+            self.reset_idle(id);
+        }
+        Ok(saved)
     }
 
-    /// Clears server-recorded failures after a successful restart.
+    /// Discards failures from the previous registration after a successful restart.
     pub(crate) fn clear_start_failure(&self, id: &TorrentId) {
         if let Some(observation) = self.observations().torrents.get_mut(id) {
+            observation.engine_failure = None;
             observation.metadata_failure = None;
-            observation.promotion_failure = None;
+            observation.desired_state_failure = None;
         }
     }
 
-    pub(crate) fn promotion_failed(&self, id: &TorrentId) -> bool {
+    pub(crate) fn desired_state_failed(&self, id: &TorrentId) -> bool {
         self.observations()
             .torrents
             .get(id)
-            .is_some_and(|observation| observation.promotion_failure.is_some())
+            .is_some_and(|observation| observation.desired_state_failure.is_some())
     }
 
     /// Whether torrent `id` has a storage mode transition in progress.
@@ -1615,7 +1816,7 @@ impl<E: Engine> App<E> {
         {
             let mut observations = self.observations();
             let observation = observations.torrents.entry(id.clone()).or_default();
-            if observation.promotion_failure.is_some() {
+            if observation.desired_state_failure.is_some() {
                 return;
             }
             observation.transition = Some(target);
@@ -1659,6 +1860,7 @@ impl<E: Engine> App<E> {
             };
             if let Some(observation) = app.observations().torrents.get_mut(&id) {
                 observation.transition = None;
+                observation.idle_since = Some(tokio::time::Instant::now());
                 observation.storage_failure = failure;
             }
         });
@@ -1684,7 +1886,7 @@ impl<E: Engine> App<E> {
         self.store.record_clean_shutdown().await
     }
 
-    pub(crate) async fn failed_promotion(
+    pub(crate) async fn record_desired_state_failure(
         &self,
         id: &TorrentId,
         target: Option<StorageMode>,
@@ -1693,16 +1895,16 @@ impl<E: Engine> App<E> {
         tracing::warn!(
             torrent_id = %id,
             error = %torrplay_core::redact::redact(&error.to_string()),
-            "a promoted torrent could not apply its desired state"
+            "a torrent could not apply its desired state"
         );
-        let detail = "The engine could not start the promoted torrent.".to_owned();
+        let detail = "The engine could not apply the requested torrent state.".to_owned();
         let _lane = self.write_lane().await;
         if target.is_some() {
             self.revert_storage_mode(id).await;
         }
         let mut observations = self.observations();
         let observation = observations.torrents.entry(id.clone()).or_default();
-        observation.promotion_failure = Some(Failure {
+        observation.desired_state_failure = Some(Failure {
             detail: detail.clone(),
         });
         observation.storage_failure = target.map(|target| (target, detail));
@@ -1779,6 +1981,7 @@ impl<E: Engine> Playback<E> {
     }
 
     fn admit(&mut self) {
+        self.app.reset_idle(&self.id);
         if self.grace {
             self.app.temporaries.set_grace(&self.id, None);
             self.grace = false;
@@ -1847,46 +2050,991 @@ mod tests {
     use super::*;
 
     async fn unopened_disk_torrent() -> (tempfile::TempDir, Arc<App<FakeEngine>>, TorrentId) {
+        restored_torrent(StorageMode::Disk).await
+    }
+
+    async fn restored_torrent(
+        mode: StorageMode,
+    ) -> (tempfile::TempDir, Arc<App<FakeEngine>>, TorrentId) {
+        restored_library(mode, None).await
+    }
+
+    async fn restored_library(
+        mode: StorageMode,
+        second: Option<TorrentId>,
+    ) -> (tempfile::TempDir, Arc<App<FakeEngine>>, TorrentId) {
         let directory = tempfile::tempdir().unwrap();
         let (store, _) = Store::open(directory.path()).unwrap();
         let engine = Arc::new(FakeEngine::with_catalog());
         engine.set_disk_free_bytes(1);
         let fixture = torrplay_fixtures::catalog::single_small().metainfo();
         let id = TorrentId::from_random_bytes([7; 16]);
-        let disk = torrplay_store::StoredTorrent {
+        let saved = torrplay_store::StoredTorrent {
             id: id.clone(),
             info_hash: InfoHashV1::from_bytes(fixture.info_hash),
             created_at: SystemTime::now(),
             configuration: torrplay_core::lifecycle::Configuration::new(DesiredState::Started)
-                .with_storage_mode(StorageMode::Disk),
-            storage_mode: StorageMode::Disk,
+                .with_storage_mode(mode),
+            storage_mode: mode,
             metainfo: Some(fixture.bytes),
             magnet_uri: None,
             poster: None,
         };
-        store.insert(disk.clone()).await.unwrap();
+        store.insert(saved.clone()).await.unwrap();
+        let mut records = vec![saved];
+        if let Some(other_id) = second {
+            let fixture = torrplay_fixtures::catalog::multi_boundary().metainfo();
+            let other = StoredTorrent {
+                id: other_id,
+                info_hash: InfoHashV1::from_bytes(fixture.info_hash),
+                metainfo: Some(fixture.bytes),
+                ..records[0].clone()
+            };
+            store.insert(other.clone()).await.unwrap();
+            records.push(other);
+        }
         let app = Arc::new(App::new(engine, store));
-        app.restore(vec![disk]).await.unwrap();
+        app.restore(records).await.unwrap();
         (directory, app, id)
+    }
+
+    #[tokio::test]
+    async fn blocked_index_does_not_exclude_restore() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        app.activate(&id, DesiredState::Started).await.unwrap();
+        let record = app.registry().unwrap().get(id.as_str()).unwrap();
+        let file = &record.metadata.as_ref().unwrap().files()[0];
+        let _view = app
+            .inference
+            .begin(
+                crate::inference::Owner::Device,
+                (id.clone(), file.id().clone()),
+                file.index(),
+                "River.mp4".into(),
+                file.size_bytes(),
+                0,
+                app.clock(),
+            )
+            .unwrap();
+        let (entered, release) = app.engine().hold_next_index();
+        let mut work = std::pin::pin!(app.infer_progress());
+        tokio::select! {
+            result = entered => result.unwrap(),
+            () = &mut work => panic!("the seek index was not read"),
+        }
+        let replacement = crate::backup::Restored {
+            torrents: vec![],
+            explicit: Default::default(),
+            profiles: vec![],
+            progress: vec![],
+            titles: vec![],
+            temporary_progress: vec![],
+            dismissals: vec![],
+        };
+        let restore = app.restore_backup(replacement, Box::new(|_| unreachable!()));
+        let (result, ()) = tokio::join!(restore, work);
+        result.unwrap();
+        assert!(release.is_closed());
+        app.settle_lifecycle().await;
+        assert!(app.registry().unwrap().get(id.as_str()).is_none());
+        assert!(app.inference.pending_indexes().is_empty());
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn polling_a_registration_does_not_postpone_release() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        app.activate(&id, DesiredState::Started).await.unwrap();
+        let view = app.registration_view(&id, || false);
+        app.release_idle(tokio::time::Instant::now() + Duration::from_secs(1800))
+            .await;
+        assert!(!view.1);
+        assert!(app.engine().is_deferred(&id));
+        app.settle_lifecycle().await;
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disk_recovery_counts_idle_time_before_the_first_sweep() {
+        let (_dir, app, id) = unopened_disk_torrent().await;
+        switch_to_memory(&app, &id).await.unwrap();
+        app.release_idle(tokio::time::Instant::now() + Duration::from_secs(1800))
+            .await;
+        assert!(app.engine().is_deferred(&id));
+        app.settle_lifecycle().await;
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_saved_metadata_fails_until_explicit_recovery() {
+        for bytes in [
+            None,
+            Some(vec![0]),
+            Some(
+                torrplay_fixtures::catalog::multi_boundary()
+                    .metainfo()
+                    .bytes,
+            ),
+        ] {
+            let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+            let original = app.store.metainfo(&id).await.unwrap().unwrap();
+            let record = app.registry().unwrap().get(id.as_str()).unwrap();
+            app.store.delete(&id).await.unwrap();
+            let mut stored = StoredTorrent {
+                id: id.clone(),
+                info_hash: record.info_hash,
+                created_at: record.created_at,
+                configuration: record.configuration.clone(),
+                storage_mode: StorageMode::Memory,
+                magnet_uri: bytes.is_none().then(|| {
+                    torrplay_fixtures::catalog::single_small()
+                        .magnet_uri(record.info_hash.as_bytes())
+                }),
+                metainfo: bytes,
+                poster: None,
+            };
+            app.store.insert(stored.clone()).await.unwrap();
+            let play = || app.begin_playback(&id, app.lifecycle().unwrap(), || Ok(()));
+            assert!(play().await.is_err());
+            assert_eq!(
+                app.observe(record).await.unwrap().observed_state(),
+                ObservedState::Failed
+            );
+            app.store.delete(&id).await.unwrap();
+            stored.magnet_uri = None;
+            stored.metainfo = Some(original);
+            app.store.insert(stored).await.unwrap();
+            assert!(play().await.is_err());
+            app.engine().set_disk_free_bytes(u64::MAX);
+            let disk = patch_configuration(&app, &id, r#"{"storage_mode":"disk"}"#).await;
+            assert_eq!(
+                disk.unwrap_err().problem_type(),
+                crate::problem::ProblemType::LifecycleConflict
+            );
+            assert!(app.engine().is_deferred(&id));
+            patch_configuration(&app, &id, r#"{"desired_state":"paused"}"#)
+                .await
+                .unwrap();
+            patch_configuration(&app, &id, r#"{"desired_state":"started"}"#)
+                .await
+                .unwrap();
+            play().await.unwrap().admit_preload();
+            app.settle_lifecycle().await;
+            app.close_store().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn recovered_torrent_expires_without_another_status_read() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        app.activate(&id, DesiredState::Started).await.unwrap();
+        app.engine().inject_failure(&id, "Storage failed").unwrap();
+        let record = app.registry().unwrap().get(id.as_str()).unwrap();
+        assert!(app.observe(record).await.unwrap().failure.is_some());
+        patch_configuration(&app, &id, r#"{"desired_state":"paused"}"#)
+            .await
+            .unwrap();
+        patch_configuration(&app, &id, r#"{"desired_state":"started"}"#)
+            .await
+            .unwrap();
+        let due = tokio::time::Instant::now() + Duration::from_secs(1800);
+        app.release_idle(due).await;
+        app.settle_lifecycle().await;
+        assert!(app.engine().is_deferred(&id));
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn index_retries_before_the_first_sweep_cannot_postpone_idle_release() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let playback = app
+            .begin_playback(&id, app.lifecycle().unwrap(), || Ok(()))
+            .await
+            .unwrap();
+        playback.admit_preload();
+        let now = tokio::time::Instant::now();
+        for seconds in (0..=1800).step_by(10) {
+            let claim = app.claim_index(&id).unwrap();
+            app.release_idle(now + Duration::from_secs(seconds)).await;
+            assert!(!app.engine().is_deferred(&id));
+            drop(claim);
+        }
+        app.release_idle(now + Duration::from_secs(1810)).await;
+        assert!(app.engine().is_deferred(&id));
+        app.settle_lifecycle().await;
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_resume_uses_the_latest_failure_after_a_permanent_rejection() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        app.engine().reject_next_activation();
+        assert!(
+            app.begin_playback(&id, app.lifecycle().unwrap(), || Ok(()))
+                .await
+                .is_err()
+        );
+        patch_configuration(&app, &id, r#"{"desired_state":"paused"}"#)
+            .await
+            .unwrap();
+        let (entered, release) = app.engine().hold_next_add();
+        let resume = || patch_configuration(&app, &id, r#"{"desired_state":"started"}"#);
+        let mut first = std::pin::pin!(resume());
+        tokio::select! { result = entered => result.unwrap(), _ = &mut first => panic!("resume must be pending") }
+        let mut second = std::pin::pin!(resume());
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        app.engine().inject_fault(Some("temporarily unavailable"));
+        release.send(()).unwrap();
+        let leader = first.await.unwrap_err();
+        app.engine().inject_fault(None);
+        let waiter = second.await.unwrap_err();
+        assert_eq!(
+            leader.problem_type(),
+            crate::problem::ProblemType::EngineUnavailable
+        );
+        assert_eq!(waiter.problem_type(), leader.problem_type());
+        resume().await.unwrap();
+        app.settle_lifecycle().await;
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_permanent_activation_failure_is_a_conflict_for_both_requests() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let (entered, release) = app.engine().hold_next_add();
+        app.engine().reject_next_activation();
+        let play = || app.begin_playback(&id, app.lifecycle().unwrap(), || Ok(()));
+        let mut first = std::pin::pin!(play());
+        tokio::select! { result = entered => result.unwrap(), _ = &mut first => panic!("registration must be pending") }
+        let mut second = std::pin::pin!(play());
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        release.send(()).unwrap();
+        for response in [first.await, second.await] {
+            let error = response.err().expect("permanent rejection");
+            assert_eq!(
+                error.problem_type(),
+                crate::problem::ProblemType::LifecycleConflict
+            );
+        }
+        app.settle_lifecycle().await;
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_activation_is_shared_by_the_queued_waiters() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let (entered, release) = app.engine().hold_next_add();
+        let play = || app.begin_playback(&id, app.lifecycle().unwrap(), || Ok(()));
+        let mut first = std::pin::pin!(play());
+        tokio::select! { _ = entered => (), _ = &mut first => panic!("the first activation should be pending") }
+        let mut second = std::pin::pin!(play());
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        app.engine().inject_fault(Some("cannot register"));
+        release.send(()).unwrap();
+        assert!(first.await.is_err());
+        app.engine().inject_fault(None);
+        assert!(second.await.is_err());
+        assert!(app.engine().is_deferred(&id));
+        drop(play().await.unwrap());
+        assert!(!app.engine().is_deferred(&id));
+        app.settle_lifecycle().await;
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_release_bounds_waiters_and_preserves_ownership_after_the_deadline() {
+        let other = TorrentId::from_random_bytes([8; 16]);
+        let (_dir, mut app, id) = restored_library(StorageMode::Memory, Some(other.clone())).await;
+        Arc::get_mut(&mut app).unwrap().idle.deadline = Duration::from_millis(100);
+        app.activate(&id, DesiredState::Started).await.unwrap();
+        app.activate(&other, DesiredState::Started).await.unwrap();
+        let (entered, release) = app.engine().hold_next_release();
+        let due = tokio::time::Instant::now() + Duration::from_secs(1810);
+        let mut sweep = std::pin::pin!(app.release_idle(due));
+        tokio::select! { _ = entered => (), _ = &mut sweep => panic!("release should be pending") }
+        tokio::time::timeout(Duration::from_secs(2), sweep)
+            .await
+            .unwrap();
+        let (blocked, released) = if app.engine().is_deferred(&id) {
+            (&other, &id)
+        } else {
+            (&id, &other)
+        };
+        assert!(app.engine().is_deferred(released));
+        assert!(app.try_torrent_lane(blocked).is_none());
+        let slots = app.idle.waiting.try_acquire_many(64).unwrap();
+        assert!(app.activation_lane(blocked).await.is_err());
+        drop(slots);
+        release.send(()).unwrap();
+        app.settle_lifecycle().await;
+        assert!(app.engine().is_deferred(&id));
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_read_crossing_a_private_registration_never_publishes_downloading() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let mut during = None;
+        let (_, idle) = app.registration_view(&id, || {
+            during = Some(app.stage_registration(&id));
+            false
+        });
+        assert!(idle, "the registration belongs to an uncommitted write");
+        drop(during);
+        let mut raced = false;
+        let (_, idle) = app.registration_view(&id, || {
+            if raced {
+                return app.engine().is_deferred(&id);
+            }
+            raced = true;
+            let _stage = app.stage_registration(&id);
+            false
+        });
+        assert!(idle, "a rolled-back stage invalidates the engine sample");
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn losing_the_waiter_after_the_offer_discards_the_unaccepted_stage() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let (lane, slot) = app.activation_lane(&id).await.unwrap();
+        let staged = app.stage_registration(&id);
+        {
+            let mut handoff = std::pin::pin!(app.activate_claimed(
+                &id,
+                DesiredState::Paused,
+                app.lifecycle().unwrap(),
+                lane,
+                slot
+            ));
+            assert!(
+                handoff
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            // Do not poll the receiver again. The single-threaded runtime
+            // lets the worker queue its offer before this waiter disappears.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while app.engine().is_deferred(&id) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        drop(staged);
+        app.settle_lifecycle().await;
+        assert!(app.engine().is_deferred(&id));
+        assert_eq!(app.engine().desired_state(&id), Some(DesiredState::Started));
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_stage_discard_keeps_peers_paused_until_the_next_sweep() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        app.activate(&id, DesiredState::Paused).await.unwrap();
+        app.engine().fail_removal(true);
+        app.rollback_stage(&id, DesiredState::Started).await;
+        assert_eq!(app.engine().desired_state(&id), Some(DesiredState::Paused));
+        assert!(!app.engine().is_deferred(&id));
+        let record = app.registry.get(id.as_str()).unwrap();
+        assert_eq!(
+            app.observe(record).await.unwrap().observed_state(),
+            ObservedState::Idle
+        );
+        assert!(
+            app.begin_playback(&id, app.lifecycle().unwrap(), || Ok(()))
+                .await
+                .is_err()
+        );
+        app.engine().fail_removal(false);
+        app.release_idle(tokio::time::Instant::now()).await;
+        assert!(app.engine().is_deferred(&id));
+        assert_eq!(app.engine().desired_state(&id), Some(DesiredState::Started));
+        app.settle_lifecycle().await;
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_deferred_torrent_cannot_be_activated_by_preload_admission() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        app.engine().inject_failure(&id, "cleanup pending").unwrap();
+        assert!(
+            app.begin_playback(&id, app.lifecycle().unwrap(), || Ok(()))
+                .await
+                .is_err()
+        );
+        assert!(app.engine().is_deferred(&id));
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_configuration_stage_is_rolled_back_before_releasing_its_lane() {
+        let (_dir, mut app, id) = restored_torrent(StorageMode::Memory).await;
+        Arc::get_mut(&mut app).unwrap().idle.deadline = Duration::from_millis(100);
+        let (entered, release) = app.engine().hold_next_add();
+        let (lane, slot) = app.activation_lane(&id).await.unwrap();
+        let staged = app.stage_registration(&id);
+        let mut stage = std::pin::pin!(app.activate_claimed(
+            &id,
+            DesiredState::Paused,
+            app.lifecycle().unwrap(),
+            lane,
+            slot
+        ));
+        tokio::select! { _ = entered => (), _ = &mut stage => panic!("stage should be pending") }
+        assert!(stage.await.is_err());
+        drop(staged);
+        release.send(()).unwrap();
+        app.settle_lifecycle().await;
+        assert!(app.engine().is_deferred(&id));
+        assert_eq!(app.engine().desired_state(&id), Some(DesiredState::Started));
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_activation_releases_foreground_capacity_but_keeps_the_lane() {
+        let (_dir, mut app, id) = restored_torrent(StorageMode::Memory).await;
+        Arc::get_mut(&mut app).unwrap().idle.deadline = Duration::from_millis(100);
+        let (entered, release) = app.engine().hold_next_add();
+        let mut play = std::pin::pin!(app.begin_playback(&id, app.lifecycle().unwrap(), || Ok(())));
+        tokio::select! { _ = entered => (), _ = &mut play => panic!("activation should be pending") }
+        assert!(play.await.is_err());
+        let permits = tokio::time::timeout(Duration::from_secs(2), app.idle.active.acquire_many(4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(app.try_torrent_lane(&id).is_none());
+        assert_eq!(app.idle.waiting.available_permits(), 63);
+        drop(permits);
+        release.send(()).unwrap();
+        app.settle_lifecycle().await;
+        assert_eq!(app.idle.waiting.available_permits(), 64);
+        app.close_store().await.unwrap();
+    }
+
+    async fn restored_magnet() -> (tempfile::TempDir, Arc<App<FakeEngine>>, TorrentId) {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let spec = torrplay_fixtures::catalog::single_small();
+        let fixture = spec.metainfo();
+        let id = TorrentId::from_random_bytes([3; 16]);
+        let hash = InfoHashV1::from_bytes(fixture.info_hash);
+        let magnet = StoredTorrent {
+            id: id.clone(),
+            info_hash: hash,
+            created_at: SystemTime::now(),
+            configuration: torrplay_core::lifecycle::Configuration::new(DesiredState::Started),
+            storage_mode: StorageMode::Memory,
+            metainfo: None,
+            magnet_uri: Some(spec.magnet_uri(&fixture.info_hash)),
+            poster: None,
+        };
+        store.insert(magnet.clone()).await.unwrap();
+        let app = Arc::new(App::new(Arc::new(FakeEngine::with_catalog()), store));
+        app.restore(vec![magnet]).await.unwrap();
+        (directory, app, id)
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_upload_starts_the_idle_clock_when_metadata_becomes_available() {
+        let (_dir, app, id) = restored_magnet().await;
+        app.observations()
+            .torrents
+            .entry(id.clone())
+            .or_default()
+            .idle_since = Some(tokio::time::Instant::now() - Duration::from_secs(3600));
+        let bytes = torrplay_fixtures::catalog::single_small().metainfo().bytes;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=b"),
+        );
+        let mut body = b"--b\r\nContent-Disposition: form-data; name=\"metainfo\"\r\n\r\n".to_vec();
+        body.extend_from_slice(&bytes);
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        let result = crate::torrents::create(State(app.clone()), headers, Body::from(body))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            result.problem_type(),
+            crate::problem::ProblemType::DuplicateTorrent
+        );
+        assert_eq!(app.store().metainfo(&id).await.unwrap(), Some(bytes));
+        let saved = tokio::time::Instant::now();
+        app.release_idle(saved).await;
+        assert!(!app.engine().is_deferred(&id));
+        app.release_idle(saved + Duration::from_secs(1800)).await;
+        assert!(app.engine().is_deferred(&id));
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_and_sweeps_share_the_metadata_write_backoff() {
+        let (_dir, app, id) = restored_magnet().await;
+        let fixture = torrplay_fixtures::catalog::single_small().metainfo();
+        app.engine()
+            .set_metadata_retrievable(InfoHashV1::from_bytes(fixture.info_hash), true);
+        let poll = || app.observe(app.registry.get(id.as_str()).unwrap());
+        app.store().fail_writes(true);
+        poll().await.unwrap();
+        app.store().fail_writes(false);
+        tokio::time::advance(Duration::from_secs(9)).await;
+        let (a, b, ()) = tokio::join!(
+            poll(),
+            poll(),
+            app.release_idle(tokio::time::Instant::now())
+        );
+        a.unwrap();
+        b.unwrap();
+        let early = app.store().metainfo(&id).await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        poll().await.unwrap();
+        let saved = app.store().metainfo(&id).await.unwrap();
+        app.close_store().await.unwrap();
+        assert!(early.is_none());
+        assert_eq!(saved, Some(fixture.bytes));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_magnet_retries_persistence_without_a_client_and_releases_only_after_saving() {
+        let (_dir, app, id) = restored_magnet().await;
+        let fixture = torrplay_fixtures::catalog::single_small().metainfo();
+        app.engine()
+            .set_metadata_retrievable(InfoHashV1::from_bytes(fixture.info_hash), true);
+        // The batch began before this magnet reached the front of the queue.
+        let now = tokio::time::Instant::now() - Duration::from_secs(15);
+        app.store().fail_writes(true);
+        app.release_idle(now).await;
+        assert!(app.store().metainfo(&id).await.unwrap().is_none());
+        app.store().fail_writes(false);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        app.release_idle(tokio::time::Instant::now()).await;
+        assert_eq!(
+            app.store().metainfo(&id).await.unwrap(),
+            Some(fixture.bytes)
+        );
+        app.release_idle(now + Duration::from_secs(1810)).await;
+        assert!(
+            !app.engine().is_deferred(&id),
+            "time before saving metadata does not count"
+        );
+        app.release_idle(tokio::time::Instant::now() + Duration::from_secs(1800))
+            .await;
+        app.settle_lifecycle().await;
+        assert!(app.engine().is_deferred(&id));
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_activation_finishing_during_shutdown_cannot_admit_playback() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let (entered, release) = app.engine().hold_next_add();
+        let mut playback =
+            std::pin::pin!(app.begin_playback(&id, app.lifecycle().unwrap(), || Ok(())));
+        tokio::select! {
+            () = async { entered.await.unwrap() } => (),
+            _ = &mut playback => panic!("activation must wait for registration"),
+        }
+        app.begin_shutdown();
+        release.send(()).unwrap();
+        let refused = playback
+            .await
+            .err()
+            .expect("shutdown must prevent admission");
+        assert_eq!(
+            refused.problem_type(),
+            crate::problem::ProblemType::EngineUnavailable
+        );
+        app.settle_lifecycle().await;
+        assert!(app.engine().is_deferred(&id));
+        assert!(app.try_torrent_lane(&id).is_some());
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_canceled_activation_waiter_cannot_abandon_a_registration_at_shutdown() {
+        let (_directory, app, id) = restored_torrent(StorageMode::Memory).await;
+        let gate = app.lifecycle().unwrap();
+        let lane = app.torrent_lane(&id).await.unwrap();
+        let (start, pending) = tokio::sync::oneshot::channel();
+        let task_app = app.clone();
+        let torrent = id.clone();
+        let (result, refused) = tokio::sync::oneshot::channel();
+        let waiter = app.idle.spawn(async move {
+            let _claims = (gate, lane);
+            pending.await.unwrap();
+            result
+                .send(task_app.activate(&torrent, DesiredState::Started).await)
+                .unwrap();
+        });
+        drop(waiter);
+        app.begin_shutdown();
+        let mut settling = std::pin::pin!(app.settle_lifecycle());
+        assert!(
+            settling
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        start.send(()).unwrap();
+        settling.await;
+        assert_eq!(
+            refused.await.unwrap().unwrap_err().problem_type(),
+            crate::problem::ProblemType::EngineUnavailable
+        );
+        assert!(app.engine().is_deferred(&id));
+        assert!(app.try_torrent_lane(&id).is_some());
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shortening_the_timeout_counts_time_since_cancellation_between_sweeps() {
+        check_preload_cancellation(false).await;
+        check_preload_cancellation(true).await;
+    }
+
+    async fn check_preload_cancellation(sweep_immediately: bool) {
+        use torrplay_core::{id::PreloadId, metadata::FileIndex, preload::PreloadRequest};
+
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let playback = app
+            .begin_playback(&id, app.lifecycle().unwrap(), || Ok(()))
+            .await
+            .unwrap();
+        let preload = PreloadId::from_random_bytes([3; 16]);
+        app.engine()
+            .create_preload(
+                &id,
+                FileIndex(0),
+                preload.clone(),
+                PreloadRequest {
+                    offset_bytes: None,
+                    expires_in: Duration::from_secs(120),
+                },
+            )
+            .await
+            .unwrap();
+        playback.admit_preload();
+        // The preload has already outlived the new timeout when canceled.
+        app.observations().torrents.get_mut(&id).unwrap().idle_since =
+            Some(tokio::time::Instant::now() - Duration::from_secs(60));
+        app.release_idle(tokio::time::Instant::now()).await;
+        app.engine()
+            .cancel_preload(&id, FileIndex(0), &preload)
+            .await
+            .unwrap();
+        let canceled = tokio::time::Instant::now();
+        let mut settings = app.settings();
+        settings.explicit.memory_torrent_idle_seconds = Some(5);
+        app.set_settings(settings);
+        if sweep_immediately {
+            app.release_idle(canceled).await;
+            assert!(
+                !app.engine().is_deferred(&id),
+                "the clock starts at cancellation, not admission"
+            );
+        }
+        app.release_idle(canceled + Duration::from_secs(9)).await;
+        assert!(app.engine().is_deferred(&id));
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn changing_the_idle_timeout_counts_inactivity_while_release_was_disabled() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let mut settings = app.settings();
+        settings.explicit.memory_torrent_idle_seconds = Some(0);
+        app.set_settings(settings.clone());
+        assert!(app.engine().is_deferred(&id));
+        app.activate(&id, DesiredState::Started).await.unwrap();
+        let now = tokio::time::Instant::now();
+        app.release_idle(now).await;
+        app.release_idle(now + Duration::from_secs(2000)).await;
+        assert!(app.claim_index(&id).is_some());
+        settings.explicit.memory_torrent_idle_seconds = Some(2002);
+        app.set_settings(settings);
+        app.release_idle(now + Duration::from_secs(2001)).await;
+        assert!(!app.engine().is_deferred(&id));
+        app.release_idle(now + Duration::from_secs(2002)).await;
+        assert!(app.engine().is_deferred(&id));
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_index_claim_protects_the_reader_without_renewing_idle_time() {
+        let (_directory, app, id) = restored_torrent(StorageMode::Memory).await;
+        assert!(app.engine().is_deferred(&id));
+        app.activate(&id, DesiredState::Started).await.unwrap();
+        let now = tokio::time::Instant::now();
+        app.release_idle(now + Duration::from_secs(1799)).await;
+        assert!(!app.engine().is_deferred(&id));
+        let claim = app.claim_index(&id).unwrap();
+        let due = now + Duration::from_secs(1800);
+        app.release_idle(due).await;
+        assert!(!app.engine().is_deferred(&id));
+        drop(claim);
+        app.store().fail_reads(true);
+        app.release_idle(due).await;
+        assert!(!app.engine().is_deferred(&id));
+        app.store().fail_reads(false);
+        app.release_idle(due).await;
+        assert!(app.engine().is_deferred(&id));
+        assert!(app.claim_index(&id).is_none());
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeating_started_does_not_need_an_activation_slot() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let slots = app.idle.waiting.try_acquire_many(64).unwrap();
+        patch_configuration(&app, &id, r#"{"desired_state":"started","title":"River"}"#)
+            .await
+            .unwrap();
+        let record = app.registry().unwrap().get(id.as_str()).unwrap();
+        assert_eq!(
+            record.configuration.library().title.as_deref(),
+            Some("River")
+        );
+        assert!(app.engine().is_deferred(&id));
+        drop(slots);
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeating_started_does_not_inherit_a_failed_playback_activation() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let (entered, release) = app.engine().hold_next_add();
+        let mut play = std::pin::pin!(app.begin_playback(&id, app.lifecycle().unwrap(), || Ok(())));
+        tokio::select! {
+            result = entered => result.unwrap(),
+            _ = &mut play => panic!("activation should be pending"),
+        }
+        let mut edit = std::pin::pin!(patch_configuration(
+            &app,
+            &id,
+            r#"{"desired_state":"started","title":"River"}"#
+        ));
+        assert!(
+            edit.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        app.engine().inject_fault(Some("temporarily unavailable"));
+        release.send(()).unwrap();
+        assert!(play.await.is_err());
+        app.engine().inject_fault(None);
+        edit.await.unwrap();
+        assert!(app.engine().is_deferred(&id));
+        app.settle_lifecycle().await;
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wildcard_edit_that_becomes_a_resume_must_acquire_activation_capacity() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        let lane = app.torrent_lane(&id).await.unwrap();
+        let mut pause = std::pin::pin!(patch_configuration(
+            &app,
+            &id,
+            r#"{"desired_state":"paused"}"#
+        ));
+        let mut edit = std::pin::pin!(patch_with_tag(
+            &app,
+            &id,
+            r#"{"desired_state":"started","title":"River"}"#,
+            HeaderValue::from_static("*")
+        ));
+        // Queue both behind the lane while the saved configuration is
+        // Started. Pause wins the lane first, turning the edit into a resume.
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(pause.as_mut().poll(&mut context).is_pending());
+        assert!(edit.as_mut().poll(&mut context).is_pending());
+        let slots = app.idle.waiting.try_acquire_many(64).unwrap();
+        drop(lane);
+        pause.await.unwrap();
+        assert_eq!(
+            edit.await.unwrap_err().problem_type(),
+            crate::problem::ProblemType::EngineUnavailable
+        );
+        let record = app.registry().unwrap().get(id.as_str()).unwrap();
+        assert_eq!(record.configuration.desired_state(), DesiredState::Paused);
+        assert!(record.configuration.library().title.is_none());
+        assert!(app.engine().is_deferred(&id));
+        drop(slots);
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_last_preload_slot_winner_can_wake_and_its_reservation_is_reusable() {
+        use crate::problem::ProblemType;
+        use torrplay_core::{id::PreloadId, metadata::FileIndex, preload};
+
+        for cancel in [true, false] {
+            let second = TorrentId::from_random_bytes([8; 16]);
+            let (_dir, app, first) =
+                restored_library(StorageMode::Memory, Some(second.clone())).await;
+            // Hold 15 reservations on the other four files of multi_boundary.
+            let pending: Vec<_> = (0..preload::TOTAL_LIMIT - 1)
+                .map(|n| PreloadId::from_random_bytes([n as u8; 16]))
+                .collect();
+            let slots: Vec<_> = pending
+                .iter()
+                .enumerate()
+                .map(|(n, id)| {
+                    app.engine()
+                        .reserve_preload(&second, FileIndex(1 + n / preload::PER_FILE_LIMIT), id)
+                        .unwrap()
+                })
+                .collect();
+            let create = |id: &TorrentId| {
+                let record = app.registry().unwrap().get(id.as_str()).unwrap();
+                let file = record.metadata.as_ref().unwrap().files()[0].id();
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                crate::preloads::create(
+                    State(app.clone()),
+                    Path((id.to_string(), file.to_string())),
+                    headers,
+                    Body::from("{}"),
+                )
+            };
+            let (entered, release) = app.engine().hold_next_add();
+            let mut a = Box::pin(create(&first));
+            let mut b = Box::pin(create(&second));
+            let (winner, loser, request, rejected) = tokio::select! {
+                result = &mut a => (&second, &first, b, result),
+                result = &mut b => (&first, &second, a, result),
+            };
+            assert_eq!(
+                rejected.unwrap_err().problem_type(),
+                ProblemType::TooManyPreloads
+            );
+            tokio::select! {
+                result = entered => result.unwrap(),
+                _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("winner did not activate"),
+            }
+            assert!(app.engine().is_deferred(loser));
+            if cancel {
+                drop(request);
+                release.send(()).unwrap();
+            } else {
+                app.engine().inject_fault(Some("temporarily unavailable"));
+                release.send(()).unwrap();
+                assert_eq!(
+                    request.await.unwrap_err().problem_type(),
+                    ProblemType::EngineUnavailable
+                );
+                app.engine().inject_fault(None);
+            }
+            app.settle_lifecycle().await;
+            assert!(!app.engine().has_demand(winner));
+            assert!(app.engine().is_deferred(loser));
+            create(loser).await.unwrap();
+            assert!(!app.engine().is_deferred(loser));
+            assert_eq!(
+                app.engine()
+                    .preloads(loser, FileIndex(0))
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            drop(slots);
+            app.settle_lifecycle().await;
+            app.close_store().await.unwrap();
+        }
     }
 
     async fn switch_to_memory(
         app: &Arc<App<FakeEngine>>,
         id: &TorrentId,
     ) -> Result<axum::response::Response, Problem> {
+        patch_configuration(app, id, r#"{"storage_mode":"memory"}"#).await
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_write_admission_discards_the_paused_stage() {
+        let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
+        app.engine().set_disk_free_bytes(u64::MAX);
+        let lane = app.write_lane().await;
+        let mut request =
+            std::pin::pin!(patch_configuration(&app, &id, r#"{"storage_mode":"disk"}"#));
+        tokio::select! {
+            result = &mut request => panic!("write admitted too early: {result:?}"),
+            () = async {
+                while app.engine().is_deferred(&id) {
+                    tokio::task::yield_now().await;
+                }
+            } => (),
+            () = tokio::time::sleep(Duration::from_secs(3)) => panic!("registration never staged"),
+        }
+        app.begin_shutdown();
+        drop(lane);
+        assert_eq!(
+            request.await.unwrap_err().problem_type(),
+            crate::problem::ProblemType::EngineUnavailable
+        );
+        app.settle_lifecycle().await;
+        assert!(app.engine().is_deferred(&id));
+        assert_eq!(
+            app.registry()
+                .unwrap()
+                .get(id.as_str())
+                .unwrap()
+                .configuration
+                .storage_mode(),
+            StorageMode::Memory
+        );
+        app.close_store().await.unwrap();
+    }
+
+    pub(super) async fn patch_configuration<E: Engine>(
+        app: &Arc<App<E>>,
+        id: &TorrentId,
+        patch: &'static str,
+    ) -> Result<axum::response::Response, Problem> {
         let record = app.registry().unwrap().get(id.as_str()).unwrap();
         let tag = crate::representation::configuration_etag(&record.configuration);
+        patch_with_tag(app, id, patch, tag.to_string().parse().unwrap()).await
+    }
+
+    async fn patch_with_tag<E: Engine>(
+        app: &Arc<App<E>>,
+        id: &TorrentId,
+        patch: &'static str,
+        tag: HeaderValue,
+    ) -> Result<axum::response::Response, Problem> {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/merge-patch+json"),
         );
-        headers.insert(header::IF_MATCH, tag.to_string().parse().unwrap());
+        headers.insert(header::IF_MATCH, tag);
         crate::torrents::update_configuration(
             State(Arc::clone(app)),
             Path(id.as_str().to_owned()),
             headers,
-            Body::from(r#"{"storage_mode":"memory"}"#),
+            Body::from(patch),
         )
         .await
     }

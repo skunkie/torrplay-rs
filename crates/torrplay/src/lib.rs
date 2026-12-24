@@ -1672,6 +1672,15 @@ pub async fn serve(
             };
             server_result(served)?;
         }
+        inference.abort();
+        match (&mut inference).await {
+            Ok(()) => {}
+            Err(error) if error.is_cancelled() => {}
+            Err(error) => {
+                return Err(anyhow::Error::new(error).context("the inference task panicked"));
+            }
+        }
+        app.settle_lifecycle().await;
         tracing::info!("stopping the engine");
         engine.shutdown().await?;
         tracing::info!("recording the clean shutdown");
@@ -1687,14 +1696,6 @@ pub async fn serve(
             Err(error) if error.is_cancelled() => {}
             Err(error) => {
                 return Err(anyhow::Error::new(error).context("the retention task panicked"));
-            }
-        }
-        inference.abort();
-        match (&mut inference).await {
-            Ok(()) => {}
-            Err(error) if error.is_cancelled() => {}
-            Err(error) => {
-                return Err(anyhow::Error::new(error).context("the inference task panicked"));
             }
         }
         app.close_store().await.context("closing the store")

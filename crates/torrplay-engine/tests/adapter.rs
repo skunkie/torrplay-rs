@@ -102,6 +102,30 @@ async fn applied_settings_reach_idle_readers_and_later_waits() -> anyhow::Result
     })
     .await?;
 
+    let index = engine
+        .open_internal_reader(&id(1), FileIndex(0), range(0, 128))
+        .await?;
+    assert_eq!(
+        playback.stats().idle_readers,
+        1,
+        "indexing cannot borrow the parked reader"
+    );
+    drop(index);
+    assert_eq!(
+        engine.last_demand_end(&id(1)),
+        None,
+        "internal readers do not restart the clock"
+    );
+    assert_eq!(
+        playback.stats().idle_readers,
+        1,
+        "indexing cannot park its own reader"
+    );
+    assert!(
+        engine.release_memory(&id(1)).await.is_err(),
+        "a parked reader protects the registration"
+    );
+
     let mut settings = Settings::DEFAULT;
     settings.idle_reader_limit_per_torrent = 0;
     settings.idle_reader_limit = 0;
@@ -614,6 +638,19 @@ async fn a_disk_torrent_uploads_until_it_moves_to_memory() -> anyhow::Result<()>
     )
     .await?;
 
+    let uploaded = eventually("reporting the disk upload rate", || {
+        let sample = futures_now(engine.torrent_statistics(&id(1)))?;
+        Ok((sample.upload_rate_bytes_per_second > 0).then_some(sample.uploaded_bytes))
+    })
+    .await?;
+    engine
+        .set_desired_state(&id(1), DesiredState::Paused)
+        .await?;
+    let paused = engine.torrent_statistics(&id(1)).await?;
+    engine
+        .set_desired_state(&id(1), DesiredState::Started)
+        .await?;
+    let resumed = engine.torrent_statistics(&id(1)).await?;
     bounded("moving to memory", async {
         Ok(engine
             .change_storage_mode(&id(1), StorageMode::Memory)
@@ -637,7 +674,19 @@ async fn a_disk_torrent_uploads_until_it_moves_to_memory() -> anyhow::Result<()>
         "a memory torrent uploads nothing"
     );
 
+    let memory = engine.torrent_statistics(&id(1)).await?;
+    engine.release_memory(&id(1)).await?;
+    let deferred = engine.torrent_statistics(&id(1)).await?;
+    engine
+        .activate_memory(&id(1), spec.metainfo().bytes, DesiredState::Started)
+        .await?;
+    let activated = engine.torrent_statistics(&id(1)).await?;
     engine.shutdown().await?;
+    assert_eq!(uploaded, size);
+    for sample in [paused, resumed, memory, deferred, activated] {
+        assert_eq!(sample.uploaded_bytes, uploaded);
+        assert_eq!(sample.upload_rate_bytes_per_second, 0);
+    }
     Ok(())
 }
 
@@ -989,5 +1038,88 @@ async fn readiness_follows_start_and_shutdown() -> anyhow::Result<()> {
         engine.status(&id(1)).await,
         Err(EngineError::Unavailable { .. })
     ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_memory_keeps_capacity_and_can_redownload_after_each_release() -> anyhow::Result<()>
+{
+    let spec = catalog::single_small();
+    let seeder = Seeder::start(&spec, &spec.metainfo().bytes).await?;
+    let started = start_with(vec![seeder.addr], |config| {
+        config.idle_reader_limit = 0;
+        config.idle_reader_limit_per_torrent = 0;
+    })
+    .await?;
+    let engine = &started.engine;
+    let torrent = id(1);
+    engine.defer_memory(&torrent, &upload(&spec)).await?;
+    let cache = engine.cache().unwrap();
+    let mut downloaded = 0;
+    for _ in 0..2 {
+        assert!(engine.is_deferred(&torrent));
+        assert!(
+            cache
+                .set_capacity(u64::from(spec.piece_length) - 1)
+                .is_err()
+        );
+        assert!(
+            engine
+                .activate_memory(
+                    &torrent,
+                    catalog::multi_boundary().metainfo().bytes,
+                    DesiredState::Started
+                )
+                .await
+                .is_err()
+        );
+        assert!(engine.is_deferred(&torrent));
+        engine
+            .activate_memory(&torrent, spec.metainfo().bytes, DesiredState::Started)
+            .await?;
+        let reader = engine
+            .open_internal_reader(&torrent, FileIndex(0), range(0, 100))
+            .await?;
+        assert!(
+            !engine.has_demand(&torrent),
+            "an index read cannot renew playback demand"
+        );
+        assert!(engine.release_memory(&torrent).await.is_err());
+        drop(reader);
+        assert_eq!(
+            read(engine, &torrent, 0, 0, 65536).await?,
+            expected(&spec, 0, 0, 65536)
+        );
+        let mut release = std::pin::pin!(engine.release_memory(&torrent));
+        let mut last = engine.torrent_statistics(&torrent).await?.downloaded_bytes;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut release => { result?; break; }
+                () = tokio::task::yield_now() => {
+                    let sample = engine.torrent_statistics(&torrent).await?;
+                    assert!(sample.downloaded_bytes >= last);
+                    last = sample.downloaded_bytes;
+                }
+            }
+        }
+        let stats = engine.torrent_statistics(&torrent).await?;
+        assert!(stats.downloaded_bytes >= last);
+        assert_eq!(stats.peer_count, 0);
+        assert!(stats.downloaded_bytes > downloaded);
+        downloaded = stats.downloaded_bytes;
+        eventually("released pieces leaving only reusable buffers", || {
+            let charges = cache.audit()?;
+            Ok(
+                (charges.usage_bytes == charges.retained_bytes && charges.resident_pieces == 0)
+                    .then_some(()),
+            )
+        })
+        .await?;
+    }
+    engine.remove(&torrent).await?;
+    cache.set_capacity(u64::from(spec.piece_length) - 1)?;
+    engine.shutdown().await?;
+    seeder.stop().await;
     Ok(())
 }

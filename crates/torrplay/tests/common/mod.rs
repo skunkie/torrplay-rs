@@ -68,6 +68,7 @@ fn settings_of(config: &EngineConfig) -> torrplay_core::settings::Explicit {
         drain_period_seconds: None,
         peer_limit: count(config.peer_limit),
         cache_capacity_bytes: Some(config.cache_capacity_bytes),
+        memory_torrent_idle_seconds: None,
         temporary_idle_seconds: None,
         temporary_grace_seconds: None,
         temporary_torrent_limit: None,

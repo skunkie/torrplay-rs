@@ -329,6 +329,19 @@ impl Registry {
             .collect()
     }
 
+    /// Scan a bounded batch in creation order. Wrap on the next sweep.
+    pub fn scan_ids(&self, cursor: &mut u64, limit: usize) -> Vec<TorrentId> {
+        let state = self.lock();
+        let mut entries = state.creation_order.range(*cursor..);
+        let ids = entries
+            .by_ref()
+            .take(limit)
+            .map(|(_, id)| id.clone())
+            .collect();
+        *cursor = entries.next().map_or(0, |(seq, _)| *seq);
+        ids
+    }
+
     /// Returns the number of registered torrents.
     pub fn len(&self) -> usize {
         self.lock().torrents.len()

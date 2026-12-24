@@ -175,10 +175,14 @@ pub(crate) async fn create<E: Engine>(
         tracing::error!(%error, "no random bytes for a preload ID");
         Problem::internal()
     })?);
+    let _reservation = app
+        .engine()
+        .reserve_preload(&torrent, file, &preload)
+        .map_err(problem)?;
     let playback = app.begin_playback(&torrent, gate, || Ok(())).await?;
     let status = app
         .engine()
-        .create_preload(&torrent, file, preload, request)
+        .create_preload(&torrent, file, preload.clone(), request)
         .await
         .map_err(problem)?;
     playback.admit_preload();

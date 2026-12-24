@@ -44,6 +44,8 @@ SPDX-License-Identifier = "MIT"
 path = [
     "bench/results/linux-piece-buffers-runs.zip",
     "bench/results/linux-heap-trim-worker-runs.zip",
+    "bench/results/linux-idle-torrents-runs.zip",
+    "bench/results/linux-idle-torrents-matrix.zip",
 ]
 SPDX-FileCopyrightText = "2026 TorrPlay"
 SPDX-License-Identifier = "MIT"

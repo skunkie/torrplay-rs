@@ -197,7 +197,8 @@ pub(crate) async fn content<E: Engine>(
     let name = representation::file_name(file);
     let (media_type, inline) = media_type(&name);
     negotiate(headers, media_type)?;
-    if stream {
+    let length = file.size_bytes();
+    if stream && length > 0 {
         app.require_engine()?;
     }
     // Info hash and position identify the file's bytes, which never change.
@@ -205,7 +206,6 @@ pub(crate) async fn content<E: Engine>(
     if let Some(response) = not_modified(headers, &etag) {
         return Ok(response);
     }
-    let length = file.size_bytes();
     let mut request = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
@@ -238,7 +238,8 @@ pub(crate) async fn content<E: Engine>(
 
     let mut activity = None;
     let mut viewing_admission = None;
-    let body = if let Some(gate) = gate {
+    // An empty file needs neither a live registration nor a viewing.
+    let body = if let Some(gate) = gate.filter(|_| !range.is_empty()) {
         let playback = app
             .begin_playback(&view.record.id, gate, || {
                 if let Some(Owner::App(id)) = &owner {
@@ -270,7 +271,8 @@ pub(crate) async fn content<E: Engine>(
         Body::empty()
     };
     // Only media plays.
-    let played = media_type.starts_with("video/") || media_type.starts_with("audio/");
+    let played =
+        !range.is_empty() && (media_type.starts_with("video/") || media_type.starts_with("audio/"));
     let watched = owner.filter(|_| played).and_then(|owner| {
         app.inference().begin(
             owner,

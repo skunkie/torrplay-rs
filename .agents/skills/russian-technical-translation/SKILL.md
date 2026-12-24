@@ -94,6 +94,10 @@ English message.
 | Glossary term | Russian | Notes |
 | :--- | :--- | :--- |
 | Grace period | Срок хранения после простоя | Server setting for temporary torrents |
+| Idle (torrent) | В ожидании | Saved torrent that wakes on playback |
+| Idle timeout | Время простоя | Shared label for library and temporary torrent settings |
+| Torrents in the library | Торренты в библиотеке | Settings for saved torrents |
+| Torrents outside the library | Торренты вне библиотеки | Settings for temporary torrents |
 | In grace | Ждёт воспроизведения | A temporary torrent kept available for playback |
 | Library | Библиотека | The page and the persisted torrents in it |
 | Demo | Демо | Indeclinable: `Выйти из демо` |

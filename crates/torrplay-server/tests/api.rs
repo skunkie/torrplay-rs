@@ -1385,6 +1385,13 @@ mod scenario {
             assert_problem(&exchange, StatusCode::BAD_REQUEST, "malformed-request");
             let parameter = query.split('=').next().unwrap();
             assert_eq!(errors(&exchange, "parameter"), [parameter], "{query}");
+            if parameter == "observed_state" {
+                let body = exchange.json();
+                let detail = body["errors"][0]["detail"].as_str().unwrap();
+                for state in torrplay_core::lifecycle::ObservedState::ALL {
+                    assert!(detail.contains(state.as_str()), "{detail}");
+                }
+            }
         }
 
         let first = server.get("/api/v1/torrents?page_size=3").await.json();
@@ -2201,6 +2208,7 @@ mod scenario {
                 "retrieving_metadata": 0,
                 "downloading": 1,
                 "in_grace": 0,
+                "idle": 0,
                 "paused": 1,
                 "failed": 0,
             })
@@ -2923,6 +2931,12 @@ mod scenario {
         let before = server.get("/api/v1/torrents").await.json()["items"].clone();
         assert_eq!(before.as_array().unwrap().len(), 3);
 
+        let mut before = before;
+        for item in before.as_array_mut().unwrap() {
+            if item["observed_state"] == "downloading" {
+                item["observed_state"] = json!("idle");
+            }
+        }
         // The new engine cannot retrieve the magnet torrent's metadata.
         let server = server.restart().await;
         assert_eq!(
@@ -2934,8 +2948,20 @@ mod scenario {
             server.get(&paused_configuration).await.header(header::ETAG),
             Some(etag.as_str())
         );
+        assert_eq!(
+            server.send(empty(Method::HEAD, &content)).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            server.get(&upload_path).await.json()["observed_state"],
+            "idle"
+        );
         let streamed = server.get(&content).await;
         assert_eq!(streamed.status, StatusCode::OK);
+        assert_eq!(
+            server.get(&upload_path).await.json()["observed_state"],
+            "downloading"
+        );
         let size = small.total_size_bytes();
         assert_eq!(streamed.body, expected_bytes(&small, 0, 0, size));
         assert_problem(
@@ -2945,6 +2971,323 @@ mod scenario {
         );
         let again = server.upload(&media.metainfo().bytes, None).await;
         assert_eq!(again.status, StatusCode::CREATED, "its info hash is free");
+        server.stop().await;
+    }
+
+    pub async fn failed_stage_cleanup_preserves_torrent_and_listing_validators() {
+        for paused in [false, true] {
+            let server = TestServer::start().await;
+            let spec = catalog::single_small();
+            let created = server.upload(&spec.metainfo().bytes, None).await.json();
+            let path = created["links"]["self"].as_str().unwrap();
+            let cfg = format!("{path}/configuration");
+            let server = server.restart().await;
+            if paused {
+                let current = server.get(&cfg).await;
+                let tag = current.header(header::ETAG).unwrap();
+                assert_eq!(
+                    server
+                        .send(merge_patch(&cfg, tag, &json!({"desired_state":"paused"})))
+                        .await
+                        .status,
+                    StatusCode::OK
+                );
+            }
+            let before = server.get(path).await;
+            let listing = server.get("/api/v1/torrents").await;
+            let config = server.get(&cfg).await;
+            let tag = config.header(header::ETAG).unwrap();
+            server.engine.fail_next_memory_cleanup();
+            server.app.store().fail_writes(true);
+            let disk = server
+                .send(merge_patch(&cfg, tag, &json!({"storage_mode":"disk"})))
+                .await;
+            assert_eq!(disk.status, StatusCode::INTERNAL_SERVER_ERROR);
+            server.app.store().fail_writes(false);
+            for (url, original) in [
+                (path, before),
+                ("/api/v1/torrents", listing),
+                (&cfg, config),
+            ] {
+                let after = server.get(url).await;
+                assert_eq!(after.json(), original.json());
+                assert_eq!(after.header(header::ETAG), original.header(header::ETAG));
+            }
+            server.stop().await;
+        }
+    }
+
+    pub async fn idle_configuration() {
+        empty_content_keeps_torrent_idle().await;
+        idle_library_edit_without_engine().await;
+        for preload in [false, true] {
+            transient_activation_read_failure(preload).await;
+            permanent_activation_failure(preload).await;
+        }
+        for switch_to_disk in [false, true] {
+            failed_deferred_resume(switch_to_disk).await;
+        }
+
+        let server = TestServer::start().await;
+        let spec = catalog::single_small();
+        let created = server.upload(&spec.metainfo().bytes, None).await.json();
+        let path = created["links"]["self"].as_str().unwrap();
+        let cfg = format!("{path}/configuration");
+        let server = server.restart().await;
+        let current = server.get(&cfg).await;
+        let tag = current.header(header::ETAG).unwrap();
+        let patch =
+            |tag: &str, state: &str| merge_patch(&cfg, tag, &json!({"desired_state": state}));
+        let noop = server.send(patch(tag, "started")).await;
+        assert_eq!(noop.header(header::ETAG), Some(tag));
+        assert_eq!(server.get(path).await.json()["observed_state"], "idle");
+
+        server.app.store().fail_writes(true);
+        let disk = server
+            .send(merge_patch(&cfg, tag, &json!({"storage_mode":"disk"})))
+            .await;
+        assert_eq!(disk.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(server.get(path).await.json()["observed_state"], "idle");
+        assert_eq!(server.get(&cfg).await.header(header::ETAG), Some(tag));
+        server.app.store().fail_writes(false);
+
+        let paused = server.send(patch(tag, "paused")).await;
+        let new_tag = paused.header(header::ETAG).unwrap();
+        assert_ne!(new_tag, tag);
+        assert_eq!(server.get(path).await.json()["observed_state"], "paused");
+        server.app.store().fail_writes(true);
+        assert_eq!(
+            server.send(patch(new_tag, "started")).await.status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(server.get(path).await.json()["observed_state"], "paused");
+        assert_eq!(server.get(&cfg).await.header(header::ETAG), Some(new_tag));
+        server.app.store().fail_writes(false);
+        assert_eq!(
+            server.send(patch(new_tag, "started")).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            server.get(path).await.json()["observed_state"],
+            "downloading"
+        );
+        server.stop().await;
+    }
+
+    async fn empty_content_keeps_torrent_idle() {
+        let mut spec = catalog::multi_boundary();
+        let torrplay_fixtures::Layout::MultiFile { files } = &mut spec.layout else {
+            unreachable!()
+        };
+        files[1].size_bytes = 0;
+        files[1].path = vec!["empty.mp4".into()];
+        let server = TestServer::start().await;
+        server.engine.add_fixture(&spec);
+        let created = server.upload(&spec.metainfo().bytes, None).await.json();
+        let path = created["links"]["self"].as_str().unwrap();
+        let engine = torrplay_core::fake::FakeEngine::with_catalog();
+        engine.add_fixture(&spec);
+        let server = server.restart_with(engine, true).await;
+        let files = files_of(&server, path).await;
+        let empty = files.iter().find(|file| file["size_bytes"] == 0).unwrap();
+        let content = empty["links"]["content"].as_str().unwrap();
+        let head = server
+            .send(request(Method::HEAD, content).body(Vec::new()).unwrap())
+            .await;
+        let response = server.get(content).await;
+        let range = server
+            .send(
+                request(Method::GET, content)
+                    .header(header::RANGE, "bytes=0-")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        server
+            .engine
+            .set_readiness(Readiness::Unavailable { retry_after: None });
+        let offline = server.get(content).await;
+        server.engine.set_readiness(Readiness::Ready);
+        let state = server.get(path).await.json();
+        server.stop().await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert!(response.body.is_empty());
+        assert_eq!(response.header(header::CONTENT_LENGTH), Some("0"));
+        assert_eq!(response.header(header::ETAG), head.header(header::ETAG));
+        assert_eq!(range.status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(range.header(header::CONTENT_RANGE), Some("bytes */0"));
+        assert_eq!(offline.status, StatusCode::OK);
+        assert_eq!(state["observed_state"], "idle");
+    }
+
+    async fn idle_library_edit_without_engine() {
+        let server = TestServer::start().await;
+        let created = server
+            .upload(&catalog::single_small().metainfo().bytes, None)
+            .await
+            .json();
+        let path = created["links"]["self"].as_str().unwrap();
+        let cfg = format!("{path}/configuration");
+        let server = server.restart().await;
+        let current = server.get(&cfg).await;
+        server
+            .engine
+            .set_readiness(Readiness::Unavailable { retry_after: None });
+        let edit = server
+            .send(merge_patch(
+                &cfg,
+                current.header(header::ETAG).unwrap(),
+                &json!({"title":"Summer Crossing"}),
+            ))
+            .await;
+        assert_eq!(edit.status, StatusCode::OK);
+        server.engine.set_readiness(Readiness::Ready);
+        assert_eq!(server.get(&cfg).await.json()["title"], "Summer Crossing");
+        assert_eq!(server.get(path).await.json()["observed_state"], "idle");
+        let file = files_of(&server, path).await[0]["links"]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(server.get(&file).await.status, StatusCode::OK);
+        server.stop().await;
+    }
+
+    async fn permanent_activation_failure(preload: bool) {
+        let server = TestServer::start().await;
+        let created = server
+            .upload(&catalog::single_small().metainfo().bytes, None)
+            .await
+            .json();
+        let path = created["links"]["self"].as_str().unwrap();
+        let file = files_of(&server, path).await[0]["links"].clone();
+        let server = server.restart().await;
+        server.engine.reject_next_activation();
+        for request_preload in [preload, !preload] {
+            let request = if request_preload {
+                json_request(Method::POST, file["preloads"].as_str().unwrap(), &json!({}))
+            } else {
+                empty(Method::GET, file["content"].as_str().unwrap())
+            };
+            assert_problem(
+                &server.send(request).await,
+                StatusCode::CONFLICT,
+                "lifecycle-conflict",
+            );
+            assert_eq!(server.get(path).await.json()["observed_state"], "failed");
+        }
+        let cfg = format!("{path}/configuration");
+        for state in ["paused", "started"] {
+            let current = server.get(&cfg).await;
+            let response = server
+                .send(merge_patch(
+                    &cfg,
+                    current.header(header::ETAG).unwrap(),
+                    &json!({"desired_state":state}),
+                ))
+                .await;
+            assert_eq!(response.status, StatusCode::OK);
+        }
+        assert_eq!(
+            server.get(file["content"].as_str().unwrap()).await.status,
+            StatusCode::OK
+        );
+        server.stop().await;
+    }
+
+    async fn transient_activation_read_failure(preload: bool) {
+        let server = TestServer::start().await;
+        let created = server
+            .upload(&catalog::single_small().metainfo().bytes, None)
+            .await
+            .json();
+        let path = created["links"]["self"].as_str().unwrap();
+        let file = files_of(&server, path).await[0]["links"].clone();
+        let server = server.restart().await;
+        let request = || {
+            if preload {
+                json_request(Method::POST, file["preloads"].as_str().unwrap(), &json!({}))
+            } else {
+                empty(Method::GET, file["content"].as_str().unwrap())
+            }
+        };
+        server.app.store().fail_reads(true);
+        assert_problem(
+            &server.send(request()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine-unavailable",
+        );
+        server.app.store().fail_reads(false);
+        assert_eq!(server.get(path).await.json()["observed_state"], "idle");
+        assert_eq!(
+            server.send(request()).await.status,
+            if preload {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            }
+        );
+        server.stop().await;
+    }
+
+    async fn failed_deferred_resume(switch_to_disk: bool) {
+        let server = TestServer::start().await;
+        let created = server
+            .upload(&catalog::single_small().metainfo().bytes, None)
+            .await
+            .json();
+        let path = created["links"]["self"].as_str().unwrap();
+        let cfg = format!("{path}/configuration");
+        let server = server.restart().await;
+        let current = server.get(&cfg).await;
+        let paused = server
+            .send(merge_patch(
+                &cfg,
+                current.header(header::ETAG).unwrap(),
+                &json!({"desired_state": "paused"}),
+            ))
+            .await;
+        server.engine.fail_next_start();
+        let mut patch = json!({"desired_state": "started"});
+        if switch_to_disk {
+            patch["storage_mode"] = json!("disk");
+        }
+        let response = server
+            .send(merge_patch(
+                &cfg,
+                paused.header(header::ETAG).unwrap(),
+                &patch,
+            ))
+            .await;
+        assert_eq!(response.status, StatusCode::OK);
+        let current = server.get(&cfg).await;
+        assert_eq!(current.json()["storage_mode"], "memory");
+        assert_eq!(response.json(), current.json());
+        assert_eq!(response.header(header::ETAG), current.header(header::ETAG));
+        let failed = server.get(path).await.json();
+        assert_eq!(failed["observed_state"], "failed");
+        assert_eq!(
+            failed["failure"]["detail"],
+            "The engine could not apply the requested torrent state."
+        );
+        let paused = server
+            .send(merge_patch(
+                &cfg,
+                current.header(header::ETAG).unwrap(),
+                &json!({"desired_state": "paused"}),
+            ))
+            .await;
+        let resumed = server
+            .send(merge_patch(
+                &cfg,
+                paused.header(header::ETAG).unwrap(),
+                &json!({"desired_state": "started"}),
+            ))
+            .await;
+        assert_eq!(resumed.status, StatusCode::OK);
+        assert_eq!(
+            server.get(path).await.json()["observed_state"],
+            "downloading"
+        );
         server.stop().await;
     }
 
@@ -4295,6 +4638,7 @@ mod scenario {
                 "drain_period_seconds": 10,
                 "peer_limit": 50,
                 "cache_capacity_bytes": 268_435_456,
+                "memory_torrent_idle_seconds": 1800,
                 "temporary_idle_seconds": 600,
                 "temporary_grace_seconds": 1800,
                 "temporary_torrent_limit": 16,
@@ -4753,6 +5097,38 @@ mod scenario {
         );
         assert_eq!(settings["idle_reader_limit"], 16, "unset takes the default");
         assert_eq!(server.engine.settings().piece_wait, Duration::from_secs(5));
+        let path = "/api/v1/settings";
+        let current = server.get(path).await;
+        assert_eq!(current.json()["memory_torrent_idle_seconds"], 1800);
+        let tag = current.header(header::ETAG).unwrap();
+        let bad = server
+            .send_unchecked(merge_patch(
+                path,
+                tag,
+                &json!({"memory_torrent_idle_seconds":86401}),
+            ))
+            .await;
+        assert_problem(&bad, StatusCode::UNPROCESSABLE_ENTITY, "validation-failed");
+        assert_eq!(errors(&bad, "pointer"), ["/memory_torrent_idle_seconds"]);
+        let disabled = server
+            .send(merge_patch(
+                path,
+                tag,
+                &json!({"memory_torrent_idle_seconds":0}),
+            ))
+            .await;
+        assert_eq!(disabled.json()["memory_torrent_idle_seconds"], 0);
+        let server = server.restart().await;
+        let current = server.get(path).await;
+        assert_eq!(current.json()["memory_torrent_idle_seconds"], 0);
+        let reset = server
+            .send(merge_patch(
+                path,
+                current.header(header::ETAG).unwrap(),
+                &json!({"memory_torrent_idle_seconds":null}),
+            ))
+            .await;
+        assert_eq!(reset.json()["memory_torrent_idle_seconds"], 1800);
         server.stop().await;
     }
 
@@ -6085,8 +6461,10 @@ mod scenario {
 
         let server = server.restart().await;
         let after = server.get(&path).await;
-        assert_eq!(after.json(), before.json());
-        assert_eq!(after.header(header::ETAG), before.header(header::ETAG));
+        let mut expected = before.json();
+        expected["observed_state"] = json!("idle");
+        assert_eq!(after.json(), expected);
+        assert_ne!(after.header(header::ETAG), before.header(header::ETAG));
         assert_eq!(
             server.get(&configuration).await.header(header::ETAG),
             Some(tag.as_str())
@@ -7303,7 +7681,8 @@ mod scenario {
             .await;
         let profile_before = server.get(&profile).await;
         let progress_before = server.get(&item).await.json();
-        let up_next_before = server.get(&up_next).await.json();
+        let mut up_next_before = server.get(&up_next).await.json();
+        up_next_before["items"][0]["torrent"]["observed_state"] = json!("idle");
         let avatar_before = server.get(&format!("{profile}/avatar")).await;
 
         let device = device_profile(&server).await;
@@ -10534,6 +10913,8 @@ scenarios!(
     slow_bodies_time_out,
     engine_faults,
     restart,
+    idle_configuration,
+    failed_stage_cleanup_preserves_torrent_and_listing_validators,
     store_failures,
     restoring,
     switch_disk_to_memory_without_free_space,

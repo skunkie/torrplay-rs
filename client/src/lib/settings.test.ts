@@ -11,6 +11,7 @@ it("shows numbers in their units", () => {
   const draft = draftOf(settings());
 
   expect(draft.cache_capacity_bytes).toBe("256");
+  expect(draft.memory_torrent_idle_seconds).toBe("30");
   expect(draft.temporary_idle_seconds).toBe("10");
   expect(draft.temporary_progress_seconds).toBe("30");
   expect(draft.piece_wait_seconds).toBe("60");
@@ -28,6 +29,7 @@ it("sends only what changed, in the contract's units", () => {
   const held = settings();
   const draft = draftOf(held);
   draft.cache_capacity_bytes = "512";
+  draft.memory_torrent_idle_seconds = "45";
   draft.temporary_idle_seconds = "15";
   draft.temporary_progress_seconds = "1";
   draft.dht_enabled = false;
@@ -35,11 +37,29 @@ it("sends only what changed, in the contract's units", () => {
 
   expect(patchOf(held, draft)).toEqual({
     cache_capacity_bytes: 512 * 1024 * 1024,
+    memory_torrent_idle_seconds: 2700,
     temporary_idle_seconds: 900,
     temporary_progress_seconds: 86_400,
     dht_enabled: false,
     dlna_name: "Attic",
   });
+});
+
+it("preserves a saved torrent timeout set in seconds when another field changes", () => {
+  const held = settings({ memory_torrent_idle_seconds: 61 });
+  const draft = draftOf(held);
+  expect(draft.memory_torrent_idle_seconds).toBe("1.02");
+  draft.piece_wait_seconds = "90";
+  expect(problemsOf(held, draft)).toEqual({});
+  expect(patchOf(held, draft)).toEqual({ piece_wait_seconds: 90 });
+});
+
+it.each([0, 1440])("accepts a saved torrent timeout of %i minutes", (minutes) => {
+  const held = settings();
+  const draft = draftOf(held);
+  draft.memory_torrent_idle_seconds = String(minutes);
+  expect(problemsOf(held, draft)).toEqual({});
+  expect(patchOf(held, draft)).toEqual({ memory_torrent_idle_seconds: minutes * 60 });
 });
 
 it("leaves a value the form can only round exactly as stored", () => {
@@ -108,12 +128,18 @@ it("finds the section that offers a setting", () => {
 it("takes a number's bounds in its unit", () => {
   const draft = draftOf(settings());
   draft.cache_capacity_bytes = "3";
+  draft.memory_torrent_idle_seconds = "1441";
   draft.temporary_idle_seconds = "1441";
 
   expect(problemsOf(settings(), draft).cache_capacity_bytes).toEqual({
     kind: "range",
     min: 4,
     max: 65_536,
+  });
+  expect(problemsOf(settings(), draft).memory_torrent_idle_seconds).toEqual({
+    kind: "range",
+    min: 0,
+    max: 1440,
   });
   expect(problemsOf(settings(), draft).temporary_idle_seconds).toEqual({
     kind: "range",

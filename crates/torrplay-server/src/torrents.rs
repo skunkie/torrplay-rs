@@ -293,7 +293,10 @@ fn torrent_filter(query: &Query, errors: &mut Vec<InvalidValue>) -> TorrentFilte
             Some(state) => states.push(state),
             None => errors.push(InvalidValue::parameter(
                 OBSERVED_STATE_PARAMETER,
-                "Must be retrieving_metadata, downloading, paused, or failed.",
+                format!(
+                    "Must be one of {}.",
+                    ObservedState::ALL.map(ObservedState::as_str).join(", ")
+                ),
             )),
         }
     }
@@ -508,9 +511,13 @@ async fn register_torrent<E: Engine>(
                                 .await
                                 .map_err(store_failed)?;
                         }
-                        app.registry()?
+                        if app
+                            .registry()?
                             .record_metadata(existing.as_str(), Arc::clone(metadata))
-                            .map_err(|_| lifecycle_busy())?;
+                            .map_err(|_| lifecycle_busy())?
+                        {
+                            app.reset_idle(&existing);
+                        }
                     }
                 }
                 return Err(Problem::duplicate(torrent_path(&existing)));
@@ -570,10 +577,12 @@ async fn register_torrent<E: Engine>(
         app.registry()?.remove(record.id.as_str());
         return Err(source_problem(error, &source));
     }
+    app.reset_idle(&record.id);
     let view = TorrentView {
         record,
         failure: None,
         in_grace: false,
+        idle: false,
         transition: None,
         storage_failure: None,
     };
@@ -1055,9 +1064,22 @@ pub(crate) async fn update_configuration<E: Engine>(
     } else {
         None
     };
-    let torrent_lane = app.torrent_lane(&record.id).await?;
+    // Repeating Started can accompany a library edit. It must not queue
+    // for activation or inherit a concurrent playback failure.
+    let (torrent_lane, slot) = if (patch.desired_state == Some(DesiredState::Started)
+        && record.configuration.desired_state() == DesiredState::Paused)
+        || (patch.storage_mode == Some(StorageMode::Disk)
+            && record.configuration.storage_mode() != StorageMode::Disk)
+    {
+        app.activation_lane(&record.id).await?
+    } else {
+        (app.torrent_lane(&record.id).await?, None)
+    };
     let record = app.registry()?.get(&id).ok_or_else(not_found)?;
     validate_etag(&record)?;
+    if app.pending_stage_rollback(&record.id).is_some() {
+        return Err(lifecycle_busy());
+    }
     tokio::spawn(async move {
         let (_gate, _torrent_lane) = (gate, torrent_lane);
         let temporary = record.configuration.retention() == Retention::Temporary;
@@ -1102,7 +1124,14 @@ pub(crate) async fn update_configuration<E: Engine>(
             app.require_running()?;
         }
 
-        if patch.storage_mode == Some(StorageMode::Disk) && app.promotion_failed(&record.id) {
+        let previous = record.configuration.desired_state();
+        let desired_state = patch.desired_state.unwrap_or(previous);
+        let deferred = app.engine().is_deferred(&record.id);
+        let resuming = previous == DesiredState::Paused && desired_state == DesiredState::Started;
+        if patch.storage_mode == Some(StorageMode::Disk)
+            && (app.desired_state_failed(&record.id)
+                || (deferred && !resuming && app.metadata_failed(&record.id)))
+        {
             return Err(Problem::new(
                 ProblemType::LifecycleConflict,
                 "Start the failed torrent successfully before moving it to disk storage.",
@@ -1111,132 +1140,187 @@ pub(crate) async fn update_configuration<E: Engine>(
         let new_storage_mode = patch
             .storage_mode
             .filter(|&mode| mode != record.configuration.storage_mode());
+        let stage = deferred && (new_storage_mode.is_some() || resuming);
+        if new_storage_mode.is_some() && app.in_transition(&record.id) {
+            return Err(Problem::new(
+                ProblemType::LifecycleConflict,
+                "The torrent's storage mode transition is in progress.",
+            ));
+        }
+        let apply_deferred_state = deferred && (stage || desired_state != previous);
+        let staged = stage.then(|| app.stage_registration(&record.id));
+        let (_gate, _torrent_lane) = if stage {
+            // A wildcard or multi-tag If-Match can still match after a
+            // concurrent pause turns a no-op into a real resume.
+            let permit = match slot {
+                Some(permit) => permit,
+                None => app.activation_slot()?,
+            };
+            app.activate_claimed(
+                &record.id,
+                DesiredState::Paused,
+                _gate,
+                _torrent_lane,
+                Some(permit),
+            )
+            .await?
+        } else {
+            (_gate, _torrent_lane)
+        };
         if let Some(mode) = new_storage_mode {
-            if app.in_transition(&record.id) {
-                return Err(Problem::new(
-                    ProblemType::LifecycleConflict,
-                    "The torrent's storage mode transition is in progress.",
-                ));
-            }
             match promotion_preflight.filter(|_| persist) {
                 Some(result) => result?,
-                None => check_storage_mode(app.engine(), &record.id, mode).await?,
+                None => {
+                    if let Err(problem) = check_storage_mode(app.engine(), &record.id, mode).await {
+                        if stage {
+                            app.rollback_stage(&record.id, previous).await;
+                        }
+                        return Err(problem);
+                    }
+                }
             }
         }
 
         // The engine takes the change before it is stored, so a change the
         // engine refuses leaves the configuration and its ETag untouched.
-        let previous = record.configuration.desired_state();
-        let desired_state = patch.desired_state.unwrap_or(previous);
         let in_grace = app.temporaries().in_grace(&record.id);
-        if desired_state != previous && !in_grace {
+        if desired_state != previous && !in_grace && !deferred {
             app.engine()
                 .set_desired_state(&record.id, desired_state)
                 .await?;
         }
-        app.complete_write(move |app, lane| async move {
-            let update = match store_configuration(
-                &app,
-                &id,
-                Change {
-                    desired_state,
-                    storage_mode: new_storage_mode,
-                    persist,
-                    library: &patch.library,
-                },
-                &record.configuration.etag(),
-            )
-            .await
-            {
-                Ok(update) => update,
-                Err(error) => {
-                    drop(lane);
-                    // Restore the engine state if this request changed it before
-                    // a concurrent write won or the store failed.
-                    if desired_state != previous
-                        && !in_grace
-                        && let Ok(registry) = app.registry()
-                        && let Some(current) = registry.get(&id)
-                    {
-                        let _ = app
-                            .engine()
-                            .set_desired_state(&record.id, current.configuration.desired_state())
-                            .await;
-                    }
-                    if persist
-                        && in_grace
-                        && app.temporaries().is_expired(
-                            &record.id,
-                            app.now(),
-                            app.effective_settings().temporary_idle,
-                        )
-                    {
-                        let _ = app.remove_claimed(&record.id, None).await;
-                    }
-                    return Err(match error {
-                        Stored::Registry(ConfigurationError::NotFound) => not_found(),
-                        Stored::Registry(ConfigurationError::PreconditionFailed { .. }) => {
-                            stale_configuration()
-                        }
-                        Stored::Failed(problem) => problem,
-                    });
-                }
-            };
-            let restarting = update.changed
-                && !in_grace
-                && previous == DesiredState::Paused
-                && desired_state == DesiredState::Started;
-            let promotion_failed = app.promotion_failed(&record.id);
-            if (in_grace && persist) || (restarting && promotion_failed) {
+        // This task already owns the lifecycle and torrent lanes across
+        // cancellation. Route shutdown at write admission through rollback too.
+        let lane = app.write_lane().await;
+        let update = match store_configuration(
+            &app,
+            &id,
+            Change {
+                desired_state,
+                storage_mode: new_storage_mode,
+                persist,
+                library: &patch.library,
+            },
+            &record.configuration.etag(),
+        )
+        .await
+        {
+            Ok(update) => update,
+            Err(error) => {
                 drop(lane);
-            }
-            let engine_applied = if in_grace && persist {
-                let result = match desired_state {
-                    DesiredState::Started => app.engine().resume_from_grace(&record.id).await,
-                    DesiredState::Paused => app.engine().pause_for_grace(&record.id).await,
-                };
-                if let Err(error) = result {
-                    app.failed_promotion(&record.id, new_storage_mode, error)
-                        .await;
-                    false
-                } else {
-                    true
+                // Restore the engine state if this request changed it before
+                // a concurrent write won or the store failed.
+                if stage {
+                    app.rollback_stage(&record.id, previous).await;
                 }
+                if desired_state != previous
+                    && !deferred
+                    && !in_grace
+                    && let Ok(registry) = app.registry()
+                    && let Some(current) = registry.get(&id)
+                {
+                    let _ = app
+                        .engine()
+                        .set_desired_state(&record.id, current.configuration.desired_state())
+                        .await;
+                }
+                if persist
+                    && in_grace
+                    && app.temporaries().is_expired(
+                        &record.id,
+                        app.now(),
+                        app.effective_settings().temporary_idle,
+                    )
+                {
+                    let _ = app.remove_claimed(&record.id, None).await;
+                }
+                return Err(match error {
+                    Stored::Registry(ConfigurationError::NotFound) => not_found(),
+                    Stored::Registry(ConfigurationError::PreconditionFailed { .. }) => {
+                        stale_configuration()
+                    }
+                    Stored::Failed(problem) => problem,
+                });
+            }
+        };
+        drop(staged);
+        let restarting = update.changed && !in_grace && resuming;
+        let desired_state_failed = app.desired_state_failed(&record.id);
+        if (in_grace && persist) || (restarting && desired_state_failed) || apply_deferred_state {
+            drop(lane);
+        }
+        if restarting || persist {
+            app.reset_idle(&record.id);
+        }
+        let engine_applied = if apply_deferred_state {
+            if let Err(error) = app
+                .engine()
+                .set_desired_state(&record.id, desired_state)
+                .await
+            {
+                app.record_desired_state_failure(&record.id, new_storage_mode, error)
+                    .await;
+                false
             } else {
                 true
-            };
-            let recovered_promotion = if restarting && promotion_failed {
-                if app
-                    .engine()
-                    .status(&record.id)
-                    .await
-                    .is_ok_and(|status| status.failure.is_none())
-                {
-                    app.clear_start_failure(&record.id);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                if restarting {
-                    app.clear_start_failure(&record.id);
-                }
-                false
-            };
-            let target = update.configuration.storage_mode();
-            if engine_applied
-                && (new_storage_mode == Some(target)
-                    || (recovered_promotion && target != record.storage_mode))
-            {
-                app.start_transition(record.id.clone(), target);
             }
-            let body = representation::configuration(&record.id, &update.configuration);
-            with_etag(
-                json(StatusCode::OK, &body)?,
-                &configuration_etag(&update.configuration),
-            )
-        })
-        .await
+        } else if in_grace && persist {
+            let result = match desired_state {
+                DesiredState::Started => app.engine().resume_from_grace(&record.id).await,
+                DesiredState::Paused => app.engine().pause_for_grace(&record.id).await,
+            };
+            if let Err(error) = result {
+                app.record_desired_state_failure(&record.id, new_storage_mode, error)
+                    .await;
+                false
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        let recovered_state = if !engine_applied {
+            false
+        } else if restarting && desired_state_failed {
+            if app
+                .engine()
+                .status(&record.id)
+                .await
+                .is_ok_and(|status| status.failure.is_none())
+            {
+                app.clear_start_failure(&record.id);
+                true
+            } else {
+                false
+            }
+        } else {
+            if restarting {
+                app.clear_start_failure(&record.id);
+            }
+            false
+        };
+        let target = update.configuration.storage_mode();
+        if engine_applied
+            && (new_storage_mode == Some(target)
+                || (recovered_state && target != record.storage_mode))
+        {
+            app.start_transition(record.id.clone(), target);
+        }
+        // A failed start can roll back the storage mode after the initial commit.
+        let configuration = if !engine_applied && new_storage_mode.is_some() {
+            app.registry()?
+                .get(record.id.as_str())
+                .ok_or_else(not_found)?
+                .configuration
+                .clone()
+        } else {
+            update.configuration
+        };
+        let body = representation::configuration(&record.id, &configuration);
+        with_etag(
+            json(StatusCode::OK, &body)?,
+            &configuration_etag(&configuration),
+        )
     })
     .await
     .map_err(|_| Problem::internal())?
@@ -1300,6 +1384,7 @@ async fn switch_unopened_disk_to_memory<E: Engine>(
             return Err(problem);
         }
     };
+    app.reset_idle(&id);
     with_etag(
         json(
             StatusCode::OK,
@@ -1356,6 +1441,7 @@ async fn store_configuration<E: Engine>(
     change: Change<'_>,
     expected: &EntityTag,
 ) -> Result<ConfigurationUpdate, Stored> {
+    app.require_running().map_err(Stored::Failed)?;
     let registry = app.registry().map_err(Stored::Failed)?;
     let current = registry
         .get(id)
@@ -1549,15 +1635,25 @@ mod tests {
         let app = App::new(Arc::clone(&engine), store);
         app.restore(contents.torrents).await.unwrap();
         let fixture = torrplay_fixtures::catalog::single_small();
-        let id = torrplay_core::id::TorrentId::from_random_bytes([7; 16]);
-        engine
-            .add(
-                &id,
-                &Source::Metainfo(fixture.metainfo().bytes),
-                DesiredState::Started,
-            )
+        let app = Arc::new(app);
+        let hash = fixture.metainfo().info_hash;
+        engine.set_metadata_retrievable(InfoHashV1::from_bytes(hash), true);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(JSON));
+        let created = create(
+            State(app.clone()),
+            headers,
+            Body::from(bytes(json!({
+                "magnet_uri": fixture.magnet_uri(&hash), "retention": "temporary"
+            }))),
+        )
+        .await
+        .unwrap();
+        let path = created.headers()[header::LOCATION].to_str().unwrap();
+        let (view, _) = crate::files::with_metadata(&app, path.rsplit('/').next().unwrap())
             .await
             .unwrap();
+        let id = view.record.id.clone();
         let size = fixture.total_size_bytes();
         let key = (id, torrplay_core::id::FileId::derive(&["Fixture.mkv"]));
         let stream = app

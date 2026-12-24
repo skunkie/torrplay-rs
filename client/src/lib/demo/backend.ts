@@ -111,7 +111,7 @@ interface Held {
   verifiedPieces: Map<number, number>;
   /** Local browser sessions, separate from the clock-driven fixture reader. */
   players: Set<DemoReader>;
-  /** The most recent activity of a temporary torrent. */
+  /** When the last demand for the torrent ended. */
   idleSince: number;
   grace?: { started: number; deadline: number };
   /** When a magnet link's metadata arrives, if it has yet to. */
@@ -394,7 +394,21 @@ export function demoBackend(now: () => number = Date.now): Backend {
 
   /** Checks expiry on access, without keeping a timer across demo visits. */
   function expire(item: Held, at: number): boolean {
-    if (item.torrent.retention !== "temporary" || readersOf(item).length > 0) return false;
+    if (readersOf(item).length > 0) return false;
+    if (item.torrent.retention !== "temporary") {
+      if (
+        item.torrent.storage_mode === "memory" &&
+        item.torrent.observed_state === "downloading" &&
+        settings.memory_torrent_idle_seconds > 0 &&
+        at - item.idleSince >= settings.memory_torrent_idle_seconds * 1000 &&
+        ![...preloads.values()].some((p) => p.item === item && p.endedAt === undefined)
+      ) {
+        item.torrent.observed_state = "idle";
+        item.verifiedPieces.clear();
+        changed(item);
+      }
+      return false;
+    }
     if (item.grace) {
       if (at < item.grace.deadline) return false;
     } else {
@@ -424,8 +438,8 @@ export function demoBackend(now: () => number = Date.now): Backend {
     return true;
   }
 
-  function leaveGrace(item: Held): void {
-    if (!item.grace) return;
+  function wakeTorrent(item: Held): void {
+    if (!item.grace && item.torrent.observed_state !== "idle") return;
     delete item.grace;
     item.torrent.observed_state = item.paused ? "paused" : "downloading";
     changed(item);
@@ -450,6 +464,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
     item.metadataAt = undefined;
     item.pending = undefined;
     item.downloadSince = metadataAt;
+    if (item.torrent.retention === "persisted") item.idleSince = metadataAt;
     changed(item);
   }
 
@@ -622,6 +637,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
   function endPreload(preload: HeldPreload, at: number, failure?: string): void {
     preload.completedAtEnd = completedPreloadBytes(preload, at);
     preload.endedAt = at;
+    if (preload.item.torrent.retention === "persisted") preload.item.idleSince = at;
     if (failure !== undefined) preload.failure = failure;
   }
 
@@ -918,6 +934,8 @@ export function demoBackend(now: () => number = Date.now): Backend {
         delete preload.readyAt;
       }
     }
+    if (item.torrent.observed_state === "idle") wakeTorrent(item);
+    item.idleSince = at;
     item.torrent.storage_mode = mode;
     item.nextDownloadPiece = 0;
     item.backgroundDownloadMs = 0;
@@ -974,7 +992,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
     const downloading = arriving !== undefined;
     return {
       downloaded_bytes: item.downloadedBytes,
-      uploaded_bytes: torrent.storage_mode === "disk" ? item.uploadedBytes : 0,
+      uploaded_bytes: item.uploadedBytes,
       download_rate_bytes_per_second: downloading ? DOWNLOAD_RATE : 0,
       upload_rate_bytes_per_second:
         downloading && torrent.storage_mode === "disk" ? UPLOAD_RATE : 0,
@@ -1161,9 +1179,9 @@ export function demoBackend(now: () => number = Date.now): Backend {
     }
   }
 
-  function upNextOf(profileId: string): UpNextEntry[] {
+  function upNextOf(profileId: string, torrents: Held[]): UpNextEntry[] {
     const entries: UpNextEntry[] = [];
-    for (const item of all()) {
+    for (const item of torrents) {
       if (item.torrent.retention !== "persisted") continue;
       const own = progress.get(profileId);
       const watched = item.files
@@ -1378,6 +1396,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
           retrieving_metadata: inState("retrieving_metadata"),
           downloading: inState("downloading"),
           paused: inState("paused"),
+          idle: inState("idle"),
           in_grace: inState("in_grace"),
           failed: inState("failed"),
         },
@@ -1464,7 +1483,19 @@ export function demoBackend(now: () => number = Date.now): Backend {
         throw refused(412, "precondition-failed", "The torrent has changed since it was read.");
       }
       const { torrent } = item;
-      if (patch.desired_state) {
+      if (
+        Object.keys(patch).length === 1 &&
+        ((patch.desired_state === "started" && torrent.observed_state === "idle") ||
+          (patch.desired_state === "paused" && item.paused))
+      )
+        return;
+      if (
+        patch.desired_state &&
+        !(patch.desired_state === "started" && torrent.observed_state === "idle")
+      ) {
+        if (torrent.retention === "persisted" && item.paused && patch.desired_state === "started") {
+          item.idleSince = now();
+        }
         const at = now();
         advanceTransfers(at);
         item.downloadSince = at;
@@ -1490,7 +1521,8 @@ export function demoBackend(now: () => number = Date.now): Backend {
       if (patch.retention) {
         if (torrent.retention === "temporary" && patch.retention === "persisted") {
           promoteProgress(item);
-          leaveGrace(item);
+          item.idleSince = now();
+          wakeTorrent(item);
         }
         torrent.retention = patch.retention;
       }
@@ -1651,6 +1683,13 @@ export function demoBackend(now: () => number = Date.now): Backend {
         throw invalidPreloadOffset("Must be below the file's size.");
       }
       if (file.size_bytes === 0) throw notFound();
+      const pending = [...preloads.values()].filter((p) => p.endedAt === undefined);
+      if (
+        pending.length >= 16 ||
+        pending.filter((p) => p.item === item && p.fileId === fileId).length >= 4
+      ) {
+        throw refused(409, "too-many-preloads", "The preload limit has been reached.");
+      }
       const fileStart = fileOffset(item, index);
       const at = now();
       advanceTransfers(at);
@@ -1676,7 +1715,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
         pinBytes += pieceLength(item, piece);
         return { index: piece, length };
       });
-      leaveGrace(item);
+      wakeTorrent(item);
       item.idleSince = at;
       const id = `prl_${String(nextId()).padStart(26, "a")}`;
       preloads.set(id, {
@@ -1703,8 +1742,9 @@ export function demoBackend(now: () => number = Date.now): Backend {
       const index = item.files.findIndex((file) => file.id === fileId);
       const size = item.files[index]?.size_bytes;
       if (!size) throw notFound();
-      if (item.paused || !["downloading", "in_grace"].includes(item.torrent.observed_state)) return;
-      leaveGrace(item);
+      if (item.paused || !["downloading", "idle", "in_grace"].includes(item.torrent.observed_state))
+        return;
+      wakeTorrent(item);
 
       const at = now();
       advanceTransfers(at);
@@ -1751,6 +1791,8 @@ export function demoBackend(now: () => number = Date.now): Backend {
     async deletePreload(_torrentId, _fileId, preloadId) {
       const at = now();
       advanceTransfers(at);
+      const preload = preloads.get(preloadId);
+      if (preload && preload.endedAt === undefined) endPreload(preload, at);
       preloads.delete(preloadId);
       reconcileTransfers(at);
     },
@@ -1808,9 +1850,10 @@ export function demoBackend(now: () => number = Date.now): Backend {
     },
 
     async listUpNext(profileId, page) {
+      const torrents = all();
       const etag = `"u-${upNextVersion}-${profileId}"`;
       if (page.etag === etag) return { unchanged: true };
-      const items = upNextOf(profileId);
+      const items = upNextOf(profileId, torrents);
       return { unchanged: false, data: { items, links: { self: "" } }, etag };
     },
 

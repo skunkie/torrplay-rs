@@ -245,10 +245,31 @@ pub enum StoreError {
     /// The worker thread panicked.
     #[error("the store's worker panicked")]
     WorkerPanicked,
-    /// A write failed on purpose, through [`Store::fail_writes`].
+    /// A read or write failed through [`Store::fail_reads`] or [`Store::fail_writes`].
     #[cfg(feature = "test-support")]
-    #[error("writes fail on purpose")]
+    #[error("store operation failed on purpose")]
     Injected,
+}
+
+impl StoreError {
+    /// Whether a read may succeed on retry without repairing stored data.
+    pub fn is_transient_read(&self) -> bool {
+        use rusqlite::ErrorCode;
+        match self {
+            Self::Sqlite(error) => matches!(
+                error.sqlite_error_code(),
+                Some(
+                    ErrorCode::DatabaseBusy
+                        | ErrorCode::DatabaseLocked
+                        | ErrorCode::OperationInterrupted
+                        | ErrorCode::SystemIoFailure
+                )
+            ),
+            #[cfg(feature = "test-support")]
+            Self::Injected => true,
+            _ => false,
+        }
+    }
 }
 
 type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
@@ -883,5 +904,23 @@ impl Drop for Store {
             // The worker's failure has no one left to report to.
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StoreError;
+    use rusqlite::ffi;
+
+    #[test]
+    fn transient_read_errors_exclude_corrupt_data() {
+        let sqlite =
+            |code| StoreError::Sqlite(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+        assert!(sqlite(ffi::SQLITE_BUSY).is_transient_read());
+        assert!(sqlite(ffi::SQLITE_LOCKED).is_transient_read());
+        assert!(sqlite(ffi::SQLITE_IOERR_READ).is_transient_read());
+        assert!(sqlite(ffi::SQLITE_INTERRUPT).is_transient_read());
+        assert!(!sqlite(ffi::SQLITE_CORRUPT).is_transient_read());
+        assert!(!StoreError::Corrupt("invalid metadata".into()).is_transient_read());
     }
 }

@@ -21,7 +21,7 @@ A torrent's state has independent dimensions, each exposed separately:
 |---|---|---|---|
 | Metadata | unavailable, available | `name`, `size_bytes`, and `file_count` are `null` until available | the engine, once, from an upload or from peers |
 | Desired state | `started`, `paused` | `desired_state` in the configuration resource | the client |
-| Observed state | `retrieving_metadata`, `downloading`, `paused`, `in_grace`, `failed` | `observed_state` in the torrent resource | the application and engine |
+| Observed state | `retrieving_metadata`, `downloading`, `paused`, `in_grace`, `idle`, `failed` | `observed_state` in the torrent resource | the application and engine |
 | Failure | none, or a failure detail | `failure` in the torrent resource | the application and engine |
 | Storage mode | `memory`, `disk` | `storage_mode` in the configuration resource; the storage mode in effect in the torrent resource | the client, through a [storage mode transition](#storage-mode-transitions) |
 | Retention | `persisted`, `temporary` | `retention` in the configuration and torrent resources | the client, once, from temporary to persisted |
@@ -34,11 +34,44 @@ state while the engine applies it:
 | any | any | present | `failed` |
 | `paused` | any | none | `paused` |
 | `started` | unavailable | none | `retrieving_metadata` |
-| `started` | available | none | `downloading` |
+| `started` | available, persisted memory registration deferred | none | `idle` |
+| `started` | available, registered and active | none | `downloading` |
 
 `downloading` means the engine is connected to the swarm and fetches the
 pieces its readers need; it does not imply that pieces are being transferred
 at any moment. Clients must handle observed states added later.
+
+## Idle persisted torrents
+
+[ADR 22](adr/0022-idle-persisted-torrents.md) applies when the configured
+and effective storage modes are both memory. A healthy started torrent
+with saved metadata restores as `idle`. After `memory_torrent_idle_seconds`
+(default 1,800 seconds) without active or parked readers or nonterminal
+preloads, the retention sweep releases its peer session and cached pieces.
+A magnet awaiting metadata continues retrieval. Its idle interval begins once
+the server saves the metainfo.
+
+The next sweep applies a changed timeout to elapsed inactivity. Zero
+disables automatic release. Lazy restore still applies and changing the
+timeout does not wake idle torrents.
+
+The library entry, progress, URLs and configuration survive indefinitely.
+The largest piece still limits cache shrinking. Cumulative download totals
+survive release within the process. The torrent has no peers, current
+transfers or resident pieces while idle. Browsing, HEAD, conditional hits,
+invalid ranges and internal indexing do not wake it. A content GET that
+needs a reader or an admitted preload reconnects on demand. A temporary
+activation failure returns `503` before streaming and leaves the title
+available for retry. Missing, corrupt, mismatched or unsupported saved
+metainfo causes a `409 lifecycle-conflict` and a visible `failed` state.
+Playback and preloads cannot retry it implicitly. Once the cause is
+resolved, pause and resume the torrent to retry registration. A disk
+switch alone cannot clear the metainfo failure. You can request the
+switch and resume together after pausing.
+
+Repeating `started` leaves an idle torrent idle. Pausing it keeps it
+unregistered. Explicit resume starts peer activity after the configuration
+commits. Disk storage and temporary torrent grace follow their own rules.
 
 ## Creation
 
@@ -144,7 +177,8 @@ peers never fails a torrent.
   idle reader for the same file. Each reader owns a readahead window and
   piece priorities. Memory readers also pin cache ranges. Of several idle
   readers for the file, the stream continues the one nearest to its first
-  byte. HEAD never creates a reader.
+  byte. HEAD and full GET requests for empty files never create readers
+  or wake idle torrents.
 - Response headers are sent without waiting for piece data. The stream then
   waits for each missing piece for at most the piece wait bound, 60 seconds
   by default, as [Settings](#settings) describes. A stream whose next piece
@@ -357,9 +391,10 @@ only until the application restarts.
 - Unpinned pieces of paused and failed torrents are evicted before unpinned
   pieces of started torrents.
 - Torrents in memory storage do not upload, as
-  [ADR 3](adr/0003-peer-behavior-for-evicted-pieces.md) decides, so their
-  upload statistics stay at zero. Between streams they may shed peers and
-  reconnect when the next stream starts.
+  [ADR 3](adr/0003-peer-behavior-for-evicted-pieces.md) decides. Their upload
+  rate is zero. Bytes uploaded while on disk still count after a switch to
+  memory, including across idle release and reactivation. Between streams
+  memory torrents may shed peers and reconnect when the next stream starts.
 
 ## Deletion
 
@@ -1034,13 +1069,13 @@ local filesystem, as [ADR 8](adr/0008-database.md) requires.
 - At startup the application opens its database, migrating it to the
   current schema, and restores every stored torrent in creation order before
   `/readyz` reports ready.
-- A restored torrent keeps its ID, creation time, configuration, and ETag,
+- A restored torrent keeps its ID, creation time, configuration, and configuration ETag,
   and its file IDs follow from its metadata, so links and content URLs saved
   before the restart keep working. Listing order and cursors stay valid.
-- A torrent with stored metadata starts from it, without retrieving
-  metadata; one without starts retrieving it if its desired state is
-  `started`. The piece cache starts empty, so a memory torrent's content is
-  downloaded again.
+- TorrPlay validates stored metadata during restore. Started memory torrents
+  with stored metadata and no pending storage change reconnect on demand.
+  Started torrents without metadata begin retrieving it immediately.
+  The piece cache starts empty, so memory torrents download content again.
 - After a clean shutdown, an available resume bitfield can let a disk
   torrent skip a full check. The engine hashes a sample of the pieces
   claimed by the bitfield. If it finds a hash mismatch or cannot read a
@@ -1052,8 +1087,9 @@ local filesystem, as [ADR 8](adr/0008-database.md) requires.
   After restoration, TorrPlay retries storage transitions in the background
   for successfully restored torrents whose configured and stored modes
   still differ.
-- A failure does not survive a restart: a started torrent that had failed
-  starts again, and fails again if its cause remains.
+- Restarting clears previous failures. A persistent problem may surface
+  during restore or, for a deferred torrent, when playback or a preload
+  first needs the torrent.
 - A stored torrent the engine rejects is restored as `failed`, with a
   `failure` detail naming the cause. For example, a memory torrent may
   have pieces larger than the new cache capacity.
@@ -1171,7 +1207,9 @@ peers can supply again.
 ## Settings
 
 `/api/v1/settings` holds the application's settings: the piece wait bound,
-the idle timeout, the idle reader limits per torrent and in total, the drain
+the idle reader timeout, the idle timeout for persisted memory torrents
+(`memory_torrent_idle_seconds`), the idle reader limits per torrent and
+in total, the drain
 period, the peer limit per torrent, the cache capacity, whether
 background downloads run, whether the DLNA media server is on and its name,
 whether torrents use the DHT, the additional tracker URLs, the log level,
@@ -1212,8 +1250,10 @@ stored tracker list for the run. Overrides follow one rule:
 - The whole patch is validated, including that the per-torrent idle reader
   limit does not exceed the total, before anything changes. A change that
   shrinks the cache capacity is then applied before it is stored, since the
-  engine refuses a capacity below the piece length of a memory torrent
-  registered in the cache. The response is `422 validation-failed` naming
+  engine refuses a capacity below the largest piece length of any memory
+  torrent. This includes pending registrations, idle torrents and layouts
+  reserved for rollback during a storage change. The response is
+  `422 validation-failed` naming
   `cache_capacity_bytes`. Any other change is stored first, as
   [Persistence](#persistence) describes, and
   then applied, since applying it cannot be refused. A failed write is an

@@ -45,6 +45,16 @@ export const SETTING_SECTIONS = {
       { key: "idle_reader_limit", kind: "number", min: 0, max: 256 },
       { key: "drain_period_seconds", kind: "number", min: 0, max: 25, unit: "seconds" },
     ],
+    library: [
+      {
+        key: "memory_torrent_idle_seconds",
+        kind: "number",
+        min: 0,
+        max: 1440,
+        scale: 60,
+        unit: "minutes",
+      },
+    ],
     temporary: [
       {
         key: "temporary_idle_seconds",

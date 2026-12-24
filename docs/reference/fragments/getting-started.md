@@ -23,8 +23,10 @@ Saved torrents appear in the **Library**.
 ### Temporary-torrent grace period {#temporary-torrent-grace}
 
 A temporary torrent with a file list and no errors goes **In grace** after
-10 minutes without playback by default. TorrPlay pauses the torrent and
-clears its cached pieces. The same playback link stays usable for up to
+10 minutes without playback by default. The timer starts when you add
+the torrent and restarts when playback stops or a preload starts.
+When the timer expires, TorrPlay pauses the torrent and clears its cached
+pieces. The same playback link stays usable for up to
 another 30 minutes by default, and TorrPlay downloads pieces again as
 needed. If the torrent stays in grace until the period ends, TorrPlay
 removes it.
@@ -33,9 +35,9 @@ If you paused the torrent yourself, select **Resume** in its **Download**
 panel before reopening the playback link.
 
 To change these times, open **Settings → Playback and cache → Torrents
-outside the library** and adjust **Time without playback** and **Grace
-period**. Set **Grace period** to zero to remove temporary torrents as
-soon as their idle time runs out.
+outside the library** and adjust **Idle timeout** and **Grace period**.
+Set **Grace period** to zero to remove temporary torrents as soon as
+their idle time runs out.
 
 ## Playback {#playback}
 
@@ -69,6 +71,18 @@ memory, copy out any downloaded files you want to keep.
 Use **Settings → Playback and cache** to change how much memory TorrPlay
 allows for pieces and to enable background downloads for disk torrents.
 Playback pauses background downloads.
+
+For saved torrents in memory, the idle timer starts when all preloads
+have ended and TorrPlay has released the last reader. A reader kept open
+between player requests still counts as active for this timer.
+
+After 30 minutes of inactivity, TorrPlay disconnects from peers and frees
+cached pieces. The torrent stays in your library and reconnects when you
+play or preload it. Under **Torrents in the library**, set **Idle timeout**
+in minutes (default 30). Enter 0 to disable automatic unloading. After a
+restart, TorrPlay waits for playback or a preload if it has saved the file
+list. If the file list is missing, TorrPlay resumes retrieving it unless
+the torrent is paused.
 
 ## Watch on another device {#other-devices}
 

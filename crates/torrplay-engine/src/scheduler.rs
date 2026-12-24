@@ -60,6 +60,7 @@ use std::task::{Context, Poll};
 use librqbit::{FileStream, ManagedTorrent, PieceSelector};
 use librqbit_core::lengths::ValidPieceIndex;
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
+use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use torrplay_core::engine::{ReaderState, TorrentReader};
 use torrplay_core::id::PreloadId;
@@ -72,8 +73,9 @@ use crate::storage::{CachedTorrent, Layout};
 /// A reader's place in a torrent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReaderPosition {
+    internal: bool,
     /// The file the reader reads.
-    pub(crate) file: usize,
+    pub(crate) file_index: usize,
     /// The reader's offset in that file.
     pub(crate) offset: u64,
     /// Where the reader's current run of sequential reading started: where
@@ -82,12 +84,13 @@ pub(crate) struct ReaderPosition {
 }
 
 impl ReaderPosition {
-    /// A reader of `file` starting a run at `offset`.
-    pub(crate) fn new(file: usize, offset: u64) -> Self {
+    /// A reader of `file_index` starting a run at `offset`.
+    pub(crate) fn new(file_index: usize, offset: u64) -> Self {
         Self {
-            file,
+            file_index,
             offset,
             run_start: offset,
+            internal: false,
         }
     }
 
@@ -171,7 +174,7 @@ pub(crate) fn plan(
     let spans: Vec<Span> = readers
         .iter()
         .filter_map(|reader| {
-            let &(file_offset, file_length) = layout.files.get(reader.file)?;
+            let &(file_offset, file_length) = layout.files.get(reader.file_index)?;
             let last_byte = file_offset + file_length.checked_sub(1)?;
             Some(Span {
                 current: (file_offset + reader.offset).min(last_byte) / piece_length,
@@ -300,10 +303,28 @@ pub struct TorrentScheduler {
     // Whether the torrent is in memory storage, so its readers share the
     // readahead budget. Readers open only once the scheduler is bound.
     cached: AtomicBool,
+    // Preloads can end under the preload lock. Keep this timestamp independent
+    // of the scheduler state lock and never acquire another lock while holding it.
+    last_demand_end: Mutex<Option<Instant>>,
     state: Mutex<State>,
 }
 
 impl TorrentScheduler {
+    pub(crate) fn record_demand_end(&self, now: Instant) {
+        let mut end = self
+            .last_demand_end
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *end = (*end).max(Some(now));
+    }
+
+    pub(crate) fn last_demand_end(&self) -> Option<Instant> {
+        *self
+            .last_demand_end
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Creates a scheduler registered with `playback`. Pass it as the
     /// torrent's `piece_selector` when adding it.
     pub fn new(playback: &Arc<Playback>) -> Arc<Self> {
@@ -311,6 +332,7 @@ impl TorrentScheduler {
             id: playback.next_scheduler_id(),
             playback: playback.clone(),
             cached: AtomicBool::new(true),
+            last_demand_end: Mutex::new(None),
             state: Mutex::new(State {
                 binding: None,
                 readers: BTreeMap::new(),
@@ -383,11 +405,14 @@ impl TorrentScheduler {
         self.cached.load(Ordering::Acquire)
     }
 
-    /// Whether a reader, idle or not, has file `file` open.
-    pub(crate) fn has_reader_of(&self, file: usize) -> bool {
-        self.state
-            .lock()
-            .is_ok_and(|state| state.readers.values().any(|reader| reader.file == file))
+    /// Whether a reader, idle or not, has file `file_index` open.
+    pub(crate) fn has_reader_of(&self, file_index: usize) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state
+                .readers
+                .values()
+                .any(|reader| reader.file_index == file_index)
+        })
     }
 
     /// Whether the scheduler closed because its torrent paused, failed, or
@@ -494,14 +519,27 @@ impl TorrentScheduler {
             .readers_changed(self.cached.load(Ordering::Acquire), added, removed);
     }
 
-    /// Opens a reader at the start of file `file`, failing with
+    /// Opens a reader at the start of file `file_index`, failing with
     /// [`OpenError::Closed`] while the scheduler is closed.
     pub async fn open(
         self: &Arc<Self>,
         torrent: &Arc<ManagedTorrent>,
-        file: usize,
+        file_index: usize,
     ) -> Result<Reader, OpenError> {
-        let stream = torrent.clone().stream(file).await?;
+        self.open_reader(torrent, file_index, false).await
+    }
+
+    pub(crate) fn has_playback_readers(&self) -> anyhow::Result<bool> {
+        Ok(self.lock()?.readers.values().any(|reader| !reader.internal))
+    }
+
+    pub(crate) async fn open_reader(
+        self: &Arc<Self>,
+        torrent: &Arc<ManagedTorrent>,
+        file_index: usize,
+        internal: bool,
+    ) -> Result<Reader, OpenError> {
+        let stream = torrent.clone().stream(file_index).await?;
         let (id, streams, epoch, swap_begun) = {
             let mut state = self.lock()?;
             if state.closed {
@@ -509,7 +547,13 @@ impl TorrentScheduler {
             }
             let id = state.next_reader;
             state.next_reader += 1;
-            state.readers.insert(id, ReaderPosition::new(file, 0));
+            state.readers.insert(
+                id,
+                ReaderPosition {
+                    internal,
+                    ..ReaderPosition::new(file_index, 0)
+                },
+            );
             (
                 id,
                 state.streams.child_token(),
@@ -522,7 +566,7 @@ impl TorrentScheduler {
         Ok(Reader {
             stream,
             id,
-            file,
+            file_index,
             piece: None,
             canceled: Box::pin(streams.clone().cancelled_owned()),
             streams,
@@ -534,9 +578,9 @@ impl TorrentScheduler {
         })
     }
 
-    /// Takes an idle reader of `file` nearest to `offset`, if one exists.
-    pub fn take_idle(&self, file: usize, offset: u64) -> Option<Reader> {
-        self.playback.take_idle(self.id, file, offset)
+    /// Takes an idle reader of `file_index` nearest to `offset`, if one exists.
+    pub fn take_idle(&self, file_index: usize, offset: u64) -> Option<Reader> {
+        self.playback.take_idle(self.id, file_index, offset)
     }
 
     /// Cancels every stream of the torrent and releases its readers, idle
@@ -548,6 +592,9 @@ impl TorrentScheduler {
             state.closed = true;
             let streams = std::mem::take(&mut state.streams);
             let removed = state.readers.len() as u64;
+            if state.readers.values().any(|reader| !reader.internal) {
+                self.record_demand_end(Instant::now());
+            }
             state.readers.clear();
             state.preloads.clear();
             (removed, streams)
@@ -605,12 +652,15 @@ impl TorrentScheduler {
         Ok(readers
             .into_iter()
             .map(|(id, position)| {
-                let start = layout.files.get(position.file).map_or(0, |file| file.0);
+                let start = layout
+                    .files
+                    .get(position.file_index)
+                    .map_or(0, |file| file.0);
                 let piece_index = u32::try_from((start + position.offset) / piece_length)
                     .unwrap_or(u32::MAX)
                     .min(last_piece);
                 TorrentReader {
-                    file_index: FileIndex(position.file),
+                    file_index: FileIndex(position.file_index),
                     offset_bytes: position.offset,
                     piece_index,
                     state: if idle.contains(&id) {
@@ -636,8 +686,12 @@ impl TorrentScheduler {
     }
 
     fn remove_reader(&self, id: u64) -> anyhow::Result<()> {
-        let removed = self.lock()?.readers.remove(&id).is_some();
-        if removed {
+        let mut state = self.lock()?;
+        if let Some(reader) = state.readers.remove(&id) {
+            if !reader.internal {
+                self.record_demand_end(Instant::now());
+            }
+            drop(state);
             self.readers_changed(0, 1);
         }
         Ok(())
@@ -793,7 +847,7 @@ impl PieceSelector for TorrentScheduler {
 pub struct Reader {
     stream: FileStream,
     id: u64,
-    file: usize,
+    file_index: usize,
     // The piece last reported to the scheduler, relative to the file start.
     piece: Option<u64>,
     streams: CancellationToken,
@@ -829,8 +883,8 @@ enum Swap {
 
 impl Reader {
     /// The file the reader reads.
-    pub fn file(&self) -> usize {
-        self.file
+    pub fn file_index(&self) -> usize {
+        self.file_index
     }
 
     /// The reader's offset in its file.
@@ -912,10 +966,12 @@ impl Reader {
                             "the torrent left the session",
                         )
                     })?;
-                    let (file, position) = (self.file, self.stream.position());
+                    let (file_index, position) = (self.file_index, self.stream.position());
                     self.reopening = Some(Box::pin(async move {
-                        let mut stream =
-                            torrent.stream(file).await.map_err(std::io::Error::other)?;
+                        let mut stream = torrent
+                            .stream(file_index)
+                            .await
+                            .map_err(std::io::Error::other)?;
                         tokio::io::AsyncSeekExt::seek(&mut stream, SeekFrom::Start(position))
                             .await?;
                         Ok(stream)
@@ -952,7 +1008,7 @@ impl Reader {
             let Some(binding) = &state.binding else {
                 return;
             };
-            let Some(&(file_offset, _)) = binding.layout.files.get(self.file) else {
+            let Some(&(file_offset, _)) = binding.layout.files.get(self.file_index) else {
                 return;
             };
             (file_offset + position) / u64::from(binding.layout.lengths.default_piece_length())
@@ -1174,10 +1230,10 @@ mod tests {
     }
 
     /// A reader whose run started long enough ago to read ahead in full.
-    fn at(file: usize, offset: u64) -> ReaderPosition {
+    fn at(file_index: usize, offset: u64) -> ReaderPosition {
         ReaderPosition {
             run_start: 0,
-            ..ReaderPosition::new(file, offset)
+            ..ReaderPosition::new(file_index, offset)
         }
     }
 

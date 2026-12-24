@@ -52,12 +52,16 @@ struct State {
     fixtures: HashMap<InfoHashV1, Fixture>,
     unsupported: Vec<Vec<u8>>,
     torrents: HashMap<TorrentId, Torrent>,
+    reservations: HashMap<PreloadId, (TorrentId, FileIndex)>,
     retrievable: HashSet<InfoHashV1>,
     readiness: Readiness,
     /// The detail of an unexpected failure every operation reports, while
     /// one is injected.
     fault: Option<String>,
     fail_removal: bool,
+    fail_next_start: bool,
+    fail_next_cleanup: bool,
+    reject_next_activation: bool,
     /// The settings last applied.
     settings: Settings,
     additional_trackers: Vec<String>,
@@ -73,6 +77,14 @@ struct State {
     transition_failure: Option<String>,
     /// Holds transitions until notified, while set.
     transition_gate: Option<Arc<tokio::sync::Notify>>,
+    next_release: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    next_index: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     next_add: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -96,6 +108,8 @@ struct Fixture {
 }
 
 struct Torrent {
+    deferred: bool,
+    cleanup_pending: bool,
     info_hash: InfoHashV1,
     desired_state: DesiredState,
     storage_mode: StorageMode,
@@ -104,6 +118,7 @@ struct Torrent {
     statistics: TorrentStatistics,
     /// Its preloads, in creation order.
     preloads: Vec<PreloadStatus>,
+    last_demand_end: Option<tokio::time::Instant>,
 }
 
 impl Torrent {
@@ -139,10 +154,14 @@ impl FakeEngine {
                 fixtures: HashMap::new(),
                 unsupported: vec![catalog::v2_only().v2_only_metainfo()],
                 torrents: HashMap::new(),
+                reservations: HashMap::new(),
                 retrievable: HashSet::new(),
                 readiness: Readiness::Ready,
                 fault: None,
                 fail_removal: false,
+                fail_next_start: false,
+                fail_next_cleanup: false,
+                reject_next_activation: false,
                 settings: Settings::DEFAULT,
                 dht_enabled: true,
                 longest_piece_bytes: 0,
@@ -151,6 +170,8 @@ impl FakeEngine {
                 transition_failure: None,
                 transition_gate: None,
                 next_add: None,
+                next_index: None,
+                next_release: None,
                 transition_entered: Arc::default(),
                 cache_statistics: CacheStatistics::default(),
                 engine_statistics: EngineStatistics::default(),
@@ -359,6 +380,42 @@ impl FakeEngine {
         self.lock().transition_failure = detail.map(str::to_owned);
     }
 
+    /// Fail one memory release after detaching the handle, before cleanup.
+    pub fn fail_next_memory_cleanup(&self) {
+        self.lock().fail_next_cleanup = true;
+    }
+
+    /// Pause the next memory release until the caller releases it.
+    pub fn hold_next_release(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        self.lock().next_release = Some((entered, gate));
+        (wait, release)
+    }
+
+    /// Reject the next activation after successful metainfo inspection.
+    pub fn reject_next_activation(&self) {
+        self.lock().reject_next_activation = true;
+    }
+
+    /// Pause the next internal range open until the caller releases it.
+    pub fn hold_next_index(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        self.lock().next_index = Some((entered, gate));
+        (wait, release)
+    }
+
     /// Pause the next registration after inspection until the caller releases it.
     pub fn hold_next_add(
         &self,
@@ -396,14 +453,19 @@ impl FakeEngine {
         failure: Option<&str>,
     ) {
         let mut engine = self.lock();
-        let Some(status) = engine.torrents.get_mut(id).and_then(|torrent| {
-            torrent
-                .preloads
-                .iter_mut()
-                .find(|status| status.id.as_str() == preload)
-        }) else {
+        let Some(torrent) = engine.torrents.get_mut(id) else {
             return;
         };
+        let Some(status) = torrent
+            .preloads
+            .iter_mut()
+            .find(|status| status.id.as_str() == preload)
+        else {
+            return;
+        };
+        if !status.state.is_ended() && state.is_ended() {
+            torrent.last_demand_end = Some(tokio::time::Instant::now());
+        }
         status.state = state;
         status.completed_bytes = if state == PreloadState::Ready {
             status.target_bytes
@@ -435,6 +497,11 @@ impl FakeEngine {
         self.lock().readiness = readiness;
     }
 
+    /// Refuse one explicit engine start without changing the paused handle.
+    pub fn fail_next_start(&self) {
+        self.lock().fail_next_start = true;
+    }
+
     /// Sets the statistics a torrent reports.
     pub fn set_torrent_statistics(
         &self,
@@ -446,6 +513,9 @@ impl FakeEngine {
             .torrents
             .get_mut(id)
             .ok_or(EngineError::UnknownTorrent)?;
+        if !torrent.statistics.readers.is_empty() && statistics.readers.is_empty() {
+            torrent.last_demand_end = Some(tokio::time::Instant::now());
+        }
         torrent.statistics = statistics;
         Ok(())
     }
@@ -497,6 +567,27 @@ impl FakeEngine {
 }
 
 impl State {
+    fn check_preload_limit(&self, id: &TorrentId, file: FileIndex) -> Result<(), EngineError> {
+        let live = self.torrents.iter().flat_map(|(torrent, entry)| {
+            entry
+                .preloads
+                .iter()
+                .filter(|p| !p.state.is_ended())
+                .map(move |p| (torrent, p.file))
+        });
+        let reserved = self.reservations.values().map(|(t, f)| (t, *f));
+        let mut total = 0;
+        let mut same = 0;
+        for (t, f) in live.chain(reserved) {
+            total += 1;
+            same += usize::from(t == id && f == file);
+        }
+        if same >= preload::PER_FILE_LIMIT || total >= preload::TOTAL_LIMIT {
+            return Err(EngineError::TooManyPreloads);
+        }
+        Ok(())
+    }
+
     fn check_piece_length(&self, piece_length: u32) -> Result<(), EngineError> {
         let capacity = self.settings.cache_capacity_bytes;
         if u64::from(piece_length) > capacity {
@@ -638,6 +729,103 @@ impl Engine for FakeEngine {
         })
     }
 
+    async fn defer_memory(&self, id: &TorrentId, source: &Source) -> Result<(), EngineError> {
+        self.add(id, source, DesiredState::Started).await?;
+        self.ready()?.torrent(id)?.deferred = true;
+        Ok(())
+    }
+    fn is_deferred(&self, id: &TorrentId) -> bool {
+        self.lock()
+            .torrents
+            .get(id)
+            .is_some_and(|entry| entry.deferred)
+    }
+    fn memory_cleanup_pending(&self, id: &TorrentId) -> bool {
+        self.lock()
+            .torrents
+            .get(id)
+            .is_some_and(|t| t.cleanup_pending)
+    }
+
+    async fn reconcile_memory(&self, id: &TorrentId) -> Result<(), EngineError> {
+        let mut state = self.ready()?;
+        let entry = state.torrent(id)?;
+        if entry.cleanup_pending {
+            entry.failure = None;
+            entry.cleanup_pending = false;
+        }
+        Ok(())
+    }
+
+    fn has_demand(&self, id: &TorrentId) -> bool {
+        self.lock().torrents.get(id).is_some_and(|entry| {
+            !entry.statistics.readers.is_empty()
+                || entry.preloads.iter().any(|p| !p.state.is_ended())
+        })
+    }
+    fn last_demand_end(&self, id: &TorrentId) -> Option<tokio::time::Instant> {
+        self.lock().torrents.get(id)?.last_demand_end
+    }
+
+    async fn release_memory(&self, id: &TorrentId) -> Result<(), EngineError> {
+        if self.has_demand(id) {
+            return Err(EngineError::NotStarted);
+        }
+        let gate = self.lock().next_release.take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        let mut state = self.ready()?;
+        if state.fail_removal {
+            return Err(EngineError::Unavailable { retry_after: None });
+        }
+        let fail_cleanup = std::mem::take(&mut state.fail_next_cleanup);
+        let entry = state.torrent(id)?;
+        if entry.storage_mode != StorageMode::Memory || entry.failure.is_some() {
+            return Err(EngineError::NotStarted);
+        }
+        entry.deferred = true;
+        entry.statistics = TorrentStatistics {
+            downloaded_bytes: entry.statistics.downloaded_bytes,
+            ..Default::default()
+        };
+        if fail_cleanup {
+            entry.cleanup_pending = true;
+            entry.failure = Some(Failure {
+                detail: "Session cleanup is pending.".to_owned(),
+            });
+            return Err(EngineError::Unavailable { retry_after: None });
+        }
+        Ok(())
+    }
+    async fn activate_memory(
+        &self,
+        id: &TorrentId,
+        bytes: Vec<u8>,
+        desired: DesiredState,
+    ) -> Result<(), EngineError> {
+        let gate = self.lock().next_add.take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        let mut state = self.ready()?;
+        let info = state.inspect(&Source::Metainfo(bytes))?;
+        if std::mem::take(&mut state.reject_next_activation) {
+            return Err(SourceRejection::Unsupported {
+                detail: "Unsupported registration.".into(),
+            }
+            .into());
+        }
+        let entry = state.torrent(id)?;
+        if entry.info_hash != info.info_hash {
+            return Err(EngineError::MetadataMismatch);
+        }
+        entry.deferred = false;
+        entry.desired_state = desired;
+        Ok(())
+    }
     async fn add_in(
         &self,
         id: &TorrentId,
@@ -677,6 +865,8 @@ impl Engine for FakeEngine {
         state.torrents.insert(
             id.clone(),
             Torrent {
+                deferred: false,
+                cleanup_pending: false,
                 info_hash: inspection.info_hash,
                 desired_state,
                 storage_mode,
@@ -684,6 +874,7 @@ impl Engine for FakeEngine {
                 failure: None,
                 statistics: TorrentStatistics::default(),
                 preloads: Vec::new(),
+                last_demand_end: None,
             },
         );
         Ok(())
@@ -755,6 +946,9 @@ impl Engine for FakeEngine {
         desired_state: DesiredState,
     ) -> Result<(), EngineError> {
         let mut state = self.ready()?;
+        if desired_state == DesiredState::Started && std::mem::take(&mut state.fail_next_start) {
+            return Err(EngineError::NotStarted);
+        }
         let torrent = state.torrent(id)?;
         if torrent.desired_state == DesiredState::Paused && desired_state == DesiredState::Started {
             torrent.failure = None;
@@ -840,6 +1034,20 @@ impl Engine for FakeEngine {
             .map(|fixture| fixture.metainfo.clone()))
     }
 
+    async fn open_internal_reader(
+        &self,
+        id: &TorrentId,
+        file: FileIndex,
+        range: ByteRange,
+    ) -> Result<FakeReader, EngineError> {
+        let gate = self.lock().next_index.take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        self.open_reader(id, file, range).await
+    }
+
     async fn open_reader(
         &self,
         id: &TorrentId,
@@ -852,7 +1060,10 @@ impl Engine for FakeEngine {
             .metadata
             .clone()
             .ok_or(EngineError::MetadataUnavailable)?;
-        if torrent.desired_state != DesiredState::Started || torrent.failure.is_some() {
+        if torrent.deferred
+            || torrent.desired_state != DesiredState::Started
+            || torrent.failure.is_some()
+        {
             return Err(EngineError::NotStarted);
         }
         let info_hash = torrent.info_hash;
@@ -877,6 +1088,26 @@ impl Engine for FakeEngine {
         })
     }
 
+    fn reserve_preload(
+        &self,
+        id: &TorrentId,
+        file: FileIndex,
+        preload: &PreloadId,
+    ) -> Result<impl Send, EngineError> {
+        struct Claim<'a>(&'a FakeEngine, PreloadId);
+        impl Drop for Claim<'_> {
+            fn drop(&mut self) {
+                self.0.lock().reservations.remove(&self.1);
+            }
+        }
+        let mut state = self.ready()?;
+        state.check_preload_limit(id, file)?;
+        state
+            .reservations
+            .insert(preload.clone(), (id.clone(), file));
+        Ok(Claim(self, preload.clone()))
+    }
+
     async fn create_preload(
         &self,
         id: &TorrentId,
@@ -885,15 +1116,14 @@ impl Engine for FakeEngine {
         request: PreloadRequest,
     ) -> Result<PreloadStatus, EngineError> {
         let mut state = self.ready()?;
-        let active = state
-            .torrents
-            .values()
-            .flat_map(|torrent| &torrent.preloads)
-            .filter(|preload| !preload.state.is_ended())
-            .count();
+        state.reservations.remove(&preload);
+        state.check_preload_limit(id, file)?;
         let torrent = state.torrent(id)?;
         let size_bytes = file_size(torrent, file)?;
-        if torrent.desired_state != DesiredState::Started || torrent.failure.is_some() {
+        if torrent.deferred
+            || torrent.desired_state != DesiredState::Started
+            || torrent.failure.is_some()
+        {
             return Err(EngineError::NotStarted);
         }
         if request
@@ -901,14 +1131,6 @@ impl Engine for FakeEngine {
             .is_some_and(|offset| offset >= size_bytes)
         {
             return Err(EngineError::RangeOutOfBounds);
-        }
-        let of_file = torrent
-            .preloads
-            .iter()
-            .filter(|preload| preload.file == file && !preload.state.is_ended())
-            .count();
-        if of_file >= preload::PER_FILE_LIMIT || active >= preload::TOTAL_LIMIT {
-            return Err(EngineError::TooManyPreloads);
         }
         let ranges = fake_ranges(size_bytes, request.offset_bytes);
         let created_at = std::time::SystemTime::now();
@@ -988,12 +1210,13 @@ impl Engine for FakeEngine {
         let mut state = self.ready()?;
         let torrent = state.torrent(id)?;
         file_size(torrent, file)?;
-        let before = torrent.preloads.len();
-        torrent
+        let index = torrent
             .preloads
-            .retain(|status| !(status.file == file && &status.id == preload));
-        if torrent.preloads.len() == before {
-            return Err(EngineError::UnknownPreload);
+            .iter()
+            .position(|status| status.file == file && &status.id == preload)
+            .ok_or(EngineError::UnknownPreload)?;
+        if !torrent.preloads.remove(index).state.is_ended() {
+            torrent.last_demand_end = Some(tokio::time::Instant::now());
         }
         Ok(())
     }
@@ -1053,6 +1276,7 @@ fn fake_ranges(size_bytes: u64, offset: Option<u64>) -> Vec<ByteRange> {
 fn fail_preloads(torrent: &mut Torrent, detail: &str) {
     for preload in &mut torrent.preloads {
         if !preload.state.is_ended() {
+            torrent.last_demand_end = Some(tokio::time::Instant::now());
             preload.state = PreloadState::Failed;
             preload.ended_at = Some(std::time::SystemTime::now());
             preload.failure = Some(Failure {
