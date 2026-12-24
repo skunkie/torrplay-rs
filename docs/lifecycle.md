@@ -1068,9 +1068,10 @@ local filesystem, as [ADR 8](adr/0008-database.md) requires.
 
 ## Restarts
 
-- At startup the application opens its database, migrating it to the
-  current schema, and restores every stored torrent in creation order before
-  `/readyz` reports ready.
+- At startup the application initializes an empty database or validates
+  the existing one as described in [ADR 8](adr/0008-database.md#migrations).
+  An incompatible schema stops startup. The application restores every
+  stored torrent in creation order before `/readyz` reports ready.
 - A restored torrent keeps its ID, creation time, configuration, and configuration ETag,
   and its file IDs follow from its metadata, so links and content URLs saved
   before the restart keep working. Listing order and cursors stay valid.

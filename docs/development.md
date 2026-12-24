@@ -22,9 +22,11 @@ A feature branch represents one cohesive change. Any migration it
 provides starts from a format on the base branch. Intermediate revisions
 of the feature branch have no migration support for any stored format.
 
-TorrPlay supports database migrations during development. Before the first
-public release, we plan to squash the development migrations into the initial
-schema for that release.
+Edit the [version 1 baseline](../crates/torrplay-store/src/schema.sql)
+directly until the first public release. The store refuses incompatible
+development databases, even if their version number matches. Keep the old
+data directory intact and use a fresh directory for the new build.
+[ADR 8](adr/0008-database.md#migrations) describes upgrades after release.
 
 ## Checks available now
 
@@ -2397,8 +2399,8 @@ volume mounted at `/data` for that instance. The Docker CLI example uses
 `torrplay-data`. The default Compose project uses `torrplay_data`, and a
 project started with `-p torrplay-lab` uses `torrplay-lab_data`.
 
-Use the stopped service's exact image. The password command can migrate
-the database, so read the image ID from the stopped container instead of
+Use the stopped service's exact image so the password command uses the
+same database schema. Read the image ID from the stopped container instead of
 resolving a tag again. The command below uses the Docker CLI example's
 container and volume names. For Compose, use the ID returned by
 `docker compose -f packaging/docker/compose.yml ps -a -q torrplay` as
