@@ -76,14 +76,14 @@ it("ignores the old token's delayed revocation failure after signing back in", a
 it("can bypass the Settings cache and still save with the response ETag", async () => {
   const tag = '"settings"';
   const { backend, fetch } = replying([
-    Response.json({ peer_limit: 45 }, { headers: { ETag: '"old-settings"' } }),
-    Response.json({ peer_limit: 50 }, { headers: { ETag: tag } }),
-    Response.json({ peer_limit: 51 }, { headers: { ETag: '"updated-settings"' } }),
+    Response.json({ torrent_peer_limit: 45 }, { headers: { ETag: '"old-settings"' } }),
+    Response.json({ torrent_peer_limit: 50 }, { headers: { ETag: tag } }),
+    Response.json({ torrent_peer_limit: 51 }, { headers: { ETag: '"updated-settings"' } }),
   ]);
 
   await backend.getSettings();
   const read = await backend.getSettings({ bypassCache: true });
-  await backend.updateSettings({ peer_limit: 51 }, read.etag);
+  await backend.updateSettings({ torrent_peer_limit: 51 }, read.etag);
 
   expect(fetch.mock.calls.map(([request]) => [request.method, request.cache])).toEqual([
     ["GET", "default"],

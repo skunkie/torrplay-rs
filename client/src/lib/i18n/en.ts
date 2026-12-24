@@ -102,7 +102,7 @@ export const en = {
         label: "Download in the background",
         hint: "Lets torrents on disk download what they lack while nothing reads them. Playback pauses it.",
       },
-      piece_wait_seconds: {
+      piece_wait_timeout_seconds: {
         label: "Wait for a missing piece",
         hint: "How long a stream waits before it is canceled, and how long a peer may hold requests before it is disconnected.",
       },
@@ -110,7 +110,7 @@ export const en = {
         label: "Keep an idle reader",
         hint: "Lets a player's next request continue where the last one ended. At 0, a reader is released at once.",
       },
-      idle_reader_limit_per_torrent: {
+      torrent_idle_reader_limit: {
         label: "Idle readers per torrent",
         hint: "The oldest beyond this are released.",
       },
@@ -118,19 +118,19 @@ export const en = {
         label: "Idle readers in all",
         hint: "Across every torrent. The oldest beyond this are released.",
       },
-      drain_period_seconds: {
+      shutdown_drain_seconds: {
         label: "Finish streams when stopping",
         hint: "How long streams may go on after TorrPlay is told to stop. Applies at the next stop.",
       },
-      memory_torrent_idle_seconds: {
+      memory_torrent_idle_timeout_seconds: {
         label: "Idle timeout",
         hint: "After this long without playback or preloading, TorrPlay unloads torrents stored in memory. They stay in your library. Set to 0 to disable automatic unloading.",
       },
-      temporary_idle_seconds: {
+      temporary_torrent_idle_timeout_seconds: {
         label: "Idle timeout",
         hint: "The timer starts when you add the torrent and resets when playback stops or a preload starts. When it expires, TorrPlay clears cached pieces and starts the grace period. If the grace period is 0, TorrPlay removes the torrent.",
       },
-      temporary_grace_seconds: {
+      temporary_torrent_grace_seconds: {
         label: "Grace period",
         hint: "How long the same playback link stays available after the idle timeout. Set this to zero to remove the torrent when that timeout expires. Changes apply to future grace periods.",
       },
@@ -138,11 +138,11 @@ export const en = {
         label: "Temporary torrent limit",
         hint: "When it needs room, TorrPlay removes the oldest torrents in grace first, then those idle longest.",
       },
-      temporary_progress_seconds: {
+      temporary_torrent_progress_retention_seconds: {
         label: "Keep their progress for",
         hint: "So adding a torrent again finds where someone stopped.",
       },
-      peer_limit: {
+      torrent_peer_limit: {
         label: "Peers per torrent",
         hint: "Applies to a torrent when it starts.",
       },

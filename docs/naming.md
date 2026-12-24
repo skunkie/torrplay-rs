@@ -31,6 +31,34 @@ what those documents leave to the code.
   and `access_token_id`, including in log records. An index into a
   torrent's files is a `file_index`.
 
+## Settings
+
+Put the scope first when it changes the meaning, then the resource, the
+property and finally the unit. Keep the same key in the API, patches,
+backups, database columns, client and demo. The client may display a
+different unit. In Rust, drop the unit suffix when the type carries it,
+as in `memory_torrent_idle_timeout: Duration`.
+
+- Prefix per-torrent limits with `torrent_`. For example,
+  `torrent_idle_reader_limit` applies to one torrent and
+  `idle_reader_limit` applies across all torrents. The peer limit is
+  `torrent_peer_limit` even though there is no global peer limit.
+- Use `memory_torrent_` for persisted torrents in memory storage and
+  `temporary_torrent_` for temporary torrents.
+- A wait or inactivity deadline ends in `_timeout_seconds`, as in
+  `piece_wait_timeout_seconds` and `temporary_torrent_idle_timeout_seconds`.
+  An observed wait such as the `torrplay_piece_wait_seconds` histogram
+  measures elapsed time.
+- Name other durations for their purpose. `shutdown_drain_seconds` allows
+  streams to finish during shutdown. `temporary_torrent_grace_seconds`
+  keeps playback available after idle expiry.
+  `temporary_torrent_progress_retention_seconds` controls how long saved
+  progress survives.
+
+The [naming tests](../crates/torrplay/tests/naming.rs) check the numeric
+settings against their domain names. The [contract tests](../crates/torrplay-api/tests/examples.rs)
+compare settings keys across responses, patches and backups.
+
 ## Rust constants
 
 A constant puts what it qualifies first and the qualifier last:
@@ -40,7 +68,7 @@ A constant puts what it qualifies first and the qualifier last:
 | A bound on a count | `THING_LIMIT` | `PROFILE_LIMIT` |
 | A bound on a size or duration | `THING_MAX_UNIT`, `THING_MIN_UNIT` | `BODY_MAX_BYTES`, `PASSWORD_MIN_CHARS` |
 | A bound on a duration without a unit | `THING_MAX`, `THING_MIN` | `EXPIRES_IN_MAX` |
-| A default | `THING_DEFAULT` | `PEER_LIMIT_DEFAULT` |
+| A default | `THING_DEFAULT` | `TORRENT_PEER_LIMIT_DEFAULT` |
 | A channel's bound | `THING_CAPACITY` | `COMMAND_CAPACITY` |
 | A page size | `THING_PAGE_SIZE`, `THING_PAGE_SIZE_MAX` | `TORRENT_PAGE_SIZE_MAX` |
 

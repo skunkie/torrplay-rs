@@ -32,7 +32,7 @@ async fn a_torrent_connects_to_at_most_its_peer_limit() -> anyhow::Result<()> {
     }
     let started = start_with(seeders.iter().map(|s| s.addr).collect(), |config| {
         *config = config.clone().with_cache_capacity(8 * MIB);
-        config.peer_limit = 2;
+        config.torrent_peer_limit = 2;
     })
     .await?;
     let engine = &started.engine;

@@ -23,11 +23,11 @@ async fn library(
     directory: &std::path::Path,
     fixtures: &[(&TorrentId, &FixtureSpec)],
     peers: Vec<std::net::SocketAddr>,
-    piece_wait: Duration,
+    piece_wait_timeout: Duration,
 ) -> Arc<App<LibrqbitEngine>> {
     let mut config = EngineConfig::new(directory.join("engine"), NetworkConfig::isolated(peers))
         .with_cache_capacity(8 * MIB);
-    config.piece_wait = piece_wait;
+    config.piece_wait_timeout = piece_wait_timeout;
     let engine = LibrqbitEngine::new(config);
     engine.start().await.unwrap();
     let (store, _) = Store::open(directory).unwrap();
@@ -49,7 +49,7 @@ async fn library(
     }
     let app = Arc::new(App::new(engine, store));
     let mut settings = app.settings();
-    settings.explicit.memory_torrent_idle_seconds = Some(IDLE.as_secs());
+    settings.explicit.memory_torrent_idle_timeout_seconds = Some(IDLE.as_secs());
     app.set_settings(settings);
     app.restore(records).await.unwrap();
     app

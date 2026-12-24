@@ -701,7 +701,7 @@ export interface paths {
         get: operations["getFileProgress"];
         /**
          * Save a file's progress
-         * @description Replaces the profile's progress of the file. Players save it as they play. A checkpoint request compares the snapshot revision before saving and returns the committed revision. An identical checkpoint retry succeeds without another mutation while that checkpoint remains current. Match the expected revision, checkpoint ID and validated millisecond values and viewed flag before normalization within the same profile, file and registration. A retained temporary registration may have a new torrent ID. Return current links. A stale revision returns 409 stale-progress-save. Pending registration for the same info hash or missing metadata returns 409 lifecycle-conflict. Retrying against a fresh persisted registration also returns 409 lifecycle-conflict if the checkpoint or its expected revision is still current on a separate retained temporary registration. Keep the checkpoint for temporary re-addition. Do not discard pending checkpoints on lifecycle-conflict or an ambiguous 404. Confirm permanent removal with a not-found response from getProfile or, for a persisted registration, getTorrent. A non-temporary snapshot or an observed successful promotion establishes persistence. After promotion, use the promoted torrent ID for pending temporary checkpoints with the same info hash. A separate persisted registration with that hash does not establish promotion. Mixing a checkpoint with If-Match or If-None-Match returns 400 malformed-request before any mutation. For an ordinary ProgressUpdate without HTTP preconditions, the last write wins. If-Match compares against the current progress before replacing it. If-None-Match: * creates progress only when the file has none. A position at or past 90% of the duration marks the file viewed and resets the position to 0, which the response shows, as docs/lifecycle.md describes. Progress needs no engine and is stored before this returns. A temporary torrent's progress is kept by its info hash for the temporary_progress_seconds setting after it was last saved. It is lifecycle-conflict until metadata is available, and always in the device profile, whose progress only the application infers.
+         * @description Replaces the profile's progress of the file. Players save it as they play. A checkpoint request compares the snapshot revision before saving and returns the committed revision. An identical checkpoint retry succeeds without another mutation while that checkpoint remains current. Match the expected revision, checkpoint ID and validated millisecond values and viewed flag before normalization within the same profile, file and registration. A retained temporary registration may have a new torrent ID. Return current links. A stale revision returns 409 stale-progress-save. Pending registration for the same info hash or missing metadata returns 409 lifecycle-conflict. Retrying against a fresh persisted registration also returns 409 lifecycle-conflict if the checkpoint or its expected revision is still current on a separate retained temporary registration. Keep the checkpoint for temporary re-addition. Do not discard pending checkpoints on lifecycle-conflict or an ambiguous 404. Confirm permanent removal with a not-found response from getProfile or, for a persisted registration, getTorrent. A non-temporary snapshot or an observed successful promotion establishes persistence. After promotion, use the promoted torrent ID for pending temporary checkpoints with the same info hash. A separate persisted registration with that hash does not establish promotion. Mixing a checkpoint with If-Match or If-None-Match returns 400 malformed-request before any mutation. For an ordinary ProgressUpdate without HTTP preconditions, the last write wins. If-Match compares against the current progress before replacing it. If-None-Match: * creates progress only when the file has none. A position at or past 90% of the duration marks the file viewed and resets the position to 0, which the response shows, as docs/lifecycle.md describes. Progress needs no engine and is stored before this returns. A temporary torrent's progress is kept by its info hash for the temporary_torrent_progress_retention_seconds setting after it was last saved. It is lifecycle-conflict until metadata is available, and always in the device profile, whose progress only the application infers.
          */
         put: operations["setFileProgress"];
         post?: never;
@@ -1414,7 +1414,7 @@ export interface components {
          */
         DesiredState: "started" | "paused";
         /**
-         * @description The torrent's current state. In grace, a temporary torrent keeps its metadata and URLs while its engine registration is paused and its pieces are evicted. An idle torrent is a started, persisted memory torrent with saved metadata. Its engine registration is deferred on restore or released after memory_torrent_idle_seconds without demand. Its library record and URLs remain available indefinitely. Clients must handle values added later.
+         * @description The torrent's current state. In grace, a temporary torrent keeps its metadata and URLs while its engine registration is paused and its pieces are evicted. An idle torrent is a started, persisted memory torrent with saved metadata. Its engine registration is deferred on restore or released after memory_torrent_idle_timeout_seconds without demand. Its library record and URLs remain available indefinitely. Clients must handle values added later.
          * @example downloading
          * @enum {string}
          */
@@ -1585,7 +1585,7 @@ export interface components {
          */
         CreationDesiredState: "started" | "paused";
         /**
-         * @description Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server. A healthy temporary torrent with metadata enters grace after temporary_idle_seconds unwatched if grace is enabled and the pause and cache eviction succeed. Removal discards its library members and poster, including on grace expiry or restart. Its files' progress is kept by info hash for temporary_progress_seconds. The server stores the info hash and a registration identifier even without playback, including on engine refusal. Their retention period starts when cleanup observes the torrent absent and lasts temporary_progress_seconds, until a subsequent cleanup removes them. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
+         * @description Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server. A healthy temporary torrent with metadata enters grace after temporary_torrent_idle_timeout_seconds unwatched if grace is enabled and the pause and cache eviction succeed. Removal discards its library members and poster, including on grace expiry or restart. Its files' progress is kept by info hash for temporary_torrent_progress_retention_seconds. The server stores the info hash and a registration identifier even without playback, including on engine refusal. Their retention period starts when cleanup observes the torrent absent and lasts temporary_torrent_progress_retention_seconds, until a subsequent cleanup removes them. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
          * @example temporary
          * @enum {string}
          */
@@ -1985,7 +1985,7 @@ export interface components {
              * @default 60
              * @example 60
              */
-            piece_wait_seconds: number;
+            piece_wait_timeout_seconds: number;
             /**
              * Format: int32
              * @description How long a reader stays idle after its stream ends, for the player's next range request to continue it; 0 releases it at once. Applies at once: idle readers idle for longer are released.
@@ -1999,7 +1999,7 @@ export interface components {
              * @default 4
              * @example 4
              */
-            idle_reader_limit_per_torrent: number;
+            torrent_idle_reader_limit: number;
             /**
              * Format: int32
              * @description The most idle readers all torrents keep together. Applies at once: the oldest idle readers over the limit are released.
@@ -2013,14 +2013,14 @@ export interface components {
              * @default 10
              * @example 10
              */
-            drain_period_seconds: number;
+            shutdown_drain_seconds: number;
             /**
              * Format: int32
              * @description The most peers one torrent connects to at a time, connecting ones included. Applies to torrents as they start: when created, started, or restored after a restart.
              * @default 50
              * @example 50
              */
-            peer_limit: number;
+            torrent_peer_limit: number;
             /**
              * Format: int64
              * @description The capacity of the global piece cache that every torrent in memory storage mode shares. The readahead budget is half of it. It must cover the largest piece length of any memory torrent, including pending registrations, idle torrents and layouts reserved for rollback during a storage change. Applies at once. Growing it admits the pieces waiting for room. Shrinking it evicts verified, unpinned pieces and releases idle readers when nothing else can be evicted. Cache usage can remain above the new capacity while buffers await teardown, partial pieces are in progress, or active readers pin their current pieces. No new piece is admitted while usage exceeds capacity.
@@ -2035,21 +2035,21 @@ export interface components {
              * @example 1800
              * @example 0
              */
-            memory_torrent_idle_seconds: number;
+            memory_torrent_idle_timeout_seconds: number;
             /**
              * Format: int32
              * @description How long a temporary torrent may go unwatched before grace or idle removal: with no response streaming its content, counted from its last stream's end, its last preload's creation, or its own creation. Applies at once, to the time each torrent has already gone unwatched.
              * @default 600
              * @example 600
              */
-            temporary_idle_seconds: number;
+            temporary_torrent_idle_timeout_seconds: number;
             /**
              * Format: int32
              * @description How long a healthy temporary torrent with metadata stays available in grace, measured from when its idle pause starts. Zero selects ordinary removal when the idle timeout is reached. Changes apply to future grace periods.
              * @default 1800
              * @example 1800
              */
-            temporary_grace_seconds: number;
+            temporary_torrent_grace_seconds: number;
             /**
              * Format: int32
              * @description The most temporary torrents the application holds, including grace records and pending cleanup. Adding one more first makes room using the oldest grace records, then the longest idle torrents. If too few are eligible, it fails with too-many-temporary-torrents and leaves the existing torrents in place.
@@ -2063,7 +2063,7 @@ export interface components {
              * @default 2592000
              * @example 2592000
              */
-            temporary_progress_seconds: number;
+            temporary_torrent_progress_retention_seconds: number;
             /**
              * @description Whether started torrents in disk storage download the pieces they lack while no reader exists. Applies at once: turned off, torrents request only the pieces readers need, and requests already sent finish; turned on, background downloads resume unless playback is active.
              * @default true
@@ -2141,7 +2141,7 @@ export interface components {
              * @example 60
              * @example null
              */
-            piece_wait_seconds?: number | null;
+            piece_wait_timeout_seconds?: number | null;
             /**
              * Format: int32
              * @description The new value, or null for the default, 30.
@@ -2155,7 +2155,7 @@ export interface components {
              * @example 4
              * @example null
              */
-            idle_reader_limit_per_torrent?: number | null;
+            torrent_idle_reader_limit?: number | null;
             /**
              * Format: int32
              * @description The new value, or null for the default, 16.
@@ -2169,14 +2169,14 @@ export interface components {
              * @example 10
              * @example null
              */
-            drain_period_seconds?: number | null;
+            shutdown_drain_seconds?: number | null;
             /**
              * Format: int32
              * @description The new value, or null for the default, 50.
              * @example 50
              * @example null
              */
-            peer_limit?: number | null;
+            torrent_peer_limit?: number | null;
             /**
              * Format: int64
              * @description The new value, or null for the default, 268435456.
@@ -2191,14 +2191,14 @@ export interface components {
              * @example 0
              * @example null
              */
-            memory_torrent_idle_seconds?: number | null;
+            memory_torrent_idle_timeout_seconds?: number | null;
             /**
              * Format: int32
              * @description The new value, or null for the default, 600.
              * @example 600
              * @example null
              */
-            temporary_idle_seconds?: number | null;
+            temporary_torrent_idle_timeout_seconds?: number | null;
             /**
              * Format: int32
              * @description The new grace duration in seconds, or null for the default, 1800.
@@ -2206,7 +2206,7 @@ export interface components {
              * @example 0
              * @example null
              */
-            temporary_grace_seconds?: number | null;
+            temporary_torrent_grace_seconds?: number | null;
             /**
              * Format: int32
              * @description The new limit of temporary torrents, or null for the default, 16.
@@ -2220,7 +2220,7 @@ export interface components {
              * @example 2592000
              * @example null
              */
-            temporary_progress_seconds?: number | null;
+            temporary_torrent_progress_retention_seconds?: number | null;
             /**
              * @description The new value, or null for the default, true.
              * @example false
@@ -2369,10 +2369,10 @@ export interface components {
             settings: {
                 /**
                  * Format: int32
-                 * @description The piece_wait_seconds value set explicitly, as Settings names it.
+                 * @description The piece_wait_timeout_seconds value set explicitly, as Settings names it.
                  * @example 60
                  */
-                piece_wait_seconds?: number;
+                piece_wait_timeout_seconds?: number;
                 /**
                  * Format: int32
                  * @description The idle_reader_timeout_seconds value set explicitly, as Settings names it.
@@ -2381,10 +2381,10 @@ export interface components {
                 idle_reader_timeout_seconds?: number;
                 /**
                  * Format: int32
-                 * @description The idle_reader_limit_per_torrent value set explicitly, as Settings names it.
+                 * @description The torrent_idle_reader_limit value set explicitly, as Settings names it.
                  * @example 4
                  */
-                idle_reader_limit_per_torrent?: number;
+                torrent_idle_reader_limit?: number;
                 /**
                  * Format: int32
                  * @description The idle_reader_limit value set explicitly, as Settings names it.
@@ -2393,16 +2393,16 @@ export interface components {
                 idle_reader_limit?: number;
                 /**
                  * Format: int32
-                 * @description The drain_period_seconds value set explicitly, as Settings names it.
+                 * @description The shutdown_drain_seconds value set explicitly, as Settings names it.
                  * @example 10
                  */
-                drain_period_seconds?: number;
+                shutdown_drain_seconds?: number;
                 /**
                  * Format: int32
-                 * @description The peer_limit value set explicitly, as Settings names it.
+                 * @description The torrent_peer_limit value set explicitly, as Settings names it.
                  * @example 50
                  */
-                peer_limit?: number;
+                torrent_peer_limit?: number;
                 /**
                  * Format: int64
                  * @description The cache_capacity_bytes value set explicitly, as Settings names it.
@@ -2411,24 +2411,24 @@ export interface components {
                 cache_capacity_bytes?: number;
                 /**
                  * Format: int32
-                 * @description The memory_torrent_idle_seconds value set explicitly.
+                 * @description The memory_torrent_idle_timeout_seconds value set explicitly.
                  * @example 1800
                  * @example 0
                  */
-                memory_torrent_idle_seconds?: number;
+                memory_torrent_idle_timeout_seconds?: number;
                 /**
                  * Format: int32
-                 * @description The temporary_idle_seconds value set explicitly, as Settings names it.
+                 * @description The temporary_torrent_idle_timeout_seconds value set explicitly, as Settings names it.
                  * @example 600
                  */
-                temporary_idle_seconds?: number;
+                temporary_torrent_idle_timeout_seconds?: number;
                 /**
                  * Format: int32
-                 * @description The temporary_grace_seconds value set explicitly, as Settings names it.
+                 * @description The temporary_torrent_grace_seconds value set explicitly, as Settings names it.
                  * @example 1800
                  * @example 0
                  */
-                temporary_grace_seconds?: number;
+                temporary_torrent_grace_seconds?: number;
                 /**
                  * Format: int32
                  * @description The temporary_torrent_limit value set explicitly, as Settings names it.
@@ -2437,10 +2437,10 @@ export interface components {
                 temporary_torrent_limit?: number;
                 /**
                  * Format: int32
-                 * @description The temporary_progress_seconds value set explicitly, as Settings names it.
+                 * @description The temporary_torrent_progress_retention_seconds value set explicitly, as Settings names it.
                  * @example 2592000
                  */
-                temporary_progress_seconds?: number;
+                temporary_torrent_progress_retention_seconds?: number;
                 /**
                  * @description The background_downloads_enabled value set explicitly, as Settings names it.
                  * @example false
@@ -2671,7 +2671,7 @@ export interface components {
             viewed_at: string | null;
             /**
              * Format: date-time
-             * @description When the temporary file's progress was last saved, from which its retention, temporary_progress_seconds, counts.
+             * @description When the temporary file's progress was last saved, from which its retention, temporary_torrent_progress_retention_seconds, counts.
              * @example 2026-10-29T20:15:00Z
              */
             updated_at: string;
@@ -3073,7 +3073,7 @@ export interface components {
                 partial: string;
             } | null;
             /**
-             * @description The torrent's readers, in no particular order: its streams in progress and the idle readers kept between range requests, at most the idle_reader_limit_per_torrent setting of those.
+             * @description The torrent's readers, in no particular order: its streams in progress and the idle readers kept between range requests, at most the torrent_idle_reader_limit setting of those.
              * @example [
              *       {
              *         "file_id": "fil_xfuperelxpqq4qhvgmtq62qwv4",

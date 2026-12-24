@@ -58,7 +58,7 @@ it("saves each idle timeout independently in seconds", async () => {
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() =>
     expect(backend.updateSettings).toHaveBeenCalledWith(
-      { memory_torrent_idle_seconds: 0, temporary_idle_seconds: 900 },
+      { memory_torrent_idle_timeout_seconds: 0, temporary_torrent_idle_timeout_seconds: 900 },
       '"s"',
     ),
   );
@@ -95,7 +95,7 @@ it.each([
 
   await waitFor(() => {
     expect(backend.updateSettings).toHaveBeenCalledWith(
-      { temporary_grace_seconds: seconds },
+      { temporary_torrent_grace_seconds: seconds },
       '"s"',
     );
   });
@@ -106,7 +106,7 @@ it("reads the settings again after saving", async () => {
   const backend = fakeBackend({
     getSettings: vi.fn(async () => ({ data: stored, etag: '"s"' })),
     updateSettings: vi.fn(async () => {
-      stored = settings({ peer_limit: 80 });
+      stored = settings({ torrent_peer_limit: 80 });
     }),
   });
   show(backend, "network");
@@ -392,7 +392,7 @@ it("saves when the form is submitted, as Enter does, unless a value is wrong", a
   await type("Wait for a missing piece", "90");
   await fireEvent.submit(form);
   await waitFor(() => {
-    expect(backend.updateSettings).toHaveBeenCalledWith({ piece_wait_seconds: 90 }, '"s"');
+    expect(backend.updateSettings).toHaveBeenCalledWith({ piece_wait_timeout_seconds: 90 }, '"s"');
   });
 });
 
@@ -409,7 +409,7 @@ it("lets the other settings be saved past a value it can only round", async () =
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
   await waitFor(() => {
-    expect(backend.updateSettings).toHaveBeenCalledWith({ piece_wait_seconds: 90 }, '"s"');
+    expect(backend.updateSettings).toHaveBeenCalledWith({ piece_wait_timeout_seconds: 90 }, '"s"');
   });
 });
 

@@ -257,7 +257,7 @@ impl Drop for Reservation {
 struct State {
     pending: Vec<(PreloadId, TorrentId, FileIndex)>,
     entries: Vec<Entry>,
-    piece_wait: Duration,
+    piece_wait_timeout: Duration,
 }
 
 /// Every preload of one engine; see the [module documentation](self).
@@ -313,15 +313,15 @@ impl Preloads {
     }
 
     /// Creates the preloads of an engine whose readers share `playback`'s
-    /// readahead budget, failing stalled preloads after `piece_wait`.
-    pub fn new(playback: &Arc<Playback>, piece_wait: Duration) -> Arc<Self> {
+    /// readahead budget, failing stalled preloads after `piece_wait_timeout`.
+    pub fn new(playback: &Arc<Playback>, piece_wait_timeout: Duration) -> Arc<Self> {
         let preloads = Arc::new(Self {
             playback: playback.clone(),
             plan_publication: Mutex::new(()),
             state: Mutex::new(State {
                 pending: Vec::new(),
                 entries: Vec::new(),
-                piece_wait,
+                piece_wait_timeout,
             }),
             changed: Arc::new(Notify::new()),
         });
@@ -354,7 +354,7 @@ impl Preloads {
             };
             let observation = read(&scheduler, id, &coverage, file);
             let mut state = self.lock();
-            let piece_wait = state.piece_wait;
+            let piece_wait_timeout = state.piece_wait_timeout;
             let entry = state
                 .entries
                 .iter_mut()
@@ -365,7 +365,7 @@ impl Preloads {
             let epoch = observation.epoch();
             let commit = || {
                 entry.observation_revision += 1;
-                apply(entry, observation, piece_wait)
+                apply(entry, observation, piece_wait_timeout)
             };
             // Acquire the scheduler lock only to validate and commit the
             // sample. No torrent or cache operation runs under both locks.
@@ -384,8 +384,8 @@ impl Preloads {
     }
 
     /// Sets how long a downloading preload may go without a piece.
-    pub fn set_piece_wait(&self, piece_wait: Duration) {
-        self.lock().piece_wait = piece_wait;
+    pub fn set_piece_wait_timeout(&self, piece_wait_timeout: Duration) {
+        self.lock().piece_wait_timeout = piece_wait_timeout;
     }
 
     /// The most a preload of a torrent in memory storage, if `cached`, or in
@@ -677,7 +677,7 @@ impl Preloads {
             .collect();
         let mut changed = HashSet::new();
         for id in ids {
-            self.observe_entry(&id, observe, |entry, observation, piece_wait| {
+            self.observe_entry(&id, observe, |entry, observation, piece_wait_timeout| {
                 if !entry.is_active() {
                     return;
                 }
@@ -686,7 +686,7 @@ impl Preloads {
                 if entry.is_active() && now >= entry.expires {
                     entry.end(PreloadState::Expired, None, now);
                 } else if entry.status.state == PreloadState::Downloading
-                    && now.duration_since(entry.progress_at) >= piece_wait
+                    && now.duration_since(entry.progress_at) >= piece_wait_timeout
                 {
                     entry.end(PreloadState::Failed, Some(STALLED), now);
                 }

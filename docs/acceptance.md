@@ -130,7 +130,7 @@ milestones. Later milestones keep every scenario passing.
 | LIF-17 | A process writing torrents is killed at moments spread across its commits | The database opens with whole torrents only, keeping every insert reported before the kill (M6) |
 | LIF-18 | A second application opens the same data directory | It fails at startup, naming the database as in use (M6) |
 | LIF-19 | A database read fails for a poster, an avatar, and a torrent's metainfo, with GET and HEAD | `500 internal-error`, and `200` once reads work again |
-| LIF-20 | Leave a saved memory torrent without readers or active preloads, disable automatic release with `memory_torrent_idle_seconds: 0`, then shorten the timeout below elapsed inactivity | The torrent stays registered while disabled, goes idle on the next eligible sweep after the change, and wakes on playback. Resetting the setting restores 1,800 seconds. |
+| LIF-20 | Leave a saved memory torrent without readers or active preloads, disable automatic release with `memory_torrent_idle_timeout_seconds: 0`, then shorten the timeout below elapsed inactivity | The torrent stays registered while disabled, goes idle on the next eligible sweep after the change, and wakes on playback. Resetting the setting restores 1,800 seconds. |
 
 ### Streaming
 
@@ -247,7 +247,7 @@ mode (M6).
 | TMP-01 | Create a torrent with `retention: temporary`, read it, its configuration, and its files, and stream a file | `201`; `retention` is `temporary` in both resources; it streams like a persisted torrent (M7) |
 | TMP-02 | List torrents with no `retention`, then with `temporary` and `any` | The default page and its facets leave the temporary torrent out; the others include it (M7) |
 | TMP-03 | Create a temporary torrent with disk storage, or switch an existing temporary torrent to disk | `422 validation-failed` and `409 lifecycle-conflict`, respectively (M7) |
-| TMP-04 | Let a temporary torrent go past `temporary_idle_seconds` unwatched, counting from its last stream, and keep another streaming | The idle one reports `in_grace`; the streaming one stays |
+| TMP-04 | Let a temporary torrent go past `temporary_torrent_idle_timeout_seconds` unwatched, counting from its last stream, and keep another streaming | The idle one reports `in_grace`; the streaming one stays |
 | TMP-05 | Add past `temporary_torrent_limit` with grace and idle candidates, then with every torrent streaming | The oldest eligible grace record is deleted first; then `409 too-many-temporary-torrents` and nothing changes |
 | TMP-06 | Patch a temporary torrent to `retention: persisted`, restart; patch a persisted torrent to `temporary` | It survives the restart with its ID and URLs; the second patch is `422` (M7) |
 | TMP-07 | Restart with a temporary torrent | It is gone and `404` (M7) |
@@ -255,11 +255,11 @@ mode (M6).
 | TMP-09 | Save, read, list, and clear progress of a temporary torrent's file | `201`, `200`, the file listed, `204`; the device profile still cannot save it |
 | TMP-10 | Let a temporary torrent with progress expire, then add it again as temporary | The new torrent's file has the progress |
 | TMP-11 | Patch a temporary torrent with progress to `retention: persisted`, then restart | The progress is ordinary progress, listed in up next, and survives the restart |
-| TMP-12 | Let `temporary_progress_seconds` pass after the last save | The progress is gone |
+| TMP-12 | Let `temporary_torrent_progress_retention_seconds` pass after the last save | The progress is gone |
 | TMP-13 | Create a temporary torrent with library members, patch its description, upload a poster, and promote it | The temporary listing shows its title and poster. A failed promotion leaves them available in memory. After successful promotion and a restart, its ID, library members, and poster are preserved |
 | TMP-14 | Let a temporary torrent enter grace; issue HEAD, a conditional GET, and an unsatisfiable range; then GET the original playback URL | The first three requests leave it in grace; the last resumes the same registration and returns the requested bytes |
 | TMP-15 | Pause a grace torrent in configuration, request playback, then set it to started | The paused request returns `409 lifecycle-conflict`; starting it leaves it in grace until playback |
-| TMP-16 | Change `temporary_grace_seconds` to zero while one torrent is in grace and another is idle | The existing deadline stands; the next idle transition removes its torrent |
+| TMP-16 | Change `temporary_torrent_grace_seconds` to zero while one torrent is in grace and another is idle | The existing deadline stands; the next idle transition removes its torrent |
 
 ### Backup and restore
 

@@ -1617,9 +1617,9 @@ pub async fn serve(
         tokio::time::Instant::now() + timings.timeout.saturating_sub(SHUTDOWN_FINISH_RESERVE);
     let sequence = async {
         app.begin_shutdown();
-        let drain_period = timings.drain.unwrap_or_else(|| app.drain_period());
+        let shutdown_drain = timings.drain.unwrap_or_else(|| app.shutdown_drain());
         let hurrying = tokio::select! {
-            () = drain(&engine, drain_period) => false,
+            () = drain(&engine, shutdown_drain) => false,
             () = &mut hurried => true,
         };
         engine.cancel_streams()?;
@@ -1800,19 +1800,19 @@ mod tests {
         let settings = torrplay_core::settings::Settings::DEFAULT;
         assert_eq!(
             (
-                engine.piece_wait,
+                engine.piece_wait_timeout,
                 engine.idle_reader_timeout,
-                engine.idle_reader_limit_per_torrent,
+                engine.torrent_idle_reader_limit,
                 engine.idle_reader_limit,
-                engine.peer_limit,
+                engine.torrent_peer_limit,
                 engine.cache_capacity_bytes,
             ),
             (
-                settings.piece_wait,
+                settings.piece_wait_timeout,
                 settings.idle_reader_timeout,
-                settings.idle_reader_limit_per_torrent,
+                settings.torrent_idle_reader_limit,
                 settings.idle_reader_limit,
-                settings.peer_limit,
+                settings.torrent_peer_limit,
                 settings.cache_capacity_bytes,
             ),
         );

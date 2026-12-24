@@ -28,9 +28,10 @@ use torrplay_store::{
     StoredProgress, StoredSettings, StoredTemporaryProgress, StoredTitleProgress, StoredTorrent,
 };
 
-const UNDO_VERSION_23: &str = "ALTER TABLE settings DROP COLUMN memory_torrent_idle_seconds;";
+const UNDO_VERSION_23: &str =
+    "ALTER TABLE settings DROP COLUMN memory_torrent_idle_timeout_seconds;";
 const UNDO_VERSION_21: &str = "ALTER TABLE settings DROP COLUMN additional_trackers;";
-const UNDO_VERSION_20: &str = "ALTER TABLE settings DROP COLUMN temporary_grace_seconds;";
+const UNDO_VERSION_20: &str = "ALTER TABLE settings DROP COLUMN temporary_torrent_grace_seconds;";
 const UNDO_PROGRESS_TABLES: &str = "DROP TABLE progress_revisions;
     DROP TABLE torrent_progress_epochs;
     DROP TABLE progress_revision_epoch;";
@@ -43,7 +44,7 @@ const UNDO_VERSION_18: &str = "ALTER TABLE settings
     ALTER TABLE settings RENAME COLUMN temporary_torrent_limit TO temporary_torrents_max;
     ALTER TABLE settings RENAME COLUMN idle_reader_limit TO idle_readers_total;
     ALTER TABLE settings
-        RENAME COLUMN idle_reader_limit_per_torrent TO idle_readers_per_torrent;
+        RENAME COLUMN torrent_idle_reader_limit TO idle_readers_per_torrent;
     ALTER TABLE settings RENAME COLUMN idle_reader_timeout_seconds TO idle_timeout_seconds;
     ALTER TABLE torrent_metainfo RENAME TO torrent_files;
     ALTER TABLE up_next_dismissals RENAME COLUMN up_next_entry_id TO entry_id;
@@ -96,7 +97,7 @@ const UNDO_VERSION_16: &str = "CREATE TABLE access_tokens_v15 (
 /// Turns a database back into version 14, before temporary torrents'
 /// progress.
 const UNDO_VERSION_15: &str = "DROP TABLE temporary_progress;
-    ALTER TABLE settings DROP COLUMN temporary_progress_seconds;";
+    ALTER TABLE settings DROP COLUMN temporary_torrent_progress_retention_seconds;";
 
 /// Turns a database back into version 13, before title progress.
 const UNDO_VERSION_14: &str = "DROP TABLE title_progress;";
@@ -108,7 +109,7 @@ const UNDO_VERSION_13: &str = "DROP INDEX profiles_kind_device_key;
 /// Turns a database back into version 11, before the temporary torrents'
 /// settings.
 const UNDO_VERSION_12: &str = "ALTER TABLE settings DROP COLUMN temporary_torrents_max;
-    ALTER TABLE settings DROP COLUMN temporary_idle_seconds;";
+    ALTER TABLE settings DROP COLUMN temporary_torrent_idle_timeout_seconds;";
 
 /// Turns a database back into version 10, before the name, DHT, and log
 /// level settings.
@@ -368,17 +369,17 @@ fn upgrading_schema_22_defaults_the_memory_timeout_and_keeps_temporary_settings(
     let db = rusqlite::Connection::open(dir.path().join(FILE_NAME)).unwrap();
     db.execute_batch(&format!(
         "{UNDO_VERSION_23}
-         INSERT OR REPLACE INTO settings (id, version, temporary_idle_seconds) VALUES (1, 7, 90);
+         INSERT OR REPLACE INTO settings (id, version, temporary_torrent_idle_timeout_seconds) VALUES (1, 7, 90);
          PRAGMA user_version = 22;"
     ))
     .unwrap();
     drop(db);
     let (_store, contents) = Store::open(dir.path()).unwrap();
     let explicit = contents.settings.explicit;
-    assert_eq!(explicit.temporary_idle_seconds, Some(90));
-    assert_eq!(explicit.memory_torrent_idle_seconds, None);
+    assert_eq!(explicit.temporary_torrent_idle_timeout_seconds, Some(90));
+    assert_eq!(explicit.memory_torrent_idle_timeout_seconds, None);
     assert_eq!(
-        explicit.effective().memory_torrent_idle,
+        explicit.effective().memory_torrent_idle_timeout,
         std::time::Duration::from_secs(1800)
     );
 }
@@ -458,7 +459,7 @@ async fn check_upgrade_in(from: i32, dir: TempDir) {
         .unwrap();
     connection
         .execute(
-            "INSERT INTO settings (id, version, temporary_grace_seconds) VALUES (1, 7, 45)",
+            "INSERT INTO settings (id, version, temporary_torrent_grace_seconds) VALUES (1, 7, 45)",
             [],
         )
         .unwrap();
@@ -523,7 +524,10 @@ async fn check_upgrade_in(from: i32, dir: TempDir) {
     assert_eq!(contents.profiles, std::slice::from_ref(&viewer));
     assert_eq!(contents.progress[0].progress.position_ms, 3100);
     assert_eq!(contents.temporary_progress[0].progress.position_ms, 2700);
-    assert_eq!(contents.settings.explicit.temporary_grace_seconds, Some(45));
+    assert_eq!(
+        contents.settings.explicit.temporary_torrent_grace_seconds,
+        Some(45)
+    );
     assert_eq!(contents.settings.explicit.additional_trackers, trackers);
     assert_eq!(contents.credentials.key.as_bytes(), signing_key.as_bytes());
     for (torrent, hash, revision) in [(id(1), persisted, "b"), (id(2), temporary, "c")] {
@@ -696,7 +700,7 @@ fn a_matching_version_with_the_wrong_layout_is_left_untouched() {
         (
             20,
             include_str!("../src/schema20.sql"),
-            "ALTER TABLE settings DROP COLUMN temporary_idle_seconds",
+            "ALTER TABLE settings DROP COLUMN temporary_torrent_idle_timeout_seconds",
         ),
         (20, include_str!("../src/schema20.sql"), "DROP TABLE runs"),
         (
@@ -722,7 +726,7 @@ fn a_matching_version_with_the_wrong_layout_is_left_untouched() {
         (
             20,
             include_str!("../src/schema20.sql"),
-            "ALTER TABLE settings DROP COLUMN temporary_grace_seconds",
+            "ALTER TABLE settings DROP COLUMN temporary_torrent_grace_seconds",
         ),
         (
             23,
@@ -979,7 +983,7 @@ async fn settings_keep_explicit_values_and_their_version() {
         let stored = StoredSettings {
             explicit: Explicit {
                 idle_reader_timeout_seconds: Some(0),
-                peer_limit: Some(80),
+                torrent_peer_limit: Some(80),
                 background_downloads_enabled: Some(false),
                 ..Explicit::default()
             },
@@ -1001,14 +1005,14 @@ async fn settings_keep_explicit_values_and_their_version() {
         Some(0),
         "zero stays set"
     );
-    assert_eq!(contents.settings.explicit.peer_limit, Some(80));
+    assert_eq!(contents.settings.explicit.torrent_peer_limit, Some(80));
     assert_eq!(
         contents.settings.explicit.background_downloads_enabled,
         Some(false),
         "false stays set"
     );
     assert_eq!(
-        contents.settings.explicit.piece_wait_seconds, None,
+        contents.settings.explicit.piece_wait_timeout_seconds, None,
         "unset stays unset"
     );
 }
@@ -1093,7 +1097,7 @@ async fn settings_from_version_2_keep_their_values_and_lack_the_cache_capacity()
         store
             .set_settings(StoredSettings {
                 explicit: Explicit {
-                    piece_wait_seconds: Some(90),
+                    piece_wait_timeout_seconds: Some(90),
                     ..Explicit::default()
                 },
                 version: 2,
@@ -1120,7 +1124,7 @@ async fn settings_from_version_2_keep_their_values_and_lack_the_cache_capacity()
     assert_eq!(
         contents.settings.explicit,
         Explicit {
-            piece_wait_seconds: Some(90),
+            piece_wait_timeout_seconds: Some(90),
             ..Explicit::default()
         },
         "the cache capacity is unset, so it takes the current default"
@@ -1147,7 +1151,7 @@ async fn settings_from_version_5_lack_the_background_downloads_switch() {
         store
             .set_settings(StoredSettings {
                 explicit: Explicit {
-                    peer_limit: Some(20),
+                    torrent_peer_limit: Some(20),
                     ..Explicit::default()
                 },
                 version: 2,
@@ -1171,7 +1175,7 @@ async fn settings_from_version_5_lack_the_background_downloads_switch() {
     assert_eq!(
         contents.settings.explicit,
         Explicit {
-            peer_limit: Some(20),
+            torrent_peer_limit: Some(20),
             ..Explicit::default()
         },
         "the switch is unset, so it takes the current default"
@@ -2028,9 +2032,9 @@ async fn a_version_9_database_gains_the_media_server_switch_unset() {
 async fn the_name_dht_and_log_settings_survive_a_restart() {
     let dir = TempDir::new().unwrap();
     let explicit = Explicit {
-        memory_torrent_idle_seconds: Some(0),
-        temporary_idle_seconds: Some(60),
-        temporary_grace_seconds: Some(0),
+        memory_torrent_idle_timeout_seconds: Some(0),
+        temporary_torrent_idle_timeout_seconds: Some(60),
+        temporary_torrent_grace_seconds: Some(0),
         temporary_torrent_limit: Some(1),
         dlna_name: Some("Кино: living room".into()),
         dht_enabled: Some(false),
@@ -2078,7 +2082,7 @@ async fn a_version_10_database_gains_the_new_settings_unset() {
             .set_settings(StoredSettings {
                 explicit: Explicit {
                     dlna_enabled: Some(true),
-                    peer_limit: Some(7),
+                    torrent_peer_limit: Some(7),
                     ..Explicit::default()
                 },
                 version: 4,
@@ -2097,7 +2101,7 @@ async fn a_version_10_database_gains_the_new_settings_unset() {
     let (_store, contents) = Store::open(dir.path()).unwrap();
     let explicit = &contents.settings.explicit;
     assert_eq!(explicit.dlna_enabled, Some(true));
-    assert_eq!(explicit.peer_limit, Some(7));
+    assert_eq!(explicit.torrent_peer_limit, Some(7));
     assert_eq!(
         (
             explicit.dlna_name.as_deref(),
@@ -2141,7 +2145,7 @@ async fn a_version_17_database_takes_the_contract_names() {
         explicit: Explicit {
             idle_reader_timeout_seconds: Some(7),
             idle_reader_limit: Some(3),
-            idle_reader_limit_per_torrent: Some(2),
+            torrent_idle_reader_limit: Some(2),
             temporary_torrent_limit: Some(4),
             background_downloads_enabled: Some(false),
             ..Explicit::default()
@@ -2278,7 +2282,7 @@ async fn a_snapshot_holds_the_records_as_they_were() {
     store.set_progress(&progress).await.unwrap();
     let settings = StoredSettings {
         explicit: Explicit {
-            peer_limit: Some(80),
+            torrent_peer_limit: Some(80),
             ..Explicit::default()
         },
         version: 2,

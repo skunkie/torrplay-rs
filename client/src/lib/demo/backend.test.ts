@@ -107,7 +107,7 @@ describe("the library", () => {
   it("applies the saved torrent timeout to existing inactivity", async () => {
     const { backend, advance } = start();
     const initial = await backend.getSettings();
-    await backend.updateSettings({ memory_torrent_idle_seconds: 0 }, initial.etag);
+    await backend.updateSettings({ memory_torrent_idle_timeout_seconds: 0 }, initial.etag);
     const { id } = await backend.createTorrent(
       { magnetUri: MAGNET },
       { retention: "persisted", storageMode: "memory" },
@@ -117,7 +117,7 @@ describe("the library", () => {
     advance(1_800_000);
     expect((await torrentOf(backend, id)).observed_state).toBe("downloading");
     await backend.updateSettings(
-      { memory_torrent_idle_seconds: 65 },
+      { memory_torrent_idle_timeout_seconds: 65 },
       (await backend.getSettings()).etag,
     );
     expect((await torrentOf(backend, id)).observed_state).toBe("idle");
@@ -194,7 +194,10 @@ describe("the library", () => {
   it("expires an idle temporary torrent without invalidating the persisted listing", async () => {
     const { backend, advance } = start();
     const { etag } = await backend.getSettings();
-    await backend.updateSettings({ temporary_idle_seconds: 60, temporary_grace_seconds: 60 }, etag);
+    await backend.updateSettings(
+      { temporary_torrent_idle_timeout_seconds: 60, temporary_torrent_grace_seconds: 60 },
+      etag,
+    );
     const query = { retention: "temporary" } as const;
     const temporary = await backend.listTorrents(query, {});
     const persisted = await backend.listTorrents({}, {});
@@ -210,8 +213,8 @@ describe("the library", () => {
     expect((await torrentOf(backend, TEMPORARY)).observed_state).toBe("in_grace");
     const { data, etag: settingsTag } = await backend.getSettings();
     if (!settingsTag) throw new Error("missing settings tag");
-    await backend.updateSettings({ temporary_grace_seconds: 0 }, settingsTag);
-    advance(data.temporary_grace_seconds * 1000);
+    await backend.updateSettings({ temporary_torrent_grace_seconds: 0 }, settingsTag);
+    advance(data.temporary_torrent_grace_seconds * 1000);
     const expired = await backend.listTorrents(query, { etag: temporary.etag });
     if (expired.unchanged) throw new Error("the temporary listing changed");
     expect(expired.data.items).toEqual([]);
@@ -223,7 +226,7 @@ describe("the library", () => {
 
   it("counts idle time from the most recent preload", async () => {
     const { backend, advance } = start();
-    const idle = (await backend.getSettings()).data.temporary_idle_seconds * 1000;
+    const idle = (await backend.getSettings()).data.temporary_torrent_idle_timeout_seconds * 1000;
     const [file] = await backend.listFiles(TEMPORARY);
     if (!file) throw new Error("the temporary torrent has no files");
 
@@ -240,7 +243,7 @@ describe("the library", () => {
 
   it("starts the idle countdown after the last active player releases the torrent", async () => {
     const { backend, advance } = start();
-    const idle = (await backend.getSettings()).data.temporary_idle_seconds * 1000;
+    const idle = (await backend.getSettings()).data.temporary_torrent_idle_timeout_seconds * 1000;
     const releaseFirst = await playFirstFile(backend, TEMPORARY);
     const releaseLast = await playFirstFile(backend, TEMPORARY);
     releaseFirst();
@@ -1377,18 +1380,18 @@ describe("a preload", () => {
     const id = torrentId(2);
     const disk = torrentId(4);
     const pieceBytes = 4 * 1024 ** 2;
-    const pieceWaitSeconds = 2;
+    const pieceWaitTimeoutSeconds = 2;
     await changeTorrent(backend, disk, { storage_mode: "disk" });
     const release = await playFirstFile(backend, id);
     const { etag } = await backend.getSettings();
     await backend.updateSettings(
-      { cache_capacity_bytes: pieceBytes, piece_wait_seconds: pieceWaitSeconds },
+      { cache_capacity_bytes: pieceBytes, piece_wait_timeout_seconds: pieceWaitTimeoutSeconds },
       etag,
     );
 
     advance(1000);
     expect((await backend.getStatistics()).waiting_reader_count).toBe(1);
-    advance(pieceWaitSeconds * 1000);
+    advance(pieceWaitTimeoutSeconds * 1000);
     expect((await backend.getStatistics()).waiting_reader_count).toBe(0);
     expect((await backend.getTorrentStatistics(LIGHTHOUSE)).readers).toHaveLength(0);
 
@@ -1411,7 +1414,11 @@ describe("a preload", () => {
     await changeTorrent(backend, disk, { storage_mode: "disk" });
     const { etag } = await backend.getSettings();
     await backend.updateSettings(
-      { cache_capacity_bytes: pieceBytes, piece_wait_seconds: 2, temporary_idle_seconds: 60 },
+      {
+        cache_capacity_bytes: pieceBytes,
+        piece_wait_timeout_seconds: 2,
+        temporary_torrent_idle_timeout_seconds: 60,
+      },
       etag,
     );
     const playing = backend.beginPlayback?.(TEMPORARY, file.id, 25 * pieceBytes);
@@ -1455,7 +1462,10 @@ describe("a preload", () => {
     await changeTorrent(backend, LIGHTHOUSE, { desired_state: "paused" });
     const releaseWarm = await playFirstFile(backend, id);
     const { etag } = await backend.getSettings();
-    await backend.updateSettings({ cache_capacity_bytes: pieceBytes, piece_wait_seconds: 2 }, etag);
+    await backend.updateSettings(
+      { cache_capacity_bytes: pieceBytes, piece_wait_timeout_seconds: 2 },
+      etag,
+    );
     const playing = backend.beginPlayback?.(id, file.id, offset);
     if (!playing) throw new Error("the cold session can start");
 
@@ -1490,7 +1500,10 @@ describe("a preload", () => {
     const warm = backend.beginPlayback?.(id, file.id);
     if (!warm) throw new Error("the warm session can play");
     const { etag } = await backend.getSettings();
-    await backend.updateSettings({ cache_capacity_bytes: pieceBytes, piece_wait_seconds: 2 }, etag);
+    await backend.updateSettings(
+      { cache_capacity_bytes: pieceBytes, piece_wait_timeout_seconds: 2 },
+      etag,
+    );
     const blocked = backend.beginPlayback?.(id, file.id, 25 * pieceBytes);
     if (!blocked) throw new Error("the cold session can start");
 
@@ -1955,10 +1968,11 @@ describe("progress and up next", () => {
   it("resumes a temporary torrent re-added after expiry until its progress expires", async () => {
     const { backend, advance } = start();
     const { etag: graceTag } = await backend.getSettings();
-    await backend.updateSettings({ temporary_grace_seconds: 0 }, graceTag);
-    const { temporary_idle_seconds: idle, temporary_progress_seconds: retention } = (
-      await backend.getSettings()
-    ).data;
+    await backend.updateSettings({ temporary_torrent_grace_seconds: 0 }, graceTag);
+    const {
+      temporary_torrent_idle_timeout_seconds: idle,
+      temporary_torrent_progress_retention_seconds: retention,
+    } = (await backend.getSettings()).data;
     const keeping = { retention: "temporary" } as const;
     const first = await backend.createTorrent({ magnetUri: MAGNET }, keeping);
     advance(3000);
@@ -2024,7 +2038,7 @@ describe("progress and up next", () => {
     async (_, first, second, positions) => {
       const { backend, advance } = start();
       const { etag: graceTag } = await backend.getSettings();
-      await backend.updateSettings({ temporary_grace_seconds: 0 }, graceTag);
+      await backend.updateSettings({ temporary_torrent_grace_seconds: 0 }, graceTag);
       const keeping = { retention: "temporary" } as const;
       const original = await backend.createTorrent(first, keeping);
       advance(3000);
@@ -2035,7 +2049,7 @@ describe("progress and up next", () => {
         duration_seconds: 30,
         viewed: false,
       });
-      advance((await backend.getSettings()).data.temporary_idle_seconds * 1000);
+      advance((await backend.getSettings()).data.temporary_torrent_idle_timeout_seconds * 1000);
 
       const next = await backend.createTorrent(second, keeping);
       advance(3000);
@@ -2061,7 +2075,9 @@ describe("progress and up next", () => {
 
     const readded = await backend.createTorrent({ magnetUri: MAGNET }, keeping);
     await backend.keepTorrent(readded.id, "memory");
-    advance((await backend.getSettings()).data.temporary_progress_seconds * 1000 + 3000);
+    advance(
+      (await backend.getSettings()).data.temporary_torrent_progress_retention_seconds * 1000 + 3000,
+    );
 
     const resumed = (await upNext(backend)).find((entry) => entry.torrent.id === readded.id);
     expect(resumed?.progress?.position_seconds).toBe(12);
@@ -2164,7 +2180,7 @@ describe("progress and up next", () => {
 it("keeps a torrent from grace and changes its configuration version", async () => {
   const { backend, advance } = start();
   const { data, etag: settingsTag } = await backend.getSettings();
-  await backend.updateSettings({ temporary_idle_seconds: 60 }, settingsTag);
+  await backend.updateSettings({ temporary_torrent_idle_timeout_seconds: 60 }, settingsTag);
   const previous = await backend.getConfiguration(TEMPORARY);
   advance(60_000);
   expect((await torrentOf(backend, TEMPORARY)).observed_state).toBe("in_grace");
@@ -2175,7 +2191,7 @@ it("keeps a torrent from grace and changes its configuration version", async () 
   expect(kept.data.retention).toBe("persisted");
   expect(kept.etag).not.toBe(previous.etag);
   expect((await torrentOf(backend, TEMPORARY)).observed_state).toBe("downloading");
-  advance((data.temporary_grace_seconds + 1) * 1000);
+  advance((data.temporary_torrent_grace_seconds + 1) * 1000);
   expect((await torrentOf(backend, TEMPORARY)).id).toBe(TEMPORARY);
 });
 
@@ -2183,12 +2199,12 @@ describe("settings", () => {
   it("resets the temporary idle timeout to its default without expiring torrents early", async () => {
     const { backend, advance } = start();
     const initial = await backend.getSettings();
-    await backend.updateSettings({ temporary_idle_seconds: 60 }, initial.etag);
+    await backend.updateSettings({ temporary_torrent_idle_timeout_seconds: 60 }, initial.etag);
     const changed = await backend.getSettings();
-    await backend.updateSettings({ temporary_idle_seconds: null }, changed.etag);
+    await backend.updateSettings({ temporary_torrent_idle_timeout_seconds: null }, changed.etag);
 
-    const { temporary_idle_seconds: idle } = (await backend.getSettings()).data;
-    expect(idle).toBe(initial.data.temporary_idle_seconds);
+    const { temporary_torrent_idle_timeout_seconds: idle } = (await backend.getSettings()).data;
+    expect(idle).toBe(initial.data.temporary_torrent_idle_timeout_seconds);
     advance(idle * 1000 - 1);
     expect((await torrentOf(backend, TEMPORARY)).id).toBe(TEMPORARY);
     advance(1);
@@ -2198,12 +2214,12 @@ describe("settings", () => {
   it("stores a change and refuses one made from an old copy", async () => {
     const { backend } = start();
     const { data, etag } = await backend.getSettings();
-    expect(data.peer_limit).toBe(50);
+    expect(data.torrent_peer_limit).toBe(50);
 
-    await backend.updateSettings({ peer_limit: 80 }, etag);
+    await backend.updateSettings({ torrent_peer_limit: 80 }, etag);
 
-    expect((await backend.getSettings()).data.peer_limit).toBe(80);
-    await expect(backend.updateSettings({ peer_limit: 90 }, etag)).rejects.toMatchObject({
+    expect((await backend.getSettings()).data.torrent_peer_limit).toBe(80);
+    await expect(backend.updateSettings({ torrent_peer_limit: 90 }, etag)).rejects.toMatchObject({
       status: 412,
     });
   });

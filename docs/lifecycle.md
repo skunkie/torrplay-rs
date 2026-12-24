@@ -45,9 +45,10 @@ at any moment. Clients must handle observed states added later.
 
 [ADR 22](adr/0022-idle-persisted-torrents.md) applies when the configured
 and effective storage modes are both memory. A healthy started torrent
-with saved metadata restores as `idle`. After `memory_torrent_idle_seconds`
+with saved metadata restores as `idle`. The retention sweep releases its
+peer session and cached pieces after `memory_torrent_idle_timeout_seconds`
 (default 1,800 seconds) without active or parked readers or nonterminal
-preloads, the retention sweep releases its peer session and cached pieces.
+preloads.
 A magnet awaiting metadata continues retrieval. Its idle interval begins once
 the server saves the metainfo.
 
@@ -465,19 +466,20 @@ Create one with `retention: temporary`. Torrents are persisted by default.
   hash and the file's ID rather than its torrent ID, so the progress
   outlives it: adding the same torrent again, temporary, finds the
   progress again. Each file's progress is deleted
-  `temporary_progress_seconds` after it was last saved, and the
+  `temporary_torrent_progress_retention_seconds` after it was last saved, and the
   application looks for such progress every 10 seconds. Expiration also
   invalidates any current checkpoint and advances the progress
   revision. Up next and the DLNA media server leave temporary torrents
   out, and the device profile
   infers nothing for them. Background downloads, which apply to disk
   storage, never fetch its pieces.
-- After `temporary_idle_seconds` without a stream, a healthy torrent with
-  metadata enters grace. Idle time counts from the latest stream end, preload
-  creation, or torrent creation. The application pauses the registration,
-  releases its readers and preloads, and verifies that the cache and engine
-  no longer hold its pieces. If the check fails or grace is disabled, the
-  application uses ordinary removal and tracks cleanup through settlement.
+- After `temporary_torrent_idle_timeout_seconds` without a stream, a healthy
+  torrent with metadata enters grace. Idle time counts from the latest stream
+  end, preload creation, or torrent creation. The application pauses the
+  registration, releases its readers and preloads, and verifies that the
+  cache and engine no longer hold its pieces. If the check fails or grace is
+  disabled, the application uses ordinary removal and tracks cleanup through
+  settlement.
 - In grace, the same ID, file URLs, poster, and metadata remain available.
   The torrent reports `in_grace`. Its statistics show no readers, peers,
   transfer rate, or pieces, and retain the cumulative download count.
@@ -488,7 +490,7 @@ Create one with `retention: temporary`. Torrents are persisted by default.
   requires `desired_state: started`.
 - The retention sweep runs on a 10-second interval and removes a grace
   record on the first sweep that claims it at or after its deadline. The
-  grace duration comes from `temporary_grace_seconds` when the pause
+  grace duration comes from `temporary_torrent_grace_seconds` when the pause
   starts. It defaults to 1,800 seconds and accepts 0 to 86,400.
   Zero selects ordinary idle removal. Setting changes affect future periods.
 - The temporary limit counts active and grace records, pending additions,
@@ -1208,13 +1210,12 @@ peers can supply again.
 
 `/api/v1/settings` holds the application's settings: the piece wait bound,
 the idle reader timeout, the idle timeout for persisted memory torrents
-(`memory_torrent_idle_seconds`), the idle reader limits per torrent and
-in total, the drain
-period, the peer limit per torrent, the cache capacity, whether
-background downloads run, whether the DLNA media server is on and its name,
-whether torrents use the DHT, the additional tracker URLs, the log level,
-and the [temporary torrents'](#retention) idle time, grace duration,
-torrent limit, and progress retention. The contract gives each setting's
+(`memory_torrent_idle_timeout_seconds`), the idle reader limits per torrent and
+in total, the shutdown drain period, the peer limit per torrent, the cache
+capacity, whether background downloads run, whether the DLNA media server
+is enabled, its name, whether torrents use the DHT, the additional tracker URLs,
+the log level, and the [temporary torrents'](#retention) idle time, grace
+duration, torrent limit, and progress retention. The contract gives each setting's
 bounds and default. Settings send `Cache-Control: no-store` on `200`
 and `304` responses because saved tracker URLs can contain credentials.
 The ETag still supports conditional reads and protects updates.

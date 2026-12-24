@@ -519,18 +519,22 @@ fn small(value: Option<u64>) -> Option<i32> {
 
 fn settings(explicit: &Explicit) -> api::BackupSettings {
     api::BackupSettings {
-        piece_wait_seconds: small(explicit.piece_wait_seconds),
+        piece_wait_timeout_seconds: small(explicit.piece_wait_timeout_seconds),
         idle_reader_timeout_seconds: small(explicit.idle_reader_timeout_seconds),
-        idle_reader_limit_per_torrent: small(explicit.idle_reader_limit_per_torrent),
+        torrent_idle_reader_limit: small(explicit.torrent_idle_reader_limit),
         idle_reader_limit: small(explicit.idle_reader_limit),
-        drain_period_seconds: small(explicit.drain_period_seconds),
-        peer_limit: small(explicit.peer_limit),
+        shutdown_drain_seconds: small(explicit.shutdown_drain_seconds),
+        torrent_peer_limit: small(explicit.torrent_peer_limit),
         cache_capacity_bytes: number(explicit.cache_capacity_bytes),
-        memory_torrent_idle_seconds: small(explicit.memory_torrent_idle_seconds),
-        temporary_idle_seconds: small(explicit.temporary_idle_seconds),
-        temporary_grace_seconds: small(explicit.temporary_grace_seconds),
+        memory_torrent_idle_timeout_seconds: small(explicit.memory_torrent_idle_timeout_seconds),
+        temporary_torrent_idle_timeout_seconds: small(
+            explicit.temporary_torrent_idle_timeout_seconds,
+        ),
+        temporary_torrent_grace_seconds: small(explicit.temporary_torrent_grace_seconds),
         temporary_torrent_limit: small(explicit.temporary_torrent_limit),
-        temporary_progress_seconds: small(explicit.temporary_progress_seconds),
+        temporary_torrent_progress_retention_seconds: small(
+            explicit.temporary_torrent_progress_retention_seconds,
+        ),
         background_downloads_enabled: explicit.background_downloads_enabled,
         dlna_enabled: explicit.dlna_enabled,
         dlna_name: explicit.dlna_name.clone(),
@@ -962,47 +966,52 @@ impl Checker<'_> {
             })
         };
         let explicit = Explicit {
-            piece_wait_seconds: unsigned(
-                "piece_wait_seconds",
-                given.piece_wait_seconds.map(i64::from),
+            piece_wait_timeout_seconds: unsigned(
+                "piece_wait_timeout_seconds",
+                given.piece_wait_timeout_seconds.map(i64::from),
             ),
             idle_reader_timeout_seconds: unsigned(
                 "idle_reader_timeout_seconds",
                 given.idle_reader_timeout_seconds.map(i64::from),
             ),
-            idle_reader_limit_per_torrent: unsigned(
-                "idle_reader_limit_per_torrent",
-                given.idle_reader_limit_per_torrent.map(i64::from),
+            torrent_idle_reader_limit: unsigned(
+                "torrent_idle_reader_limit",
+                given.torrent_idle_reader_limit.map(i64::from),
             ),
             idle_reader_limit: unsigned(
                 "idle_reader_limit",
                 given.idle_reader_limit.map(i64::from),
             ),
-            drain_period_seconds: unsigned(
-                "drain_period_seconds",
-                given.drain_period_seconds.map(i64::from),
+            shutdown_drain_seconds: unsigned(
+                "shutdown_drain_seconds",
+                given.shutdown_drain_seconds.map(i64::from),
             ),
-            peer_limit: unsigned("peer_limit", given.peer_limit.map(i64::from)),
+            torrent_peer_limit: unsigned(
+                "torrent_peer_limit",
+                given.torrent_peer_limit.map(i64::from),
+            ),
             cache_capacity_bytes: unsigned("cache_capacity_bytes", given.cache_capacity_bytes),
-            memory_torrent_idle_seconds: unsigned(
-                "memory_torrent_idle_seconds",
-                given.memory_torrent_idle_seconds.map(i64::from),
+            memory_torrent_idle_timeout_seconds: unsigned(
+                "memory_torrent_idle_timeout_seconds",
+                given.memory_torrent_idle_timeout_seconds.map(i64::from),
             ),
-            temporary_idle_seconds: unsigned(
-                "temporary_idle_seconds",
-                given.temporary_idle_seconds.map(i64::from),
+            temporary_torrent_idle_timeout_seconds: unsigned(
+                "temporary_torrent_idle_timeout_seconds",
+                given.temporary_torrent_idle_timeout_seconds.map(i64::from),
             ),
-            temporary_grace_seconds: unsigned(
-                "temporary_grace_seconds",
-                given.temporary_grace_seconds.map(i64::from),
+            temporary_torrent_grace_seconds: unsigned(
+                "temporary_torrent_grace_seconds",
+                given.temporary_torrent_grace_seconds.map(i64::from),
             ),
             temporary_torrent_limit: unsigned(
                 "temporary_torrent_limit",
                 given.temporary_torrent_limit.map(i64::from),
             ),
-            temporary_progress_seconds: unsigned(
-                "temporary_progress_seconds",
-                given.temporary_progress_seconds.map(i64::from),
+            temporary_torrent_progress_retention_seconds: unsigned(
+                "temporary_torrent_progress_retention_seconds",
+                given
+                    .temporary_torrent_progress_retention_seconds
+                    .map(i64::from),
             ),
             background_downloads_enabled: given.background_downloads_enabled,
             dlna_enabled: given.dlna_enabled,

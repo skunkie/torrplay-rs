@@ -431,7 +431,7 @@ alone does not confirm the player has started reading the file.
 
 Keep the playback URL usable during the configured
 [grace period](../glossary.md#lifecycle-and-storage) after a temporary torrent
-goes idle. Expose `temporary_grace_seconds` in server Settings and the
+goes idle. Expose `temporary_torrent_grace_seconds` in server Settings and the
 Settings API. Accept whole seconds from 0 to 86,400 (24 hours) and default
 to 1,800 seconds (30 minutes).
 
@@ -637,7 +637,7 @@ teardown cannot be confirmed within the bound, leave the server unready
 and report through `/readyz` that the backup committed and a restart is
 required. Reject stale admissions against replaced records even when IDs
 match. Backups exclude temporary records. A restart clears grace.
-Include `temporary_grace_seconds` in `Backup.settings`. An explicit zero
+Include `temporary_torrent_grace_seconds` in `Backup.settings`. An explicit zero
 round-trips, and an omitted value uses the default.
 
 Before implementation, update [OpenAPI](../../api/openapi.yaml) and the

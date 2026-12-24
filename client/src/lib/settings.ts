@@ -39,15 +39,15 @@ export const SETTING_SECTIONS = {
       { key: "background_downloads_enabled", kind: "toggle" },
     ],
     streaming: [
-      { key: "piece_wait_seconds", kind: "number", min: 1, max: 600, unit: "seconds" },
+      { key: "piece_wait_timeout_seconds", kind: "number", min: 1, max: 600, unit: "seconds" },
       { key: "idle_reader_timeout_seconds", kind: "number", min: 0, max: 3600, unit: "seconds" },
-      { key: "idle_reader_limit_per_torrent", kind: "number", min: 0, max: 64 },
+      { key: "torrent_idle_reader_limit", kind: "number", min: 0, max: 64 },
       { key: "idle_reader_limit", kind: "number", min: 0, max: 256 },
-      { key: "drain_period_seconds", kind: "number", min: 0, max: 25, unit: "seconds" },
+      { key: "shutdown_drain_seconds", kind: "number", min: 0, max: 25, unit: "seconds" },
     ],
     library: [
       {
-        key: "memory_torrent_idle_seconds",
+        key: "memory_torrent_idle_timeout_seconds",
         kind: "number",
         min: 0,
         max: 1440,
@@ -57,7 +57,7 @@ export const SETTING_SECTIONS = {
     ],
     temporary: [
       {
-        key: "temporary_idle_seconds",
+        key: "temporary_torrent_idle_timeout_seconds",
         kind: "number",
         min: 1,
         max: 1440,
@@ -65,7 +65,7 @@ export const SETTING_SECTIONS = {
         unit: "minutes",
       },
       {
-        key: "temporary_grace_seconds",
+        key: "temporary_torrent_grace_seconds",
         kind: "number",
         min: 0,
         max: 1440,
@@ -74,7 +74,7 @@ export const SETTING_SECTIONS = {
       },
       { key: "temporary_torrent_limit", kind: "number", min: 1, max: 64 },
       {
-        key: "temporary_progress_seconds",
+        key: "temporary_torrent_progress_retention_seconds",
         kind: "number",
         min: 1,
         max: 365,
@@ -85,7 +85,7 @@ export const SETTING_SECTIONS = {
   },
   network: {
     peers: [
-      { key: "peer_limit", kind: "number", min: 1, max: 500 },
+      { key: "torrent_peer_limit", kind: "number", min: 1, max: 500 },
       { key: "dht_enabled", kind: "toggle" },
       { key: "additional_trackers", kind: "trackers" },
     ],

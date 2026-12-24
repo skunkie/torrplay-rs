@@ -75,22 +75,22 @@ CREATE TABLE runs (
 CREATE TABLE settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     version INTEGER NOT NULL CHECK (version >= 1),
-    piece_wait_seconds INTEGER CHECK (piece_wait_seconds >= 0),
+    piece_wait_timeout_seconds INTEGER CHECK (piece_wait_timeout_seconds >= 0),
     idle_reader_timeout_seconds INTEGER CHECK (idle_reader_timeout_seconds >= 0),
-    idle_reader_limit_per_torrent INTEGER CHECK (idle_reader_limit_per_torrent >= 0),
+    torrent_idle_reader_limit INTEGER CHECK (torrent_idle_reader_limit >= 0),
     idle_reader_limit INTEGER CHECK (idle_reader_limit >= 0),
-    drain_period_seconds INTEGER CHECK (drain_period_seconds >= 0),
-    peer_limit INTEGER CHECK (peer_limit >= 0),
+    shutdown_drain_seconds INTEGER CHECK (shutdown_drain_seconds >= 0),
+    torrent_peer_limit INTEGER CHECK (torrent_peer_limit >= 0),
     cache_capacity_bytes INTEGER CHECK (cache_capacity_bytes >= 0),
     background_downloads_enabled INTEGER CHECK (background_downloads_enabled IN (0, 1)),
     dlna_enabled INTEGER CHECK (dlna_enabled IN (0, 1)),
     dlna_name TEXT,
     dht_enabled INTEGER CHECK (dht_enabled IN (0, 1)),
     log_level TEXT CHECK (log_level IN ('error', 'warn', 'info', 'debug', 'trace')),
-    temporary_idle_seconds INTEGER CHECK (temporary_idle_seconds >= 0),
+    temporary_torrent_idle_timeout_seconds INTEGER CHECK (temporary_torrent_idle_timeout_seconds >= 0),
     temporary_torrent_limit INTEGER CHECK (temporary_torrent_limit >= 0),
-    temporary_progress_seconds INTEGER CHECK (temporary_progress_seconds >= 0),
-    temporary_grace_seconds INTEGER CHECK (temporary_grace_seconds BETWEEN 0 AND 86400)
+    temporary_torrent_progress_retention_seconds INTEGER CHECK (temporary_torrent_progress_retention_seconds >= 0),
+    temporary_torrent_grace_seconds INTEGER CHECK (temporary_torrent_grace_seconds BETWEEN 0 AND 86400)
 ) STRICT;
 
 CREATE TABLE temporary_progress (

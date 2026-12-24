@@ -209,7 +209,7 @@ etag=$(awk 'tolower($1) == "etag:" { sub(/\r$/, "", $2); print $2 }' "$scratch/s
 [[ -n $etag ]]
 [[ $(status "${auth[@]}" -X PATCH -H "If-Match: $etag" \
     -H 'Content-Type: application/merge-patch+json' \
-    --data '{"temporary_idle_seconds":301}' "$base/api/v1/settings") == 200 ]]
+    --data '{"temporary_torrent_idle_timeout_seconds":301}' "$base/api/v1/settings") == 200 ]]
 start_fixture
 [[ $(status "${auth[@]}" -F "metainfo=@$scratch/oversized-piece.torrent;type=application/x-bittorrent" \
     -F storage_mode=disk "$base/api/v1/torrents") == 201 ]]
@@ -242,7 +242,7 @@ start "$volume" 8643 --env TORRPLAY_LISTEN=0.0.0.0:8643
 [[ $(status "$base/api/v1/system") == 401 ]]
 [[ $(status "${auth[@]}" "$base$torrent") == 200 ]]
 [[ $(status "${auth[@]}" "$base/api/v1/settings") == 200 ]]
-[[ $(jq -er .temporary_idle_seconds "$scratch/response") == 301 ]]
+[[ $(jq -er .temporary_torrent_idle_timeout_seconds "$scratch/response") == 301 ]]
 [[ $(status "${auth[@]}" --range 0-65535 "$base$content") == 206 ]]
 cmp "$scratch/response" <(head -c 65536 "$scratch/content/oversized-piece.bin")
 stop_cleanly

@@ -2474,7 +2474,7 @@ paths:
         position to 0, which the response shows, as docs/lifecycle.md
         describes. Progress needs no engine and is stored before this returns.
         A temporary torrent's progress is kept by its info hash for the
-        temporary_progress_seconds setting after it was last saved. It is
+        temporary_torrent_progress_retention_seconds setting after it was last saved. It is
         lifecycle-conflict until metadata is available, and always in the
         device profile, whose progress only the application infers.
       tags: [Progress]
@@ -3394,18 +3394,18 @@ paths:
                 defaults:
                   summary: Settings at their defaults
                   value:
-                    piece_wait_seconds: 60
+                    piece_wait_timeout_seconds: 60
                     idle_reader_timeout_seconds: 30
-                    idle_reader_limit_per_torrent: 4
+                    torrent_idle_reader_limit: 4
                     idle_reader_limit: 16
-                    drain_period_seconds: 10
-                    peer_limit: 50
+                    shutdown_drain_seconds: 10
+                    torrent_peer_limit: 50
                     cache_capacity_bytes: 268435456
-                    memory_torrent_idle_seconds: 1800
-                    temporary_idle_seconds: 600
-                    temporary_grace_seconds: 1800
+                    memory_torrent_idle_timeout_seconds: 1800
+                    temporary_torrent_idle_timeout_seconds: 600
+                    temporary_torrent_grace_seconds: 1800
                     temporary_torrent_limit: 16
-                    temporary_progress_seconds: 2592000
+                    temporary_torrent_progress_retention_seconds: 2592000
                     background_downloads_enabled: true
                     dlna_enabled: false
                     dlna_name: TorrPlay
@@ -3418,18 +3418,18 @@ paths:
                 overridden:
                   summary: Settings while --no-dht and --log-level debug are given
                   value:
-                    piece_wait_seconds: 60
+                    piece_wait_timeout_seconds: 60
                     idle_reader_timeout_seconds: 30
-                    idle_reader_limit_per_torrent: 4
+                    torrent_idle_reader_limit: 4
                     idle_reader_limit: 16
-                    drain_period_seconds: 10
-                    peer_limit: 50
+                    shutdown_drain_seconds: 10
+                    torrent_peer_limit: 50
                     cache_capacity_bytes: 268435456
-                    memory_torrent_idle_seconds: 1800
-                    temporary_idle_seconds: 600
-                    temporary_grace_seconds: 1800
+                    memory_torrent_idle_timeout_seconds: 1800
+                    temporary_torrent_idle_timeout_seconds: 600
+                    temporary_torrent_grace_seconds: 1800
                     temporary_torrent_limit: 16
-                    temporary_progress_seconds: 2592000
+                    temporary_torrent_progress_retention_seconds: 2592000
                     background_downloads_enabled: true
                     dlna_enabled: true
                     dlna_name: Living room
@@ -3479,8 +3479,8 @@ paths:
               longer_wait:
                 summary: Wait longer for pieces, and reset the peer limit
                 value:
-                  piece_wait_seconds: 120
-                  peer_limit: null
+                  piece_wait_timeout_seconds: 120
+                  torrent_peer_limit: null
       responses:
         '200':
           description: The updated settings.
@@ -3497,18 +3497,18 @@ paths:
                 longer_wait:
                   summary: Settings with a longer piece wait
                   value:
-                    piece_wait_seconds: 120
+                    piece_wait_timeout_seconds: 120
                     idle_reader_timeout_seconds: 30
-                    idle_reader_limit_per_torrent: 4
+                    torrent_idle_reader_limit: 4
                     idle_reader_limit: 16
-                    drain_period_seconds: 10
-                    peer_limit: 50
+                    shutdown_drain_seconds: 10
+                    torrent_peer_limit: 50
                     cache_capacity_bytes: 268435456
-                    memory_torrent_idle_seconds: 1800
-                    temporary_idle_seconds: 600
-                    temporary_grace_seconds: 1800
+                    memory_torrent_idle_timeout_seconds: 1800
+                    temporary_torrent_idle_timeout_seconds: 600
+                    temporary_torrent_grace_seconds: 1800
                     temporary_torrent_limit: 16
-                    temporary_progress_seconds: 2592000
+                    temporary_torrent_progress_retention_seconds: 2592000
                     background_downloads_enabled: true
                     dlna_enabled: false
                     dlna_name: TorrPlay
@@ -5496,7 +5496,7 @@ components:
         metadata and URLs while its engine registration is paused and its
         pieces are evicted. An idle torrent is a started, persisted memory
         torrent with saved metadata. Its engine registration is deferred
-        on restore or released after memory_torrent_idle_seconds without demand. Its
+        on restore or released after memory_torrent_idle_timeout_seconds without demand. Its
         library record and URLs remain available indefinitely. Clients
         must handle values added later.
       enum: [retrieving_metadata, downloading, paused, in_grace, idle, failed]
@@ -5730,14 +5730,14 @@ components:
         stored and survives restarts. A temporary torrent lives in memory
         storage only: it is hidden from the listing by default and from the
         DLNA media server. A healthy temporary torrent with metadata enters
-        grace after temporary_idle_seconds unwatched if grace is enabled and
+        grace after temporary_torrent_idle_timeout_seconds unwatched if grace is enabled and
         the pause and cache eviction succeed. Removal discards its library
         members and poster, including on grace expiry or restart. Its files'
-        progress is kept by info hash for temporary_progress_seconds.
+        progress is kept by info hash for temporary_torrent_progress_retention_seconds.
         The server stores the info hash and a registration identifier even
         without playback, including on engine refusal. Their retention
         period starts when cleanup observes the torrent absent and lasts
-        temporary_progress_seconds, until a subsequent cleanup removes them.
+        temporary_torrent_progress_retention_seconds, until a subsequent cleanup removes them.
         Changing it to persisted keeps the torrent with its ID, library
         members, and poster. A persisted torrent cannot become temporary.
         Clients must handle values added later.
@@ -6306,9 +6306,9 @@ components:
         The application's settings. Each value is the one set, or its default
         while it is unset. Command-line options may override some of them for
         one run, which overrides lists.
-      required: [piece_wait_seconds, idle_reader_timeout_seconds, idle_reader_limit_per_torrent, idle_reader_limit, drain_period_seconds, peer_limit, cache_capacity_bytes, memory_torrent_idle_seconds, temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit, temporary_progress_seconds, background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, additional_trackers, log_level, overrides, links]
+      required: [piece_wait_timeout_seconds, idle_reader_timeout_seconds, torrent_idle_reader_limit, idle_reader_limit, shutdown_drain_seconds, torrent_peer_limit, cache_capacity_bytes, memory_torrent_idle_timeout_seconds, temporary_torrent_idle_timeout_seconds, temporary_torrent_grace_seconds, temporary_torrent_limit, temporary_torrent_progress_retention_seconds, background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, additional_trackers, log_level, overrides, links]
       properties:
-        piece_wait_seconds:
+        piece_wait_timeout_seconds:
           type: integer
           format: int32
           minimum: 1
@@ -6330,7 +6330,7 @@ components:
             player's next range request to continue it; 0 releases it at once.
             Applies at once: idle readers idle for longer are released.
           examples: [30]
-        idle_reader_limit_per_torrent:
+        torrent_idle_reader_limit:
           type: integer
           format: int32
           minimum: 0
@@ -6351,7 +6351,7 @@ components:
             The most idle readers all torrents keep together. Applies at once:
             the oldest idle readers over the limit are released.
           examples: [16]
-        drain_period_seconds:
+        shutdown_drain_seconds:
           type: integer
           format: int32
           minimum: 0
@@ -6362,7 +6362,7 @@ components:
             signal before they are canceled, within the 30-second shutdown
             timeout. Applies to the next shutdown.
           examples: [10]
-        peer_limit:
+        torrent_peer_limit:
           type: integer
           format: int32
           minimum: 1
@@ -6392,7 +6392,7 @@ components:
             are in progress, or active readers pin their current pieces. No new
             piece is admitted while usage exceeds capacity.
           examples: [268435456]
-        memory_torrent_idle_seconds:
+        memory_torrent_idle_timeout_seconds:
           type: integer
           format: int32
           minimum: 0
@@ -6404,7 +6404,7 @@ components:
             counts existing inactivity. Zero disables automatic release.
             Restore still defers registration until demand.
           examples: [1800, 0]
-        temporary_idle_seconds:
+        temporary_torrent_idle_timeout_seconds:
           type: integer
           format: int32
           minimum: 60
@@ -6417,7 +6417,7 @@ components:
             creation. Applies at once, to the time each torrent has already
             gone unwatched.
           examples: [600]
-        temporary_grace_seconds:
+        temporary_torrent_grace_seconds:
           type: integer
           format: int32
           minimum: 0
@@ -6442,7 +6442,7 @@ components:
             If too few are eligible, it fails with too-many-temporary-torrents
             and leaves the existing torrents in place.
           examples: [16]
-        temporary_progress_seconds:
+        temporary_torrent_progress_retention_seconds:
           type: integer
           format: int32
           minimum: 86400
@@ -6573,7 +6573,7 @@ components:
       additionalProperties: false
       minProperties: 1
       properties:
-        piece_wait_seconds:
+        piece_wait_timeout_seconds:
           type: [integer, 'null']
           format: int32
           minimum: 1
@@ -6587,7 +6587,7 @@ components:
           maximum: 3600
           description: The new value, or null for the default, 30.
           examples: [30, null]
-        idle_reader_limit_per_torrent:
+        torrent_idle_reader_limit:
           type: [integer, 'null']
           format: int32
           minimum: 0
@@ -6601,14 +6601,14 @@ components:
           maximum: 256
           description: The new value, or null for the default, 16.
           examples: [16, null]
-        drain_period_seconds:
+        shutdown_drain_seconds:
           type: [integer, 'null']
           format: int32
           minimum: 0
           maximum: 25
           description: The new value, or null for the default, 10.
           examples: [10, null]
-        peer_limit:
+        torrent_peer_limit:
           type: [integer, 'null']
           format: int32
           minimum: 1
@@ -6622,21 +6622,21 @@ components:
           maximum: 68719476736
           description: The new value, or null for the default, 268435456.
           examples: [268435456, null]
-        memory_torrent_idle_seconds:
+        memory_torrent_idle_timeout_seconds:
           type: [integer, 'null']
           format: int32
           minimum: 0
           maximum: 86400
           description: Seconds before idle release, zero to disable, or null to reset to 1800.
           examples: [1800, 0, null]
-        temporary_idle_seconds:
+        temporary_torrent_idle_timeout_seconds:
           type: [integer, 'null']
           format: int32
           minimum: 60
           maximum: 86400
           description: The new value, or null for the default, 600.
           examples: [600, null]
-        temporary_grace_seconds:
+        temporary_torrent_grace_seconds:
           type: [integer, 'null']
           format: int32
           minimum: 0
@@ -6650,7 +6650,7 @@ components:
           maximum: 64
           description: The new limit of temporary torrents, or null for the default, 16.
           examples: [16, null]
-        temporary_progress_seconds:
+        temporary_torrent_progress_retention_seconds:
           type: [integer, 'null']
           format: int32
           minimum: 86400
@@ -6732,13 +6732,13 @@ components:
             The settings set explicitly. An omitted member is unset and takes
             its default; none is null.
           properties:
-            piece_wait_seconds:
+            piece_wait_timeout_seconds:
               type: integer
               format: int32
               minimum: 1
               maximum: 600
               examples: [60]
-              description: The piece_wait_seconds value set explicitly, as Settings names it.
+              description: The piece_wait_timeout_seconds value set explicitly, as Settings names it.
             idle_reader_timeout_seconds:
               type: integer
               format: int32
@@ -6746,13 +6746,13 @@ components:
               maximum: 3600
               examples: [30]
               description: The idle_reader_timeout_seconds value set explicitly, as Settings names it.
-            idle_reader_limit_per_torrent:
+            torrent_idle_reader_limit:
               type: integer
               format: int32
               minimum: 0
               maximum: 64
               examples: [4]
-              description: The idle_reader_limit_per_torrent value set explicitly, as Settings names it.
+              description: The torrent_idle_reader_limit value set explicitly, as Settings names it.
             idle_reader_limit:
               type: integer
               format: int32
@@ -6760,20 +6760,20 @@ components:
               maximum: 256
               examples: [16]
               description: The idle_reader_limit value set explicitly, as Settings names it.
-            drain_period_seconds:
+            shutdown_drain_seconds:
               type: integer
               format: int32
               minimum: 0
               maximum: 25
               examples: [10]
-              description: The drain_period_seconds value set explicitly, as Settings names it.
-            peer_limit:
+              description: The shutdown_drain_seconds value set explicitly, as Settings names it.
+            torrent_peer_limit:
               type: integer
               format: int32
               minimum: 1
               maximum: 500
               examples: [50]
-              description: The peer_limit value set explicitly, as Settings names it.
+              description: The torrent_peer_limit value set explicitly, as Settings names it.
             cache_capacity_bytes:
               type: integer
               format: int64
@@ -6781,27 +6781,27 @@ components:
               maximum: 68719476736
               examples: [268435456]
               description: The cache_capacity_bytes value set explicitly, as Settings names it.
-            memory_torrent_idle_seconds:
+            memory_torrent_idle_timeout_seconds:
               type: integer
               format: int32
               minimum: 0
               maximum: 86400
               examples: [1800, 0]
-              description: The memory_torrent_idle_seconds value set explicitly.
-            temporary_idle_seconds:
+              description: The memory_torrent_idle_timeout_seconds value set explicitly.
+            temporary_torrent_idle_timeout_seconds:
               type: integer
               format: int32
               minimum: 60
               maximum: 86400
               examples: [600]
-              description: The temporary_idle_seconds value set explicitly, as Settings names it.
-            temporary_grace_seconds:
+              description: The temporary_torrent_idle_timeout_seconds value set explicitly, as Settings names it.
+            temporary_torrent_grace_seconds:
               type: integer
               format: int32
               minimum: 0
               maximum: 86400
               examples: [1800, 0]
-              description: The temporary_grace_seconds value set explicitly, as Settings names it.
+              description: The temporary_torrent_grace_seconds value set explicitly, as Settings names it.
             temporary_torrent_limit:
               type: integer
               format: int32
@@ -6809,13 +6809,13 @@ components:
               maximum: 64
               examples: [16]
               description: The temporary_torrent_limit value set explicitly, as Settings names it.
-            temporary_progress_seconds:
+            temporary_torrent_progress_retention_seconds:
               type: integer
               format: int32
               minimum: 86400
               maximum: 31536000
               examples: [2592000]
-              description: The temporary_progress_seconds value set explicitly, as Settings names it.
+              description: The temporary_torrent_progress_retention_seconds value set explicitly, as Settings names it.
             background_downloads_enabled:
               type: boolean
               examples: [false]
@@ -7167,7 +7167,7 @@ components:
           format: date-time
           description: >-
             When the temporary file's progress was last saved, from which its retention,
-            temporary_progress_seconds, counts.
+            temporary_torrent_progress_retention_seconds, counts.
           examples: ['2026-10-29T20:15:00Z']
     BackupDismissal:
       type: object
@@ -7670,7 +7670,7 @@ components:
           description: >-
             The torrent's readers, in no particular order: its streams in
             progress and the idle readers kept between range requests, at most
-            the idle_reader_limit_per_torrent setting of those.
+            the torrent_idle_reader_limit setting of those.
           items:
             $ref: '#/components/schemas/TorrentReader'
           examples:

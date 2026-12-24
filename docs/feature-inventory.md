@@ -111,7 +111,7 @@ An operator can save up to eight distinct HTTP, HTTPS, or UDP tracker
 URLs under Network settings. Changes apply to running public torrents.
 The repeatable `--additional-tracker URL` option overrides that list for
 one run. Peer connections discovered through those trackers count toward
-the existing per-torrent `peer_limit`.
+the existing per-torrent `torrent_peer_limit`.
 
 The list applies once librqbit verifies public metadata. An announce
 discloses the info hash, so a magnet awaiting metadata uses its original

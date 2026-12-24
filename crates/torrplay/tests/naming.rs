@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Rust constant names across the repository follow `docs/naming.md`.
+//! Setting names and Rust constants across the repository follow `docs/naming.md`.
 
 // Helpers assert as tests do; clippy's test exemption covers only test
 // functions.
@@ -157,4 +157,60 @@ fn a_misnamed_constant_is_found() {
     );
     assert_eq!(constant("let x = 1;"), None);
     assert_eq!(constant("pub const fn value(n: usize) -> usize {"), None);
+}
+
+/// A single override must reach its namesake, regardless of registry order.
+#[test]
+fn numeric_settings_keep_their_scope_property_and_unit() {
+    use torrplay_core::settings::{ALL, Explicit, Settings};
+
+    let mut checked = Vec::new();
+    let mut check = |name: &'static str, value: u64, read: fn(Settings) -> u64| {
+        let mut explicit = Explicit::default();
+        *explicit.slot(name).expect(name) = Some(value);
+        let settings = explicit.validate().expect(name);
+        assert_ne!(
+            read(Settings::DEFAULT),
+            value,
+            "{name} needs a nondefault test value"
+        );
+        assert_eq!(read(settings), value, "{name}");
+        checked.push(name);
+    };
+
+    check("piece_wait_timeout_seconds", 5, |s| {
+        s.piece_wait_timeout.as_secs()
+    });
+    check("idle_reader_timeout_seconds", 8, |s| {
+        s.idle_reader_timeout.as_secs()
+    });
+    check("shutdown_drain_seconds", 2, |s| s.shutdown_drain.as_secs());
+    check("memory_torrent_idle_timeout_seconds", 300, |s| {
+        s.memory_torrent_idle_timeout.as_secs()
+    });
+    check("temporary_torrent_idle_timeout_seconds", 120, |s| {
+        s.temporary_torrent_idle_timeout.as_secs()
+    });
+    check("temporary_torrent_grace_seconds", 60, |s| {
+        s.temporary_torrent_grace.as_secs()
+    });
+    check(
+        "temporary_torrent_progress_retention_seconds",
+        86_400,
+        |s| s.temporary_torrent_progress_retention.as_secs(),
+    );
+    check("torrent_idle_reader_limit", 2, |s| {
+        s.torrent_idle_reader_limit as u64
+    });
+    check("idle_reader_limit", 8, |s| s.idle_reader_limit as u64);
+    check("torrent_peer_limit", 10, |s| s.torrent_peer_limit as u64);
+    check("temporary_torrent_limit", 3, |s| {
+        s.temporary_torrent_limit as u64
+    });
+    check("cache_capacity_bytes", 8 << 20, |s| s.cache_capacity_bytes);
+
+    checked.sort_unstable();
+    let mut registered = ALL.map(|bounds| bounds.name);
+    registered.sort_unstable();
+    assert_eq!(checked, registered);
 }

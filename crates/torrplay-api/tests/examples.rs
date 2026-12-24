@@ -220,3 +220,24 @@ fn file_progress_examples_round_trip_through_both_request_variants() {
         );
     }
 }
+
+#[test]
+fn settings_patches_and_backups_use_the_same_keys_as_settings() {
+    use std::collections::BTreeSet;
+
+    let document: Value = serde_saphyr::from_str(DOCUMENT).unwrap();
+    let schemas = &document["components"]["schemas"];
+    let keys = |schema: &Value| {
+        schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    let mut writable = keys(&schemas["Settings"]);
+    assert!(writable.remove("links"));
+    assert!(writable.remove("overrides"));
+    assert_eq!(keys(&schemas["SettingsPatch"]), writable);
+    assert_eq!(keys(&schemas["Backup"]["properties"]["settings"]), writable);
+}
