@@ -77,35 +77,35 @@ fn log_override(level: LogOverride) -> api::SettingsOverridesLogLevel {
 
 fn representation(stored: &Stored, overrides: &Overrides) -> api::Settings {
     let [
-        piece_wait,
+        piece_wait_timeout,
         idle_reader_timeout,
-        per_torrent,
-        total,
-        drain,
-        peers,
-        capacity,
-        memory_torrent_idle,
-        temporary_idle,
-        temporary_grace,
-        temporary_limit,
-        temporary_progress,
+        torrent_idle_reader_limit,
+        idle_reader_limit,
+        shutdown_drain,
+        torrent_peer_limit,
+        cache_capacity_bytes,
+        memory_torrent_idle_timeout,
+        temporary_torrent_idle_timeout,
+        temporary_torrent_grace,
+        temporary_torrent_limit,
+        temporary_torrent_progress_retention,
     ] = stored.explicit.values();
     // Every value lies within its bounds: the counts and durations far below
     // i32::MAX, the capacity below i64::MAX.
     let int = |value: u64| i32::try_from(value).unwrap_or(i32::MAX);
     api::Settings {
-        piece_wait_seconds: int(piece_wait),
+        piece_wait_timeout_seconds: int(piece_wait_timeout),
         idle_reader_timeout_seconds: int(idle_reader_timeout),
-        idle_reader_limit_per_torrent: int(per_torrent),
-        idle_reader_limit: int(total),
-        drain_period_seconds: int(drain),
-        peer_limit: int(peers),
-        cache_capacity_bytes: i64::try_from(capacity).unwrap_or(i64::MAX),
-        memory_torrent_idle_seconds: int(memory_torrent_idle),
-        temporary_idle_seconds: int(temporary_idle),
-        temporary_grace_seconds: int(temporary_grace),
-        temporary_torrent_limit: int(temporary_limit),
-        temporary_progress_seconds: int(temporary_progress),
+        torrent_idle_reader_limit: int(torrent_idle_reader_limit),
+        idle_reader_limit: int(idle_reader_limit),
+        shutdown_drain_seconds: int(shutdown_drain),
+        torrent_peer_limit: int(torrent_peer_limit),
+        cache_capacity_bytes: i64::try_from(cache_capacity_bytes).unwrap_or(i64::MAX),
+        memory_torrent_idle_timeout_seconds: int(memory_torrent_idle_timeout),
+        temporary_torrent_idle_timeout_seconds: int(temporary_torrent_idle_timeout),
+        temporary_torrent_grace_seconds: int(temporary_torrent_grace),
+        temporary_torrent_limit: int(temporary_torrent_limit),
+        temporary_torrent_progress_retention_seconds: int(temporary_torrent_progress_retention),
         background_downloads_enabled: stored.explicit.effective().background_downloads_enabled,
         dlna_enabled: stored.explicit.effective().dlna_enabled,
         dlna_name: stored.explicit.dlna_name().to_owned(),
@@ -430,7 +430,7 @@ pub(crate) fn usable(explicit: Explicit) -> Explicit {
     if usable.validate().is_err() {
         // Only the limits' relation can still fail: both now at the defaults
         // or one of them set, so the per-torrent limit yields.
-        usable.idle_reader_limit_per_torrent = None;
+        usable.torrent_idle_reader_limit = None;
     }
     if usable.validate().is_err() {
         usable.idle_reader_limit = None;

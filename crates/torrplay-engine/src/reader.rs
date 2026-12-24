@@ -39,7 +39,7 @@ pub struct RangeReader {
     inner: Option<Take<Reader>>,
     failed: bool,
     parking_enabled: bool,
-    piece_wait: Duration,
+    piece_wait_timeout: Duration,
     // Armed while a read waits for data.
     deadline: Option<Pin<Box<Sleep>>>,
     waits: Arc<PieceWaitRecorder>,
@@ -52,19 +52,19 @@ impl RangeReader {
     }
 
     /// Wraps `inner`, already positioned at the range's start, to yield
-    /// `length` bytes, each read waiting at most `piece_wait`, with its
+    /// `length` bytes, each read waiting at most `piece_wait_timeout`, with its
     /// waits recorded in `waits`.
     pub(crate) fn new(
         inner: Reader,
         length: u64,
-        piece_wait: Duration,
+        piece_wait_timeout: Duration,
         waits: Arc<PieceWaitRecorder>,
     ) -> Self {
         Self {
             inner: Some(inner.take(length)),
             failed: false,
             parking_enabled: true,
-            piece_wait,
+            piece_wait_timeout,
             deadline: None,
             waits,
         }
@@ -88,8 +88,15 @@ impl AsyncRead for RangeReader {
         let waiting_since = this
             .deadline
             .as_ref()
-            .map(|deadline| deadline.deadline() - this.piece_wait);
-        let result = Self::poll_inner(inner, &mut this.deadline, this.piece_wait, cx, buf, before);
+            .map(|deadline| deadline.deadline() - this.piece_wait_timeout);
+        let result = Self::poll_inner(
+            inner,
+            &mut this.deadline,
+            this.piece_wait_timeout,
+            cx,
+            buf,
+            before,
+        );
         if waiting_since.is_none() && result.is_pending() {
             this.waits.begin();
         }
@@ -129,7 +136,7 @@ impl RangeReader {
     fn poll_inner(
         inner: &mut Take<Reader>,
         deadline: &mut Option<Pin<Box<Sleep>>>,
-        piece_wait: Duration,
+        piece_wait_timeout: Duration,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
         before: usize,
@@ -150,7 +157,9 @@ impl RangeReader {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Pending => {
                 let deadline = deadline.get_or_insert_with(|| {
-                    Box::pin(tokio::time::sleep_until(Instant::now() + piece_wait))
+                    Box::pin(tokio::time::sleep_until(
+                        Instant::now() + piece_wait_timeout,
+                    ))
                 });
                 match deadline.as_mut().poll(cx) {
                     Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
@@ -168,7 +177,7 @@ impl Drop for RangeReader {
     fn drop(&mut self) {
         // A wait still armed ends with its stream.
         if let Some(deadline) = self.deadline.take() {
-            let since = deadline.deadline() - self.piece_wait;
+            let since = deadline.deadline() - self.piece_wait_timeout;
             self.waits.end(WaitOutcome::Canceled, since.elapsed());
         }
         if let Some(inner) = self.inner.take()

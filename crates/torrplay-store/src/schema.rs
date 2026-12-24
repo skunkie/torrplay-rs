@@ -55,12 +55,12 @@ const MIGRATIONS: [&str; VERSION as usize] = [
     "CREATE TABLE settings (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         version INTEGER NOT NULL CHECK (version >= 1),
-        piece_wait_seconds INTEGER CHECK (piece_wait_seconds >= 0),
+        piece_wait_timeout_seconds INTEGER CHECK (piece_wait_timeout_seconds >= 0),
         idle_timeout_seconds INTEGER CHECK (idle_timeout_seconds >= 0),
         idle_readers_per_torrent INTEGER CHECK (idle_readers_per_torrent >= 0),
         idle_readers_total INTEGER CHECK (idle_readers_total >= 0),
-        drain_period_seconds INTEGER CHECK (drain_period_seconds >= 0),
-        peer_limit INTEGER CHECK (peer_limit >= 0)
+        shutdown_drain_seconds INTEGER CHECK (shutdown_drain_seconds >= 0),
+        torrent_peer_limit INTEGER CHECK (torrent_peer_limit >= 0)
     ) STRICT;",
     // Version 3: the cache capacity.
     "ALTER TABLE settings
@@ -185,7 +185,7 @@ const MIGRATIONS: [&str; VERSION as usize] = [
     // Version 12: the temporary torrents' idle limit and count limit, each
     // NULL while unset.
     "ALTER TABLE settings
-        ADD COLUMN temporary_idle_seconds INTEGER CHECK (temporary_idle_seconds >= 0);
+        ADD COLUMN temporary_torrent_idle_timeout_seconds INTEGER CHECK (temporary_torrent_idle_timeout_seconds >= 0);
     ALTER TABLE settings
         ADD COLUMN temporary_torrents_max INTEGER CHECK (temporary_torrents_max >= 0);",
     // Version 13: each profile's kind, existing ones being people's, and at
@@ -210,7 +210,7 @@ const MIGRATIONS: [&str; VERSION as usize] = [
     // Version 15: temporary torrents' progress, by info hash because the
     // torrents are not stored, and how long it is kept.
     "ALTER TABLE settings
-        ADD COLUMN temporary_progress_seconds INTEGER CHECK (temporary_progress_seconds >= 0);
+        ADD COLUMN temporary_torrent_progress_retention_seconds INTEGER CHECK (temporary_torrent_progress_retention_seconds >= 0);
     CREATE TABLE temporary_progress (
         profile_id TEXT NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
         info_hash TEXT NOT NULL,
@@ -251,7 +251,7 @@ const MIGRATIONS: [&str; VERSION as usize] = [
     ALTER TABLE settings RENAME COLUMN temporary_torrents_max TO temporary_torrent_limit;
     ALTER TABLE settings RENAME COLUMN idle_readers_total TO idle_reader_limit;
     ALTER TABLE settings
-        RENAME COLUMN idle_readers_per_torrent TO idle_reader_limit_per_torrent;
+        RENAME COLUMN idle_readers_per_torrent TO torrent_idle_reader_limit;
     ALTER TABLE settings RENAME COLUMN idle_timeout_seconds TO idle_reader_timeout_seconds;
     ALTER TABLE torrent_files RENAME TO torrent_metainfo;
     ALTER TABLE up_next_dismissals RENAME COLUMN entry_id TO up_next_entry_id;
@@ -298,12 +298,12 @@ const MIGRATIONS: [&str; VERSION as usize] = [
     CREATE INDEX progress_write_permits_torrent_idx ON progress_write_permits (info_hash);
     CREATE INDEX progress_write_permits_expiry_idx ON progress_write_permits (touched_at_ns);",
     // Version 20: temporary-torrent grace, with NULL for the default.
-    "ALTER TABLE settings ADD COLUMN temporary_grace_seconds INTEGER
-        CHECK (temporary_grace_seconds BETWEEN 0 AND 86400);",
+    "ALTER TABLE settings ADD COLUMN temporary_torrent_grace_seconds INTEGER
+        CHECK (temporary_torrent_grace_seconds BETWEEN 0 AND 86400);",
     // Version 21: the configured list of extra tracker announce URLs.
     "ALTER TABLE settings ADD COLUMN additional_trackers TEXT NOT NULL DEFAULT '[]';",
     MIGRATE_FROM_21,
-    "ALTER TABLE settings ADD COLUMN memory_torrent_idle_seconds INTEGER CHECK (memory_torrent_idle_seconds BETWEEN 0 AND 86400);",
+    "ALTER TABLE settings ADD COLUMN memory_torrent_idle_timeout_seconds INTEGER CHECK (memory_torrent_idle_timeout_seconds BETWEEN 0 AND 86400);",
 ];
 
 const MIGRATE_FROM_21: &str = "
@@ -908,9 +908,11 @@ pub(crate) fn begin_run(connection: &mut Connection) -> Result<bool, StoreError>
 pub(crate) fn settings(connection: &Connection) -> Result<Stored, StoreError> {
     let row = connection
         .query_row(
-            "SELECT version, piece_wait_seconds, idle_reader_timeout_seconds, idle_reader_limit_per_torrent,
-                    idle_reader_limit, drain_period_seconds, peer_limit, cache_capacity_bytes,
-                    memory_torrent_idle_seconds, temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit, temporary_progress_seconds,
+            "SELECT version, piece_wait_timeout_seconds, idle_reader_timeout_seconds, torrent_idle_reader_limit,
+                    idle_reader_limit, shutdown_drain_seconds, torrent_peer_limit, cache_capacity_bytes,
+                    memory_torrent_idle_timeout_seconds, temporary_torrent_idle_timeout_seconds,
+                    temporary_torrent_grace_seconds, temporary_torrent_limit,
+                    temporary_torrent_progress_retention_seconds,
                     background_downloads_enabled, dlna_enabled, dlna_name, dht_enabled, log_level, additional_trackers
              FROM settings WHERE id = 1",
             [],
@@ -983,18 +985,18 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
     let explicit = &stored.explicit;
     let mut values = [None; settings::ALL.len()];
     for (value, explicit) in values.iter_mut().zip([
-        explicit.piece_wait_seconds,
+        explicit.piece_wait_timeout_seconds,
         explicit.idle_reader_timeout_seconds,
-        explicit.idle_reader_limit_per_torrent,
+        explicit.torrent_idle_reader_limit,
         explicit.idle_reader_limit,
-        explicit.drain_period_seconds,
-        explicit.peer_limit,
+        explicit.shutdown_drain_seconds,
+        explicit.torrent_peer_limit,
         explicit.cache_capacity_bytes,
-        explicit.memory_torrent_idle_seconds,
-        explicit.temporary_idle_seconds,
-        explicit.temporary_grace_seconds,
+        explicit.memory_torrent_idle_timeout_seconds,
+        explicit.temporary_torrent_idle_timeout_seconds,
+        explicit.temporary_torrent_grace_seconds,
         explicit.temporary_torrent_limit,
-        explicit.temporary_progress_seconds,
+        explicit.temporary_torrent_progress_retention_seconds,
     ]) {
         *value = explicit
             .map(i64::try_from)
@@ -1002,42 +1004,43 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
             .map_err(|_| StoreError::Corrupt("a setting is out of range".into()))?;
     }
     let [
-        piece_wait,
+        piece_wait_timeout,
         idle_reader_timeout,
-        per_torrent,
-        total,
-        drain,
-        peers,
-        capacity,
-        memory_torrent_idle,
-        temporary_idle,
-        temporary_grace,
-        temporary_limit,
-        temporary_progress,
+        torrent_idle_reader_limit,
+        idle_reader_limit,
+        shutdown_drain,
+        torrent_peer_limit,
+        cache_capacity_bytes,
+        memory_torrent_idle_timeout,
+        temporary_torrent_idle_timeout,
+        temporary_torrent_grace,
+        temporary_torrent_limit,
+        temporary_torrent_progress_retention,
     ] = values;
     connection.execute(
-        "INSERT INTO settings (id, version, piece_wait_seconds, idle_reader_timeout_seconds,
-                               idle_reader_limit_per_torrent, idle_reader_limit,
-                               drain_period_seconds, peer_limit, cache_capacity_bytes,
-                               memory_torrent_idle_seconds, temporary_idle_seconds, temporary_grace_seconds, temporary_torrent_limit,
-                               temporary_progress_seconds,
+        "INSERT INTO settings (id, version, piece_wait_timeout_seconds, idle_reader_timeout_seconds,
+                               torrent_idle_reader_limit, idle_reader_limit,
+                               shutdown_drain_seconds, torrent_peer_limit, cache_capacity_bytes,
+                               memory_torrent_idle_timeout_seconds, temporary_torrent_idle_timeout_seconds,
+                               temporary_torrent_grace_seconds, temporary_torrent_limit,
+                               temporary_torrent_progress_retention_seconds,
                                background_downloads_enabled, dlna_enabled, dlna_name,
                                dht_enabled, log_level, additional_trackers)
          VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT (id) DO UPDATE SET
              version = excluded.version,
-             piece_wait_seconds = excluded.piece_wait_seconds,
+             piece_wait_timeout_seconds = excluded.piece_wait_timeout_seconds,
              idle_reader_timeout_seconds = excluded.idle_reader_timeout_seconds,
-             idle_reader_limit_per_torrent = excluded.idle_reader_limit_per_torrent,
+             torrent_idle_reader_limit = excluded.torrent_idle_reader_limit,
              idle_reader_limit = excluded.idle_reader_limit,
-             drain_period_seconds = excluded.drain_period_seconds,
-             peer_limit = excluded.peer_limit,
+             shutdown_drain_seconds = excluded.shutdown_drain_seconds,
+             torrent_peer_limit = excluded.torrent_peer_limit,
              cache_capacity_bytes = excluded.cache_capacity_bytes,
-             memory_torrent_idle_seconds = excluded.memory_torrent_idle_seconds,
-             temporary_idle_seconds = excluded.temporary_idle_seconds,
-             temporary_grace_seconds = excluded.temporary_grace_seconds,
+             memory_torrent_idle_timeout_seconds = excluded.memory_torrent_idle_timeout_seconds,
+             temporary_torrent_idle_timeout_seconds = excluded.temporary_torrent_idle_timeout_seconds,
+             temporary_torrent_grace_seconds = excluded.temporary_torrent_grace_seconds,
              temporary_torrent_limit = excluded.temporary_torrent_limit,
-             temporary_progress_seconds = excluded.temporary_progress_seconds,
+             temporary_torrent_progress_retention_seconds = excluded.temporary_torrent_progress_retention_seconds,
              background_downloads_enabled = excluded.background_downloads_enabled,
              dlna_enabled = excluded.dlna_enabled,
              dlna_name = excluded.dlna_name,
@@ -1046,18 +1049,18 @@ pub(crate) fn set_settings(connection: &Connection, stored: &Stored) -> Result<(
              additional_trackers = excluded.additional_trackers",
         rusqlite::params![
             version,
-            piece_wait,
+            piece_wait_timeout,
             idle_reader_timeout,
-            per_torrent,
-            total,
-            drain,
-            peers,
-            capacity,
-            memory_torrent_idle,
-            temporary_idle,
-            temporary_grace,
-            temporary_limit,
-            temporary_progress,
+            torrent_idle_reader_limit,
+            idle_reader_limit,
+            shutdown_drain,
+            torrent_peer_limit,
+            cache_capacity_bytes,
+            memory_torrent_idle_timeout,
+            temporary_torrent_idle_timeout,
+            temporary_torrent_grace,
+            temporary_torrent_limit,
+            temporary_torrent_progress_retention,
             explicit.background_downloads_enabled,
             explicit.dlna_enabled,
             explicit.dlna_name,

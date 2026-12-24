@@ -129,10 +129,24 @@ fn temporary_files(server: &TestServer) -> Vec<String> {
         .collect()
 }
 
+/// Distinct nondefault values expose swapped fields in storage and restore.
+fn library_settings() -> Value {
+    json!({
+        "piece_wait_timeout_seconds": 36,
+        "torrent_idle_reader_limit": 2,
+        "shutdown_drain_seconds": 7,
+        "torrent_peer_limit": 80,
+        "memory_torrent_idle_timeout_seconds": 900,
+        "temporary_torrent_idle_timeout_seconds": 300,
+        "temporary_torrent_grace_seconds": 0,
+        "temporary_torrent_progress_retention_seconds": 172_800,
+    })
+}
+
 /// A library to back up: an uploaded torrent with a poster and progress, a
 /// magnet torrent without metadata, a temporary torrent, a profile with an
-/// avatar and title progress, and an explicit setting. Returns the uploaded
-/// torrent's path and its first file's content path.
+/// avatar and title progress, and the explicit settings from [`library_settings`].
+/// Returns the uploaded torrent's path and its first file's content path.
 async fn library(server: &TestServer) -> (String, String) {
     let small = catalog::single_small();
     let uploaded = server.upload(&small.metainfo().bytes, None).await.json();
@@ -189,11 +203,7 @@ async fn library(server: &TestServer) -> (String, String) {
     let settings = server.get("/api/v1/settings").await;
     let tag = settings.header(header::ETAG).unwrap().to_owned();
     let changed = server
-        .send(merge_patch(
-            "/api/v1/settings",
-            &tag,
-            &json!({ "peer_limit": 80 }),
-        ))
+        .send(merge_patch("/api/v1/settings", &tag, &library_settings()))
         .await;
     assert_eq!(changed.status, StatusCode::OK);
     (path, content)
@@ -227,7 +237,10 @@ pub async fn backups_hold_the_records() {
         2,
         "the temporary torrent is left out"
     );
-    assert_eq!(document.settings.peer_limit, Some(80));
+    assert_eq!(
+        serde_json::to_value(document.settings).unwrap(),
+        library_settings()
+    );
     assert_eq!(document.profiles.len(), 3, "Default, Devices, and Sam");
     let sam = document
         .profiles
@@ -292,7 +305,9 @@ pub async fn backups_restore_elsewhere() {
         let restored_profiles = target.get("/api/v1/profiles").await.json()["items"].clone();
         assert_eq!(restored_profiles, profiles);
         let settings = target.get("/api/v1/settings").await.json();
-        assert_eq!(settings["peer_limit"], 80);
+        for (key, value) in library_settings().as_object().unwrap() {
+            assert_eq!(&settings[key], value, "{key}");
+        }
         let streamed = target.get(&content).await;
         assert_eq!(streamed.status, StatusCode::OK, "a saved URL streams");
         assert!(temporary_files(&target).is_empty());
@@ -522,7 +537,7 @@ pub async fn restores_keep_credentials_and_change_etags() {
         (
             "/api/v1/settings",
             settings_tag,
-            json!({ "peer_limit": 60 }),
+            json!({ "torrent_peer_limit": 60 }),
         ),
     ] {
         let mut stale = merge_patch(path, &tag, &body);
@@ -827,7 +842,7 @@ pub async fn restored_settings_apply_at_once() {
             "dlna_enabled": true,
             "cache_capacity_bytes": 134_217_728,
             "log_level": "warn",
-            "temporary_grace_seconds": 0,
+            "temporary_torrent_grace_seconds": 0,
             "additional_trackers": trackers,
         });
     });
@@ -839,7 +854,7 @@ pub async fn restored_settings_apply_at_once() {
     let settings = server.get("/api/v1/settings").await.json();
     assert_eq!(settings["dlna_enabled"], true);
     assert_eq!(settings["log_level"], "warn");
-    assert_eq!(settings["temporary_grace_seconds"], 0);
+    assert_eq!(settings["temporary_torrent_grace_seconds"], 0);
     assert_eq!(settings["additional_trackers"], trackers);
     assert_eq!(server.engine.trackers_at_remove_all(), Some(vec![]));
     assert_eq!(
@@ -848,14 +863,14 @@ pub async fn restored_settings_apply_at_once() {
     );
     let exported = download(&server).await;
     let document: Value = serde_json::from_slice(&exported["backup.json"]).unwrap();
-    assert_eq!(document["settings"]["temporary_grace_seconds"], 0);
+    assert_eq!(document["settings"]["temporary_torrent_grace_seconds"], 0);
     assert_eq!(document["settings"]["additional_trackers"], trackers);
 
     let reset = server.send(put_backup(archive_of(&backup, false))).await;
     assert_eq!(reset.status, StatusCode::NO_CONTENT);
     restored(&server).await;
     let reset_settings = server.get("/api/v1/settings").await.json();
-    assert_eq!(reset_settings["temporary_grace_seconds"], 1800);
+    assert_eq!(reset_settings["temporary_torrent_grace_seconds"], 1800);
     assert_eq!(reset_settings["additional_trackers"], json!([]));
     assert_eq!(
         server.engine.trackers_at_remove_all(),

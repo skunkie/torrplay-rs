@@ -34,8 +34,9 @@ pub mod storage;
 pub mod test_support;
 
 pub use adapter::{
-    CACHE_CAPACITY_BYTES_DEFAULT, EngineConfig, LibrqbitEngine, NetworkConfig, PEER_LIMIT_DEFAULT,
-    PEER_PORT_DEFAULT, PIECE_WAIT_DEFAULT, PeerTableDiagnostics, REQUEST_WINDOW_BLOCKS_DEFAULT,
+    CACHE_CAPACITY_BYTES_DEFAULT, EngineConfig, LibrqbitEngine, NetworkConfig, PEER_PORT_DEFAULT,
+    PIECE_WAIT_TIMEOUT_DEFAULT, PeerTableDiagnostics, REQUEST_WINDOW_BLOCKS_DEFAULT,
+    TORRENT_PEER_LIMIT_DEFAULT,
 };
 pub use inspect::source as inspect_source;
 pub use reader::RangeReader;

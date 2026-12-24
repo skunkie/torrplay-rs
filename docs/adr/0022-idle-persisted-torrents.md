@@ -32,7 +32,7 @@ release its engine registration after 1,800 seconds (30 minutes) without
 demand by default. Restore eligible records without starting the engine
 registration. Register again on the first request that needs data.
 
-Expose `memory_torrent_idle_seconds` in Settings under Playback and cache
+Expose `memory_torrent_idle_timeout_seconds` in Settings under Playback and cache
 → Torrents in the library, directly above Torrents outside the library.
 Both groups label the field Idle timeout and show minutes. The library
 timeout accepts 0–1,440 minutes and defaults to 30.

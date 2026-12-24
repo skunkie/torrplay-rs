@@ -43,7 +43,7 @@ pub const IDLE_READER_TIMEOUT_DEFAULT: Duration = Duration::from_secs(30);
 pub const READAHEAD_RAMP_BYTES_DEFAULT: u64 = 1024 * 1024;
 
 /// The default limit of idle readers per torrent.
-pub const IDLE_READER_LIMIT_PER_TORRENT_DEFAULT: usize = 4;
+pub const TORRENT_IDLE_READER_LIMIT_DEFAULT: usize = 4;
 
 /// The default limit of idle readers across torrents.
 pub const IDLE_READER_LIMIT_DEFAULT: usize = 16;
@@ -60,7 +60,7 @@ pub struct PlaybackConfig {
     /// How long a reader stays idle after its stream ends.
     pub idle_reader_timeout: Duration,
     /// The most idle readers one torrent keeps.
-    pub idle_reader_limit_per_torrent: usize,
+    pub torrent_idle_reader_limit: usize,
     /// The most idle readers all torrents keep together.
     pub idle_reader_limit: usize,
 }
@@ -72,7 +72,7 @@ impl PlaybackConfig {
             readahead_bytes,
             readahead_ramp_bytes: READAHEAD_RAMP_BYTES_DEFAULT,
             idle_reader_timeout: IDLE_READER_TIMEOUT_DEFAULT,
-            idle_reader_limit_per_torrent: IDLE_READER_LIMIT_PER_TORRENT_DEFAULT,
+            torrent_idle_reader_limit: TORRENT_IDLE_READER_LIMIT_DEFAULT,
             idle_reader_limit: IDLE_READER_LIMIT_DEFAULT,
         }
     }
@@ -480,7 +480,7 @@ impl<T> IdlePool<T> {
         Self {
             entries: VecDeque::new(),
             timeout: config.idle_reader_timeout,
-            per_torrent: config.idle_reader_limit_per_torrent,
+            per_torrent: config.torrent_idle_reader_limit,
             total: config.idle_reader_limit,
         }
     }
@@ -627,7 +627,7 @@ mod tests {
 
     fn pool(per_torrent: usize, total: usize) -> IdlePool<&'static str> {
         IdlePool::new(&PlaybackConfig {
-            idle_reader_limit_per_torrent: per_torrent,
+            torrent_idle_reader_limit: per_torrent,
             idle_reader_limit: total,
             ..PlaybackConfig::new(0)
         })

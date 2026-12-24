@@ -24,7 +24,7 @@ use torrplay_fixtures::catalog;
 
 /// Streams wait for pieces far longer than any test.
 fn patient(config: &mut EngineConfig) {
-    config.piece_wait = Duration::from_secs(600);
+    config.piece_wait_timeout = Duration::from_secs(600);
 }
 
 /// LIF-10: readiness ends at once and new streams and state changes are

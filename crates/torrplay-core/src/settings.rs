@@ -29,8 +29,8 @@ pub struct Bounds {
 }
 
 /// The piece wait bound, in seconds.
-pub const PIECE_WAIT_SECONDS: Bounds = Bounds {
-    name: "piece_wait_seconds",
+pub const PIECE_WAIT_TIMEOUT_SECONDS: Bounds = Bounds {
+    name: "piece_wait_timeout_seconds",
     minimum: 1,
     maximum: 600,
     default: 60,
@@ -43,8 +43,8 @@ pub const IDLE_READER_TIMEOUT_SECONDS: Bounds = Bounds {
     default: 30,
 };
 /// The idle reader limit per torrent.
-pub const IDLE_READER_LIMIT_PER_TORRENT: Bounds = Bounds {
-    name: "idle_reader_limit_per_torrent",
+pub const TORRENT_IDLE_READER_LIMIT: Bounds = Bounds {
+    name: "torrent_idle_reader_limit",
     minimum: 0,
     maximum: 64,
     default: 4,
@@ -57,15 +57,15 @@ pub const IDLE_READER_LIMIT: Bounds = Bounds {
     default: 16,
 };
 /// The drain period, in seconds, within the 30-second shutdown limit.
-pub const DRAIN_PERIOD_SECONDS: Bounds = Bounds {
-    name: "drain_period_seconds",
+pub const SHUTDOWN_DRAIN_SECONDS: Bounds = Bounds {
+    name: "shutdown_drain_seconds",
     minimum: 0,
     maximum: 25,
     default: 10,
 };
 /// The peer limit per torrent.
-pub const PEER_LIMIT: Bounds = Bounds {
-    name: "peer_limit",
+pub const TORRENT_PEER_LIMIT: Bounds = Bounds {
+    name: "torrent_peer_limit",
     minimum: 1,
     maximum: 500,
     default: 50,
@@ -79,8 +79,8 @@ pub const CACHE_CAPACITY_BYTES: Bounds = Bounds {
 };
 
 /// Seconds before releasing an idle persisted memory torrent. Zero disables release.
-pub const MEMORY_TORRENT_IDLE_SECONDS: Bounds = Bounds {
-    name: "memory_torrent_idle_seconds",
+pub const MEMORY_TORRENT_IDLE_TIMEOUT_SECONDS: Bounds = Bounds {
+    name: "memory_torrent_idle_timeout_seconds",
     minimum: 0,
     maximum: 86_400,
     default: 1_800,
@@ -88,15 +88,15 @@ pub const MEMORY_TORRENT_IDLE_SECONDS: Bounds = Bounds {
 
 /// How long a temporary torrent may go without a content stream before
 /// grace or removal, in seconds.
-pub const TEMPORARY_IDLE_SECONDS: Bounds = Bounds {
-    name: "temporary_idle_seconds",
+pub const TEMPORARY_TORRENT_IDLE_TIMEOUT_SECONDS: Bounds = Bounds {
+    name: "temporary_torrent_idle_timeout_seconds",
     minimum: 60,
     maximum: 86_400,
     default: 600,
 };
 /// How long an idle temporary torrent stays available for playback.
-pub const TEMPORARY_GRACE_SECONDS: Bounds = Bounds {
-    name: "temporary_grace_seconds",
+pub const TEMPORARY_TORRENT_GRACE_SECONDS: Bounds = Bounds {
+    name: "temporary_torrent_grace_seconds",
     minimum: 0,
     maximum: 86_400,
     default: 1_800,
@@ -110,8 +110,8 @@ pub const TEMPORARY_TORRENT_LIMIT: Bounds = Bounds {
 };
 /// How long a temporary torrent's file keeps its progress after it was last
 /// saved, in seconds: a day to a year, 30 days by default.
-pub const TEMPORARY_PROGRESS_SECONDS: Bounds = Bounds {
-    name: "temporary_progress_seconds",
+pub const TEMPORARY_TORRENT_PROGRESS_RETENTION_SECONDS: Bounds = Bounds {
+    name: "temporary_torrent_progress_retention_seconds",
     minimum: 86_400,
     maximum: 31_536_000,
     default: 2_592_000,
@@ -189,18 +189,18 @@ impl LogLevel {
 /// Every numeric setting, in the order representations list them; the
 /// other settings follow them.
 pub const ALL: [Bounds; 12] = [
-    PIECE_WAIT_SECONDS,
+    PIECE_WAIT_TIMEOUT_SECONDS,
     IDLE_READER_TIMEOUT_SECONDS,
-    IDLE_READER_LIMIT_PER_TORRENT,
+    TORRENT_IDLE_READER_LIMIT,
     IDLE_READER_LIMIT,
-    DRAIN_PERIOD_SECONDS,
-    PEER_LIMIT,
+    SHUTDOWN_DRAIN_SECONDS,
+    TORRENT_PEER_LIMIT,
     CACHE_CAPACITY_BYTES,
-    MEMORY_TORRENT_IDLE_SECONDS,
-    TEMPORARY_IDLE_SECONDS,
-    TEMPORARY_GRACE_SECONDS,
+    MEMORY_TORRENT_IDLE_TIMEOUT_SECONDS,
+    TEMPORARY_TORRENT_IDLE_TIMEOUT_SECONDS,
+    TEMPORARY_TORRENT_GRACE_SECONDS,
     TEMPORARY_TORRENT_LIMIT,
-    TEMPORARY_PROGRESS_SECONDS,
+    TEMPORARY_TORRENT_PROGRESS_RETENTION_SECONDS,
 ];
 
 /// The setting's API member name.
@@ -238,31 +238,31 @@ pub fn additional_tracker_key(url: &url::Url) -> String {
 pub struct Settings {
     /// How long a stream waits for a missing piece, and a peer may hold
     /// requests without delivering.
-    pub piece_wait: Duration,
+    pub piece_wait_timeout: Duration,
     /// How long a reader stays idle after its stream ends.
     pub idle_reader_timeout: Duration,
     /// The most idle readers one torrent keeps.
-    pub idle_reader_limit_per_torrent: usize,
+    pub torrent_idle_reader_limit: usize,
     /// The most idle readers all torrents keep together.
     pub idle_reader_limit: usize,
     /// How long streams may continue after a termination signal.
-    pub drain_period: Duration,
+    pub shutdown_drain: Duration,
     /// The most peers one torrent connects to at a time.
-    pub peer_limit: usize,
+    pub torrent_peer_limit: usize,
     /// The global piece cache's capacity.
     pub cache_capacity_bytes: u64,
     /// Idle interval before releasing a persisted memory torrent, or zero to disable.
-    pub memory_torrent_idle: Duration,
+    pub memory_torrent_idle_timeout: Duration,
     /// How long a temporary torrent may go without a content stream before
     /// grace or removal.
-    pub temporary_idle: Duration,
+    pub temporary_torrent_idle_timeout: Duration,
     /// How long a temporary torrent stays in grace.
-    pub temporary_grace: Duration,
+    pub temporary_torrent_grace: Duration,
     /// The most temporary torrents the application holds.
     pub temporary_torrent_limit: usize,
     /// How long a temporary torrent's file keeps its progress after it was
     /// last saved.
-    pub temporary_progress: Duration,
+    pub temporary_torrent_progress_retention: Duration,
     /// Whether started torrents in disk storage download the pieces they
     /// lack while no reader exists.
     pub background_downloads_enabled: bool,
@@ -278,18 +278,24 @@ pub struct Settings {
 impl Settings {
     /// Every setting at its default.
     pub const DEFAULT: Self = Self {
-        piece_wait: Duration::from_secs(PIECE_WAIT_SECONDS.default),
+        piece_wait_timeout: Duration::from_secs(PIECE_WAIT_TIMEOUT_SECONDS.default),
         idle_reader_timeout: Duration::from_secs(IDLE_READER_TIMEOUT_SECONDS.default),
-        idle_reader_limit_per_torrent: IDLE_READER_LIMIT_PER_TORRENT.default as usize,
+        torrent_idle_reader_limit: TORRENT_IDLE_READER_LIMIT.default as usize,
         idle_reader_limit: IDLE_READER_LIMIT.default as usize,
-        drain_period: Duration::from_secs(DRAIN_PERIOD_SECONDS.default),
-        peer_limit: PEER_LIMIT.default as usize,
+        shutdown_drain: Duration::from_secs(SHUTDOWN_DRAIN_SECONDS.default),
+        torrent_peer_limit: TORRENT_PEER_LIMIT.default as usize,
         cache_capacity_bytes: CACHE_CAPACITY_BYTES.default,
-        memory_torrent_idle: Duration::from_secs(MEMORY_TORRENT_IDLE_SECONDS.default),
-        temporary_idle: Duration::from_secs(TEMPORARY_IDLE_SECONDS.default),
-        temporary_grace: Duration::from_secs(TEMPORARY_GRACE_SECONDS.default),
+        memory_torrent_idle_timeout: Duration::from_secs(
+            MEMORY_TORRENT_IDLE_TIMEOUT_SECONDS.default,
+        ),
+        temporary_torrent_idle_timeout: Duration::from_secs(
+            TEMPORARY_TORRENT_IDLE_TIMEOUT_SECONDS.default,
+        ),
+        temporary_torrent_grace: Duration::from_secs(TEMPORARY_TORRENT_GRACE_SECONDS.default),
         temporary_torrent_limit: TEMPORARY_TORRENT_LIMIT.default as usize,
-        temporary_progress: Duration::from_secs(TEMPORARY_PROGRESS_SECONDS.default),
+        temporary_torrent_progress_retention: Duration::from_secs(
+            TEMPORARY_TORRENT_PROGRESS_RETENTION_SECONDS.default,
+        ),
         background_downloads_enabled: BACKGROUND_DOWNLOADS_ENABLED_DEFAULT,
         dlna_enabled: DLNA_ENABLED_DEFAULT,
         dht_enabled: DHT_ENABLED_DEFAULT,
@@ -333,30 +339,30 @@ pub enum LogOverride {
 /// The explicitly set values: `None` is unset.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Explicit {
-    /// [`PIECE_WAIT_SECONDS`].
-    pub piece_wait_seconds: Option<u64>,
+    /// [`PIECE_WAIT_TIMEOUT_SECONDS`].
+    pub piece_wait_timeout_seconds: Option<u64>,
     /// [`IDLE_READER_TIMEOUT_SECONDS`].
     pub idle_reader_timeout_seconds: Option<u64>,
-    /// [`IDLE_READER_LIMIT_PER_TORRENT`].
-    pub idle_reader_limit_per_torrent: Option<u64>,
+    /// [`TORRENT_IDLE_READER_LIMIT`].
+    pub torrent_idle_reader_limit: Option<u64>,
     /// [`IDLE_READER_LIMIT`].
     pub idle_reader_limit: Option<u64>,
-    /// [`DRAIN_PERIOD_SECONDS`].
-    pub drain_period_seconds: Option<u64>,
-    /// [`PEER_LIMIT`].
-    pub peer_limit: Option<u64>,
+    /// [`SHUTDOWN_DRAIN_SECONDS`].
+    pub shutdown_drain_seconds: Option<u64>,
+    /// [`TORRENT_PEER_LIMIT`].
+    pub torrent_peer_limit: Option<u64>,
     /// [`CACHE_CAPACITY_BYTES`].
     pub cache_capacity_bytes: Option<u64>,
-    /// [`MEMORY_TORRENT_IDLE_SECONDS`].
-    pub memory_torrent_idle_seconds: Option<u64>,
-    /// [`TEMPORARY_IDLE_SECONDS`].
-    pub temporary_idle_seconds: Option<u64>,
-    /// [`TEMPORARY_GRACE_SECONDS`].
-    pub temporary_grace_seconds: Option<u64>,
+    /// [`MEMORY_TORRENT_IDLE_TIMEOUT_SECONDS`].
+    pub memory_torrent_idle_timeout_seconds: Option<u64>,
+    /// [`TEMPORARY_TORRENT_IDLE_TIMEOUT_SECONDS`].
+    pub temporary_torrent_idle_timeout_seconds: Option<u64>,
+    /// [`TEMPORARY_TORRENT_GRACE_SECONDS`].
+    pub temporary_torrent_grace_seconds: Option<u64>,
     /// [`TEMPORARY_TORRENT_LIMIT`].
     pub temporary_torrent_limit: Option<u64>,
-    /// [`TEMPORARY_PROGRESS_SECONDS`].
-    pub temporary_progress_seconds: Option<u64>,
+    /// [`TEMPORARY_TORRENT_PROGRESS_RETENTION_SECONDS`].
+    pub temporary_torrent_progress_retention_seconds: Option<u64>,
     /// [`BACKGROUND_DOWNLOADS_ENABLED`].
     pub background_downloads_enabled: Option<bool>,
     /// [`DLNA_ENABLED`].
@@ -384,18 +390,22 @@ impl Explicit {
     /// The slot of the numeric setting named `name`, if there is one.
     pub fn slot(&mut self, name: &str) -> Option<&mut Option<u64>> {
         Some(match name {
-            "piece_wait_seconds" => &mut self.piece_wait_seconds,
+            "piece_wait_timeout_seconds" => &mut self.piece_wait_timeout_seconds,
             "idle_reader_timeout_seconds" => &mut self.idle_reader_timeout_seconds,
-            "idle_reader_limit_per_torrent" => &mut self.idle_reader_limit_per_torrent,
+            "torrent_idle_reader_limit" => &mut self.torrent_idle_reader_limit,
             "idle_reader_limit" => &mut self.idle_reader_limit,
-            "drain_period_seconds" => &mut self.drain_period_seconds,
-            "peer_limit" => &mut self.peer_limit,
+            "shutdown_drain_seconds" => &mut self.shutdown_drain_seconds,
+            "torrent_peer_limit" => &mut self.torrent_peer_limit,
             "cache_capacity_bytes" => &mut self.cache_capacity_bytes,
-            "memory_torrent_idle_seconds" => &mut self.memory_torrent_idle_seconds,
-            "temporary_idle_seconds" => &mut self.temporary_idle_seconds,
-            "temporary_grace_seconds" => &mut self.temporary_grace_seconds,
+            "memory_torrent_idle_timeout_seconds" => &mut self.memory_torrent_idle_timeout_seconds,
+            "temporary_torrent_idle_timeout_seconds" => {
+                &mut self.temporary_torrent_idle_timeout_seconds
+            }
+            "temporary_torrent_grace_seconds" => &mut self.temporary_torrent_grace_seconds,
             "temporary_torrent_limit" => &mut self.temporary_torrent_limit,
-            "temporary_progress_seconds" => &mut self.temporary_progress_seconds,
+            "temporary_torrent_progress_retention_seconds" => {
+                &mut self.temporary_torrent_progress_retention_seconds
+            }
             _ => return None,
         })
     }
@@ -405,27 +415,33 @@ impl Explicit {
     pub fn values(&self) -> [u64; 12] {
         let value = |explicit: Option<u64>, bounds: Bounds| explicit.unwrap_or(bounds.default);
         [
-            value(self.piece_wait_seconds, PIECE_WAIT_SECONDS),
+            value(self.piece_wait_timeout_seconds, PIECE_WAIT_TIMEOUT_SECONDS),
             value(
                 self.idle_reader_timeout_seconds,
                 IDLE_READER_TIMEOUT_SECONDS,
             ),
-            value(
-                self.idle_reader_limit_per_torrent,
-                IDLE_READER_LIMIT_PER_TORRENT,
-            ),
+            value(self.torrent_idle_reader_limit, TORRENT_IDLE_READER_LIMIT),
             value(self.idle_reader_limit, IDLE_READER_LIMIT),
-            value(self.drain_period_seconds, DRAIN_PERIOD_SECONDS),
-            value(self.peer_limit, PEER_LIMIT),
+            value(self.shutdown_drain_seconds, SHUTDOWN_DRAIN_SECONDS),
+            value(self.torrent_peer_limit, TORRENT_PEER_LIMIT),
             value(self.cache_capacity_bytes, CACHE_CAPACITY_BYTES),
             value(
-                self.memory_torrent_idle_seconds,
-                MEMORY_TORRENT_IDLE_SECONDS,
+                self.memory_torrent_idle_timeout_seconds,
+                MEMORY_TORRENT_IDLE_TIMEOUT_SECONDS,
             ),
-            value(self.temporary_idle_seconds, TEMPORARY_IDLE_SECONDS),
-            value(self.temporary_grace_seconds, TEMPORARY_GRACE_SECONDS),
+            value(
+                self.temporary_torrent_idle_timeout_seconds,
+                TEMPORARY_TORRENT_IDLE_TIMEOUT_SECONDS,
+            ),
+            value(
+                self.temporary_torrent_grace_seconds,
+                TEMPORARY_TORRENT_GRACE_SECONDS,
+            ),
             value(self.temporary_torrent_limit, TEMPORARY_TORRENT_LIMIT),
-            value(self.temporary_progress_seconds, TEMPORARY_PROGRESS_SECONDS),
+            value(
+                self.temporary_torrent_progress_retention_seconds,
+                TEMPORARY_TORRENT_PROGRESS_RETENTION_SECONDS,
+            ),
         ]
     }
 
@@ -476,7 +492,7 @@ impl Explicit {
             && per_torrent > total
         {
             invalid.push(InvalidSetting {
-                name: IDLE_READER_LIMIT_PER_TORRENT.name,
+                name: TORRENT_IDLE_READER_LIMIT.name,
                 detail: format!("Must not exceed idle_reader_limit, {total}."),
             });
         }
@@ -490,33 +506,35 @@ impl Explicit {
     /// The effective settings: each explicit value, or its default.
     pub fn effective(&self) -> Settings {
         let [
-            piece_wait,
+            piece_wait_timeout,
             idle_reader_timeout,
-            per_torrent,
-            total,
-            drain,
-            peers,
-            capacity,
-            memory_torrent_idle,
-            temporary_idle,
-            temporary_grace,
-            temporary_limit,
-            temporary_progress,
+            torrent_idle_reader_limit,
+            idle_reader_limit,
+            shutdown_drain,
+            torrent_peer_limit,
+            cache_capacity_bytes,
+            memory_torrent_idle_timeout,
+            temporary_torrent_idle_timeout,
+            temporary_torrent_grace,
+            temporary_torrent_limit,
+            temporary_torrent_progress_retention,
         ] = self.values();
         // The counts' bounds are far below any usize.
         Settings {
-            piece_wait: Duration::from_secs(piece_wait),
+            piece_wait_timeout: Duration::from_secs(piece_wait_timeout),
             idle_reader_timeout: Duration::from_secs(idle_reader_timeout),
-            idle_reader_limit_per_torrent: per_torrent as usize,
-            idle_reader_limit: total as usize,
-            drain_period: Duration::from_secs(drain),
-            peer_limit: peers as usize,
-            cache_capacity_bytes: capacity,
-            memory_torrent_idle: Duration::from_secs(memory_torrent_idle),
-            temporary_idle: Duration::from_secs(temporary_idle),
-            temporary_grace: Duration::from_secs(temporary_grace),
-            temporary_torrent_limit: temporary_limit as usize,
-            temporary_progress: Duration::from_secs(temporary_progress),
+            torrent_idle_reader_limit: torrent_idle_reader_limit as usize,
+            idle_reader_limit: idle_reader_limit as usize,
+            shutdown_drain: Duration::from_secs(shutdown_drain),
+            torrent_peer_limit: torrent_peer_limit as usize,
+            cache_capacity_bytes,
+            memory_torrent_idle_timeout: Duration::from_secs(memory_torrent_idle_timeout),
+            temporary_torrent_idle_timeout: Duration::from_secs(temporary_torrent_idle_timeout),
+            temporary_torrent_grace: Duration::from_secs(temporary_torrent_grace),
+            temporary_torrent_limit: temporary_torrent_limit as usize,
+            temporary_torrent_progress_retention: Duration::from_secs(
+                temporary_torrent_progress_retention,
+            ),
             background_downloads_enabled: self
                 .background_downloads_enabled
                 .unwrap_or(BACKGROUND_DOWNLOADS_ENABLED_DEFAULT),
@@ -581,13 +599,16 @@ mod tests {
         let explicit = Explicit {
             idle_reader_timeout_seconds: Some(0),
             idle_reader_limit: Some(0),
-            idle_reader_limit_per_torrent: Some(0),
+            torrent_idle_reader_limit: Some(0),
             ..Explicit::default()
         };
         let settings = explicit.validate().unwrap();
         assert_eq!(settings.idle_reader_timeout, Duration::ZERO);
         assert_eq!(settings.idle_reader_limit, 0);
-        assert_eq!(settings.piece_wait, Settings::DEFAULT.piece_wait);
+        assert_eq!(
+            settings.piece_wait_timeout,
+            Settings::DEFAULT.piece_wait_timeout
+        );
     }
 
     #[test]
@@ -696,9 +717,9 @@ mod tests {
     #[test]
     fn validation_reports_every_value_out_of_bounds() {
         let explicit = Explicit {
-            piece_wait_seconds: Some(0),
-            peer_limit: Some(501),
-            drain_period_seconds: Some(25),
+            piece_wait_timeout_seconds: Some(0),
+            torrent_peer_limit: Some(501),
+            shutdown_drain_seconds: Some(25),
             ..Explicit::default()
         };
         let names: Vec<&str> = explicit
@@ -707,7 +728,7 @@ mod tests {
             .iter()
             .map(|invalid| invalid.name)
             .collect();
-        assert_eq!(names, ["piece_wait_seconds", "peer_limit"]);
+        assert_eq!(names, ["piece_wait_timeout_seconds", "torrent_peer_limit"]);
     }
 
     #[test]
@@ -722,10 +743,10 @@ mod tests {
             1,
             "the default per-torrent limit, 4, is too high"
         );
-        assert_eq!(invalid[0].name, "idle_reader_limit_per_torrent");
+        assert_eq!(invalid[0].name, "torrent_idle_reader_limit");
         assert!(
             Explicit {
-                idle_reader_limit_per_torrent: Some(3),
+                torrent_idle_reader_limit: Some(3),
                 ..explicit
             }
             .validate()

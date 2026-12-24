@@ -328,7 +328,7 @@ async fn a_clean_restart_rejects_a_changed_disk_piece() -> anyhow::Result<()> {
     let downloads = tempfile::tempdir()?;
     let tune = |config: &mut EngineConfig| {
         config.download_dir = downloads.path().to_owned();
-        config.piece_wait = Duration::from_secs(5);
+        config.piece_wait_timeout = Duration::from_secs(5);
     };
     let client = Client::new();
     let running = Running::start(vec![seeder.addr], ShutdownTimings::default(), tune).await?;

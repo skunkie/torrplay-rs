@@ -413,7 +413,7 @@ async fn a_peer_announcement_resumes_a_reader_waiting_for_a_shared_block() -> an
     let (helper, announce, helper_task) = playback_peer(spec.seed, 0x7f, false).await?;
     let started = start_with(vec![owner, helper], |config| {
         *config = config.clone().with_cache_capacity(MIB);
-        config.piece_wait = Duration::from_secs(8);
+        config.piece_wait_timeout = Duration::from_secs(8);
         config.readahead_ramp_bytes = 0;
     })
     .await?;

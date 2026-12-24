@@ -664,12 +664,12 @@ impl<E: Engine> App<E> {
         };
         let settings = self.effective_settings();
         let now = self.now();
-        self.expire_temporary_progress(now, settings.temporary_progress)
+        self.expire_temporary_progress(now, settings.temporary_torrent_progress_retention)
             .await;
         drop(gate);
         let mut candidates: HashSet<_> = self
             .temporaries
-            .expired(now, settings.temporary_idle)
+            .expired(now, settings.temporary_torrent_idle_timeout)
             .into_iter()
             .collect();
         candidates.extend(self.temporaries.grace_records());
@@ -682,16 +682,16 @@ impl<E: Engine> App<E> {
             };
             let now = self.now();
             let settings = self.effective_settings();
-            let expired = self
-                .temporaries
-                .is_expired(&id, now, settings.temporary_idle);
+            let expired =
+                self.temporaries
+                    .is_expired(&id, now, settings.temporary_torrent_idle_timeout);
             if !expired && !self.temporaries.in_grace(&id) {
                 continue;
             }
             let app = Arc::clone(self);
             let task = tokio::spawn(async move {
                 let (_gate, _lane) = (gate, lane);
-                app.settle_idle(&id, settings.temporary_grace, expired)
+                app.settle_idle(&id, settings.temporary_torrent_grace, expired)
                     .await
             });
             if let Err(error) = task.await {
@@ -1173,8 +1173,8 @@ impl<E: Engine> App<E> {
     }
 
     /// The effective drain period, for shutting down.
-    pub fn drain_period(&self) -> Duration {
-        self.settings().explicit.effective().drain_period
+    pub fn shutdown_drain(&self) -> Duration {
+        self.settings().explicit.effective().shutdown_drain
     }
 
     pub(crate) fn set_settings(&self, stored: StoredSettings) {
@@ -2742,7 +2742,7 @@ mod tests {
             .unwrap();
         let canceled = tokio::time::Instant::now();
         let mut settings = app.settings();
-        settings.explicit.memory_torrent_idle_seconds = Some(5);
+        settings.explicit.memory_torrent_idle_timeout_seconds = Some(5);
         app.set_settings(settings);
         if sweep_immediately {
             app.release_idle(canceled).await;
@@ -2760,7 +2760,7 @@ mod tests {
     async fn changing_the_idle_timeout_counts_inactivity_while_release_was_disabled() {
         let (_dir, app, id) = restored_torrent(StorageMode::Memory).await;
         let mut settings = app.settings();
-        settings.explicit.memory_torrent_idle_seconds = Some(0);
+        settings.explicit.memory_torrent_idle_timeout_seconds = Some(0);
         app.set_settings(settings.clone());
         assert!(app.engine().is_deferred(&id));
         app.activate(&id, DesiredState::Started).await.unwrap();
@@ -2768,7 +2768,7 @@ mod tests {
         app.release_idle(now).await;
         app.release_idle(now + Duration::from_secs(2000)).await;
         assert!(app.claim_index(&id).is_some());
-        settings.explicit.memory_torrent_idle_seconds = Some(2002);
+        settings.explicit.memory_torrent_idle_timeout_seconds = Some(2002);
         app.set_settings(settings);
         app.release_idle(now + Duration::from_secs(2001)).await;
         assert!(!app.engine().is_deferred(&id));

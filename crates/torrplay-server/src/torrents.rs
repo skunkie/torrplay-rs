@@ -1229,7 +1229,7 @@ pub(crate) async fn update_configuration<E: Engine>(
                     && app.temporaries().is_expired(
                         &record.id,
                         app.now(),
-                        app.effective_settings().temporary_idle,
+                        app.effective_settings().temporary_torrent_idle_timeout,
                     )
                 {
                     let _ = app.remove_claimed(&record.id, None).await;

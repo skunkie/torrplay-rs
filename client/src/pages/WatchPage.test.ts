@@ -287,7 +287,7 @@ it("stops the demo player when a temporary torrent expires during a pause", asyn
   const fake = backend(read.data, files);
   fake.getTorrent = demo.getTorrent;
   const { etag } = await demo.getSettings();
-  await demo.updateSettings({ temporary_grace_seconds: 0 }, etag);
+  await demo.updateSettings({ temporary_torrent_grace_seconds: 0 }, etag);
   fake.beginPlayback = beginPlayback;
   navigatePlayback(watchPath(id, first.id));
   render(App, { backend: fake });
@@ -295,7 +295,7 @@ it("stops the demo player when a temporary torrent expires during a pause", asyn
   await fireEvent.play(media);
   await fireEvent.pause(media);
 
-  now += (await demo.getSettings()).data.temporary_idle_seconds * 1000;
+  now += (await demo.getSettings()).data.temporary_torrent_idle_timeout_seconds * 1000;
   await fireEvent.play(media);
 
   expect(await screen.findByRole("alert")).toHaveTextContent("Title not found");

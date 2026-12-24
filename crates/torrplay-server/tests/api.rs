@@ -4054,7 +4054,7 @@ mod scenario {
 
     /// TMP-14 through TMP-16: admission resumes the same URL, and the
     /// retention sweep keeps the deadline captured when grace started.
-    pub async fn temporary_grace() {
+    pub async fn temporary_torrent_grace() {
         let server = TestServer::start().await;
         let spec = catalog::single_small();
         server.engine.add_fixture(&spec);
@@ -4153,10 +4153,10 @@ mod scenario {
             .send(merge_patch(
                 settings,
                 original.header(header::ETAG).unwrap(),
-                &json!({"temporary_grace_seconds":0}),
+                &json!({"temporary_torrent_grace_seconds":0}),
             ))
             .await;
-        assert_eq!(updated.json()["temporary_grace_seconds"], 0);
+        assert_eq!(updated.json()["temporary_torrent_grace_seconds"], 0);
         server.advance_clock(Duration::from_secs(1799));
         server.app.expire_temporaries().await;
         assert_eq!(server.get(&path).await.json()["observed_state"], "in_grace");
@@ -4631,18 +4631,18 @@ mod scenario {
         assert_eq!(
             read.json(),
             json!({
-                "piece_wait_seconds": 60,
+                "piece_wait_timeout_seconds": 60,
                 "idle_reader_timeout_seconds": 30,
-                "idle_reader_limit_per_torrent": 4,
+                "torrent_idle_reader_limit": 4,
                 "idle_reader_limit": 16,
-                "drain_period_seconds": 10,
-                "peer_limit": 50,
+                "shutdown_drain_seconds": 10,
+                "torrent_peer_limit": 50,
                 "cache_capacity_bytes": 268_435_456,
-                "memory_torrent_idle_seconds": 1800,
-                "temporary_idle_seconds": 600,
-                "temporary_grace_seconds": 1800,
+                "memory_torrent_idle_timeout_seconds": 1800,
+                "temporary_torrent_idle_timeout_seconds": 600,
+                "temporary_torrent_grace_seconds": 1800,
                 "temporary_torrent_limit": 16,
-                "temporary_progress_seconds": 2592000,
+                "temporary_torrent_progress_retention_seconds": 2592000,
                 "background_downloads_enabled": true,
                 "dlna_enabled": false,
                 "dlna_name": "TorrPlay",
@@ -4672,7 +4672,7 @@ mod scenario {
                 .send_unchecked(patch(
                     path,
                     None,
-                    br#"{"peer_limit":60}"#,
+                    br#"{"torrent_peer_limit":60}"#,
                     "application/merge-patch+json",
                 ))
                 .await,
@@ -4684,7 +4684,7 @@ mod scenario {
                 .send_unchecked(patch(
                     path,
                     Some(&tag),
-                    br#"{"peer_limit":60}"#,
+                    br#"{"torrent_peer_limit":60}"#,
                     "application/json",
                 ))
                 .await,
@@ -4720,8 +4720,8 @@ mod scenario {
                 path,
                 &tag,
                 &json!({
-                    "piece_wait_seconds": 0,
-                    "peer_limit": "many",
+                    "piece_wait_timeout_seconds": 0,
+                    "torrent_peer_limit": "many",
                     "readahead_bytes": 1,
                     "idle_reader_limit": 2,
                     "background_downloads_enabled": 1,
@@ -4739,8 +4739,8 @@ mod scenario {
             pointers,
             [
                 "/background_downloads_enabled",
-                "/peer_limit",
-                "/readahead_bytes"
+                "/readahead_bytes",
+                "/torrent_peer_limit"
             ],
             "member types are checked before bounds"
         );
@@ -4748,7 +4748,7 @@ mod scenario {
             .send_unchecked(merge_patch(
                 path,
                 &tag,
-                &json!({ "piece_wait_seconds": 0, "idle_reader_limit": 2 }),
+                &json!({ "piece_wait_timeout_seconds": 0, "idle_reader_limit": 2 }),
             ))
             .await;
         assert_problem(
@@ -4756,18 +4756,22 @@ mod scenario {
             StatusCode::UNPROCESSABLE_ENTITY,
             "validation-failed",
         );
-        assert_eq!(errors(&invalid, "pointer"), ["/piece_wait_seconds"]);
+        assert_eq!(errors(&invalid, "pointer"), ["/piece_wait_timeout_seconds"]);
         let related = server
             .send(merge_patch(path, &tag, &json!({ "idle_reader_limit": 2 })))
             .await;
         assert_eq!(
             errors(&related, "pointer"),
-            ["/idle_reader_limit_per_torrent"],
+            ["/torrent_idle_reader_limit"],
             "the default per-torrent limit, 4, exceeds the new total"
         );
         assert_problem(
             &server
-                .send(merge_patch(path, "\"set-9\"", &json!({ "peer_limit": 60 })))
+                .send(merge_patch(
+                    path,
+                    "\"set-9\"",
+                    &json!({ "torrent_peer_limit": 60 }),
+                ))
                 .await,
             StatusCode::PRECONDITION_FAILED,
             "precondition-failed",
@@ -4783,7 +4787,11 @@ mod scenario {
             .set_readiness(Readiness::Unavailable { retry_after: None });
         assert_problem(
             &server
-                .send(merge_patch(path, &tag, &json!({ "peer_limit": 60 })))
+                .send(merge_patch(
+                    path,
+                    &tag,
+                    &json!({ "torrent_peer_limit": 60 }),
+                ))
                 .await,
             StatusCode::SERVICE_UNAVAILABLE,
             "engine-unavailable",
@@ -4798,13 +4806,17 @@ mod scenario {
         server.app.store().fail_writes(true);
         assert_problem(
             &server
-                .send(merge_patch(path, &tag, &json!({ "peer_limit": 60 })))
+                .send(merge_patch(
+                    path,
+                    &tag,
+                    &json!({ "torrent_peer_limit": 60 }),
+                ))
                 .await,
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal-error",
         );
         server.app.store().fail_writes(false);
-        assert_eq!(server.get(path).await.json()["peer_limit"], 50);
+        assert_eq!(server.get(path).await.json()["torrent_peer_limit"], 50);
         assert_eq!(
             server.engine.settings(),
             Settings::DEFAULT,
@@ -4818,7 +4830,7 @@ mod scenario {
                 &tag,
                 &json!({
                     "idle_reader_timeout_seconds": 0,
-                    "peer_limit": 60,
+                    "torrent_peer_limit": 60,
                     "background_downloads_enabled": false,
                 }),
             ))
@@ -4830,12 +4842,12 @@ mod scenario {
         let changed_tag = changed.header(header::ETAG).unwrap().to_owned();
         assert_ne!(changed_tag, tag);
         assert_eq!(server.engine.settings().idle_reader_timeout, Duration::ZERO);
-        assert_eq!(server.engine.settings().peer_limit, 60);
+        assert_eq!(server.engine.settings().torrent_peer_limit, 60);
         let again = server
             .send(merge_patch(
                 path,
                 &changed_tag,
-                &json!({ "peer_limit": 60 }),
+                &json!({ "torrent_peer_limit": 60 }),
             ))
             .await;
         assert_eq!(again.header(header::ETAG), Some(changed_tag.as_str()));
@@ -4848,14 +4860,14 @@ mod scenario {
             0,
             "zero survives"
         );
-        assert_eq!(restored.json()["peer_limit"], 60);
+        assert_eq!(restored.json()["torrent_peer_limit"], 60);
         assert_eq!(
             restored.json()["background_downloads_enabled"],
             false,
             "false survives"
         );
         assert_eq!(
-            server.engine.settings().peer_limit,
+            server.engine.settings().torrent_peer_limit,
             60,
             "applied at startup"
         );
@@ -4864,11 +4876,11 @@ mod scenario {
             .send(merge_patch(
                 path,
                 &changed_tag,
-                &json!({ "peer_limit": null, "background_downloads_enabled": null }),
+                &json!({ "torrent_peer_limit": null, "background_downloads_enabled": null }),
             ))
             .await;
         assert_eq!(
-            reset.json()["peer_limit"],
+            reset.json()["torrent_peer_limit"],
             50,
             "null returns to the default"
         );
@@ -5074,11 +5086,11 @@ mod scenario {
     pub async fn stored_settings() {
         let server = TestServer::start().await;
         let mut explicit = Explicit {
-            piece_wait_seconds: Some(5),
+            piece_wait_timeout_seconds: Some(5),
             ..Explicit::default()
         };
         // An earlier release's value beyond the current maximum.
-        explicit.peer_limit = Some(9_000);
+        explicit.torrent_peer_limit = Some(9_000);
         server
             .app
             .store()
@@ -5090,45 +5102,51 @@ mod scenario {
             .unwrap();
         let server = server.restart().await;
         let settings = server.get("/api/v1/settings").await.json();
-        assert_eq!(settings["piece_wait_seconds"], 5);
+        assert_eq!(settings["piece_wait_timeout_seconds"], 5);
         assert_eq!(
-            settings["peer_limit"], 50,
+            settings["torrent_peer_limit"], 50,
             "out of bounds takes the default"
         );
         assert_eq!(settings["idle_reader_limit"], 16, "unset takes the default");
-        assert_eq!(server.engine.settings().piece_wait, Duration::from_secs(5));
+        assert_eq!(
+            server.engine.settings().piece_wait_timeout,
+            Duration::from_secs(5)
+        );
         let path = "/api/v1/settings";
         let current = server.get(path).await;
-        assert_eq!(current.json()["memory_torrent_idle_seconds"], 1800);
+        assert_eq!(current.json()["memory_torrent_idle_timeout_seconds"], 1800);
         let tag = current.header(header::ETAG).unwrap();
         let bad = server
             .send_unchecked(merge_patch(
                 path,
                 tag,
-                &json!({"memory_torrent_idle_seconds":86401}),
+                &json!({"memory_torrent_idle_timeout_seconds":86401}),
             ))
             .await;
         assert_problem(&bad, StatusCode::UNPROCESSABLE_ENTITY, "validation-failed");
-        assert_eq!(errors(&bad, "pointer"), ["/memory_torrent_idle_seconds"]);
+        assert_eq!(
+            errors(&bad, "pointer"),
+            ["/memory_torrent_idle_timeout_seconds"]
+        );
         let disabled = server
             .send(merge_patch(
                 path,
                 tag,
-                &json!({"memory_torrent_idle_seconds":0}),
+                &json!({"memory_torrent_idle_timeout_seconds":0}),
             ))
             .await;
-        assert_eq!(disabled.json()["memory_torrent_idle_seconds"], 0);
+        assert_eq!(disabled.json()["memory_torrent_idle_timeout_seconds"], 0);
         let server = server.restart().await;
         let current = server.get(path).await;
-        assert_eq!(current.json()["memory_torrent_idle_seconds"], 0);
+        assert_eq!(current.json()["memory_torrent_idle_timeout_seconds"], 0);
         let reset = server
             .send(merge_patch(
                 path,
                 current.header(header::ETAG).unwrap(),
-                &json!({"memory_torrent_idle_seconds":null}),
+                &json!({"memory_torrent_idle_timeout_seconds":null}),
             ))
             .await;
-        assert_eq!(reset.json()["memory_torrent_idle_seconds"], 1800);
+        assert_eq!(reset.json()["memory_torrent_idle_timeout_seconds"], 1800);
         server.stop().await;
     }
 
@@ -7912,7 +7930,7 @@ mod scenario {
             StatusCode::NO_CONTENT
         );
         server.advance_clock(Duration::from_secs(
-            torrplay_core::settings::TEMPORARY_PROGRESS_SECONDS.default,
+            torrplay_core::settings::TEMPORARY_TORRENT_PROGRESS_RETENTION_SECONDS.default,
         ));
         server.app.expire_temporaries().await;
         assert_eq!(
@@ -8551,7 +8569,7 @@ mod scenario {
     }
 
     /// TMP-09 to TMP-12: a temporary torrent's progress is kept by its info
-    /// hash, so it outlives the torrent until `temporary_progress_seconds`
+    /// hash, so it outlives the torrent until `temporary_torrent_progress_retention_seconds`
     /// pass, and promotion makes it ordinary progress.
     pub async fn temporary_progress() {
         let server = TestServer::start().await;
@@ -10881,7 +10899,7 @@ scenarios!(
     restores_need_the_engine_and_a_write,
     restored_settings_apply_at_once,
     temporary_torrents,
-    temporary_grace,
+    temporary_torrent_grace,
     capacity_prefers_grace_over_an_idle_torrent,
     rejected_temporary_upload_keeps_the_grace_torrent,
     failed_grace_promotion_blocks_disk_until_restart,

@@ -218,15 +218,15 @@ pub struct Started {
 }
 
 /// Starts an engine reaching only `peers`, with `capacity` of cache and
-/// `piece_wait` as its piece wait bound.
+/// `piece_wait_timeout` as its piece wait bound.
 pub async fn start(
     peers: Vec<SocketAddr>,
     capacity: u64,
-    piece_wait: Duration,
+    piece_wait_timeout: Duration,
 ) -> anyhow::Result<Started> {
     start_with(peers, |config| {
         *config = config.clone().with_cache_capacity(capacity);
-        config.piece_wait = piece_wait;
+        config.piece_wait_timeout = piece_wait_timeout;
     })
     .await
 }

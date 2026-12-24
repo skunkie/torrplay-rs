@@ -211,7 +211,7 @@ async fn deleting_resets_only_that_torrents_http2_streams() -> anyhow::Result<()
     let kept = catalog::single_small();
     let seeder = seeded(&kept).await?;
     let running = Running::start(vec![seeder.addr], ShutdownTimings::default(), |config| {
-        config.piece_wait = Duration::from_secs(600)
+        config.piece_wait_timeout = Duration::from_secs(600)
     })
     .await?;
     let client = Client::builder().http2_prior_knowledge().build()?;
@@ -245,10 +245,10 @@ async fn deleting_resets_only_that_torrents_http2_streams() -> anyhow::Result<()
 async fn a_stopped_seeder_ends_the_stream_after_the_piece_wait() -> anyhow::Result<()> {
     let spec = catalog::large(CAPACITY);
     let seeder = seeded(&spec).await?;
-    let piece_wait = Duration::from_secs(2);
+    let piece_wait_timeout = Duration::from_secs(2);
     let running = Running::start(vec![seeder.addr], ShutdownTimings::default(), |config| {
         eight_mib(config);
-        config.piece_wait = piece_wait;
+        config.piece_wait_timeout = piece_wait_timeout;
     })
     .await?;
     let client = Client::new();
@@ -265,7 +265,7 @@ async fn a_stopped_seeder_ends_the_stream_after_the_piece_wait() -> anyhow::Resu
     // The bound counts from when the read began waiting, which may be
     // before the seeder stopped.
     assert!(
-        stopped.elapsed() <= piece_wait + Duration::from_secs(5),
+        stopped.elapsed() <= piece_wait_timeout + Duration::from_secs(5),
         "the stream ended within the piece wait bound: {:?}",
         stopped.elapsed()
     );
@@ -471,7 +471,7 @@ async fn a_storage_failure_fails_the_torrent_until_restarted() -> anyhow::Result
     let size = spec.total_size_bytes();
     let seeder = seeded(&spec).await?;
     let running = Running::start(vec![seeder.addr], ShutdownTimings::default(), |config| {
-        config.piece_wait = Duration::from_secs(600);
+        config.piece_wait_timeout = Duration::from_secs(600);
     })
     .await?;
     let client = Client::new();

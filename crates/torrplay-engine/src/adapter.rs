@@ -71,8 +71,8 @@ use crate::disk::{self, DiskFiles, DiskRefusal, DiskStorageFactory, bitfield};
 use crate::evictor::Evictor;
 use crate::inspect;
 use crate::playback::{
-    IDLE_READER_LIMIT_DEFAULT, IDLE_READER_LIMIT_PER_TORRENT_DEFAULT, IDLE_READER_TIMEOUT_DEFAULT,
-    Playback, PlaybackConfig, READAHEAD_RAMP_BYTES_DEFAULT, Reaper,
+    IDLE_READER_LIMIT_DEFAULT, IDLE_READER_TIMEOUT_DEFAULT, Playback, PlaybackConfig,
+    READAHEAD_RAMP_BYTES_DEFAULT, Reaper, TORRENT_IDLE_READER_LIMIT_DEFAULT,
 };
 use crate::preload::{PreloadTimer, Preloads};
 use crate::reader::RangeReader;
@@ -85,7 +85,7 @@ const MIB: u64 = 1024 * 1024;
 pub const CACHE_CAPACITY_BYTES_DEFAULT: u64 = 256 * MIB;
 
 /// The default piece wait bound.
-pub const PIECE_WAIT_DEFAULT: Duration = Duration::from_secs(60);
+pub const PIECE_WAIT_TIMEOUT_DEFAULT: Duration = Duration::from_secs(60);
 
 /// The default request window, in blocks per peer.
 pub const REQUEST_WINDOW_BLOCKS_DEFAULT: usize = 32;
@@ -96,7 +96,7 @@ pub const REQUEST_WINDOW_BLOCKS_DEFAULT: usize = 32;
 /// stream rarely needs more than a few dozen good peers; librqbit's default
 /// of 128 let a few busy torrents exhaust the 256 open files a macOS
 /// terminal allows.
-pub const PEER_LIMIT_DEFAULT: usize = 50;
+pub const TORRENT_PEER_LIMIT_DEFAULT: usize = 50;
 
 /// The default interval between keep-alive messages to an idle peer. It is
 /// shorter than any peer's idle timeout we know of: librqbit drops a peer
@@ -186,17 +186,17 @@ pub struct EngineConfig {
     pub readahead_ramp_bytes: u64,
     /// How long a read waits for missing piece data, and how long a peer
     /// may hold requests without delivering.
-    pub piece_wait: Duration,
+    pub piece_wait_timeout: Duration,
     /// How long a reader stays idle after its stream ends.
     pub idle_reader_timeout: Duration,
     /// The most idle readers one torrent keeps.
-    pub idle_reader_limit_per_torrent: usize,
+    pub torrent_idle_reader_limit: usize,
     /// The most idle readers all torrents keep together.
     pub idle_reader_limit: usize,
     /// The most chunk requests outstanding to one peer.
     pub request_window_blocks: usize,
     /// The most peers one torrent connects to at a time.
-    pub peer_limit: usize,
+    pub torrent_peer_limit: usize,
     /// How often an idle peer is sent a keep-alive message.
     pub peer_keep_alive_interval: Duration,
     /// How long a peer may send nothing before it is dropped.
@@ -219,12 +219,12 @@ impl EngineConfig {
             cache_capacity_bytes: CACHE_CAPACITY_BYTES_DEFAULT,
             readahead_bytes: CACHE_CAPACITY_BYTES_DEFAULT / 2,
             readahead_ramp_bytes: READAHEAD_RAMP_BYTES_DEFAULT,
-            piece_wait: PIECE_WAIT_DEFAULT,
+            piece_wait_timeout: PIECE_WAIT_TIMEOUT_DEFAULT,
             idle_reader_timeout: IDLE_READER_TIMEOUT_DEFAULT,
-            idle_reader_limit_per_torrent: IDLE_READER_LIMIT_PER_TORRENT_DEFAULT,
+            torrent_idle_reader_limit: TORRENT_IDLE_READER_LIMIT_DEFAULT,
             idle_reader_limit: IDLE_READER_LIMIT_DEFAULT,
             request_window_blocks: REQUEST_WINDOW_BLOCKS_DEFAULT,
-            peer_limit: PEER_LIMIT_DEFAULT,
+            torrent_peer_limit: TORRENT_PEER_LIMIT_DEFAULT,
             peer_keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL_DEFAULT,
             peer_read_timeout: PEER_READ_TIMEOUT_DEFAULT,
             download_dir: folder.join("downloads"),
@@ -518,11 +518,11 @@ pub struct LibrqbitEngine {
 /// The values [`Engine::apply_settings`] changes.
 #[derive(Clone, Copy, Debug)]
 struct Tunables {
-    piece_wait: Duration,
+    piece_wait_timeout: Duration,
     idle_reader_timeout: Duration,
-    idle_reader_limit_per_torrent: usize,
+    torrent_idle_reader_limit: usize,
     idle_reader_limit: usize,
-    peer_limit: usize,
+    torrent_peer_limit: usize,
     cache_capacity_bytes: u64,
     readahead_bytes: u64,
     background_downloads_enabled: bool,
@@ -694,11 +694,11 @@ impl LibrqbitEngine {
             #[cfg(test)]
             fail_disk_add: Default::default(),
             tunables: Mutex::new(Tunables {
-                piece_wait: config.piece_wait,
+                piece_wait_timeout: config.piece_wait_timeout,
                 idle_reader_timeout: config.idle_reader_timeout,
-                idle_reader_limit_per_torrent: config.idle_reader_limit_per_torrent,
+                torrent_idle_reader_limit: config.torrent_idle_reader_limit,
                 idle_reader_limit: config.idle_reader_limit,
-                peer_limit: config.peer_limit,
+                torrent_peer_limit: config.torrent_peer_limit,
                 cache_capacity_bytes: config.cache_capacity_bytes,
                 readahead_bytes: config.readahead_bytes,
                 background_downloads_enabled: true,
@@ -751,11 +751,11 @@ impl LibrqbitEngine {
             readahead_bytes: tunables.readahead_bytes,
             readahead_ramp_bytes: self.config.readahead_ramp_bytes,
             idle_reader_timeout: tunables.idle_reader_timeout,
-            idle_reader_limit_per_torrent: tunables.idle_reader_limit_per_torrent,
+            torrent_idle_reader_limit: tunables.torrent_idle_reader_limit,
             idle_reader_limit: tunables.idle_reader_limit,
         });
         playback.set_background_downloads(tunables.background_downloads_enabled);
-        let preloads = Preloads::new(&playback, tunables.piece_wait);
+        let preloads = Preloads::new(&playback, tunables.piece_wait_timeout);
         let (failures, failed) = mpsc::unbounded_channel();
         let (disk_failures, disk_failed) = mpsc::unbounded_channel();
         let disk_failure_stop = CancellationToken::new();
@@ -1211,10 +1211,10 @@ impl LibrqbitEngine {
             paused: true,
             overwrite: true,
             initial_peers: Some(self.config.network.initial_peers.clone()),
-            peer_limit: Some(tunables.peer_limit),
+            peer_limit: Some(tunables.torrent_peer_limit),
             peer_opts: Some(PeerConnectionOptions {
                 max_request_window: Some(self.config.request_window_blocks),
-                request_stall_timeout: Some(tunables.piece_wait),
+                request_stall_timeout: Some(tunables.piece_wait_timeout),
                 keep_alive_interval: Some(self.config.peer_keep_alive_interval),
                 read_write_timeout: Some(self.config.peer_read_timeout),
                 ..Default::default()
@@ -2284,7 +2284,7 @@ impl LibrqbitEngine {
         Ok(RangeReader::new(
             reader,
             range.len_bytes(),
-            self.tunables().piece_wait,
+            self.tunables().piece_wait_timeout,
             self.piece_waits.clone(),
         ))
     }
@@ -2332,11 +2332,11 @@ impl Engine for LibrqbitEngine {
                     })?;
             }
             *current = Tunables {
-                piece_wait: settings.piece_wait,
+                piece_wait_timeout: settings.piece_wait_timeout,
                 idle_reader_timeout: settings.idle_reader_timeout,
-                idle_reader_limit_per_torrent: settings.idle_reader_limit_per_torrent,
+                torrent_idle_reader_limit: settings.torrent_idle_reader_limit,
                 idle_reader_limit: settings.idle_reader_limit,
-                peer_limit: settings.peer_limit,
+                torrent_peer_limit: settings.torrent_peer_limit,
                 cache_capacity_bytes: settings.cache_capacity_bytes,
                 readahead_bytes: if resized {
                     settings.cache_capacity_bytes / 2
@@ -2352,7 +2352,7 @@ impl Engine for LibrqbitEngine {
         if let Some(running) = running {
             running.playback.set_idle_limits(
                 tunables.idle_reader_timeout,
-                tunables.idle_reader_limit_per_torrent,
+                tunables.torrent_idle_reader_limit,
                 tunables.idle_reader_limit,
             );
             if resized {
@@ -2363,7 +2363,9 @@ impl Engine for LibrqbitEngine {
             running
                 .playback
                 .set_background_downloads(tunables.background_downloads_enabled);
-            running.preloads.set_piece_wait(tunables.piece_wait);
+            running
+                .preloads
+                .set_piece_wait_timeout(tunables.piece_wait_timeout);
         }
         Ok(())
     }
@@ -3509,7 +3511,7 @@ mod tests {
             directory.path().to_owned(),
             NetworkConfig::isolated(Vec::new()),
         );
-        config.piece_wait = Duration::from_secs(600);
+        config.piece_wait_timeout = Duration::from_secs(600);
         let engine = LibrqbitEngine::new(config);
         engine.start().await?;
         let spec = catalog::single_small();

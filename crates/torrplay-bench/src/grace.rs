@@ -62,8 +62,8 @@ pub async fn run(
     target.configure(CACHE_CAPACITY_BYTES).await?;
     target
         .update_settings(json!({
-            "temporary_idle_seconds": IDLE_SECONDS,
-            "temporary_grace_seconds": GRACE_SECONDS,
+            "temporary_torrent_idle_timeout_seconds": IDLE_SECONDS,
+            "temporary_torrent_grace_seconds": GRACE_SECONDS,
             "background_downloads_enabled": false,
         }))
         .await

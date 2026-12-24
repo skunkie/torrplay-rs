@@ -91,7 +91,7 @@ impl<E: Engine> App<E> {
             .unwrap_or_else(PoisonError::into_inner)
             .explicit
             .effective()
-            .memory_torrent_idle
+            .memory_torrent_idle_timeout
     }
 
     // A strong reference spans the entire index walk without holding the lane.

@@ -399,8 +399,8 @@ export function demoBackend(now: () => number = Date.now): Backend {
       if (
         item.torrent.storage_mode === "memory" &&
         item.torrent.observed_state === "downloading" &&
-        settings.memory_torrent_idle_seconds > 0 &&
-        at - item.idleSince >= settings.memory_torrent_idle_seconds * 1000 &&
+        settings.memory_torrent_idle_timeout_seconds > 0 &&
+        at - item.idleSince >= settings.memory_torrent_idle_timeout_seconds * 1000 &&
         ![...preloads.values()].some((p) => p.item === item && p.endedAt === undefined)
       ) {
         item.torrent.observed_state = "idle";
@@ -412,14 +412,17 @@ export function demoBackend(now: () => number = Date.now): Backend {
     if (item.grace) {
       if (at < item.grace.deadline) return false;
     } else {
-      const deadline = item.idleSince + settings.temporary_idle_seconds * 1000;
+      const deadline = item.idleSince + settings.temporary_torrent_idle_timeout_seconds * 1000;
       if (at < deadline) return false;
       if (
-        settings.temporary_grace_seconds > 0 &&
+        settings.temporary_torrent_grace_seconds > 0 &&
         item.metadataAt === undefined &&
         item.torrent.observed_state !== "failed"
       ) {
-        item.grace = { started: at, deadline: at + settings.temporary_grace_seconds * 1000 };
+        item.grace = {
+          started: at,
+          deadline: at + settings.temporary_torrent_grace_seconds * 1000,
+        };
         item.torrent.observed_state = "in_grace";
         item.verifiedPieces.clear();
         for (const [id, preload] of preloads) {
@@ -768,7 +771,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
       item.verifiedPieces.set(piece, at);
       delete reader.fetch;
     } else {
-      reader.fetch = { deadline: at + settings.piece_wait_seconds * 1000 };
+      reader.fetch = { deadline: at + settings.piece_wait_timeout_seconds * 1000 };
     }
     if (item.reader === reader) reader.advanceAt = at + READER_PIECE_MS;
   }
@@ -1132,7 +1135,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
   }
 
   function pruneTemporaryProgress(at: number): void {
-    const cutoff = at - settings.temporary_progress_seconds * 1000;
+    const cutoff = at - settings.temporary_torrent_progress_retention_seconds * 1000;
     for (const [profileId, own] of temporaryProgress) {
       for (const [key, entry] of own) {
         if (Date.parse(entry.updated_at) < cutoff) own.delete(key);

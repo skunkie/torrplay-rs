@@ -127,9 +127,9 @@ async fn applied_settings_reach_idle_readers_and_later_waits() -> anyhow::Result
     );
 
     let mut settings = Settings::DEFAULT;
-    settings.idle_reader_limit_per_torrent = 0;
+    settings.torrent_idle_reader_limit = 0;
     settings.idle_reader_limit = 0;
-    settings.piece_wait = Duration::from_secs(1);
+    settings.piece_wait_timeout = Duration::from_secs(1);
     engine.apply_settings(&settings)?;
     assert_eq!(
         playback.stats().idle_readers,
@@ -1048,7 +1048,7 @@ async fn deferred_memory_keeps_capacity_and_can_redownload_after_each_release() 
     let seeder = Seeder::start(&spec, &spec.metainfo().bytes).await?;
     let started = start_with(vec![seeder.addr], |config| {
         config.idle_reader_limit = 0;
-        config.idle_reader_limit_per_torrent = 0;
+        config.torrent_idle_reader_limit = 0;
     })
     .await?;
     let engine = &started.engine;

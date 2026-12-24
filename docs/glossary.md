@@ -195,7 +195,7 @@ of each.
 
 **Piece wait bound**
 : The longest a reader waits for a missing piece before its stream is
-  canceled. It bounds stalls when peers cannot supply the piece.
+  canceled. The `piece_wait_timeout_seconds` setting controls this bound.
 
 **Drain period**
 : How long streams in progress may continue after a termination signal

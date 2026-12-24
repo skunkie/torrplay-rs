@@ -179,7 +179,7 @@ pub struct TorrentStatistics {
     pub peer_count: i64,
     ///Which pieces are held, or null when unknown, for example before metadata is available or during the first check. During a storage swap or release, statistics retain the last snapshot until the handoff settles. An idle torrent retains the piece count and has all bits clear. The bitfields follow the BEP 3 bitfield message, the high bit of the first byte being piece 0, and are written in lowercase hexadecimal, rounded up to whole bytes with the spare low bits 0. In memory storage, an evicted piece counts as not held.
     pub pieces: Option<TorrentStatisticsPieces>,
-    ///The torrent's readers, in no particular order: its streams in progress and the idle readers kept between range requests, at most the idle_reader_limit_per_torrent setting of those.
+    ///The torrent's readers, in no particular order: its streams in progress and the idle readers kept between range requests, at most the torrent_idle_reader_limit setting of those.
     pub readers: Vec<TorrentReader>,
     ///The current upload rate, always 0 in memory storage mode.
     ///Constraint: minimum=0
@@ -930,7 +930,7 @@ pub struct TorrentFailure {
     ///An explanation of the failure.
     pub detail: String,
 }
-///Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server. A healthy temporary torrent with metadata enters grace after temporary_idle_seconds unwatched if grace is enabled and the pause and cache eviction succeed. Removal discards its library members and poster, including on grace expiry or restart. Its files' progress is kept by info hash for temporary_progress_seconds. The server stores the info hash and a registration identifier even without playback, including on engine refusal. Their retention period starts when cleanup observes the torrent absent and lasts temporary_progress_seconds, until a subsequent cleanup removes them. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
+///Whether the application keeps the torrent. A persisted torrent is stored and survives restarts. A temporary torrent lives in memory storage only: it is hidden from the listing by default and from the DLNA media server. A healthy temporary torrent with metadata enters grace after temporary_torrent_idle_timeout_seconds unwatched if grace is enabled and the pause and cache eviction succeed. Removal discards its library members and poster, including on grace expiry or restart. Its files' progress is kept by info hash for temporary_torrent_progress_retention_seconds. The server stores the info hash and a registration identifier even without playback, including on engine refusal. Their retention period starts when cleanup observes the torrent absent and lasts temporary_torrent_progress_retention_seconds, until a subsequent cleanup removes them. Changing it to persisted keeps the torrent with its ID, library members, and poster. A persisted torrent cannot become temporary. Clients must handle values added later.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum Retention {
     #[default]
@@ -957,7 +957,7 @@ impl AsRef<str> for Retention {
         self.as_str()
     }
 }
-///The torrent's current state. In grace, a temporary torrent keeps its metadata and URLs while its engine registration is paused and its pieces are evicted. An idle torrent is a started, persisted memory torrent with saved metadata. Its engine registration is deferred on restore or released after memory_torrent_idle_seconds without demand. Its library record and URLs remain available indefinitely. Clients must handle values added later.
+///The torrent's current state. In grace, a temporary torrent keeps its metadata and URLs while its engine registration is paused and its pieces are evicted. An idle torrent is a started, persisted memory torrent with saved metadata. Its engine registration is deferred on restore or released after memory_torrent_idle_timeout_seconds without demand. Its library record and URLs remain available indefinitely. Clients must handle values added later.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum ObservedState {
     #[default]
@@ -1208,14 +1208,6 @@ pub struct SettingsPatch {
         deserialize_with = "tri_state_serde::deserialize"
     )]
     pub dlna_name: Option<Option<String>>,
-    ///The new value, or null for the default, 10.
-    ///Constraint: minimum=0, maximum=25
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        default,
-        deserialize_with = "tri_state_serde::deserialize"
-    )]
-    pub drain_period_seconds: Option<Option<i32>>,
     ///The new value, or null for the default, 16.
     ///Constraint: minimum=0, maximum=256
     #[serde(
@@ -1224,14 +1216,6 @@ pub struct SettingsPatch {
         deserialize_with = "tri_state_serde::deserialize"
     )]
     pub idle_reader_limit: Option<Option<i32>>,
-    ///The new value, or null for the default, 4.
-    ///Constraint: minimum=0, maximum=64
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        default,
-        deserialize_with = "tri_state_serde::deserialize"
-    )]
-    pub idle_reader_limit_per_torrent: Option<Option<i32>>,
     ///The new value, or null for the default, 30.
     ///Constraint: minimum=0, maximum=3600
     #[serde(
@@ -1254,15 +1238,7 @@ pub struct SettingsPatch {
         default,
         deserialize_with = "tri_state_serde::deserialize"
     )]
-    pub memory_torrent_idle_seconds: Option<Option<i32>>,
-    ///The new value, or null for the default, 50.
-    ///Constraint: minimum=1, maximum=500
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        default,
-        deserialize_with = "tri_state_serde::deserialize"
-    )]
-    pub peer_limit: Option<Option<i32>>,
+    pub memory_torrent_idle_timeout_seconds: Option<Option<i32>>,
     ///The new value, or null for the default, 60.
     ///Constraint: minimum=1, maximum=600
     #[serde(
@@ -1270,7 +1246,15 @@ pub struct SettingsPatch {
         default,
         deserialize_with = "tri_state_serde::deserialize"
     )]
-    pub piece_wait_seconds: Option<Option<i32>>,
+    pub piece_wait_timeout_seconds: Option<Option<i32>>,
+    ///The new value, or null for the default, 10.
+    ///Constraint: minimum=0, maximum=25
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub shutdown_drain_seconds: Option<Option<i32>>,
     ///The new grace duration in seconds, or null for the default, 1800.
     ///Constraint: minimum=0, maximum=86400
     #[serde(
@@ -1278,7 +1262,7 @@ pub struct SettingsPatch {
         default,
         deserialize_with = "tri_state_serde::deserialize"
     )]
-    pub temporary_grace_seconds: Option<Option<i32>>,
+    pub temporary_torrent_grace_seconds: Option<Option<i32>>,
     ///The new value, or null for the default, 600.
     ///Constraint: minimum=60, maximum=86400
     #[serde(
@@ -1286,15 +1270,7 @@ pub struct SettingsPatch {
         default,
         deserialize_with = "tri_state_serde::deserialize"
     )]
-    pub temporary_idle_seconds: Option<Option<i32>>,
-    ///The new retention of temporary torrents' progress, or null for the default, 2592000.
-    ///Constraint: minimum=86400, maximum=31536000
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        default,
-        deserialize_with = "tri_state_serde::deserialize"
-    )]
-    pub temporary_progress_seconds: Option<Option<i32>>,
+    pub temporary_torrent_idle_timeout_seconds: Option<Option<i32>>,
     ///The new limit of temporary torrents, or null for the default, 16.
     ///Constraint: minimum=1, maximum=64
     #[serde(
@@ -1303,6 +1279,30 @@ pub struct SettingsPatch {
         deserialize_with = "tri_state_serde::deserialize"
     )]
     pub temporary_torrent_limit: Option<Option<i32>>,
+    ///The new retention of temporary torrents' progress, or null for the default, 2592000.
+    ///Constraint: minimum=86400, maximum=31536000
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub temporary_torrent_progress_retention_seconds: Option<Option<i32>>,
+    ///The new value, or null for the default, 4.
+    ///Constraint: minimum=0, maximum=64
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub torrent_idle_reader_limit: Option<Option<i32>>,
+    ///The new value, or null for the default, 50.
+    ///Constraint: minimum=1, maximum=500
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "tri_state_serde::deserialize"
+    )]
+    pub torrent_peer_limit: Option<Option<i32>>,
 }
 ///The application's settings. Each value is the one set, or its default while it is unset. Command-line options may override some of them for one run, which overrides lists.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1328,18 +1328,10 @@ pub struct Settings {
     ///Constraint: minLength=1, maxLength=64, pattern=`^[^\x00-\x1F\x7F]+$`
     #[serde(default)]
     pub dlna_name: String,
-    ///How long streams in progress may continue after a termination signal before they are canceled, within the 30-second shutdown timeout. Applies to the next shutdown.
-    ///Constraint: minimum=0, maximum=25
-    #[serde(default)]
-    pub drain_period_seconds: i32,
     ///The most idle readers all torrents keep together. Applies at once: the oldest idle readers over the limit are released.
     ///Constraint: minimum=0, maximum=256
     #[serde(default)]
     pub idle_reader_limit: i32,
-    ///The most idle readers one torrent keeps; at most idle_reader_limit. Applies at once: the oldest idle readers over the limit are released.
-    ///Constraint: minimum=0, maximum=64
-    #[serde(default)]
-    pub idle_reader_limit_per_torrent: i32,
     ///How long a reader stays idle after its stream ends, for the player's next range request to continue it; 0 releases it at once. Applies at once: idle readers idle for longer are released.
     ///Constraint: minimum=0, maximum=3600
     #[serde(default)]
@@ -1350,33 +1342,41 @@ pub struct Settings {
     ///Seconds without readers or active preloads before releasing a saved memory torrent's peer session and cached pieces. The next sweep counts existing inactivity. Zero disables automatic release. Restore still defers registration until demand.
     ///Constraint: minimum=0, maximum=86400
     #[serde(default)]
-    pub memory_torrent_idle_seconds: i32,
+    pub memory_torrent_idle_timeout_seconds: i32,
     ///The settings that command-line options override in this run, empty when none are. The members above keep the stored values, which a PATCH still changes and which apply once the application runs without those options.
     pub overrides: SettingsOverrides,
-    ///The most peers one torrent connects to at a time, connecting ones included. Applies to torrents as they start: when created, started, or restored after a restart.
-    ///Constraint: minimum=1, maximum=500
-    #[serde(default)]
-    pub peer_limit: i32,
     ///How long a stream waits for a missing piece before it is canceled, and how long a peer may hold requests without delivering before it is disconnected. Applies to waits that begin after the change.
     ///Constraint: minimum=1, maximum=600
     #[serde(default)]
-    pub piece_wait_seconds: i32,
+    pub piece_wait_timeout_seconds: i32,
+    ///How long streams in progress may continue after a termination signal before they are canceled, within the 30-second shutdown timeout. Applies to the next shutdown.
+    ///Constraint: minimum=0, maximum=25
+    #[serde(default)]
+    pub shutdown_drain_seconds: i32,
     ///How long a healthy temporary torrent with metadata stays available in grace, measured from when its idle pause starts. Zero selects ordinary removal when the idle timeout is reached. Changes apply to future grace periods.
     ///Constraint: minimum=0, maximum=86400
     #[serde(default)]
-    pub temporary_grace_seconds: i32,
+    pub temporary_torrent_grace_seconds: i32,
     ///How long a temporary torrent may go unwatched before grace or idle removal: with no response streaming its content, counted from its last stream's end, its last preload's creation, or its own creation. Applies at once, to the time each torrent has already gone unwatched.
     ///Constraint: minimum=60, maximum=86400
     #[serde(default)]
-    pub temporary_idle_seconds: i32,
-    ///How long the progress of a temporary torrent's file is kept after it was last saved, by the torrent's info hash, so adding the torrent again finds it. Applies at once.
-    ///Constraint: minimum=86400, maximum=31536000
-    #[serde(default)]
-    pub temporary_progress_seconds: i32,
+    pub temporary_torrent_idle_timeout_seconds: i32,
     ///The most temporary torrents the application holds, including grace records and pending cleanup. Adding one more first makes room using the oldest grace records, then the longest idle torrents. If too few are eligible, it fails with too-many-temporary-torrents and leaves the existing torrents in place.
     ///Constraint: minimum=1, maximum=64
     #[serde(default)]
     pub temporary_torrent_limit: i32,
+    ///How long the progress of a temporary torrent's file is kept after it was last saved, by the torrent's info hash, so adding the torrent again finds it. Applies at once.
+    ///Constraint: minimum=86400, maximum=31536000
+    #[serde(default)]
+    pub temporary_torrent_progress_retention_seconds: i32,
+    ///The most idle readers one torrent keeps; at most idle_reader_limit. Applies at once: the oldest idle readers over the limit are released.
+    ///Constraint: minimum=0, maximum=64
+    #[serde(default)]
+    pub torrent_idle_reader_limit: i32,
+    ///The most peers one torrent connects to at a time, connecting ones included. Applies to torrents as they start: when created, started, or restored after a restart.
+    ///Constraint: minimum=1, maximum=500
+    #[serde(default)]
+    pub torrent_peer_limit: i32,
 }
 ///The settings that command-line options override in this run, empty when none are. The members above keep the stored values, which a PATCH still changes and which apply once the application runs without those options.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -2398,52 +2398,52 @@ pub struct BackupSettings {
     ///Constraint: minLength=1, maxLength=64, pattern=`^[^\x00-\x1F\x7F]+$`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dlna_name: Option<String>,
-    ///The drain_period_seconds value set explicitly, as Settings names it.
-    ///Constraint: minimum=0, maximum=25
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub drain_period_seconds: Option<i32>,
     ///The idle_reader_limit value set explicitly, as Settings names it.
     ///Constraint: minimum=0, maximum=256
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_reader_limit: Option<i32>,
-    ///The idle_reader_limit_per_torrent value set explicitly, as Settings names it.
-    ///Constraint: minimum=0, maximum=64
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub idle_reader_limit_per_torrent: Option<i32>,
     ///The idle_reader_timeout_seconds value set explicitly, as Settings names it.
     ///Constraint: minimum=0, maximum=3600
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_reader_timeout_seconds: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_level: Option<LogLevel>,
-    ///The memory_torrent_idle_seconds value set explicitly.
+    ///The memory_torrent_idle_timeout_seconds value set explicitly.
     ///Constraint: minimum=0, maximum=86400
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory_torrent_idle_seconds: Option<i32>,
-    ///The peer_limit value set explicitly, as Settings names it.
-    ///Constraint: minimum=1, maximum=500
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub peer_limit: Option<i32>,
-    ///The piece_wait_seconds value set explicitly, as Settings names it.
+    pub memory_torrent_idle_timeout_seconds: Option<i32>,
+    ///The piece_wait_timeout_seconds value set explicitly, as Settings names it.
     ///Constraint: minimum=1, maximum=600
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub piece_wait_seconds: Option<i32>,
-    ///The temporary_grace_seconds value set explicitly, as Settings names it.
+    pub piece_wait_timeout_seconds: Option<i32>,
+    ///The shutdown_drain_seconds value set explicitly, as Settings names it.
+    ///Constraint: minimum=0, maximum=25
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shutdown_drain_seconds: Option<i32>,
+    ///The temporary_torrent_grace_seconds value set explicitly, as Settings names it.
     ///Constraint: minimum=0, maximum=86400
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub temporary_grace_seconds: Option<i32>,
-    ///The temporary_idle_seconds value set explicitly, as Settings names it.
+    pub temporary_torrent_grace_seconds: Option<i32>,
+    ///The temporary_torrent_idle_timeout_seconds value set explicitly, as Settings names it.
     ///Constraint: minimum=60, maximum=86400
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub temporary_idle_seconds: Option<i32>,
-    ///The temporary_progress_seconds value set explicitly, as Settings names it.
-    ///Constraint: minimum=86400, maximum=31536000
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temporary_progress_seconds: Option<i32>,
+    pub temporary_torrent_idle_timeout_seconds: Option<i32>,
     ///The temporary_torrent_limit value set explicitly, as Settings names it.
     ///Constraint: minimum=1, maximum=64
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temporary_torrent_limit: Option<i32>,
+    ///The temporary_torrent_progress_retention_seconds value set explicitly, as Settings names it.
+    ///Constraint: minimum=86400, maximum=31536000
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temporary_torrent_progress_retention_seconds: Option<i32>,
+    ///The torrent_idle_reader_limit value set explicitly, as Settings names it.
+    ///Constraint: minimum=0, maximum=64
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_idle_reader_limit: Option<i32>,
+    ///The torrent_peer_limit value set explicitly, as Settings names it.
+    ///Constraint: minimum=1, maximum=500
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_peer_limit: Option<i32>,
 }
 ///A log record's severity, from the most severe to the least.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -2563,7 +2563,7 @@ pub struct BackupTemporaryProgress {
     ///The position in the temporary file, to the millisecond, at most its duration.
     ///Constraint: minimum=0
     pub position_seconds: f64,
-    ///When the temporary file's progress was last saved, from which its retention, temporary_progress_seconds, counts.
+    ///When the temporary file's progress was last saved, from which its retention, temporary_torrent_progress_retention_seconds, counts.
     pub updated_at: chrono::DateTime<chrono::Utc>,
     ///When the temporary file last became viewed, or null while it is not.
     pub viewed_at: Option<chrono::DateTime<chrono::Utc>>,
