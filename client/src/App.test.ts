@@ -33,7 +33,13 @@ function backend(members: Partial<Backend> = {}): Backend {
       data: {
         items: [shown],
         total_count: 1,
-        facets: { total_count: 1, categories: [], genres: [], uncategorized: 0 },
+        facets: {
+          total_count: 1,
+          categories: [],
+          genres: [],
+          uncategorized_count: 0,
+          listing_version: "lv-1",
+        },
         links: {},
       },
       etag: '"l"',

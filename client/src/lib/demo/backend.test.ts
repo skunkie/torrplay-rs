@@ -157,7 +157,21 @@ describe("the library", () => {
     if (page.unchanged) throw new Error("nothing was held");
     expect(page.data.total_count).toBe(1);
     expect(page.data.facets.total_count).toBeGreaterThan(1);
-    expect(page.data.facets.genres.map((genre) => genre.name)).toContain("Drama");
+    expect(page.data.facets.genres).toContainEqual({ name: "Drama", torrent_count: 3 });
+  });
+
+  it("orders category and genre facets by Unicode code point", async () => {
+    const { backend } = start();
+    const { etag } = await backend.getConfiguration(TEMPORARY);
+    // UTF-16 sorts the emoji before the fullwidth A, unlike code point order.
+    const labels = ["😀Z", "Ａ", "Z", "😀", "A"];
+    await backend.updateConfiguration(TEMPORARY, { categories: labels, genres: labels }, etag);
+
+    const page = await backend.listTorrents({ retention: "temporary" }, {});
+    if (page.unchanged) throw new Error("nothing was held");
+    const expected = ["A", "Z", "Ａ", "😀", "😀Z"].map((name) => ({ name, torrent_count: 1 }));
+    expect(page.data.facets.categories).toEqual(expected);
+    expect(page.data.facets.genres).toEqual(expected);
   });
 
   it("lists and counts torrents within the requested retention", async () => {
@@ -168,11 +182,16 @@ describe("the library", () => {
 
     const { items, facets } = temporary.data;
     expect(items.map((item) => item.id)).toEqual([TEMPORARY]);
-    expect(facets).toMatchObject({ total_count: 1, uncategorized: 1, categories: [], genres: [] });
+    expect(facets).toMatchObject({
+      total_count: 1,
+      uncategorized_count: 1,
+      categories: [],
+      genres: [],
+    });
 
     const combined = await backend.listTorrents({ retention: "any" }, { etag: temporary.etag });
     if (combined.unchanged) throw new Error("the scopes must have different ETags");
-    expect(combined.data.facets.version).not.toBe(facets.version);
+    expect(combined.data.facets.listing_version).not.toBe(facets.listing_version);
     expect(combined.data.facets.total_count).toBe(saved.length + items.length);
     expect(combined.data.items.map((item) => item.id)).toEqual([
       ...items.map((item) => item.id),
@@ -219,7 +238,7 @@ describe("the library", () => {
     if (expired.unchanged) throw new Error("the temporary listing changed");
     expect(expired.data.items).toEqual([]);
     expect(expired.data.facets.total_count).toBe(0);
-    expect(expired.data.facets.version).not.toBe(temporary.data.facets.version);
+    expect(expired.data.facets.listing_version).not.toBe(temporary.data.facets.listing_version);
     await expect(backend.getTorrent(TEMPORARY)).rejects.toMatchObject({ type: "not-found" });
     expect(await backend.listTorrents({}, { etag: persisted.etag })).toEqual({ unchanged: true });
   });

@@ -666,14 +666,15 @@ included, must pass.
 
 Every page of the collection carries facets for global navigation:
 
-- They describe the torrents matching the request's `observed_state`,
+- They describe the torrents matching the request's `retention`, `observed_state`,
   `kind`, and `info_hash` filters, ignoring its search and its `category`,
   `uncategorized`, and `genre` filters, so the menus those filters come from
   keep every choice while one is selected.
-- They count those torrents, those without categories, and those with each
-  category and genre, ordered by name in Unicode code point order. A torrent
-  counts once in each of its categories and genres.
-- Their `version` is a digest of those torrents' representations in
+- `facets.total_count` counts those torrents. `facets.uncategorized_count`
+  counts those without categories. Each category and genre has a
+  `torrent_count`. A torrent counts once in each of its categories and
+  genres. Both lists are ordered by name in Unicode code point order.
+- `facets.listing_version` is a digest of those torrents' representations in
   creation order, so it changes when one is added or removed or its
   representation changes, observed state and poster included. A client
   holding the full listing compares it with the version of a filtered or

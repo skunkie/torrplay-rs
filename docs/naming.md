@@ -21,7 +21,9 @@ what those documents leave to the code.
 
 - Names are `snake_case`.
 - Booleans are adjectives or past participles without an `is_` prefix,
-  such as `dlna_enabled` and `viewed`.
+  such as `dlna_enabled` and `viewed`. The [API conventions](api-conventions.md#naming)
+  explain the one-time action `revoke_access_tokens` and why the boolean
+  marker `overrides.additional_trackers` keeps the setting's name.
 - Counts end in `_count`, such as `file_count`. Limits end in `_limit`
   after a singular noun, such as `idle_reader_limit` and
   `temporary_torrent_limit`.
@@ -84,7 +86,9 @@ to distinguish a fixed value from a bound.
 ## Verbs
 
 - The contract's operations use the verbs the API conventions allow:
-  list, get, create, update, set, and delete.
+  list, get, head, create, update, set and delete. The guarded POST
+  `saveTitleEstimate` can create or update title progress and is the
+  only operation that uses `save`.
 - The engine and the domain types use the glossary's verbs, as torrent
   clients do: a torrent is added and removed, and a preload is created and
   canceled.

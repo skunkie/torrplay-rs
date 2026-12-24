@@ -941,16 +941,22 @@ test.describe("on the real server", () => {
     await page.clock.install();
     const newCategories = Array.from({ length: 16 }, (_, index) => ({
       name: `A substantially wider category name ${index}`,
-      count: 1,
+      torrent_count: 1,
     }));
-    let categories = [{ name: "One", count: 1 }];
+    let categories = [{ name: "One", torrent_count: 1 }];
     await page.route("**/api/v1/torrents?*", (route) =>
       route.fulfill({
         headers: { etag: `"${categories.length}"` },
         json: {
           items: [],
           total_count: categories.length,
-          facets: { categories, genres: [], uncategorized: 0, total_count: categories.length },
+          facets: {
+            categories,
+            genres: [],
+            uncategorized_count: 0,
+            listing_version: `lv-${categories.length}`,
+            total_count: categories.length,
+          },
           links: {},
         },
       }),
@@ -991,7 +997,7 @@ test.describe("on the real server", () => {
     const scrollTop = () => list.evaluate((popup) => popup.scrollTop);
     await expect.poll(scrollTop).toBeGreaterThan(40);
     const scrolled = await scrollTop();
-    categories = [...categories, { name: "New category", count: 1 }];
+    categories = [...categories, { name: "New category", torrent_count: 1 }];
     await page.clock.fastForward(5_000);
     await expect(list.getByRole("option", { name: "New category (1)" })).toBeAttached();
     await expect.poll(scrollTop).toBe(scrolled);
@@ -2713,11 +2719,11 @@ test.describe("with only a remote's arrows and confirming key", () => {
     await page.keyboard.press("Enter");
     await page.keyboard.press("ArrowDown");
     await page.keyboard.down("Enter");
-    await expect(select).toContainText(/^Family/);
+    await expect(select).toContainText(/^Documentaries/);
     await page.keyboard.down("Enter");
     await page.keyboard.up("Enter");
     await expect(select).toHaveAttribute("aria-expanded", "false");
-    await expect(page).toHaveURL("/demo/library?category=Family");
+    await expect(page).toHaveURL("/demo/library?category=Documentaries");
     await expect(select).toBeFocused();
   });
 
@@ -2734,7 +2740,7 @@ test.describe("with only a remote's arrows and confirming key", () => {
     await page.mouse.wheel(0, 60);
     await expect.poll(() => options.evaluate((list) => list.scrollTop)).toBeGreaterThan(0);
     await page.keyboard.press("ArrowDown");
-    await expect(options.getByRole("option", { name: /^Family/ })).toHaveAttribute(
+    await expect(options.getByRole("option", { name: /^Documentaries/ })).toHaveAttribute(
       "data-highlighted",
     );
     await page.getByRole("heading", { name: "Library", exact: true }).click();

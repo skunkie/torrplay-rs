@@ -6678,22 +6678,25 @@ mod scenario {
             all["facets"],
             json!({
                 "total_count": 4,
-                "uncategorized": 1,
+                "uncategorized_count": 1,
                 "categories": [
-                    { "name": "Kids", "count": 2 },
-                    { "name": "Movies", "count": 1 },
-                    { "name": "Zebra", "count": 1 },
-                    { "name": "apple", "count": 1 },
-                    { "name": "Äpfel", "count": 1 },
+                    { "name": "Kids", "torrent_count": 2 },
+                    { "name": "Movies", "torrent_count": 1 },
+                    { "name": "Zebra", "torrent_count": 1 },
+                    { "name": "apple", "torrent_count": 1 },
+                    { "name": "Äpfel", "torrent_count": 1 },
                 ],
                 "genres": [
-                    { "name": "Comedy", "count": 1 },
-                    { "name": "Drama", "count": 1 },
+                    { "name": "Comedy", "torrent_count": 1 },
+                    { "name": "Drama", "torrent_count": 1 },
                 ],
-                "version": all["facets"]["version"],
+                "listing_version": all["facets"]["listing_version"],
             })
         );
-        let version = all["facets"]["version"].as_str().unwrap().to_owned();
+        let version = all["facets"]["listing_version"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let narrowed = page("category=Movies&genre=Drama&uncategorized=true&search=zzz").await;
         assert_eq!(narrowed["total_count"], 0);
         assert_eq!(
@@ -6704,9 +6707,9 @@ mod scenario {
         assert_eq!(movies["facets"]["total_count"], 1);
         assert_eq!(
             movies["facets"]["categories"],
-            json!([{ "name": "Kids", "count": 1 }, { "name": "Movies", "count": 1 }])
+            json!([{ "name": "Kids", "torrent_count": 1 }, { "name": "Movies", "torrent_count": 1 }])
         );
-        assert_ne!(movies["facets"]["version"], version.as_str());
+        assert_ne!(movies["facets"]["listing_version"], version.as_str());
 
         // SRC-07: conditional requests.
         let read = server.get("/api/v1/torrents").await;
@@ -6737,7 +6740,7 @@ mod scenario {
 
         // SRC-06: every change moves the version.
         let current = || async {
-            server.get("/api/v1/torrents").await.json()["facets"]["version"]
+            server.get("/api/v1/torrents").await.json()["facets"]["listing_version"]
                 .as_str()
                 .unwrap()
                 .to_owned()

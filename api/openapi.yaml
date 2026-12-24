@@ -284,7 +284,7 @@ paths:
         the newest-first order. The response's facets describe the torrents
         before the search and the category, uncategorized, and genre
         filters, so a client can show its menus and counts from any page.
-        The ETag derives from the facets' version and the request, and a
+        The ETag derives from the listing version and the request, and a
         matching If-None-Match receives 304.
       tags: [Torrents]
       parameters:
@@ -352,18 +352,18 @@ paths:
                     total_count: 1
                     facets:
                       total_count: 1
-                      uncategorized: 0
+                      uncategorized_count: 0
                       categories:
                         - name: Kids
-                          count: 1
+                          torrent_count: 1
                         - name: Movies
-                          count: 1
+                          torrent_count: 1
                       genres:
                         - name: Animation
-                          count: 1
+                          torrent_count: 1
                         - name: Comedy
-                          count: 1
-                      version: lv-4f2a9c1e7b3d5a8f0c6e2b1d
+                          torrent_count: 1
+                      listing_version: lv-4f2a9c1e7b3d5a8f0c6e2b1d
                     links:
                       self: /api/v1/torrents
         '304':
@@ -4468,7 +4468,7 @@ components:
       example: '"set-2"'
     ListingETag:
       description: >-
-        A strong validator of the page, derived from the facets' version and
+        A strong validator of the page, derived from the listing version and
         the request's parameters.
       required: true
       schema:
@@ -6150,11 +6150,11 @@ components:
     TorrentFacets:
       type: object
       description: >-
-        A summary of the torrents that match the request's observed_state,
-        kind, and info_hash filters, before its search and its category,
+        A summary of the torrents matching the retention, observed_state,
+        kind, and info_hash filters, before the search and the category,
         uncategorized, and genre filters, so a client's menus list every
         choice while one is selected.
-      required: [total_count, uncategorized, categories, genres, version]
+      required: [total_count, uncategorized_count, categories, genres, listing_version]
       properties:
         total_count:
           type: integer
@@ -6162,7 +6162,7 @@ components:
           minimum: 0
           description: The number of those torrents.
           examples: [1]
-        uncategorized:
+        uncategorized_count:
           type: integer
           format: int64
           minimum: 0
@@ -6176,14 +6176,14 @@ components:
             of its categories, so the counts need not add up to total_count.
           items:
             $ref: '#/components/schemas/LabelCount'
-          examples: [[{name: Movies, count: 1}]]
+          examples: [[{name: Movies, torrent_count: 1}]]
         genres:
           type: array
           description: The genres of those torrents, counted and ordered as categories are.
           items:
             $ref: '#/components/schemas/LabelCount'
-          examples: [[{name: Comedy, count: 1}]]
-        version:
+          examples: [[{name: Comedy, torrent_count: 1}]]
+        listing_version:
           type: string
           description: >-
             An opaque version of those torrents that changes whenever one of
@@ -6196,13 +6196,13 @@ components:
     LabelCount:
       type: object
       description: A category or genre with the number of torrents that have it.
-      required: [name, count]
+      required: [name, torrent_count]
       properties:
         name:
           type: string
           description: The category or genre.
           examples: [Movies]
-        count:
+        torrent_count:
           type: integer
           format: int64
           minimum: 1

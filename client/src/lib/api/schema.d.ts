@@ -117,7 +117,7 @@ export interface paths {
         };
         /**
          * List torrents
-         * @description Returns a page of torrents, newest first by creation time, with the torrent ID as the tie-breaker. Each filter parameter may repeat, and a torrent matches it if it matches any of its values; a torrent must match every filter parameter the request gives. Category and genre values are normalized as the configuration's are, then compared exactly. With search, only matching torrents are listed, best matches first, as docs/lifecycle.md describes; equal matches keep the newest-first order. The response's facets describe the torrents before the search and the category, uncategorized, and genre filters, so a client can show its menus and counts from any page. The ETag derives from the facets' version and the request, and a matching If-None-Match receives 304.
+         * @description Returns a page of torrents, newest first by creation time, with the torrent ID as the tie-breaker. Each filter parameter may repeat, and a torrent matches it if it matches any of its values; a torrent must match every filter parameter the request gives. Category and genre values are normalized as the configuration's are, then compared exactly. With search, only matching torrents are listed, best matches first, as docs/lifecycle.md describes; equal matches keep the newest-first order. The response's facets describe the torrents before the search and the category, uncategorized, and genre filters, so a client can show its menus and counts from any page. The ETag derives from the listing version and the request, and a matching If-None-Match receives 304.
          */
         get: operations["listTorrents"];
         put?: never;
@@ -1868,7 +1868,7 @@ export interface components {
                 next?: string;
             };
         };
-        /** @description A summary of the torrents that match the request's observed_state, kind, and info_hash filters, before its search and its category, uncategorized, and genre filters, so a client's menus list every choice while one is selected. */
+        /** @description A summary of the torrents matching the retention, observed_state, kind, and info_hash filters, before the search and the category, uncategorized, and genre filters, so a client's menus list every choice while one is selected. */
         TorrentFacets: {
             /**
              * Format: int64
@@ -1881,13 +1881,13 @@ export interface components {
              * @description The number of those torrents without categories.
              * @example 0
              */
-            uncategorized: number;
+            uncategorized_count: number;
             /**
              * @description The categories of those torrents with how many have each, ordered by name in Unicode code point order. A torrent counts once in each of its categories, so the counts need not add up to total_count.
              * @example [
              *       {
              *         "name": "Movies",
-             *         "count": 1
+             *         "torrent_count": 1
              *       }
              *     ]
              */
@@ -1897,7 +1897,7 @@ export interface components {
              * @example [
              *       {
              *         "name": "Comedy",
-             *         "count": 1
+             *         "torrent_count": 1
              *       }
              *     ]
              */
@@ -1906,7 +1906,7 @@ export interface components {
              * @description An opaque version of those torrents that changes whenever one of them is added, removed, or changes its representation, observed state and poster included. A client holding the full listing can compare it with the version of a filtered or searched response to tell whether its listing is still current.
              * @example lv-4f2a9c1e7b3d5a8f0c6e2b1d
              */
-            version: string;
+            listing_version: string;
         };
         /** @description A category or genre with the number of torrents that have it. */
         LabelCount: {
@@ -1920,7 +1920,7 @@ export interface components {
              * @description The number of torrents that have it.
              * @example 1
              */
-            count: number;
+            torrent_count: number;
         };
         /** @description The writable configuration of a torrent. Its storage_mode is the one the client asked for; while a transition runs, the torrent resource's storage_mode is still the previous one. */
         TorrentConfiguration: {
@@ -4730,7 +4730,7 @@ export interface components {
          */
         SettingsETag: string;
         /**
-         * @description A strong validator of the page, derived from the facets' version and the request's parameters.
+         * @description A strong validator of the page, derived from the listing version and the request's parameters.
          * @example "tl-9b0e3f6a1c2d4e5f7a8b9c0d"
          */
         ListingETag: string;
