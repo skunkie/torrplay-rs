@@ -5079,7 +5079,12 @@ components:
         The torrent input is invalid, or it is a valid torrent the engine
         cannot handle: a v2-only torrent, one in memory storage whose piece
         length exceeds cache capacity, or one in disk storage whose files the
-        download directory cannot hold.
+        download directory cannot hold. Android also rejects metadata that
+        exceeds the inspection budget or a file path longer than 1 MiB
+        including the root name and one separator per path component.
+        The root name also has a separate 1 MiB JSON budget for Up Next,
+        counting six bytes per control character, two per quote or backslash,
+        and the UTF-8 length otherwise after replacing invalid sequences.
       content:
         application/problem+json:
           schema:
@@ -5512,7 +5517,9 @@ components:
           type: string
           description: >-
             A magnet URI with a BitTorrent v1 or hybrid info hash, at most 8192
-            characters.
+            characters. BEP 53 file selections (so) may specify at most
+            65,536 file indices in total after expanding inclusive ranges.
+            Duplicate indices and repeated so parameters count toward the limit.
           maxLength: 8192
           examples: ['magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567']
         desired_state:

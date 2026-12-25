@@ -1221,7 +1221,7 @@ pub(crate) async fn update_configuration<E: Engine>(
                 {
                     let _ = app
                         .engine()
-                        .set_desired_state(&record.id, current.configuration.desired_state())
+                        .apply_persisted_state(&record.id, current.configuration.desired_state())
                         .await;
                 }
                 if persist
@@ -1255,7 +1255,7 @@ pub(crate) async fn update_configuration<E: Engine>(
         let engine_applied = if apply_deferred_state {
             if let Err(error) = app
                 .engine()
-                .set_desired_state(&record.id, desired_state)
+                .apply_persisted_state(&record.id, desired_state)
                 .await
             {
                 app.record_desired_state_failure(&record.id, new_storage_mode, error)
@@ -1266,7 +1266,7 @@ pub(crate) async fn update_configuration<E: Engine>(
             }
         } else if in_grace && persist {
             let result = match desired_state {
-                DesiredState::Started => app.engine().resume_from_grace(&record.id).await,
+                DesiredState::Started => app.engine().promote_from_grace(&record.id).await,
                 DesiredState::Paused => app.engine().pause_for_grace(&record.id).await,
             };
             if let Err(error) = result {

@@ -22,7 +22,7 @@
 //! background work can react without polling.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -102,7 +102,7 @@ pub struct Playback {
     cache_readers: AtomicU64,
     // Whether disk torrents download the rest of themselves while no reader
     // exists, which settings change.
-    background_downloads_enabled: AtomicBool,
+    download_permissions: AtomicU8,
     // The cache bytes preloads pin, which readers' readahead leaves them.
     preload_pinned: AtomicU64,
     // The engine's preloads, which the cache's bounded fallback ends.
@@ -127,7 +127,7 @@ impl Playback {
             readahead_bytes: AtomicU64::new(config.readahead_bytes),
             readers: AtomicU64::new(0),
             cache_readers: AtomicU64::new(0),
-            background_downloads_enabled: AtomicBool::new(true),
+            download_permissions: AtomicU8::new(Self::USER | Self::SERVICE),
             preload_pinned: AtomicU64::new(0),
             preloads: Mutex::new(Weak::new()),
             opened: AtomicU64::new(0),
@@ -200,13 +200,31 @@ impl Playback {
     /// Whether disk torrents download the pieces they lack while no reader
     /// exists; they do unless turned off.
     pub fn background_downloads_enabled(&self) -> bool {
-        self.background_downloads_enabled.load(Ordering::Acquire)
+        self.download_permissions.load(Ordering::Acquire) == Self::USER | Self::SERVICE
     }
 
     /// Turns background downloads on or off, replanning every torrent so
     /// the change takes effect at once.
     pub fn set_background_downloads(&self, on: bool) {
-        if self.background_downloads_enabled.swap(on, Ordering::AcqRel) != on {
+        self.set_download_permission(Self::USER, on);
+    }
+
+    const USER: u8 = 1;
+    const SERVICE: u8 = 2;
+
+    pub(crate) fn allow_service_downloads(&self, on: bool) {
+        self.set_download_permission(Self::SERVICE, on);
+    }
+
+    // A settings update must never republish an obsolete service decision.
+    // Both bits are sampled together when the scheduler selects pieces.
+    fn set_download_permission(&self, bit: u8, on: bool) {
+        let previous = if on {
+            self.download_permissions.fetch_or(bit, Ordering::AcqRel)
+        } else {
+            self.download_permissions.fetch_and(!bit, Ordering::AcqRel)
+        };
+        if (previous & bit != 0) != on {
             self.replan_all();
         }
     }

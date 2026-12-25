@@ -892,6 +892,13 @@ impl PieceCache {
         ))
     }
 
+    pub(crate) fn evictions(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .eviction_count
+    }
+
     /// Returns a snapshot of the accounting.
     pub fn stats(&self) -> Result<CacheStats, CacheError> {
         let state = self.lock()?;

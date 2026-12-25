@@ -64,6 +64,17 @@ pub struct Inspection {
     pub trackers: Vec<String>,
 }
 
+/// Why offline inspection could not fit the device's limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InspectionCapacity {
+    /// The remaining allowance cannot cover this source.
+    #[error("The torrent metadata exceeds this device's inspection budget.")]
+    Memory,
+    /// A single file path or encoded name cannot fit the client.
+    #[error("A torrent name or file path exceeds this device's limit.")]
+    Path,
+}
+
 /// A source the engine cannot use.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SourceRejection {
@@ -300,7 +311,7 @@ pub struct ConnectionOutcomes {
     pub failed: u64,
 }
 
-/// Peer connection attempts since the engine started, by transport.
+/// Peer connection attempts since the process started, by transport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PeerConnections {
     /// Over TCP.
@@ -311,7 +322,7 @@ pub struct PeerConnections {
     pub socks: ConnectionOutcomes,
 }
 
-/// Hash checks of downloaded pieces since the engine started.
+/// Hash checks of downloaded pieces since the process started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HashChecks {
     /// Pieces whose hash matched.
@@ -330,10 +341,10 @@ pub struct EngineStatistics {
     pub idle_reader_count: u64,
     /// Connected peers summed over torrents.
     pub peer_count: u64,
-    /// Piece data downloaded from peers since the engine started, without
+    /// Piece data downloaded from peers since the process started, without
     /// duplicates.
     pub downloaded_bytes: u64,
-    /// Piece data uploaded to peers since the engine started.
+    /// Piece data uploaded to peers since the process started.
     pub uploaded_bytes: u64,
     /// The download rate of every torrent together.
     pub download_rate_bytes_per_second: u64,
@@ -401,6 +412,15 @@ pub trait Engine: Send + Sync + 'static {
         &self,
         source: &Source,
     ) -> impl Future<Output = Result<Inspection, EngineError>> + Send;
+
+    /// Validate a source without starting a session during backup preflight.
+    /// Report device limits separately from validation failures.
+    fn inspect_offline(
+        _source: &Source,
+        _remaining: &mut usize,
+    ) -> Result<Result<Inspection, EngineError>, InspectionCapacity> {
+        Err(InspectionCapacity::Memory)
+    }
 
     /// Adds a torrent under `id`, which the registry issued, from a source
     /// [`inspect`](Self::inspect) accepted. A torrent file's metadata is used
@@ -544,6 +564,16 @@ pub trait Engine: Send + Sync + 'static {
         desired_state: DesiredState,
     ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
+    /// Apply committed intent after a staged activation or configuration rollback.
+    /// A service restriction may defer resuming until admission reopens.
+    fn apply_persisted_state(
+        &self,
+        id: &TorrentId,
+        desired_state: DesiredState,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send {
+        self.set_desired_state(id, desired_state)
+    }
+
     /// Pauses a metadata-ready memory torrent, removes its preloads, evicts
     /// its pieces, and confirms that it can be resumed with an empty cache.
     fn pause_for_grace(
@@ -556,6 +586,15 @@ pub trait Engine: Send + Sync + 'static {
         &self,
         id: &TorrentId,
     ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Starts a grace registration after promotion commits. Unlike a reader,
+    /// a persisted start can wait for a transfer restriction to end.
+    fn promote_from_grace(
+        &self,
+        id: &TorrentId,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send {
+        self.resume_from_grace(id)
+    }
 
     /// Removes a torrent, cancels its readers, stops metadata retrieval,
     /// closes its peer connections, and detaches its cached pieces without
