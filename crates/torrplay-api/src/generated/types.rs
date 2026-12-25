@@ -257,7 +257,7 @@ pub struct TorrentPreview {
     ///The number of files, including any that files leaves out.
     ///Constraint: minimum=1
     pub file_count: i64,
-    ///The first 1000 files, in metadata order, as the torrent's file listing would order them.
+    ///Up to the first 1000 files in metadata order. Android shortens this list to keep the preview within 2 MiB of JSON. If the other fields alone exceed this limit, Android returns unsupported-torrent.
     ///Constraint: maxItems=1000
     pub files: Vec<PreviewFile>,
     ///Whether the torrent has more files than files lists.

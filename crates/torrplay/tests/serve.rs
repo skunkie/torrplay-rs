@@ -478,6 +478,12 @@ async fn an_engine_that_cannot_start_stops_the_application() -> anyhow::Result<(
         "engine failure cancels the profiler"
     );
     let error = result.expect_err("the peer port is taken");
+    let (store, contents) = torrplay_store::Store::open(&folder.path().join("data"))?;
+    store.close().await?;
+    assert!(
+        !contents.clean_shutdown,
+        "an incomplete startup cannot certify disk data"
+    );
     assert!(
         format!("{error:#}").contains("the engine did not start"),
         "{error:#}"

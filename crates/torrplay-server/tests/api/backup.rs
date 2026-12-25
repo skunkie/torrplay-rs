@@ -624,6 +624,17 @@ pub async fn invalid_backups_change_nothing() {
             at("/torrents/2/id"),
         ),
         (
+            "a repeated ID cannot read the same blobs after a failed poster check",
+            archive_of(
+                &with_document(&without_poster, |doc| {
+                    let first = doc["torrents"][0].clone();
+                    doc["torrents"].as_array_mut().unwrap().push(first);
+                }),
+                false,
+            ),
+            at("/torrents/2/id"),
+        ),
+        (
             "a torrent file of another info hash",
             archive_of(&other_metainfo, false),
             at("/torrents/0"),

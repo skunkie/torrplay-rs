@@ -57,7 +57,8 @@ pub struct Replacement {
 /// returns, without the credentials.
 #[derive(Debug)]
 pub struct SnapshotContents {
-    /// The torrents in creation order, with their torrent files.
+    /// Torrents in creation order. [`Snapshot::open`] includes torrent files.
+    /// With [`Snapshot::for_export`], read them on demand via [`Snapshot::metainfo`].
     pub torrents: Vec<StoredTorrent>,
     /// The explicit settings.
     pub settings: StoredSettings,
@@ -79,16 +80,97 @@ pub struct Snapshot {
     connection: Connection,
 }
 
+/// Size of live SQLite pages and the rows expanded by backup generation.
+pub struct BackupUsage {
+    pub live_bytes: i64,
+    pub torrents: i64,
+    pub rows: i64,
+    pub blobs: i64,
+    pub largest_metainfo: i64,
+}
+
+impl BackupUsage {
+    pub(crate) fn read(db: &Connection) -> Result<Self, StoreError> {
+        // Use the logical page map. A WAL can contain many versions of
+        // one page and the main file keeps reusable pages after deletion.
+        Ok(db.query_row(
+            "SELECT (page_count - freelist_count)*page_size,
+            (SELECT count(*) FROM torrents),
+            (SELECT count(*) FROM profiles)+(SELECT count(*) FROM progress)
+            +(SELECT count(*) FROM title_progress)+(SELECT count(*) FROM temporary_progress)
+            +(SELECT count(*) FROM up_next_dismissals)+(SELECT count(*) FROM torrent_categories)
+            +(SELECT count(*) FROM torrent_genres),
+            (SELECT count(*) FROM torrent_metainfo)+(SELECT count(*) FROM torrent_posters)
+            +(SELECT count(*) FROM profile_avatars),
+            coalesce((SELECT max(length(bytes)) FROM torrent_metainfo),0)
+            FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+            [],
+            |row| {
+                Ok(Self {
+                    live_bytes: row.get(0)?,
+                    torrents: row.get(1)?,
+                    rows: row.get(2)?,
+                    blobs: row.get(3)?,
+                    largest_metainfo: row.get(4)?,
+                })
+            },
+        )?)
+    }
+}
+
 impl Snapshot {
+    /// Replay a restore on the disposable export snapshot. A compact copy
+    /// can use fewer pages than inserting the same rows with new versions.
+    pub fn replacement_usage(
+        path: &Path,
+        replacement: Replacement,
+    ) -> Result<BackupUsage, StoreError> {
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        let transaction = db.transaction()?;
+        replace(&transaction, replacement)?;
+        let usage = BackupUsage::read(&transaction)?;
+        transaction.rollback()?;
+        Ok(usage)
+    }
+
+    /// Measure the immutable copy before allocating record collections.
+    pub fn usage(path: &Path) -> Result<BackupUsage, StoreError> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        BackupUsage::read(&db)
+    }
+
     /// Opens the copy at `path` read-only, with its records. Blocks on disk
     /// I/O.
     pub fn open(path: &Path) -> Result<(Self, SnapshotContents), StoreError> {
+        Self::read(path, true)
+    }
+
+    /// Leave metadata blobs on disk for the ZIP writer.
+    pub fn for_export(path: &Path) -> Result<(Self, SnapshotContents), StoreError> {
+        Self::read(path, false)
+    }
+
+    /// Load only the current ZIP member.
+    pub fn metainfo(&self, id: &TorrentId) -> Result<Option<Vec<u8>>, StoreError> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT bytes FROM torrent_metainfo WHERE torrent_id=?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    fn read(path: &Path, blobs: bool) -> Result<(Self, SnapshotContents), StoreError> {
         let mut connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         let contents = SnapshotContents {
-            torrents: schema::torrents(&mut connection)?,
+            torrents: schema::torrent_records(&mut connection, blobs)?,
             settings: schema::settings(&connection)?,
             profiles: profiles::profiles(&connection)?,
             progress: profiles::progress(&connection)?,
@@ -187,4 +269,59 @@ pub(crate) fn replace(
         profiles::set_dismissal(connection, dismissal)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn replacement_limit_rolls_back_before_commit() -> Result<(), StoreError> {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, original) = crate::Store::open(directory.path())?;
+        let replacement = Replacement {
+            torrents: vec![],
+            settings: StoredSettings {
+                version: original.settings.version + 1,
+                ..Default::default()
+            },
+            profiles: vec![],
+            progress: vec![],
+            titles: vec![],
+            temporary_progress: vec![],
+            dismissals: vec![],
+            images: Box::new(|_| unreachable!()),
+        };
+        let result = store
+            .replace_checked(
+                replacement,
+                Some(|usage| {
+                    assert!(usage.live_bytes > 0);
+                    Err(StoreError::BackupCapacity("database"))
+                }),
+            )
+            .await;
+        store.close().await?;
+        assert!(matches!(
+            result,
+            Err(StoreError::BackupCapacity("database"))
+        ));
+        let (store, reopened) = crate::Store::open(directory.path())?;
+        store.close().await?;
+        assert_eq!(original.settings, reopened.settings);
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_pages_no_longer_count_against_backup_capacity() -> Result<(), StoreError> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(
+            "CREATE TABLE scratch(data BLOB); INSERT INTO scratch VALUES(zeroblob(9437184));",
+        )?;
+        let full = BackupUsage::read(&db)?.live_bytes;
+        db.execute_batch("DELETE FROM scratch;")?;
+        assert!(BackupUsage::read(&db)?.live_bytes + (8 << 20) < full);
+        Ok(())
+    }
 }

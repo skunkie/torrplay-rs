@@ -38,7 +38,10 @@ use torrplay_core::lifecycle::{Configuration, StorageMode};
 use torrplay_core::profiles::{Profile, Progress, TitleKey, TitleProgress};
 pub use torrplay_core::settings::Stored as StoredSettings;
 
-pub use backup::{ImageOwner, ImageReader, Replacement, Snapshot, SnapshotContents};
+/// A transaction-local check of the installed records before commit.
+pub type CheckReplacement = fn(BackupUsage) -> Result<(), StoreError>;
+
+pub use backup::{BackupUsage, ImageOwner, ImageReader, Replacement, Snapshot, SnapshotContents};
 
 mod backup;
 mod credentials;
@@ -239,6 +242,9 @@ pub enum StoreError {
     /// An image a [`Replacement`] describes could not be read.
     #[error("an image to restore could not be read: {0}")]
     Image(#[source] std::io::Error),
+    /// The replacement would exceed the device's backup budget.
+    #[error("replacement exceeds backup capacity ({0})")]
+    BackupCapacity(&'static str),
     /// The store was closed, or its worker ended.
     #[error("the store is closed")]
     Closed,
@@ -317,8 +323,9 @@ enum Command {
     DeleteAccessToken(AccessTokenId, Reply<()>),
     TouchAccessToken(AccessTokenId, SystemTime, Reply<()>),
     Delete(TorrentId, Reply<()>),
+    BackupUsage(Reply<BackupUsage>),
     Snapshot(PathBuf, Reply<()>),
-    Replace(Box<Replacement>, Reply<()>),
+    Replace(Box<Replacement>, Option<CheckReplacement>, Reply<()>),
 }
 
 /// An open store.
@@ -780,6 +787,11 @@ impl Store {
         self.send(|reply| Command::Delete(id, reply)).await
     }
 
+    /// Count live pages and record overhead in one read transaction.
+    pub async fn backup_usage(&self) -> Result<BackupUsage, StoreError> {
+        self.send(Command::BackupUsage).await
+    }
+
     /// Writes a consistent copy of the database to `path`, which must not
     /// exist, for [`Snapshot::open`] to read while the store goes on. The
     /// copy holds everything the database does, credentials included, so
@@ -794,8 +806,17 @@ impl Store {
     /// the settings, with `replacement`, in one transaction. The
     /// credentials and the media server's UDN stay.
     pub async fn replace(&self, replacement: Replacement) -> Result<(), StoreError> {
+        self.replace_checked(replacement, None).await
+    }
+
+    /// Reject an oversized replacement before committing the transaction.
+    pub async fn replace_checked(
+        &self,
+        replacement: Replacement,
+        check: Option<CheckReplacement>,
+    ) -> Result<(), StoreError> {
         let replacement = Box::new(replacement);
-        self.send(|reply| Command::Replace(replacement, reply))
+        self.send(|reply| Command::Replace(replacement, check, reply))
             .await
     }
 

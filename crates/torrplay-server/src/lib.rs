@@ -91,6 +91,10 @@ pub use crate::client::{ClientFile, ClientFiles};
 use crate::problem::{Problem, ProblemType};
 pub use crate::telemetry::Run;
 
+/// Bound serialized previews, torrent listings, Up Next and file pages for an embedded WebView.
+#[derive(Clone, Copy)]
+pub struct MobileFileLists;
+
 /// Returns the router of the API over `app`.
 pub fn router<E: Engine>(app: Arc<App<E>>) -> Router {
     let torrent = "/api/v1/torrents/{torrent_id}";

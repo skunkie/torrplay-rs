@@ -285,7 +285,9 @@ paths:
         before the search and the category, uncategorized, and genre
         filters, so a client can show its menus and counts from any page.
         The ETag derives from the listing version and the request, and a
-        matching If-None-Match receives 304.
+        matching If-None-Match receives 304. Embedded Android listings may
+        return a shorter page to bound the encoded response size. Follow
+        the next link until it is absent.
       tags: [Torrents]
       parameters:
         - $ref: '#/components/parameters/PageSize'
@@ -1147,7 +1149,9 @@ paths:
       summary: List a torrent's files
       description: >-
         Returns a page of the files in a torrent's metadata, in metadata
-        order. Before metadata is available, the request is a
+        order. Android may return fewer files than requested to bound the
+        encoded response size. Follow the next link until it is absent.
+        Before metadata is available, the request is a
         lifecycle-conflict.
       tags: [Files]
       parameters:
@@ -3057,6 +3061,8 @@ paths:
         recent activity first, with the entry ID as the tie-breaker. A series
         has one entry, for the episode to resume or the next unviewed episode;
         any other torrent has one entry per video file in progress.
+        Android may return a shorter page to bound the encoded response
+        size. Follow links.next until it is absent.
         docs/lifecycle.md gives the rules. The ETag digests the page, and a
         matching If-None-Match receives 304.
       tags: [Progress]
@@ -5590,8 +5596,9 @@ components:
         files:
           type: array
           description: >-
-            The first 1000 files, in metadata order, as the torrent's file
-            listing would order them.
+            Up to the first 1000 files in metadata order. Android shortens
+            this list to keep the preview within 2 MiB of JSON. If the other
+            fields alone exceed this limit, Android returns unsupported-torrent.
           maxItems: 1000
           items:
             $ref: '#/components/schemas/PreviewFile'

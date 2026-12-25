@@ -117,7 +117,7 @@ export interface paths {
         };
         /**
          * List torrents
-         * @description Returns a page of torrents, newest first by creation time, with the torrent ID as the tie-breaker. Each filter parameter may repeat, and a torrent matches it if it matches any of its values; a torrent must match every filter parameter the request gives. Category and genre values are normalized as the configuration's are, then compared exactly. With search, only matching torrents are listed, best matches first, as docs/lifecycle.md describes; equal matches keep the newest-first order. The response's facets describe the torrents before the search and the category, uncategorized, and genre filters, so a client can show its menus and counts from any page. The ETag derives from the listing version and the request, and a matching If-None-Match receives 304.
+         * @description Returns a page of torrents, newest first by creation time, with the torrent ID as the tie-breaker. Each filter parameter may repeat, and a torrent matches it if it matches any of its values; a torrent must match every filter parameter the request gives. Category and genre values are normalized as the configuration's are, then compared exactly. With search, only matching torrents are listed, best matches first, as docs/lifecycle.md describes; equal matches keep the newest-first order. The response's facets describe the torrents before the search and the category, uncategorized, and genre filters, so a client can show its menus and counts from any page. The ETag derives from the listing version and the request, and a matching If-None-Match receives 304. Embedded Android listings may return a shorter page to bound the encoded response size. Follow the next link until it is absent.
          */
         get: operations["listTorrents"];
         put?: never;
@@ -295,7 +295,7 @@ export interface paths {
         };
         /**
          * List a torrent's files
-         * @description Returns a page of the files in a torrent's metadata, in metadata order. Before metadata is available, the request is a lifecycle-conflict.
+         * @description Returns a page of the files in a torrent's metadata, in metadata order. Android may return fewer files than requested to bound the encoded response size. Follow the next link until it is absent. Before metadata is available, the request is a lifecycle-conflict.
          */
         get: operations["listTorrentFiles"];
         put?: never;
@@ -876,7 +876,7 @@ export interface paths {
         };
         /**
          * List what is up next
-         * @description Returns a page of what the profile can resume or watch next, most recent activity first, with the entry ID as the tie-breaker. A series has one entry, for the episode to resume or the next unviewed episode; any other torrent has one entry per video file in progress. docs/lifecycle.md gives the rules. The ETag digests the page, and a matching If-None-Match receives 304.
+         * @description Returns a page of what the profile can resume or watch next, most recent activity first, with the entry ID as the tie-breaker. A series has one entry, for the episode to resume or the next unviewed episode; any other torrent has one entry per video file in progress. Android may return a shorter page to bound the encoded response size. Follow links.next until it is absent. docs/lifecycle.md gives the rules. The ETag digests the page, and a matching If-None-Match receives 304.
          */
         get: operations["listUpNext"];
         put?: never;
@@ -1475,7 +1475,7 @@ export interface components {
              */
             file_count: number;
             /**
-             * @description The first 1000 files, in metadata order, as the torrent's file listing would order them.
+             * @description Up to the first 1000 files in metadata order. Android shortens this list to keep the preview within 2 MiB of JSON. If the other fields alone exceed this limit, Android returns unsupported-torrent.
              * @example [
              *       {
              *         "id": "fil_xfuperelxpqq4qhvgmtq62qwv4",

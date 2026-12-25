@@ -88,9 +88,10 @@ pub struct App<E> {
     writes: Arc<tokio::sync::Mutex<()>>,
     /// Serializes writing backups, so one temporary archive exists at a
     /// time.
-    backup_writes: tokio::sync::Mutex<()>,
+    backup_writes: Arc<tokio::sync::Mutex<()>>,
     restore_gate: Arc<RwLock<()>>,
     restore_generation: AtomicU64,
+    disk_changes: tokio::sync::Notify,
     // Subscribers own internal reads, never a restore lock. The writer
     // cancels and drains them before replacing the library.
     cancel_indexes: watch::Sender<()>,
@@ -277,9 +278,10 @@ impl<E: Engine> App<E> {
             viewing: Viewing::default(),
             store,
             writes: Arc::new(tokio::sync::Mutex::new(())),
-            backup_writes: tokio::sync::Mutex::new(()),
+            backup_writes: Arc::default(),
             restore_gate: Arc::default(),
             restore_generation: AtomicU64::new(0),
+            disk_changes: Default::default(),
             cancel_indexes: watch::Sender::new(()),
             restore_restart_required: AtomicBool::new(false),
             torrent_lanes: Lanes::default(),
@@ -435,6 +437,14 @@ impl<E: Engine> App<E> {
     /// Whether a password is set, so requests need credentials.
     pub fn authentication_enabled(&self) -> bool {
         self.credentials.is_enabled()
+    }
+
+    /// Revalidate existing private media grants after credential revocation.
+    pub fn media_credential_valid(&self, bearer: Option<&str>) -> bool {
+        if !self.authentication_enabled() {
+            return bearer.is_none();
+        }
+        bearer.is_some_and(|secret| self.credentials.has_access_token(secret, self.now()))
     }
 
     pub(crate) fn credentials(&self) -> &Credentials {
@@ -1307,17 +1317,32 @@ impl<E: Engine> App<E> {
         self: &Arc<Self>,
         restored: crate::backup::Restored,
         images: ImageReader,
+        admission: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(), Problem> {
         let app = Arc::clone(self);
-        tokio::spawn(async move { app.commit_restore(restored, images).await })
+        tokio::spawn(async move { app.commit_restore(restored, images, admission).await })
             .await
             .map_err(|_| Problem::internal())?
+    }
+
+    pub(crate) fn restore_versions(&self) -> (u64, u64) {
+        // New versions differ from every ETag issued before.
+        let version = self
+            .registry
+            .list()
+            .iter()
+            .map(|record| record.configuration.version())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        (version, self.settings().version + 1)
     }
 
     async fn commit_restore(
         self: &Arc<Self>,
         restored: crate::backup::Restored,
         images: ImageReader,
+        admission: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(), Problem> {
         let restore =
             tokio::time::timeout(LIFECYCLE_WAIT_MAX, self.restore_gate.clone().write_owned())
@@ -1332,33 +1357,35 @@ impl<E: Engine> App<E> {
         let _lane = self.write_lane().await;
         // Another restore, or shutdown, may have begun meanwhile.
         self.require_engine()?;
-        // New versions differ from every ETag issued before.
-        let version = self
-            .registry
-            .list()
-            .iter()
-            .map(|record| record.configuration.version())
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let (version, settings_version) = self.restore_versions();
         let torrents = crate::backup::stored_torrents(restored.torrents, version)?;
         let settings = StoredSettings {
             explicit: restored.explicit,
-            version: self.settings().version + 1,
+            version: settings_version,
         };
         self.store
-            .replace(Replacement {
-                torrents: torrents.clone(),
-                settings: settings.clone(),
-                profiles: restored.profiles.clone(),
-                progress: restored.progress.clone(),
-                titles: restored.titles.clone(),
-                temporary_progress: restored.temporary_progress.clone(),
-                dismissals: restored.dismissals.clone(),
-                images,
-            })
+            .replace_checked(
+                Replacement {
+                    torrents: torrents.clone(),
+                    settings: settings.clone(),
+                    profiles: restored.profiles.clone(),
+                    progress: restored.progress.clone(),
+                    titles: restored.titles.clone(),
+                    temporary_progress: restored.temporary_progress.clone(),
+                    dismissals: restored.dismissals.clone(),
+                    images,
+                },
+                if cfg!(target_os = "android") {
+                    Some(crate::backup::replacement_fits)
+                } else {
+                    None
+                },
+            )
             .await
-            .map_err(store_failed)?;
+            .map_err(|error| match error {
+                StoreError::BackupCapacity(reason) => crate::backup::capacity(reason),
+                other => store_failed(other),
+            })?;
         self.restoring.store(true, Ordering::SeqCst);
         self.restore_generation.fetch_add(1, Ordering::SeqCst);
         self.inference.reset();
@@ -1384,6 +1411,7 @@ impl<E: Engine> App<E> {
         let app = Arc::clone(self);
         tokio::spawn(async move {
             let _restore = restore;
+            let _admission = admission;
             let mut cleanup = tokio::spawn({
                 let app = Arc::clone(&app);
                 async move {
@@ -1479,6 +1507,50 @@ impl<E: Engine> App<E> {
         Ok(&self.registry)
     }
 
+    /// Serialize only the final synchronous decision with saved changes.
+    /// Engine drains and registration work must finish before taking this lane.
+    pub async fn confirm_disk_downloads(
+        &self,
+        confirm: impl FnOnce(Option<Vec<(String, bool)>>) -> bool,
+    ) -> bool {
+        let _lane = self.write_lane().await;
+        confirm(self.disk_download_candidates())
+    }
+
+    pub async fn disk_transition_changed(&self) {
+        self.disk_changes.notified().await;
+    }
+
+    /// Snapshot of saved intent for a private mobile service. Engine pauses
+    /// during playback do not change these records. A pending switch away
+    /// from disk may retain a member but cannot admit a new one.
+    pub fn disk_download_candidates(&self) -> Option<Vec<(String, bool)>> {
+        if !self.effective_settings().background_downloads_enabled {
+            return None;
+        }
+        let registry = self.registry().ok()?;
+        Some(
+            registry
+                .list()
+                .into_iter()
+                .filter_map(|record| {
+                    let config = &record.configuration;
+                    if config.desired_state() != DesiredState::Started
+                        || config.retention() != torrplay_core::lifecycle::Retention::Persisted
+                        || record.storage_mode != StorageMode::Disk
+                        || record.restore_failure.is_some()
+                        || self.desired_state_failed(&record.id)
+                    {
+                        return None;
+                    }
+                    let pending = self.in_transition(&record.id);
+                    (pending || config.storage_mode() == StorageMode::Disk)
+                        .then(|| (record.id.as_str().to_owned(), pending))
+                })
+                .collect(),
+        )
+    }
+
     /// The store the server writes through to.
     pub fn store(&self) -> &Store {
         &self.store
@@ -1510,9 +1582,10 @@ impl<E: Engine> App<E> {
             })?
     }
 
-    /// Takes the lane of backups being written.
-    pub(crate) async fn backup_lane(&self) -> LaneGuard<'_, ()> {
-        self.backup_writes.lock().await
+    /// Transfer ownership to the archive worker so disconnect cannot
+    /// release memory admission while blocking validation is still running.
+    pub(crate) async fn backup_lane(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.backup_writes.clone().lock_owned().await
     }
 
     /// The data directory, which holds the database.
@@ -1820,6 +1893,7 @@ impl<E: Engine> App<E> {
                 return;
             }
             observation.transition = Some(target);
+            self.disk_changes.notify_one();
             observation.storage_failure = None;
         }
         let app = Arc::clone(self);
@@ -1862,6 +1936,7 @@ impl<E: Engine> App<E> {
                 observation.transition = None;
                 observation.idle_since = Some(tokio::time::Instant::now());
                 observation.storage_failure = failure;
+                app.disk_changes.notify_one();
             }
         });
     }
@@ -2131,7 +2206,7 @@ mod tests {
             temporary_progress: vec![],
             dismissals: vec![],
         };
-        let restore = app.restore_backup(replacement, Box::new(|_| unreachable!()));
+        let restore = app.restore_backup(replacement, Box::new(|_| unreachable!()), None);
         let (result, ()) = tokio::join!(restore, work);
         result.unwrap();
         assert!(release.is_closed());
