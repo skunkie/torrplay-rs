@@ -107,9 +107,13 @@ internal class ImportSlot(
 // One foreground add dialog owns a private, unlinked file. Preview can be
 // retried, but only one create may consume the bytes. Closing the descriptor
 // on replacement, expiry or process death releases the staging space.
-internal class TorrentImport private constructor(private val bytes: RandomAccessFile) : Closeable {
+internal class TorrentImport private constructor(
+    private val bytes: RandomAccessFile,
+) : Closeable {
     val id = UUID.randomUUID().toString()
+
     @Volatile private var consumed = false
+
     fun available(handle: String) = id == handle && !consumed && bytes.channel.isOpen
 
     // Only a definite rejection can reopen an attempted submission. A lost
@@ -122,6 +126,7 @@ internal class TorrentImport private constructor(private val bytes: RandomAccess
     companion object {
         const val LIMIT = 33 * 1024 * 1024
         private const val IMPORT_CHUNK_BYTES = 65536
+
         fun stage(
             directory: File,
             input: InputStream,
@@ -145,7 +150,7 @@ internal class TorrentImport private constructor(private val bytes: RandomAccess
                     val count = input.read(buffer)
                     if (count < 0) break
                     require(file.length() + count <= LIMIT)
-                    file.write(buffer,0,count)
+                    file.write(buffer, 0, count)
                 }
                 return TorrentImport(file).also { staged = true }
             } finally {
@@ -165,8 +170,13 @@ internal class TorrentImport private constructor(private val bytes: RandomAccess
         }
     }
 
-    @Synchronized fun upload(handle: String, create: Boolean, retention: String, storage: String,
-                             open: (String,Long) -> OutputStream) {
+    @Synchronized fun upload(
+        handle: String,
+        create: Boolean,
+        retention: String,
+        storage: String,
+        open: (String, Long) -> OutputStream,
+    ) {
         require(available(handle))
         val boundary = UUID.randomUUID().toString()
         val prefix =
@@ -192,7 +202,7 @@ internal class TorrentImport private constructor(private val bytes: RandomAccess
             }.toByteArray()
         val suffix = "\r\n--$boundary--\r\n".toByteArray()
         bytes.seek(0)
-        val stream = open(boundary,bytes.length()+prefix.size+suffix.size)
+        val stream = open(boundary, bytes.length() + prefix.size + suffix.size)
         consumed = create
         var sent = false
         try {

@@ -38,8 +38,12 @@ internal class AndroidCheckpointFile(
                 stream.write(bytes)
                 stream.fd.sync()
             }
-            Files.move(temporary.toPath(), file.toPath(),
-                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            Files.move(
+                temporary.toPath(),
+                file.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
             // Persist the renamed directory entry before acknowledging the sample.
             syncDirectory(directory)
         } finally {

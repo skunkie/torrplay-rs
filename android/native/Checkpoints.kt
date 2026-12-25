@@ -17,11 +17,13 @@ private const val MAX_DURATION_SECONDS = 1000000.0
 
 internal interface CheckpointFile {
     fun read(): ByteArray?
+
     fun write(bytes: ByteArray)
 }
 
 internal interface CheckpointApi {
     val generation: String
+
     fun checkpointRequest(call: JSONObject): JSONObject
 }
 
@@ -39,19 +41,27 @@ internal class WatchExecutors(
 // One journal for this installation. The disk worker can record a final
 // sample while the network worker is waiting for an earlier reply. Never
 // hold the journal lock over HTTP, or persist the caller's credentials.
-internal class Checkpoints(private val file: CheckpointFile) {
+internal class Checkpoints(
+    private val file: CheckpointFile,
+) {
     private val route = Regex("/api/v1/profiles/([\\w-]{1,64})/torrents/([\\w-]{1,64})/progress/([\\w-]{1,64})")
     private var active: Watch? = null
     val attempts = WatchAttempts()
 
-    private class Watch(val generation: String, val path: String, val hash: String, var temporary: Boolean,
-                        var revision: String, var viewed: Boolean) {
+    private class Watch(
+        val generation: String,
+        val path: String,
+        val hash: String,
+        var temporary: Boolean,
+        var revision: String,
+        var viewed: Boolean,
+    ) {
         val id = UUID.randomUUID().toString()
         val receipt = WriterReceipt()
         var suspended = false
     }
 
-    private fun load() = file.read()?.let { JSONObject(String(it,Charsets.UTF_8)) } ?: JSONObject()
+    private fun load() = file.read()?.let { JSONObject(String(it, Charsets.UTF_8)) } ?: JSONObject()
 
     private fun persist(entries: JSONObject) {
         val bytes = entries.toString().toByteArray()
@@ -63,24 +73,41 @@ internal class Checkpoints(private val file: CheckpointFile) {
 
     private fun decode(reply: JSONObject) = JSONObject(String(Base64.getDecoder().decode(reply.getString("body"))))
 
-    private fun request(server: CheckpointApi, message: JSONObject, path: String, body: JSONObject? = null): JSONObject {
-        val headers = JSONObject().put("authorization",message.getJSONObject("headers").opt("authorization"))
-        val call = JSONObject().put("method",if (body == null) "GET" else "PUT")
-            .put("headers",headers).put("path",path)
+    private fun request(
+        server: CheckpointApi,
+        message: JSONObject,
+        path: String,
+        body: JSONObject? = null,
+    ): JSONObject {
+        val headers = JSONObject().put("authorization", message.getJSONObject("headers").opt("authorization"))
+        val call =
+            JSONObject()
+                .put("method", if (body == null) "GET" else "PUT")
+                .put("headers", headers)
+                .put("path", path)
         if (body != null) {
-            headers.put("content-type","application/json")
-            call.put("body",Base64.getEncoder().encodeToString(body.toString().toByteArray()))
+            headers.put("content-type", "application/json")
+            call.put("body", Base64.getEncoder().encodeToString(body.toString().toByteArray()))
         }
         return server.checkpointRequest(call)
     }
 
-    private fun checkpoint(base: String, sample: JSONObject, viewed: Boolean) =
-        JSONObject().put("checkpoint_id",UUID.randomUUID().toString().replace("-",""))
-            .put("expected_revision",base).put("progress",sample.put("viewed",viewed))
+    private fun checkpoint(
+        base: String,
+        sample: JSONObject,
+        viewed: Boolean,
+    ) = JSONObject()
+        .put("checkpoint_id", UUID.randomUUID().toString().replace("-", ""))
+        .put("expected_revision", base)
+        .put("progress", sample.put("viewed", viewed))
 
     // Upgrade old path-only entries in place only when opening that same
     // registration. Never infer a promotion from a matching hash alone.
-    @Synchronized private fun rebind(path: String, hash: String, temporary: Boolean): Boolean {
+    @Synchronized private fun rebind(
+        path: String,
+        hash: String,
+        temporary: Boolean,
+    ): Boolean {
         var entries = load()
         val parts = requireNotNull(route.matchEntire(path)).groupValues
         // A crash may lose the promotion notification. Only the same
@@ -90,21 +117,22 @@ internal class Checkpoints(private val file: CheckpointFile) {
             promoted(parts[2], hash)
             entries = load()
         }
-        val old = entries.keys().asSequence().firstOrNull { key ->
-            val previous = route.matchEntire(key)?.groupValues ?: return@firstOrNull false
-            val record = entries.getJSONObject(key)
-            previous[1] == parts[1] && previous[3] == parts[3] &&
-                temporary && record.optBoolean("temporary") && record.optString("hash") == hash
-        }
+        val old =
+            entries.keys().asSequence().firstOrNull { key ->
+                val previous = route.matchEntire(key)?.groupValues ?: return@firstOrNull false
+                val record = entries.getJSONObject(key)
+                previous[1] == parts[1] && previous[3] == parts[3] &&
+                    temporary && record.optBoolean("temporary") && record.optString("hash") == hash
+            }
         if (old != null && old != path) {
             require(!entries.has(path))
-            entries.put(path,entries.remove(old))
+            entries.put(path, entries.remove(old))
             persist(entries)
         }
         if (!entries.has(path)) return false
         val entry = entries.getJSONObject(path)
         if (!entry.has("body")) {
-            entries.put(path,JSONObject().put("body",entry).put("hash",hash).put("temporary",temporary))
+            entries.put(path, JSONObject().put("body", entry).put("hash", hash).put("temporary", temporary))
             persist(entries)
         } else {
             require(entry.getString("hash") == hash)
@@ -123,17 +151,20 @@ internal class Checkpoints(private val file: CheckpointFile) {
                 route.matchEntire(key)?.groupValues?.get(2) == id
         }
 
-    @Synchronized fun promoted(id: String, hash: String) {
+    @Synchronized fun promoted(
+        id: String,
+        hash: String,
+    ) {
         require(id.matches(Regex("[A-Za-z0-9_-]{1,64}")))
         val entries = load()
         var changed = false
         for (key in entries.keys().asSequence().toList()) {
             val record = entries.getJSONObject(key)
             if (!record.optBoolean("temporary") || record.optString("hash") != hash) continue
-            val path = key.substringBefore("/torrents/")+"/torrents/$id/progress/"+key.substringAfterLast('/')
+            val path = key.substringBefore("/torrents/") + "/torrents/$id/progress/" + key.substringAfterLast('/')
             require(path == key || !entries.has(path))
             entries.remove(key)
-            entries.put(path,record.put("temporary",false))
+            entries.put(path, record.put("temporary", false))
             changed = true
         }
         if (changed) persist(entries)
@@ -142,8 +173,9 @@ internal class Checkpoints(private val file: CheckpointFile) {
 
     @Synchronized fun pending(): List<String> = load().keys().asSequence().toList()
 
-    private fun missing(reply: JSONObject) = reply.getInt("status") == 404 &&
-        decode(reply).optString("type").endsWith("/not-found")
+    private fun missing(reply: JSONObject) =
+        reply.getInt("status") == 404 &&
+            decode(reply).optString("type").endsWith("/not-found")
 
     private fun rejectWriter(path: String) {
         val writer = active?.takeIf { it.path == path } ?: return
@@ -151,12 +183,19 @@ internal class Checkpoints(private val file: CheckpointFile) {
         active = null
     }
 
-    private fun retireIfRemoved(server: CheckpointApi, message: JSONObject, path: String) {
+    private fun retireIfRemoved(
+        server: CheckpointApi,
+        message: JSONObject,
+        path: String,
+    ) {
         val parts = requireNotNull(route.matchEntire(path)).groupValues
         val before = synchronized(this) { load().optJSONObject(path) } ?: return
-        val removed = missing(request(server,message,"/api/v1/profiles/"+parts[1])) ||
-            (before.has("temporary") && !before.getBoolean("temporary") &&
-                missing(request(server,message,"/api/v1/torrents/"+parts[2])))
+        val removed =
+            missing(request(server, message, "/api/v1/profiles/" + parts[1])) ||
+                (
+                    before.has("temporary") && !before.getBoolean("temporary") &&
+                        missing(request(server, message, "/api/v1/torrents/" + parts[2]))
+                )
         if (!removed) return
         synchronized(this) {
             val entries = load()
@@ -185,22 +224,22 @@ internal class Checkpoints(private val file: CheckpointFile) {
         }
         val entry = synchronized(this) { load().optJSONObject(path) } ?: return
         val parts = requireNotNull(route.matchEntire(path)).groupValues
-        val call = JSONObject().put("path",path).put("headers",message.getJSONObject("headers"))
-        val torrent = request(server,call,"/api/v1/torrents/"+parts[2])
+        val call = JSONObject().put("path", path).put("headers", message.getJSONObject("headers"))
+        val torrent = request(server, call, "/api/v1/torrents/" + parts[2])
         if (torrent.getInt("status") != 200) {
-            if (missing(torrent)) retireIfRemoved(server,call,path)
+            if (missing(torrent)) retireIfRemoved(server, call, path)
             return
         }
         val hash = decode(torrent).getJSONArray("info_hashes").getJSONObject(0).getString("value")
         if (entry.has("hash") && entry.getString("hash") != hash) return
-        val snapshot = request(server,call,"$path/snapshot")
+        val snapshot = request(server, call, "$path/snapshot")
         if (snapshot.getInt("status") != 200) {
-            if (missing(snapshot)) retireIfRemoved(server,call,path)
+            if (missing(snapshot)) retireIfRemoved(server, call, path)
             return
         }
         val temporary = decode(snapshot).getBoolean("temporary")
         if (temporary && entry.has("temporary") && !entry.getBoolean("temporary")) return
-        if (rebind(path,hash,temporary)) check(flush(server,call) == SaveOutcome.CONFIRMED)
+        if (rebind(path, hash, temporary)) check(flush(server, call) == SaveOutcome.CONFIRMED)
     }
 
     // One reply owns the decision to install a writer. A timed-out or
@@ -215,20 +254,25 @@ internal class Checkpoints(private val file: CheckpointFile) {
     ) {
         val attempt = attempts.begin(server.generation)
         val claimed = AtomicBoolean()
-        val failed = JSONObject().put("status",503)
+        val failed = JSONObject().put("status", 503)
+
         fun fallback() {
-            if (!claimed.compareAndSet(false,true)) return
+            if (!claimed.compareAndSet(false, true)) return
             attempts.cancel(attempt)
             try {
                 workers.reads.execute {
-                    reply(runCatching {
-                        check(current())
-                        val path = message.getString("path")
-                        require(route.matches(path))
-                        request(server,message,"$path/snapshot")
-                    }.getOrDefault(failed))
+                    reply(
+                        runCatching {
+                            check(current())
+                            val path = message.getString("path")
+                            require(route.matches(path))
+                            request(server, message, "$path/snapshot")
+                        }.getOrDefault(failed),
+                    )
                 }
-            } catch (_: RejectedExecutionException) { reply(failed) }
+            } catch (_: RejectedExecutionException) {
+                reply(failed)
+            }
         }
         schedule(::fallback)
         try {
@@ -238,30 +282,38 @@ internal class Checkpoints(private val file: CheckpointFile) {
                     workers.saves.execute save@{
                         if (claimed.get()) return@save
                         var publishing = false
-                        val result = runCatching {
-                            check(current())
-                            snapshot(server,message,attempt) {
-                                publishing = current() && claimed.compareAndSet(false,true)
-                                publishing
-                            }
-                        }.getOrDefault(failed)
-                        if (publishing || claimed.compareAndSet(false,true)) reply(result)
+                        val result =
+                            runCatching {
+                                check(current())
+                                snapshot(server, message, attempt) {
+                                    publishing = current() && claimed.compareAndSet(false, true)
+                                    publishing
+                                }
+                            }.getOrDefault(failed)
+                        if (publishing || claimed.compareAndSet(false, true)) reply(result)
                     }
-                } catch (_: RejectedExecutionException) { fallback() }
+                } catch (_: RejectedExecutionException) {
+                    fallback()
+                }
             }
-        } catch (_: RejectedExecutionException) { fallback() }
+        } catch (_: RejectedExecutionException) {
+            fallback()
+        }
     }
 
-    fun snapshot(server: CheckpointApi, message: JSONObject,
-                 attempt: WatchAttempts.Attempt = attempts.begin(server.generation),
-                 publish: () -> Boolean = { true }): JSONObject {
+    fun snapshot(
+        server: CheckpointApi,
+        message: JSONObject,
+        attempt: WatchAttempts.Attempt = attempts.begin(server.generation),
+        publish: () -> Boolean = { true },
+    ): JSONObject {
         check(attempt.generation == server.generation && attempts.current(attempt))
         val path = message.getString("path")
         val parts = requireNotNull(route.matchEntire(path)).groupValues
-        val torrent = request(server,message,"/api/v1/torrents/"+parts[2])
+        val torrent = request(server, message, "/api/v1/torrents/" + parts[2])
         if (torrent.getInt("status") != 200) return torrent
         val hash = decode(torrent).getJSONArray("info_hashes").getJSONObject(0).getString("value")
-        var reply = request(server,message,"$path/snapshot")
+        var reply = request(server, message, "$path/snapshot")
         if (reply.getInt("status") != 200) return reply
         val temporary = decode(reply).getBoolean("temporary")
         val enabled =
@@ -370,7 +422,11 @@ internal class Checkpoints(private val file: CheckpointFile) {
     }
 
     @Synchronized fun defer(message: JSONObject) {
-        try { record(message) } finally { suspendWriter(message) }
+        try {
+            record(message)
+        } finally {
+            suspendWriter(message)
+        }
     }
 
     @Synchronized fun record(message: JSONObject): WriterReceipt {
@@ -380,20 +436,26 @@ internal class Checkpoints(private val file: CheckpointFile) {
         val duration = message.getDouble("duration")
         val position = message.getDouble("position")
         require(duration in MIN_DURATION_SECONDS..MAX_DURATION_SECONDS && position in 0.0..duration)
-        val sample = JSONObject().put("position_seconds",position).put("duration_seconds",duration)
+        val sample = JSONObject().put("position_seconds", position).put("duration_seconds", duration)
         val entries = load()
         if (!entries.has(path)) {
-            entries.put(path,JSONObject().put("hash",watch.hash).put("temporary",watch.temporary)
-                .put("body",checkpoint(watch.revision,sample,watch.viewed)))
+            entries.put(
+                path,
+                JSONObject()
+                    .put("hash", watch.hash)
+                    .put("temporary", watch.temporary)
+                    .put("body", checkpoint(watch.revision, sample, watch.viewed)),
+            )
         } else {
             val entry = entries.getJSONObject(path)
             val prior = entry.optJSONObject("next")
             // Preserve completion across a reset or a subsequent backward seek.
-            if (prior != null && reachedEnd(prior.getDouble("position_seconds"),prior.getDouble("duration_seconds")) &&
-                !reachedEnd(position,duration)) {
-                if (position > 0.0) entry.put("after",sample)
+            if (prior != null && reachedEnd(prior.getDouble("position_seconds"), prior.getDouble("duration_seconds")) &&
+                !reachedEnd(position, duration)
+            ) {
+                if (position > 0.0) entry.put("after", sample)
             } else {
-                entry.put("next",sample)
+                entry.put("next", sample)
                 entry.remove("after")
             }
         }
@@ -403,7 +465,11 @@ internal class Checkpoints(private val file: CheckpointFile) {
 
     // Only the network executor calls flush. A queued sample acquires its
     // revision and viewed flag from the confirmed predecessor, never a GET.
-    private fun flush(server: CheckpointApi, message: JSONObject, fromWriter: Boolean = false): SaveOutcome {
+    private fun flush(
+        server: CheckpointApi,
+        message: JSONObject,
+        fromWriter: Boolean = false,
+    ): SaveOutcome {
         val path = message.getString("path")
         while (true) {
             val body =
@@ -420,7 +486,7 @@ internal class Checkpoints(private val file: CheckpointFile) {
                 } ?: return SaveOutcome.JOURNALED
             val status = reply.getInt("status")
             if (status == 404) {
-                retireIfRemoved(server,message,path)
+                retireIfRemoved(server, message, path)
                 return if (path in pending()) SaveOutcome.JOURNALED else SaveOutcome.STALE
             }
             val saved = decode(reply)

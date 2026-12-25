@@ -50,13 +50,16 @@ private const val PROMPT_TIMEOUT_MS = 35000L
 private const val CONFIRMATION_MS = 5000L
 
 private const val ORIGIN = "https://tauri.localhost"
-private const val AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+private const val AUTH =
+    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+        BiometricManager.Authenticators.DEVICE_CREDENTIAL
 
-class MainActivity : TauriActivity(), ServiceConnection {
+class MainActivity :
+    TauriActivity(),
+    ServiceConnection {
     private val networks by lazy { requireNotNull(getSystemService(ConnectivityManager::class.java)) }
     private val main = Handler(Looper.getMainLooper())
-    private val io = ThreadPoolExecutor(0,2,30,TimeUnit.SECONDS,SynchronousQueue())
+    private val io = ThreadPoolExecutor(0, 2, 30, TimeUnit.SECONDS, SynchronousQueue())
     private var incoming = newInbox(ImportDelivery())
     private val delivery get() = incoming.delivery
     private val imports get() = incoming.files
@@ -92,11 +95,12 @@ class MainActivity : TauriActivity(), ServiceConnection {
     private var stopBar: LinearLayout? = null
     private var settingsAvailable = false
     private var fallback = false
-    private val showFallback = Runnable {
-        fallback = true
-        settingsAvailable = false
-        service?.sessionsChanged?.invoke()
-    }
+    private val showFallback =
+        Runnable {
+            fallback = true
+            settingsAvailable = false
+            service?.sessionsChanged?.invoke()
+        }
     private var attached = false
     private val meteredPrompt = MeteredPrompt<Network>()
     private val archivePrompt = ActivityPrompt()
@@ -204,8 +208,11 @@ class MainActivity : TauriActivity(), ServiceConnection {
         // frame so CSS viewport units and fixed controls see the usable area.
         val frame = requireViewById<View>(android.R.id.content)
         frame.setOnApplyWindowInsetsListener { view, insets ->
-            val safe = insets.getInsets(WindowInsets.Type.systemBars() or
-                WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+            val safe =
+                insets.getInsets(
+                    WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout() or WindowInsets.Type.ime(),
+                )
             view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
             WindowInsets.CONSUMED
         }
@@ -269,10 +276,14 @@ class MainActivity : TauriActivity(), ServiceConnection {
                 }.show()
     }
 
-    private fun readTorrent(uri: Uri, ticket: Long) {
+    private fun readTorrent(
+        uri: Uri,
+        ticket: Long,
+    ) {
         incoming.beginRead()
         val task = DocumentIO()
         reading = task
+
         fun finish(item: TorrentImport?) {
             if (reading !== task || delivery.generation != ticket) {
                 item?.close()
@@ -282,7 +293,7 @@ class MainActivity : TauriActivity(), ServiceConnection {
             if (item == null) {
                 task.cancel()
                 lastAccepted = null
-                Toast.makeText(this,R.string.invalid_item,Toast.LENGTH_LONG).show()
+                Toast.makeText(this, R.string.invalid_item, Toast.LENGTH_LONG).show()
             } else {
                 incoming.offer(JSONObject().put("kind", "androidFile").put("handle", item.id), item)
             }
@@ -300,7 +311,9 @@ class MainActivity : TauriActivity(), ServiceConnection {
                     }.getOrNull()
                 main.post { finish(item) }
             }
-        } catch (_: java.util.concurrent.RejectedExecutionException) { finish(null) }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            finish(null)
+        }
     }
 
     override fun onStart() {
@@ -319,7 +332,7 @@ class MainActivity : TauriActivity(), ServiceConnection {
     private fun connect(entering: Boolean = false) {
         if (!visible) return
         if (entering || !bound) {
-            val intent = Intent(this,BackendService::class.java)
+            val intent = Intent(this, BackendService::class.java)
             bound =
                 startAndBindBackend(
                     bound,
@@ -358,7 +371,10 @@ class MainActivity : TauriActivity(), ServiceConnection {
         }
     }
 
-    override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+    override fun onServiceConnected(
+        name: ComponentName,
+        binder: IBinder,
+    ) {
         if (!visible || !bound) return
         val backend = (binder as BackendService.LocalBinder).service
         service = backend
@@ -369,12 +385,15 @@ class MainActivity : TauriActivity(), ServiceConnection {
         connect()
     }
 
-    private fun attach(backend: BackendService, consent: Network?) {
+    private fun attach(
+        backend: BackendService,
+        consent: Network?,
+    ) {
         attached = true
         lateWriter = null
         backend.ready = {
             if (attached && visible && service === backend) {
-                web?.evaluateJavascript("document.dispatchEvent(new Event('torrplay-android-ready'))",null)
+                web?.evaluateJavascript("document.dispatchEvent(new Event('torrplay-android-ready'))", null)
             }
         }
         backend.attach(consent) {
@@ -393,7 +412,10 @@ class MainActivity : TauriActivity(), ServiceConnection {
 
     // The normal foreground control is in Settings. Keep a native fallback
     // for sign-in, denied network access and a missing or unresponsive UI.
-    private fun settingsStatus(backend: BackendService, available: Boolean) {
+    private fun settingsStatus(
+        backend: BackendService,
+        available: Boolean,
+    ) {
         if (!available && !settingsAvailable && !fallback) return
         main.removeCallbacks(showFallback)
         settingsAvailable = available
@@ -408,9 +430,10 @@ class MainActivity : TauriActivity(), ServiceConnection {
 
         fun update() {
             if (!visible || service !== backend) return
-            val foreground = backend.foregroundId?.takeIf {
-                showForegroundStop(fallback,settingsAvailable,attached,backend.networkAllowed())
-            }
+            val foreground =
+                backend.foregroundId?.takeIf {
+                    showForegroundStop(fallback, settingsAvailable, attached, backend.networkAllowed())
+                }
             if (foreground == null) {
                 displayed = null
                 return removeStopBar()
@@ -488,7 +511,7 @@ class MainActivity : TauriActivity(), ServiceConnection {
         service?.ready = null
         if (wasAttached && !immediate) {
             lateWriter = service
-            lateWindow.detach(service?.generation,SystemClock.elapsedRealtime())
+            lateWindow.detach(service?.generation, SystemClock.elapsedRealtime())
             val epoch = attachment + 1
             main.postDelayed({ if (attachment == epoch) lateWriter = null }, LATE_WRITER_MS)
         }
@@ -542,7 +565,7 @@ class MainActivity : TauriActivity(), ServiceConnection {
     private fun requestNotifications(proceed: () -> Unit) {
         fun continueWithNotice() {
             if (getSystemService(android.app.NotificationManager::class.java)?.areNotificationsEnabled() != true) {
-                Toast.makeText(this,R.string.notices_off,Toast.LENGTH_LONG).show()
+                Toast.makeText(this, R.string.notices_off, Toast.LENGTH_LONG).show()
             }
             proceed()
         }
@@ -588,7 +611,8 @@ class MainActivity : TauriActivity(), ServiceConnection {
             },
     ) {
         if (source !== web) return
-        fun status(code: Int) = reply(JSONObject().put("status",code))
+
+        fun status(code: Int) = reply(JSONObject().put("status", code))
         val backend = service.takeIf { visible && attached }
         val action = request.optString("action")
         val expected = backend?.generation
@@ -647,7 +671,7 @@ class MainActivity : TauriActivity(), ServiceConnection {
         fun start(tries: Int) {
             // Local controls must work while the service is blocked or replacing
             // the backend. A stale Stop can only address its original session.
-            if (action == "foreground" && request.optString("command") in listOf("status","stop")) {
+            if (action == "foreground" && request.optString("command") in listOf("status", "stop")) {
                 if (request.optString("command") == "stop") backend.disableForeground(request.optString("session"))
                 reply(
                     JSONObject()
@@ -938,14 +962,18 @@ class MainActivity : TauriActivity(), ServiceConnection {
         }
     }
 
-    private fun canAuthenticate() = runCatching {
-        getSystemService(BiometricManager::class.java)?.canAuthenticate(AUTH) == BiometricManager.BIOMETRIC_SUCCESS
-    }.getOrDefault(false)
+    private fun canAuthenticate() =
+        runCatching {
+            getSystemService(BiometricManager::class.java)?.canAuthenticate(AUTH) == BiometricManager.BIOMETRIC_SUCCESS
+        }.getOrDefault(false)
 
-    private fun recover(backend: BackendService, current: () -> Boolean) {
+    private fun recover(
+        backend: BackendService,
+        current: () -> Boolean,
+    ) {
         if (prompt != null) return
         if (backend.recoveryBlocked()) {
-            Toast.makeText(this,R.string.blocked_recovery,Toast.LENGTH_LONG).show()
+            Toast.makeText(this, R.string.blocked_recovery, Toast.LENGTH_LONG).show()
             showFallback.run()
             return
         }
@@ -991,7 +1019,7 @@ class MainActivity : TauriActivity(), ServiceConnection {
                 )
         } catch (_: RuntimeException) {
             prompt = null
-            Toast.makeText(this,R.string.screen_lock,Toast.LENGTH_LONG).show()
+            Toast.makeText(this, R.string.screen_lock, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -999,12 +1027,21 @@ class MainActivity : TauriActivity(), ServiceConnection {
         super.onWebViewCreate(webView)
         web = webView
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            AlertDialog.Builder(this).setMessage(R.string.bridge_error).setCancelable(false)
-                .setPositiveButton(android.R.string.ok) { _, _ -> finish() }.show()
+            AlertDialog
+                .Builder(this)
+                .setMessage(R.string.bridge_error)
+                .setCancelable(false)
+                .setPositiveButton(android.R.string.ok) { _, _ -> finish() }
+                .show()
             return
         }
-        WebViewCompat.addWebMessageListener(webView,"TorrPlayAndroid",setOf(ORIGIN)) {
-            source, message, origin, mainFrame, proxy ->
+        WebViewCompat.addWebMessageListener(webView, "TorrPlayAndroid", setOf(ORIGIN)) {
+            source,
+            message,
+            origin,
+            mainFrame,
+            proxy,
+            ->
             if (source === web && mainFrame && origin.toString() == ORIGIN) {
                 val request = runCatching { JSONObject(message.data ?: "") }.getOrNull()
                 if (request != null) {
@@ -1013,7 +1050,7 @@ class MainActivity : TauriActivity(), ServiceConnection {
                             proxy.postMessage(response.put("id", request.optLong("id")).toString())
                         }
                     }
-                    dispatch(source,request,reply)
+                    dispatch(source, request, reply)
                 }
             }
         }
