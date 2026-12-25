@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 # BEGIN desktop only
-# cargo-deny policy for the desktop application's dependency graph: the root
+# Shared cargo-deny policy for desktop and Android Tauri dependencies: the root
 # policy, plus what Tauri and its GTK bindings bring and only they need, between
 # these markers. scripts/check-desktop-deny.sh checks that the rest matches the root.
 # END desktop only

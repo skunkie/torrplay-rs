@@ -219,6 +219,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     options = parser.add_mutually_exclusive_group()
+    options.add_argument("--android", action="store_true",
+                         help="include the standalone Android app and its client")
     options.add_argument("--gpui-target", help="include the GPUI player for this Rust target")
     options.add_argument("--package-variants", action="store_true",
                          help="write the common and player notices into the output directory")
@@ -241,6 +243,17 @@ def main():
     footer += [RULE, "Apache License, version 2.0", RULE, "", apache, ""]
 
     # cargo-about reads the crates offline, from where Cargo puts them.
+    if args.android:
+        android = "android/Cargo.toml"
+        groups = {}
+        # cargo-about reads metadata for every target before filtering licenses.
+        subprocess.run([command("cargo"), "fetch", "--locked", "--manifest-path", android],
+                       check=True)
+        for target in ("aarch64-linux-android", "x86_64-linux-android"):
+            collect_crates([(android, ("--target", target, "--all-features"))], groups)
+        write_notices(args.out, header, groups, footer)
+        return
+
     manifests = [manifest for manifest, _ in MANIFESTS]
     if args.gpui_target or args.package_variants:
         manifests.append(PLAYER_MANIFEST)

@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+# SPDX-License-Identifier: MIT
+
+# Check the single package before prepare.py installs the source tree.
+naming:
+  InvalidPackageDeclaration:
+    rootPackage: 'org.torrplay.android'
+    requireRootInDeclaration: true
+
+complexity:
+  ComplexCondition:
+    threshold: 5
+  CyclomaticComplexMethod:
+    threshold: 20
+    ignoreSimpleWhenEntries: true
+  LongMethod:
+    threshold: 75
+  LongParameterList:
+    functionThreshold: 8
+  LargeClass:
+    threshold: 1000
+  TooManyFunctions:
+    # Count the public surface, not Android overrides or private helpers.
+    ignorePrivate: true
+    ignoreOverridden: true
+    thresholdInClasses: 30
+
+style:
+  ReturnCount:
+    max: 5
+    excludeGuardClauses: true
+    excludeLabeled: true
+  ThrowsCount:
+    excludeGuardClauses: true
+  MagicNumber:
+    # Keep status codes literal at the HTTP and WebView boundaries.
+    excludes: ['**/tests/**']
+    ignoreNumbers: ['-1', '0', '1', '2', '102', '200', '201', '202', '204', '299', '304', '400',
+                    '403', '404', '408', '409', '410', '413', '424', '499', '500', '502', '503', '507']
+    ignorePropertyDeclaration: true
+    ignoreLocalVariableDeclaration: true
