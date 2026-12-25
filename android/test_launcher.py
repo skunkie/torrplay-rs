@@ -3,6 +3,7 @@
 
 """Check the launcher's masked artwork against the shared TorrPlay logo."""
 
+import json
 import math
 from pathlib import Path
 import re
@@ -15,6 +16,18 @@ ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
 class LauncherTest(unittest.TestCase):
+    def test_launcher_inherits_the_same_product_name_in_every_locale(self):
+        app = ElementTree.parse(ROOT / "native/AndroidManifest.xml").find("application")
+        label = app.attrib[ANDROID + "label"]
+        self.assertEqual(app.find("activity").get(ANDROID + "label", label), label)
+        product = json.loads((ROOT / "tauri.conf.json").read_text())["productName"]
+        # This file overlays the generated Tauri labels during preparation.
+        strings = ElementTree.parse(RES / "values/strings.xml")
+        name = strings.find(f"string[@name='{label.removeprefix('@string/')}']")
+        self.assertIsNotNone(name)
+        self.assertEqual(name.text, product)
+        self.assertEqual(name.get("translatable"), "false")
+
     def test_adaptive_icon_has_one_default_and_a_themed_layer(self):
         icons = list(RES.glob("mipmap*/ic_launcher.xml"))
         self.assertEqual(icons, [RES / "mipmap-anydpi/ic_launcher.xml"])

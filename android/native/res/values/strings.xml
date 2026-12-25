@@ -1,0 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 TorrPlay
+     SPDX-License-Identifier: MIT -->
+<resources>
+    <!-- Replace Tauri's two labels. MainActivity inherits the application name. -->
+    <string name="app_name" translatable="false">TorrPlay</string>
+</resources>

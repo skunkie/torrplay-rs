@@ -263,7 +263,9 @@ jobs:
           tar -xzf "$archive" -C "$download" "$release/cargo-about"
           install -m 0755 "$download/$release/cargo-about" "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-about"
       - name: Generate the package notices
-        run: python3 scripts/build-notices.py target/package-notices --package-variants
+        run: |
+          python3 scripts/build-notices.py target/package-notices --package-variants
+          python3 scripts/build-notices.py --android target/package-notices/android/THIRD-PARTY-NOTICES.txt
       - name: Upload the package notices
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -509,6 +511,85 @@ jobs:
           path: client/dist
           if-no-files-found: error
           retention-days: 30
+
+  kotlin:
+    name: Kotlin quality and lifecycle tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check handwritten Kotlin with ktlint and Detekt
+        run: |
+          export PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          bash android/check-kotlin.sh
+      - name: Test Android lifecycle, checkpoints and imports on the JVM
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          compiler=$(mktemp -d)
+          trap 'rm -rf -- "$compiler"' EXIT
+          curl --proto '=https' --proto-redir '=https' --retry 3 --max-time 120 -fsSL \
+            https://github.com/JetBrains/kotlin/releases/download/v2.2.10/kotlin-compiler-2.2.10.zip \
+            -o "$compiler/kotlin.zip"
+          checksum=302d1d8e671e5c3207e6ed62ff11fb555462a628e22a1158254dcaaf7e7394bc
+          printf '%s  %s\n' "$checksum" "$compiler/kotlin.zip" | sha256sum --check --strict
+          unzip -q "$compiler/kotlin.zip" -d "$compiler"
+          PATH="$compiler/kotlinc/bin:$PATH" bash android/test-lifecycle.sh
+          python3 -m unittest discover -s android
+
+  android:
+    name: Android test APK (${{ matrix.arch }})
+    needs: [web-client-build, package-notices]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-linux-android
+          - arch: x86_64
+            target: x86_64-linux-android
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          target: ${{ matrix.target }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-notices
+          path: target/package-notices
+      - name: Install the Tauri CLI and Android notices
+        run: |
+          python3 scripts/install-tauri-cli.py
+          mkdir -p android/target/notices
+          cp target/package-notices/android/THIRD-PARTY-NOTICES.txt android/target/notices/
+      - name: Test Android loopback isolation and restart
+        run: |
+          cargo fmt --manifest-path android/Cargo.toml --check
+          cargo test --manifest-path android/Cargo.toml --locked --lib
+      - name: Lint Android, assemble and verify the debug APK
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash android/build-test.sh "$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-test-${{ matrix.arch }}
+          compression-level: 6
+          path: android/gen/android/app/build/outputs/apk/*/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
 
   quality:
     name: Rust quality
@@ -955,6 +1036,8 @@ jobs:
         run: scripts/check-desktop-deny.sh
       - name: Check the desktop application's dependencies
         run: cargo-deny --manifest-path desktop/Cargo.toml --locked check
+      - name: Check Android dependencies against the Tauri policy
+        run: cargo-deny --manifest-path android/Cargo.toml --config desktop/deny.toml --locked check
 
   browser:
     name: Browser smoke test

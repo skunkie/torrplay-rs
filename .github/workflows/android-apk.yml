@@ -1,0 +1,79 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+# SPDX-License-Identifier: MIT
+
+name: Android APK
+
+on:
+  push:
+    branches: [feat/android-delivery]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: ARM64 debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+      CARGO_ABOUT_VERSION: 0.9.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: client/.node-version
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          target: aarch64-linux-android
+          cache-workspaces: android
+      - name: Build the bundled client
+        working-directory: client
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Install the pinned cargo-about release
+        run: |
+          release="cargo-about-$CARGO_ABOUT_VERSION-x86_64-unknown-linux-musl"
+          checksum=9099a59e820c38a68b9d65f300662a567d56562f9a10f6aa4c7e86c17c2566af
+          download=$(mktemp -d)
+          trap 'rm -rf -- "$download"' EXIT
+          archive="$download/$release.tar.gz"
+          curl --proto '=https' --proto-redir '=https' --retry 3 --max-time 60 -fsSL \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/$CARGO_ABOUT_VERSION/$release.tar.gz" \
+            -o "$archive"
+          printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$download" "$release/cargo-about"
+          install -m 0755 "$download/$release/cargo-about" "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-about"
+      - name: Prepare Android notices and the Tauri CLI
+        run: |
+          python3 scripts/build-notices.py --android android/target/notices/THIRD-PARTY-NOTICES.txt
+          python3 scripts/install-tauri-cli.py
+      - name: Lint Android, assemble and verify the phone APK
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash android/build-test.sh arm64
+          cp android/gen/android/app/build/outputs/apk/arm64/debug/*.apk TorrPlay-arm64-debug.apk
+          sha256sum TorrPlay-arm64-debug.apk >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the compressed phone APK
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TorrPlay-arm64-debug
+          compression-level: 6
+          path: TorrPlay-arm64-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+      - name: Link the download
+        env:
+          APK_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: echo "[Download TorrPlay for Android (ARM64 ZIP)]($APK_URL)" >> "$GITHUB_STEP_SUMMARY"

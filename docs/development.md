@@ -344,6 +344,194 @@ vercel curl "$preview_url/api/v1/torrents" -- --dump-header - --output /dev/null
 The first request should return `206 Partial Content` with a `Content-Range`
 header for bytes 0 through 15. The other two requests should return `404`.
 
+## Kotlin checks
+
+Use JDK 21 and Kotlin 2.2.10. From the repository root, the same checks as
+the **Kotlin quality and lifecycle tests** CI job run without an Android
+SDK, Rust build or APK.
+
+```sh
+bash android/check-kotlin.sh
+bash android/test-lifecycle.sh
+python3 -m unittest discover -s android
+```
+
+The first script verifies pinned ktlint 2.0.0 and Detekt 1.23.8 downloads
+under `target/kotlin-tools`. Run `bash android/check-kotlin.sh format` to
+apply ktlint fixes, then repeat the checks. Keep bulk formatting in a
+separate commit. Use `android/.editorconfig` for IDE formatting. Detekt
+extends its default rules with `android/detekt.yml` and analyzes the
+handwritten sources in `android/native` and `android/tests` without a
+Gradle classpath. The JVM script verifies the JSON library from Maven
+Central and compiles the platform-independent tests with `-Werror`.
+
+The packaging script adds the selected debug variant’s runtime dependencies
+and embedded JAR and AAR notices to the Rust and client notices. It verifies
+the packaged asset against that inventory. The Python tests exercise this
+check with synthetic archives, verify the launcher artwork, and check that
+repeated preparation removes obsolete Kotlin sources while keeping generated
+bindings. Cargo writes the original Tauri and Wry sources under
+`android/target/bindings/<target-triple>`. Preparation applies deprecation
+annotations only to copies in the generated Gradle project.
+
+Before packaging, the build script also runs the notice inventory task in
+an isolated Gradle project with local dependencies and warnings treated
+as errors. To repeat this check without assembling an APK, use the prepared
+Gradle 9.6.1 wrapper from the repository root.
+
+```sh
+python3 android/check_notice_inventory.py android/gen/android/gradlew
+```
+
+Android CI also runs Android Lint for each generated debug variant and
+treats Kotlin compiler warnings as errors. After Cargo generates the bindings,
+`android/kotlin_sources.py` exempts only Wry’s deprecated `databaseEnabled`
+assignment and `onBackPressed()` call. Review these exceptions when updating
+Wry. Handwritten Kotlin retains the full warning policy.
+
+Gradle runs on JDK 21. The app targets JVM 17 for both Java and Kotlin.
+The pinned [Tauri Android template](https://github.com/tauri-apps/tauri/pull/15828)
+still needs the external Kotlin plugin and legacy DSL for its library.
+When updating Tauri, check whether both compatibility flags can be removed
+together using the [built-in Kotlin migration guide](https://developer.android.com/build/migrate-to-built-in-kotlin).
+The build prints individual Gradle warnings, including those from dependencies.
+
+The ARM64-only workflow runs the same Gradle checks. To repeat Android Lint
+without assembling an APK,
+use the following commands in an already prepared project with current
+generated bindings.
+
+```sh
+(cd android && python3 prepare.py && python3 kotlin_sources.py \
+  target/bindings/aarch64-linux-android)
+(cd android/gen/android && ./gradlew --warning-mode all --no-daemon --no-configuration-cache \
+  :app:lintArm64Debug -x :app:rustBuildArm64Debug)
+```
+
+For the emulator use `x86_64-linux-android` and `X86_64Debug`. The Gradle
+reports are in
+`android/gen/android/app/build/reports`. A fresh checkout needs the SDK,
+Tauri project, notices and native bindings described below. Change the
+generator in `android/prepare.py` when adjusting Gradle configuration.
+
+## Android test APK
+
+The **Android APK** workflow builds only the ARM64 test package on
+pushes to `feat/android-delivery`. It also supports manual dispatch once
+the workflow is on the default branch. Sign in to GitHub in a browser
+and open the run summary to download the level-6 ZIP artifact. Extract
+`TorrPlay-arm64-debug.apk` before installing it.
+The artifact expires after 14 days. Each runner uses its own debug key.
+
+[ADR 20](adr/0020-android-delivery.md) describes the standalone Android
+app. The Android workspace has its own lockfile. Keep its librqbit and
+shared path dependencies synchronized with the root workspace. Run the
+adapter tests on a host with loopback networking available. From the
+repository root, check the Android dependency graph separately using the
+same Tauri policy as the desktop app.
+
+```sh
+cargo fmt --manifest-path android/Cargo.toml --check
+cargo test --manifest-path android/Cargo.toml --locked --lib
+cargo-deny --manifest-path android/Cargo.toml --config desktop/deny.toml --locked check
+```
+
+For a debug APK use Linux x86-64, JDK 21, Python 3.11 or later,
+the repository Rust toolchain, Tauri CLI 2.12.4, cargo-about 0.9.2,
+and the Android SDK
+with `ANDROID_HOME` set. Use the SDK Manager to install Android platform
+37.0, Build Tools 36.0.0 and NDK 27.3.13750724. Start in the repository
+root after installing the client dependencies.
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+(cd client && pnpm build)
+python3 scripts/build-notices.py --android android/target/notices/THIRD-PARTY-NOTICES.txt
+bash android/build-test.sh arm64
+bash android/build-test.sh x86_64
+```
+
+The APK build script checks the launcher against the shared logo and
+copies the handwritten Android sources into the Tauri CLI project in
+`android/gen/android`. Keep changes in `android/native`, not the generated
+project. The script reads Cargo's effective target directory and checks
+that the APK contains a nonempty native library for the requested ABI.
+Gradle 9.6.1 signs the test build using its debug key. Find the
+APK under `android/gen/android/app/build/outputs/apk/<arch>/debug/`.
+Only the ARM64 build targets phones and tablets. The x86_64 APK is for
+emulators. Both require Android 11 or later and a current System WebView.
+
+Under **Settings → Playback and cache → Default player**, choose **Built-in player**
+(the default) or **External player**. The choice is saved on the device.
+External playback uses Android's default video app when available. If
+launch fails, try the built-in player once without changing the default.
+External playback requires **Keep foreground service on**. If it is off,
+TorrPlay asks before enabling it. A successful launch hands the player
+a temporary URL for that file. The URL expires after 24 hours, including
+time spent in deep sleep. Expiration also stops reads already in progress.
+TorrPlay does not track playback or save external progress. Returning to
+TorrPlay leaves the switch unchanged.
+Only the built-in player uses the private checkpoint journal.
+
+The test APK disables disk seeding for the whole registration because the
+engine sets upload policy when it opens a torrent. Android 13 and later
+prompt for notification permission on foreground service opt-in. Stop
+remains available in the app if denied.
+Android hides DLNA and Stremio settings because the service is private.
+
+Under **Playback and cache**, **Keep foreground service on** defaults
+to off. Enabling it saves a device preference and keeps the engine
+running with a notification, even if no torrents are downloading. It
+takes effect again when you open TorrPlay and authorize access. Rebooting
+alone never launches TorrPlay. Turning it off in the notification also
+clears the preference and revokes all external playback URLs.
+
+To test [ADR 23](adr/0023-android-background-engine.md), enable the
+service with an empty library and lock the screen. Check that it stays
+idle without peer traffic. Enable **Download to disk when idle**, save
+and start an incomplete disk torrent. Verify progress with the screen
+locked and check that the notification remains after completion.
+External playback suspends unrelated transfers until the last reader
+expires. Turn off foreground mode and stop playback before using backups.
+
+Metered approval lasts for the current network connection, including
+when the service exits. Reconnecting or rebooting requires fresh approval.
+The service binds process DNS and new sockets to the approved network
+before starting Rust. The engine also binds its sockets to the selected
+interface and disables the incoming TCP peer listener on Android. If the
+device cannot enforce the binding, startup can fail. Verify interface
+isolation on device before release. A network replacement drains and
+reopens the backend with registrations suspended until the service
+reconciles eligible work. Network loss, unapproved metered access, and
+Android's foreground service timeout end the session. Follow the ADR's
+device test matrix, including denial of notification permission and
+Android 17 local network restrictions.
+
+Use the system document picker for backup and restore. The test APK has
+provisional limits of 8 MiB for live SQLite pages, 12 MiB
+for ZIP input, 8 MiB inflated, 512 entries, 256 KiB each for the directory
+and JSON, 128 KiB per JSON record, 256 torrents, 512 KiB per torrent
+file, 4,096 related rows and a dynamic budget for torrent inspection.
+The estimate counts eight times the torrent metadata size plus a per-file
+allowance for paths and validation. The service allows 16, 32, 64 or 128 MiB
+for inspection when available memory exceeds Android's low-memory threshold
+by at least 64, 80, 112 or 176 MiB respectively. It refuses transfers under
+memory pressure and checks the selected tier again before ending an upload.
+Verify peak process memory during export and replacement on the
+lowest-memory supported device before
+release. Test cancellation, low storage and provider failures. A committed
+or uncertain restore restarts the backend. Check the library before retrying.
+
+Use a disposable device profile for development. The package ID
+`org.torrplay.android.test` separates test data from a future release.
+Uninstalling removes the database and downloaded files. A different
+debug key cannot update an existing installation. Use an isolated local
+seeder for playback tests. Exercise metered network changes, password
+recovery, rotation, process death, seek and Stop with notifications denied.
+Check the [release criteria](adr/0020-android-delivery.md#validation-before-release)
+before distributing a build. The build script does not publish or use
+release credentials.
+
 ## Desktop application
 
 `desktop/` is a Tauri application around the server. It has its own Cargo workspace
@@ -2177,8 +2365,10 @@ Run librqbit's own checks in the fork checkout:
 
 ```sh
 cargo fmt --all -- --check
+cargo check --locked -p rqbit --bin rqbit --no-default-features --features rust-tls
 cargo clippy -p librqbit --no-default-features --features rust-tls --all-targets -- -D warnings
 cargo test -p librqbit --lib --no-default-features --features rust-tls
+cargo test --locked -p librqbit --lib --no-default-features --features rust-tls,postgres gated_postgres
 ```
 
 While iterating, point this workspace at the checkout with a
@@ -2187,22 +2377,24 @@ path overrides for `librqbit`, `librqbit-core`, and `librqbit-bencode`, using
 the package names from the fork. Keep these overrides local. When publishing
 the patch, push the branch and set each librqbit `rev` in the root
 `Cargo.toml` to the new full commit hash, including the `bencode` alias.
-Refresh both lockfiles. The desktop application uses `torrplay-engine` as a
-path dependency and resolves the fork through its own workspace and lockfile.
+Refresh all three lockfiles. Desktop and Android use `torrplay-engine` as a
+path dependency and resolve the fork in separate workspaces.
 
 ```sh
 cargo update --workspace
 cargo update --workspace --manifest-path desktop/Cargo.toml
+cargo update --workspace --manifest-path android/Cargo.toml
 ```
 
-Before committing, resolve both workspace graphs with `--locked` and inspect
-both lockfile diffs. For a pin-only update, the diffs should consist of
+Before committing, resolve all three workspace graphs with `--locked` and
+inspect the lockfile diffs. For a pin-only update, the diffs should consist of
 librqbit source hashes.
 
 ```sh
 cargo metadata --locked --format-version 1 > /dev/null
 cargo metadata --locked --format-version 1 --manifest-path desktop/Cargo.toml --all-features > /dev/null
-git diff -- Cargo.lock desktop/Cargo.lock
+cargo metadata --locked --format-version 1 --manifest-path android/Cargo.toml > /dev/null
+git diff -- Cargo.lock desktop/Cargo.lock android/Cargo.lock
 ```
 
 Rebasing onto a newer upstream revision rewrites the branch: keep each
