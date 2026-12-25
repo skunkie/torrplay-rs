@@ -27,11 +27,12 @@ SPDX-License-Identifier: MIT
   import { episodeNeighbors, playables } from "../lib/episodes";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
   import {
+    finishAndroidHandoff,
     goBack,
     hasPlaybackIntent,
     location,
-    navigate,
     navigatePlayback,
+    replaceAndroidEpisode,
     returnTo,
   } from "../lib/navigation.svelte";
   import { namePage } from "../lib/page-title.svelte";
@@ -255,12 +256,16 @@ SPDX-License-Identifier: MIT
         else mobileSession.release(incoming);
         if (preload === incoming) preload = undefined;
       }
+      // ACTION_VIEW can hide TorrPlay before the reply. Close only this
+      // visit and keep the fallback hidden while history moves back.
+      if (controller.signal.aborted) throw new Error();
+      if (watchVisit === location.visit) finishAndroidHandoff(titlePath(torrentId));
     } catch {
       controller.abort();
       externalFailed = true;
+      openingPlayer = false;
     } finally {
       opening = undefined;
-      openingPlayer = false;
     }
   }
 
@@ -354,6 +359,11 @@ SPDX-License-Identifier: MIT
         ? resumeOffset(sample.position, sample.duration, file.size_bytes)
         : undefined,
     };
+  }
+
+  function playEpisode(href: string) {
+    if (preferExternal) replaceAndroidEpisode(href, "play");
+    else navigatePlayback(href);
   }
 
   function playSelectedPlayer() {
@@ -824,10 +834,12 @@ SPDX-License-Identifier: MIT
   subtitlesFailed={subtitles?.failed ?? false}
   onsubtitles={(index) => subtitles?.select(subtitles.tracks[index]?.id ?? null)}
   onmedia={(element) => (media = element)}
-  onautonext={preferExternal ? navigate : navigatePlayback}
-  onwatchepisode={navigatePlayback}
+  onautonext={preferExternal
+    ? (href) => replaceAndroidEpisode(href, "countdown")
+    : navigatePlayback}
+  onwatchepisode={playEpisode}
   onplaynext={(href) => {
-    if (!explicitPlayback(href, undefined, () => handoff(false))) navigatePlayback(href);
+    if (!explicitPlayback(href, undefined, () => handoff(false))) playEpisode(href);
     return true;
   }}
   onmediaerror={() => void confirmRemoval()}

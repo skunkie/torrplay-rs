@@ -120,8 +120,10 @@ manual pause, temporary expiry and ADR 22. Pause background downloads
 while any reader is active or idle.
 Do not wake unrelated memory torrents. Revoke built-in grants on detach.
 
-Use one ongoing notification with aggregate transfer rates, download
-count and one Stop action. Omit private identifiers. Tapping it opens
+Use one ongoing notification with aggregate transfer rates, the number of
+distinct torrents being streamed and one Stop action. Count active and
+idle playback readers once per torrent, excluding preloads and background
+downloads. Omit private identifiers. Tapping it opens
 TorrPlay. Request notification permission when appropriate. If
 [notifications are denied][permission], keep Stop available in Settings
 and provide a native Stop button when Settings is unavailable. Reattach

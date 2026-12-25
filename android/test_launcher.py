@@ -52,12 +52,17 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual([colors[p.attrib[ANDROID + "fillColor"]] for p in paths],
                                  [piece.attrib["fill"] for piece in pieces])
 
-    def test_notification_uses_the_monochrome_mark_at_status_bar_size(self):
-        mark = ElementTree.parse(RES / "drawable/torrplay_monochrome.xml")
+    def test_status_bar_preserves_the_launcher_grid_and_tile_contrast(self):
+        grid = ElementTree.parse(RES / "drawable/torrplay_grid.xml").findall("group/path")
         icon = ElementTree.parse(RES / "drawable/torrplay_notification.xml").getroot()
         paths = icon.findall("group/path")
-        self.assertEqual([path.attrib for path in paths],
-                         [path.attrib for path in mark.findall("group/path")])
+        for tile, path in zip(grid, paths, strict=True):
+            self.assertEqual(path.get(ANDROID + "pathData"), tile.get(ANDROID + "pathData"))
+            opacity = float(path.get(ANDROID + "fillAlpha", "1"))
+            if tile.get(ANDROID + "fillColor") == "@color/torrplay_empty":
+                self.assertTrue(0 < opacity < 0.5)
+            else:
+                self.assertEqual(opacity, 1)
         for dimension, axis in (("Width", "X"), ("Height", "Y")):
             self.assertEqual(icon.attrib[ANDROID + dimension.lower()], "24dp")
             viewport = float(icon.attrib[ANDROID + "viewport" + dimension])

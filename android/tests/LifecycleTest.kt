@@ -1247,21 +1247,22 @@ private fun recreatedArchivePicker() {
 }
 
 private fun clearsRatesAfterLastStream() {
-    val idle = JSONObject().put("count", 0)
-    val streaming = JSONObject().put("count", 0).put("down", 42)
+    val idle = JSONObject().put("streaming_torrents", 0)
+    val streaming = JSONObject().put("streaming_torrents", 1).put("down", 42)
+    val cached = JSONObject().put("streaming_torrents", 1)
     val display = TransferDisplay()
     val shown = mutableListOf<JSONObject?>()
-    for (stats in listOf(idle, streaming, idle, idle)) {
+    for (stats in listOf(idle, cached, streaming, cached, idle, idle)) {
         display.update(stats, allowed = true) { shown.add(it) }
     }
-    check(shown == listOf(idle, streaming, idle))
+    check(shown == listOf(idle, cached, streaming, cached, idle))
 }
 
 private fun restoresRatesAfterNetworkBlock() {
     val display = TransferDisplay()
     val shown = mutableListOf<JSONObject?>()
-    val downloading = JSONObject().put("count", 1).put("down", 42)
-    val idle = JSONObject().put("count", 1).put("down", 0)
+    val downloading = JSONObject().put("streaming_torrents", 0).put("down", 42)
+    val idle = JSONObject().put("streaming_torrents", 0).put("down", 0)
     display.update(downloading, allowed = true) { shown.add(it) }
     display.update(downloading, allowed = false) { shown.add(it) }
     display.update(idle, allowed = false) { shown.add(it) }

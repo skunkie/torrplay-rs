@@ -336,9 +336,13 @@ impl Gate {
             };
             let revision = state.revision;
             let (down, up) = engine.transfer_rates().map_err(|_| unavailable)?;
-            let count = state.members.len();
+            let streaming_torrents = engine
+                .playback()
+                .ok_or(unavailable)?
+                .streaming_torrents()
+                .map_err(|_| unavailable)?;
             return Ok(format!(
-                r#"{{"enabled":{enabled},"count":{count},"revision":{revision},"policy_changed":{changed},"down":{down},"up":{up}}}"#
+                r#"{{"enabled":{enabled},"streaming_torrents":{streaming_torrents},"revision":{revision},"policy_changed":{changed},"down":{down},"up":{up}}}"#
             )
             .into_response());
         }

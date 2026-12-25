@@ -18,7 +18,7 @@
     <string name="transfer_channel">Передача данных</string>
     <string name="foreground_service">Служба TorrPlay работает</string>
     <string name="disable_foreground">Выключить службу</string>
-    <string name="transfer_rates">Загрузки: %1$d · ↓ %2$s/с · ↑ %3$s/с</string>
+    <string name="transfer_rates">Воспроизведение: %1$d · ↓ %2$s/с · ↑ %3$s/с</string>
     <string name="session_timeout">Система остановила передачу данных. Время работы в фоне истекло.</string>
     <string name="blocked_archive">Перед работой с резервными копиями выключите службу TorrPlay.</string>
     <string name="transfer_failed">TorrPlay остановил передачу данных. Откройте приложение заново и повторите попытку.</string>

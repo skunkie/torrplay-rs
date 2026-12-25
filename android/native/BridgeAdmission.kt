@@ -42,7 +42,7 @@ internal class TransferDisplay {
     ) {
         val current = stats.takeIf { allowed }
         val previous = displayed
-        if (!force && previous?.getInt("count") == current?.getInt("count") &&
+        if (!force && previous?.getInt("streaming_torrents") == current?.getInt("streaming_torrents") &&
             previous?.optLong("down") == current?.optLong("down") &&
             previous?.optLong("up") == current?.optLong("up")
         ) {

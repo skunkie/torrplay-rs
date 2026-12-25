@@ -490,7 +490,10 @@ To test [ADR 23](adr/0023-android-background-engine.md), enable the
 service with an empty library and lock the screen. Check that it stays
 idle without peer traffic. Enable **Download to disk when idle**, save
 and start an incomplete disk torrent. Verify progress with the screen
-locked and check that the notification remains after completion.
+locked and check that the notification remains after completion. Verify
+that **Streaming** stays at zero during disk downloads alone. Play a torrent
+and seek. The count should stay at one across overlapping requests and
+return to zero after the last idle playback reader expires.
 External playback suspends unrelated transfers until the last reader
 expires. Turn off foreground mode and stop playback before using backups.
 

@@ -67,7 +67,7 @@ SPDX-License-Identifier: MIT
 </script>
 
 {#if android}
-  <section class="@container flex flex-col gap-3 border-b border-empty pb-4">
+  <section class="@container flex flex-col gap-3">
     <div class="grid grid-cols-1 items-center gap-2 @md:grid-cols-[minmax(0,1fr)_14rem] @md:gap-4">
       <label for="default-player" class="font-semibold">{t().playerChoice.defaultPlayer}</label>
       <SelectField

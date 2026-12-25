@@ -75,7 +75,7 @@ internal class TransferNotification(
             builder.setContentText(
                 service.getString(
                     R.string.transfer_rates,
-                    stats.getInt("count"),
+                    stats.getInt("streaming_torrents"),
                     rate("down"),
                     rate("up"),
                 ),

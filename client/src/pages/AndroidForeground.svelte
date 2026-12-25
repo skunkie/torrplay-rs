@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT
 <script lang="ts">
   import { onMount } from "svelte";
 
-  import SettingSwitch from "../components/SettingSwitch.svelte";
+  import BackgroundSwitch from "../components/BackgroundSwitch.svelte";
   import { androidForeground } from "../lib/android";
   import { t } from "../lib/i18n/index.svelte";
   import { session } from "../lib/session.svelte";
@@ -66,20 +66,12 @@ SPDX-License-Identifier: MIT
   const words = $derived(t().settings.foregroundService);
 </script>
 
-<div class="flex items-center gap-4 border-t border-empty py-3.5 md:gap-6">
-  <div class="flex min-w-0 grow flex-col gap-0.5">
-    <label for="android-foreground" class="font-semibold">{words.label}</label>
-    <p id="android-foreground-hint" class="text-meta text-text-muted">
-      {owner && !active ? words.paused : words.hint}
-    </p>
-    {#if failed}<p role="alert" class="text-arriving-text">{words.failed}</p>{/if}
-  </div>
-  <SettingSwitch
-    id="android-foreground"
-    label={words.label}
-    hintId="android-foreground-hint"
-    on={!!owner}
-    disabled={!ready || busy}
-    onclick={toggle}
-  />
-</div>
+<BackgroundSwitch
+  id="android-foreground"
+  label={words.label}
+  hint={owner && !active ? words.paused : words.hint}
+  error={failed ? words.failed : undefined}
+  on={!!owner}
+  disabled={!ready || busy}
+  onclick={toggle}
+/>

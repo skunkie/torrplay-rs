@@ -410,7 +410,7 @@ mod tests {
             assert!(rates.starts_with("HTTP/1.1 403"), "{rates}");
             assert!(current.contains(r#""down":"#) && current.contains(r#""up":"#));
             assert!(current.starts_with("HTTP/1.1 200"), "{current}");
-            assert!(current.contains(r#""count":0"#), "{current}");
+            assert!(current.contains(r#""streaming_torrents":0"#), "{current}");
             assert!(current.contains(r#""policy_changed":false"#), "{current}");
             assert!(current.contains(r#""revision":2"#), "{current}");
             assert!(denied.starts_with("HTTP/1.1 403"));

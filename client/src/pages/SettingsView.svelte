@@ -6,6 +6,7 @@ SPDX-License-Identifier: MIT
 <script lang="ts">
   import type { Snippet } from "svelte";
 
+  import BackgroundSwitch from "../components/BackgroundSwitch.svelte";
   import InlineError from "../components/InlineError.svelte";
   import PlayerSettings from "../components/PlayerSettings.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
@@ -91,6 +92,7 @@ SPDX-License-Identifier: MIT
   );
 
   function groupName(name: string): string {
+    if (android && name === "memory") return t().settings.foregroundService.cache;
     return t().settings.groups[name as keyof ReturnType<typeof t>["settings"]["groups"]];
   }
 
@@ -108,10 +110,6 @@ SPDX-License-Identifier: MIT
 
 {#snippet row(field: SettingField)}
   {@const label = t().settings.fields[field.key]}
-  {@const title =
-    android && field.key === "background_downloads_enabled"
-      ? t().settings.foregroundService.idle
-      : label.label}
   {@const hintId = `setting-${field.key}-hint`}
   {@const errorId = `setting-${field.key}-error`}
   {@const problem = problems[field.key]}
@@ -123,7 +121,7 @@ SPDX-License-Identifier: MIT
       "col-start-1 row-start-1 field h-auto min-w-0 w-full py-3 whitespace-pre-wrap wrap-anywhere"}
     <div class="flex flex-col gap-2 border-t border-empty py-3.5">
       <div class="flex flex-col gap-0.5">
-        <label for="setting-{field.key}" class="font-semibold">{title}</label>
+        <label for="setting-{field.key}" class="font-semibold">{label.label}</label>
         <p id={hintId} class="text-meta text-text-muted">
           {label.hint}
           {#if trackersOverridden}
@@ -156,7 +154,7 @@ SPDX-License-Identifier: MIT
   {:else}
     <div class="flex items-center gap-4 border-t border-empty py-3.5 md:gap-6">
       <div class="flex min-w-0 grow flex-col gap-0.5">
-        <label for="setting-{field.key}" class="font-semibold">{title}</label>
+        <label for="setting-{field.key}" class="font-semibold">{label.label}</label>
         <p id={hintId} class="text-meta text-text-muted">
           {label.hint}
           {#if overridden}
@@ -175,7 +173,7 @@ SPDX-License-Identifier: MIT
           {@const on = !overridden && draft[field.key] === true}
           <SettingSwitch
             id="setting-{field.key}"
-            label={title}
+            label={label.label}
             {hintId}
             {on}
             disabled={overridden}
@@ -213,7 +211,24 @@ SPDX-License-Identifier: MIT
 <SettingsShell {section} {current} {marked}>
   {#if current === "playback"}
     <PlayerSettings />
-    {@render foreground?.()}
+    {#if android}
+      {@const words = t().settings.foregroundService}
+      <section class="flex flex-col" aria-labelledby="settings-group-background">
+        <h2 id="settings-group-background" class="mb-2.5 text-lg font-bold">{words.heading}</h2>
+        {@render foreground?.()}
+        {#if loaded && !loadError}
+          {@const on = draft.background_downloads_enabled === true}
+          <BackgroundSwitch
+            id="setting-background_downloads_enabled"
+            label={words.idle}
+            hint={words.idleHint}
+            error={fieldErrors.background_downloads_enabled}
+            {on}
+            onclick={() => onchange("background_downloads_enabled", !on)}
+          />
+        {/if}
+      </section>
+    {/if}
   {/if}
   {#if loadError}
     <RetryAlert message={loadError} {onretry} />
@@ -234,7 +249,9 @@ SPDX-License-Identifier: MIT
         <section class="flex flex-col" aria-labelledby="settings-group-{name}">
           <h2 id="settings-group-{name}" class="mb-2.5 text-lg font-bold">{groupName(name)}</h2>
           {#each fields as field (field.key)}
-            {@render row(field)}
+            {#if !android || field.key !== "background_downloads_enabled"}
+              {@render row(field)}
+            {/if}
           {/each}
         </section>
       {/each}

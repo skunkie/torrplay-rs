@@ -18,7 +18,7 @@
     <string name="transfer_channel">Transfers</string>
     <string name="foreground_service">TorrPlay service is running</string>
     <string name="disable_foreground">Turn off foreground mode</string>
-    <string name="transfer_rates">Downloads: %1$d · ↓ %2$s/s · ↑ %3$s/s</string>
+    <string name="transfer_rates">Streaming: %1$d · ↓ %2$s/s · ↑ %3$s/s</string>
     <string name="session_timeout">Android stopped transfers because the background time limit was reached.</string>
     <string name="blocked_archive">Turn off the foreground service before using backups.</string>
     <string name="transfer_failed">TorrPlay stopped active transfers. Reopen the app to try again.</string>
