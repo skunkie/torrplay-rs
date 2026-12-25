@@ -6,6 +6,12 @@ SPDX-License-Identifier: MIT
 <script lang="ts">
   import { tick } from "svelte";
 
+  import {
+    android,
+    type AndroidPlayer,
+    defaultAndroidPlayer,
+    setAndroidPlayer,
+  } from "../lib/android";
   import { formatBytes, formatDuration } from "../lib/format";
   import { t } from "../lib/i18n/index.svelte";
   import {
@@ -16,6 +22,7 @@ SPDX-License-Identifier: MIT
   } from "../lib/player/choice.svelte";
   import SelectField from "./SelectField.svelte";
 
+  let mobilePlayer = $state<AndroidPlayer>(android ? defaultAndroidPlayer() : "built_in");
   let busy = $state(false);
   let failure = $state<number | "generic">();
   let chooseApplication = $state<HTMLButtonElement>();
@@ -59,7 +66,32 @@ SPDX-License-Identifier: MIT
   }
 </script>
 
-{#if options}
+{#if android}
+  <section class="@container flex flex-col gap-3 border-b border-empty pb-4">
+    <div class="grid grid-cols-1 items-center gap-2 @md:grid-cols-[minmax(0,1fr)_14rem] @md:gap-4">
+      <label for="default-player" class="font-semibold">{t().playerChoice.defaultPlayer}</label>
+      <SelectField
+        id="default-player"
+        label={t().playerChoice.defaultPlayer}
+        class="field w-full"
+        value={mobilePlayer}
+        options={[
+          { value: "built_in", label: t().playerChoice.builtIn },
+          { value: "external", label: t().playerChoice.external },
+        ]}
+        onchange={(player: AndroidPlayer) => {
+          if (setAndroidPlayer(player)) {
+            mobilePlayer = player;
+            failure = undefined;
+          } else failure = "generic";
+        }}
+      />
+    </div>
+    {#if failure}<p role="alert" class="text-arriving-text">
+        {t().playerChoice.settingsFailed}
+      </p>{/if}
+  </section>
+{:else if options}
   <section class="flex flex-col gap-3 border-b border-empty pb-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex min-w-0 flex-col gap-1">

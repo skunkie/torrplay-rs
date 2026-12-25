@@ -362,6 +362,65 @@ class BackendService : Service() {
         endForeground()
     }
 
+    private fun foregroundBusy() = startingForeground || foregroundId != null || archive != null || lifecycle.recovering
+
+    internal fun enableForeground(
+        message: JSONObject,
+        current: () -> Boolean,
+        start: ForegroundStart? = null,
+        reply: (JSONObject) -> Unit,
+    ) {
+        fun answer(code: Int) {
+            reply(JSONObject().put("status",code).put("session",foregroundSetting)
+                .put("active",foregroundId != null))
+        }
+        val resume = start == null
+        val expected = preferenceId
+        val unavailable = foregroundBusy()
+        if (resume && (lifecycle.resumeBlocked || expected == null || foregroundId != null)) return answer(200)
+        val server = endpoint
+        if (server == null || !current() || unavailable) {
+            return answer(409)
+        }
+        val credential = message.optJSONObject("headers")?.optString("authorization").orEmpty()
+        val attempt = if (start == null) lifecycle.begin(credential, resume = true) else start.begin(credential)
+        if (attempt == null) return answer(409)
+        val id =
+            java.util.UUID
+                .randomUUID()
+                .toString()
+        try {
+            requests.execute {
+                val stats = runCatching {
+                    val snapshot = server.downloads(id)
+                    val auth = server.request(JSONObject().put("method","GET").put("path","/api/v1/settings")
+                        .put("headers",message.getJSONObject("headers")),timeout=5000)
+                    check(auth.getInt("status") == 200)
+                    snapshot
+                }.getOrNull()
+                main.post {
+                    if (!lifecycle.finish(attempt)) return@post answer(409)
+                    if (!current() || stats == null || server !== endpoint || foregroundBusy()) {
+                        return@post answer(503)
+                    }
+                    lifecycle.promotingSession(id)
+                    downloadStats = stats
+                    if (runCatching { showTransfers() }.isFailure) {
+                        endForeground()
+                        return@post answer(503)
+                    }
+                    lifecycle.promoted()
+                    preferences.edit().putBoolean("keepForeground",true).apply()
+                    observe(server,id)
+                    answer(200)
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            lifecycle.finish(attempt)
+            answer(503)
+        }
+    }
+
     // One long poll per session. The service keeps watching through screen
     // lock and activity destruction. Neither the WebView nor a bearer token
     // is needed for these aggregate snapshots.
@@ -464,6 +523,28 @@ class BackendService : Service() {
                 alerts.remember(getString(resource), false)
             }
         }
+    }
+
+    // The foreground service owns grants. The launch callback exists only
+    // until ACTION_VIEW returns, with no player lifecycle after dispatch.
+    fun launchExternal(
+        request: JSONObject,
+        current: () -> Boolean,
+        launch: (android.content.Intent) -> Unit,
+        reply: (Boolean) -> Unit,
+    ) {
+        val server = endpoint
+        val id = foregroundId
+        if (id == null || server == null || !current() || !foregroundSession(id, true)) return reply(false)
+        val revision = policyRevision
+        ExternalPlayback(requests, main, ::prepareMedia, ::revokeMedia).launch(
+            server,
+            request,
+            id,
+            { current() && foregroundId == id && endpoint === server && policyRevision == revision },
+            launch,
+            reply,
+        )
     }
 
     override fun onCreate() {
