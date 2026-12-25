@@ -711,6 +711,120 @@ the destination. This also catches a scan that already passed that address
 when teardown began. Peer concurrency limits do not bound the discovery
 queue or the number of outstanding retry timers.
 
+#### Peer metadata inspection
+
+`2aa399b8` lets the session check the first verified peer info dictionary
+before decoding file and path vectors. Android applies the same inspection
+budget as for uploaded torrents and rechecks the complete file with trackers
+at storage admission.
+
+The parser limits the combined BEP 53 file selection to 65,536 entries
+before expanding ranges. Restore can lower that limit to fit its remaining
+inspection budget. The session shares a byte allowance across in-flight
+metadata buffers. Android reserves one eighth of the inspection limit for
+encoded metadata. A peer waits for capacity unless its response alone
+exceeds the allowance. Canceling a lookup releases its reservations.
+Only metadata progress resets the stall timeout while a peer holds space.
+
+The parser validates file totals, piece and chunk counts, and the exact
+v1 hash table length before allocation. Android includes the bitfields
+in its inspection budget. The session limits each metadata lookup to 128
+active readers and remembers the last 1,024 failed addresses. The extended
+handshake has its own deadline. Waiting for shared memory consumes neither
+the handshake nor transfer timeout.
+
+The magnet formatter escapes source tracker URLs when rebuilding a magnet
+after loss of the metadata sidecar. Saved selections stay in typed options
+so they do not pass through the public magnet parser's expansion limit.
+
+#### Piece tracking and scheduling
+
+`680c5557` advances chunk claim cursors, retires competing claims on
+arrival and distinguishes mixed sources when a piece fails verification.
+Empty files receive no piece credit.
+
+#### Android network suspension
+
+`ba45897b` adds an optional network gate for peers, metadata retrieval,
+DHT and trackers. Android starts with the gate closed. A service policy
+change closes it synchronously, waits for current polls and connection
+drivers to finish, and drains excluded torrents. Only the latest policy
+revision can resume network work. Other platforms leave the gate unset.
+
+Gated sessions require TCP, disable local service discovery and reject
+incoming listeners, proxies, remote IP lists and HTTP torrent imports.
+They also reject PostgreSQL persistence before opening sockets because
+its connection pool operates outside the gate.
+A failed UDP tracker bind leaves that transport disabled on Android.
+A private torrent skips unavailable UDP support when choosing its first
+supported tracker and keeps that choice on resume.
+
+The gate allows up to eight concurrent HTTP tracker requests and DNS
+lookups, each on an isolated runtime. Closing the gate interrupts them.
+Hostnames require a cancellable resolver with a five-second deadline.
+Android supplies one for the approved network. IP literals need no lookup.
+Gated HTTP trackers use a 30-second timeout and do not pool connections
+across runtimes. All platforms limit HTTP tracker responses to 1 MiB,
+including responses without a declared length. Gated transports decode
+within the same slot and discard excess peer hints without blocking.
+
+The gate covers DHT searches and persistent DHT sessions. Before sending
+each datagram, the writer checks the policy revision and search lifetime.
+Gated pause drains the detached torrent's workers and isolated transports.
+The DHT send queue is bounded and shares the request deadline with
+the writer. Replies and announcements also expire ten seconds after
+enqueueing. Dropping a search wakes a blocked announcement and releases
+outstanding requests even if the peer never responds. Queue saturation
+and worker shutdown have distinct errors.
+
+#### DHT and local discovery
+
+`e124c737` drains the DHT socket worker before replacing a session DHT.
+It bounds pending peer hints at 256 per DHT lookup across both address
+families and 128 per multicast subscription. Both discard excess hints
+to keep shared sockets responsive.
+
+#### Torrent lifecycle and persistence
+
+`02078f06` tracks each registration's workers across magnet resolution
+and live state changes. Ordinary pause can return while a piece hash unwinds.
+Deletion reserves the ID and info hash through initialization checks and
+cleanup, even without session persistence. A canceled deletion can be
+retried. A fatal error closes the generation's worker tracker before
+publishing the error. Restart joins that generation before opening the
+next one. Shutdown interrupts storage scans and supplied bitfield
+validation between pieces and waits for admitted cleanup.
+
+`226f8386` gives the session ownership of admitted persistence operations.
+They continue if the caller stops waiting, and shutdown waits for them.
+Restored torrents start their initial checks only after startup succeeds.
+The fork identifies duplicate torrents by info hash. Its JSON store
+allocates increasing IDs for the lifetime of the store, so a pending
+deletion cannot free an ID for a different torrent. Once persistent
+deletion starts, a store failure leaves the registration
+reserved for deletion retries. Duplicate adds, resume and file selection
+cannot reuse it or restore a row without its metadata. A retry writes the
+updated JSON and removes the torrent metadata and bitfield even if the
+in-memory row is already gone. With JSON fastresume,
+shutdown sends the final bitfield snapshot and joins the writer even if
+a caller retains the paused torrent or suspends deletion. TorrPlay manages
+its own persistence and leaves this store disabled. When a supplied
+initial bitfield is invalid, the engine rechecks storage instead of
+loading a stale fast resume snapshot.
+
+TorrPlay registers magnets paused and tracks metadata retrieval separately
+so cancellation can wait for cleanup before a torrent handle exists.
+The session runs magnet lookup in a tracked task. Dropping the caller's
+future cancels lookup. Shutdown drains workers even if a caller stops
+polling while holding a lifecycle lock or leaves a completed magnet
+result uncollected. It interrupts the session's tracker requests without
+closing the gate for other sessions. Failed or canceled startup cancels
+workers already started, including DHT.
+
+`2ebfdc36` lets completion waiters follow a torrent across pause and resume.
+After each notification they recheck the current file selection. Deletion,
+torrent errors and shutdown interrupt the wait with an error.
+
 #### Deferred peer socket change
 
 The fork keeps the default TCP settings for outgoing peer connections.

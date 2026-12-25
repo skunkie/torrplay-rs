@@ -261,6 +261,45 @@ async fn a_capacity_below_a_torrents_piece_length_is_refused() -> anyhow::Result
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_magnets_share_space_for_one_metadata_buffer() -> anyhow::Result<()> {
+    let a = catalog::single_small();
+    let mut b = catalog::single_small();
+    b.seed += 1;
+    b.torrent_name = "second-small.bin".to_owned();
+    let first = Seeder::start(&a, &a.metainfo().bytes).await?;
+    let second = Seeder::start(&b, &b.metainfo().bytes).await?;
+    let started = start_with(vec![first.addr, second.addr], |config| {
+        config.inspection_budget_bytes = Some(16 * 1024);
+    })
+    .await?;
+    let engine = &started.engine;
+    let run = async {
+        let (one, two) = (id(1), id(2));
+        let (left, right) = (magnet(&a), magnet(&b));
+        let (result_a, result_b) = tokio::join!(
+            engine.add(&one, &left, DesiredState::Started),
+            engine.add(&two, &right, DesiredState::Started)
+        );
+        result_a?;
+        result_b?;
+        for torrent in [&one, &two] {
+            eventually("both local magnets resolving", || {
+                let status = futures_now(engine.status(torrent))?;
+                anyhow::ensure!(status.failure.is_none(), "{:?}", status.failure);
+                Ok(status.metadata)
+            })
+            .await?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    engine.shutdown().await?;
+    first.stop().await;
+    second.stop().await;
+    run
+}
+
 /// LIF-02 through the facade: a magnet torrent's metadata arrives from a
 /// seeder, and its file then streams. Its torrent file, built from the
 /// retrieved metadata, keeps the magnet URI's trackers.
@@ -1121,5 +1160,58 @@ async fn deferred_memory_keeps_capacity_and_can_redownload_after_each_release() 
     cache.set_capacity(u64::from(spec.piece_length) - 1)?;
     engine.shutdown().await?;
     seeder.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retrieved_metadata_obeys_inspection_budget_before_storage_opens() -> anyhow::Result<()> {
+    let spec = catalog::multi_boundary();
+    let seeder = Seeder::start(&spec, &spec.metainfo().bytes).await?;
+    let started = start_with(vec![seeder.addr], |config| {
+        config.inspection_budget_bytes = Some(4096)
+    })
+    .await?;
+    let engine = &started.engine;
+    for mode in [StorageMode::Memory, StorageMode::Disk] {
+        engine
+            .add_in(&id(1), &magnet(&spec), DesiredState::Started, mode)
+            .await?;
+        let failure = eventually("rejecting oversized peer metadata", || {
+            let status = futures_now(engine.status(&id(1)))?;
+            assert!(status.metadata.is_none());
+            Ok(status.failure)
+        })
+        .await?;
+        assert!(failure.detail.contains("inspection budget"), "{failure:?}");
+        engine.remove(&id(1)).await?;
+    }
+    engine.shutdown().await?;
+    seeder.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registration_checks_tracker_tiers_even_without_preview() -> anyhow::Result<()> {
+    let bytes = format!("d13:announce-listl{}e4:infod6:lengthi1e4:name1:n12:piece lengthi16384e6:pieces20:01234567890123456789ee", "le".repeat(4096)).into_bytes();
+    let started = start_with(vec![], |config| {
+        config.inspection_budget_bytes = Some(bytes.len() * 8 + 4096);
+    })
+    .await?;
+    let engine = &started.engine;
+    let source = Source::Metainfo(bytes);
+    let deferred = engine.defer_memory(&id(1), &source).await;
+    let direct = engine
+        .add_in(&id(2), &source, DesiredState::Paused, StorageMode::Disk)
+        .await;
+    engine.shutdown().await?;
+    for result in [deferred, direct] {
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::Rejected(SourceRejection::Unsupported { .. }))
+            ),
+            "{result:?}"
+        );
+    }
     Ok(())
 }

@@ -453,7 +453,7 @@ pub struct TorrentCreation {
         deserialize_with = "tri_state_serde::deserialize"
     )]
     pub kind: Option<Option<ConfiguredKind>>,
-    ///A magnet URI with a BitTorrent v1 or hybrid info hash, at most 8192 characters.
+    ///A magnet URI with a BitTorrent v1 or hybrid info hash, at most 8192 characters. BEP 53 file selections (so) may specify at most 65,536 file indices in total after expanding inclusive ranges. Duplicate indices and repeated so parameters count toward the limit.
     ///Constraint: maxLength=8192
     pub magnet_uri: String,
     #[serde(skip_serializing_if = "Option::is_none")]

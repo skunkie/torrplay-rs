@@ -49,7 +49,7 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "pass
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "matched-path", "tokio"] }
 # librqbit's bencode, from the same fork commit, to recognize v2-only
 # torrents librqbit cannot parse.
-bencode = { package = "librqbit-bencode", git = "https://github.com/skunkie/rqbit", rev = "d3fd8f303f8212b054604a7cd30181c6babbac47" }
+bencode = { package = "librqbit-bencode", git = "https://github.com/skunkie/rqbit", rev = "680c555749d8589bfbd0efaee972b515882cc079" }
 bytes = "1"
 # Without default features it does not read the system clock or time zone.
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
@@ -92,8 +92,8 @@ libc = "0.2"
 # docs/adr/0002-engine-selection.md records why, and
 # docs/development.md how to update it. TLS uses rustls so builds do not
 # depend on a system OpenSSL.
-librqbit = { git = "https://github.com/skunkie/rqbit", rev = "d3fd8f303f8212b054604a7cd30181c6babbac47", default-features = false, features = ["rust-tls"] }
-librqbit-core = { git = "https://github.com/skunkie/rqbit", rev = "d3fd8f303f8212b054604a7cd30181c6babbac47", default-features = false }
+librqbit = { git = "https://github.com/skunkie/rqbit", rev = "680c555749d8589bfbd0efaee972b515882cc079", default-features = false, features = ["rust-tls"] }
+librqbit-core = { git = "https://github.com/skunkie/rqbit", rev = "680c555749d8589bfbd0efaee972b515882cc079", default-features = false }
 memchr = "2"
 # Listing the addresses the application may be reached at; librqbit already uses it.
 network-interface = "2"

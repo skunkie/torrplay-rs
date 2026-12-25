@@ -386,7 +386,7 @@ impl<E: Engine> App<E> {
         if !self.engine.is_deferred(id) {
             return Err(super::EngineError::NotStarted);
         }
-        self.engine.set_desired_state(id, previous).await?;
+        self.engine.apply_persisted_state(id, previous).await?;
         if let Some(entry) = self.observations().torrents.get_mut(id) {
             entry.rollback = None;
             entry.engine_failure = None;

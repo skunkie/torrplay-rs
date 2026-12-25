@@ -102,6 +102,7 @@ pub fn check(directory: &Path, metadata: &ReportedMetadata) -> Result<(), DiskRe
 /// directory [`expect`](Self::expect) named for the torrent.
 #[derive(Clone, Default)]
 pub struct DiskStorageFactory {
+    inspection_budget: Option<usize>,
     // Torrents about to be added, by info hash.
     expected: Arc<Mutex<HashMap<Id20, Expected>>>,
     // Torrents whose storage opened, until the engine takes their files.
@@ -119,6 +120,11 @@ struct Expected {
 }
 
 impl DiskStorageFactory {
+    pub(crate) fn with_inspection_budget(mut self, budget: Option<usize>) -> Self {
+        self.inspection_budget = budget;
+        self
+    }
+
     /// Creates a factory that expects no torrent yet.
     pub fn new() -> Self {
         Self::default()
@@ -146,6 +152,17 @@ impl DiskStorageFactory {
         Ok(())
     }
 
+    /// A canceled magnet lookup can stop before either factory handoff.
+    /// Call only after the lookup and any unpublished registration drain.
+    pub(crate) fn discard_pending(&self, info_hash: Id20) -> anyhow::Result<()> {
+        self.expected
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the factory was poisoned"))?
+            .remove(&info_hash);
+        self.take_opened(info_hash)?;
+        Ok(())
+    }
+
     /// Takes the files of the torrent with `info_hash` once its storage
     /// opened them.
     pub fn take_opened(&self, info_hash: Id20) -> anyhow::Result<Option<Arc<DiskFiles>>> {
@@ -168,7 +185,7 @@ impl StorageFactory for DiskStorageFactory {
     fn create(
         &self,
         shared: &ManagedTorrentShared,
-        _metadata: &TorrentMetadata,
+        metadata: &TorrentMetadata,
     ) -> anyhow::Result<DiskStorage> {
         let expected = self
             .expected
@@ -176,6 +193,7 @@ impl StorageFactory for DiskStorageFactory {
             .map_err(|_| anyhow::anyhow!("the factory was poisoned"))?
             .remove(&shared.info_hash)
             .context("the torrent was added for disk storage without a directory")?;
+        crate::inspect::admit(metadata, self.inspection_budget)?;
         Ok(DiskStorage {
             pending: Some(expected),
             files: RwLock::new(None),

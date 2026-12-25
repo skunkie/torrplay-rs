@@ -48,6 +48,7 @@ const EVICTION_ROUND_LIMIT: usize = 4;
 /// Creates a [`MemoryStorage`] for each torrent added with it.
 #[derive(Clone)]
 pub struct MemoryStorageFactory {
+    inspection_budget: Option<usize>,
     cache: Arc<PieceCache>,
     // Torrents created but not attached yet, by librqbit torrent ID.
     unattached: Arc<Mutex<HashMap<usize, Unattached>>>,
@@ -137,10 +138,16 @@ impl Layout {
 }
 
 impl MemoryStorageFactory {
+    pub(crate) fn with_inspection_budget(mut self, budget: Option<usize>) -> Self {
+        self.inspection_budget = budget;
+        self
+    }
+
     /// Creates a factory whose torrents share `cache`.
     pub fn new(cache: Arc<PieceCache>) -> Self {
         Self {
             cache,
+            inspection_budget: None,
             unattached: Arc::default(),
             failures: None,
             seeds: Arc::default(),
@@ -309,6 +316,7 @@ impl StorageFactory for MemoryStorageFactory {
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
     ) -> anyhow::Result<MemoryStorage> {
+        crate::inspect::admit(metadata, self.inspection_budget)?;
         let key = self
             .cache
             .register_torrent(metadata.lengths().default_piece_length())?;
