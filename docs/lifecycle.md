@@ -1152,10 +1152,11 @@ peers can supply again.
   have issued, of its kind; its torrents' IDs and info hashes, and its
   profiles' IDs and names, must each be unique; it must hold one device
   profile, at least one person profile, and no more profiles or title
-  progress than the limits allow; each torrent needs its torrent file or a
-  magnet URI, which must name its info hash, as a creation's would; progress
-  and dismissals must name its torrents, and progress its torrents' files
-  where their metadata is known; each image must have its size and the
+  progress than the limits allow; each torrent needs a torrent file or a
+  magnet URI. Both sources, when present, must identify the recorded info
+  hash and meet the same limits as on creation. Progress and dismissals
+  must name its torrents, and progress must name their files where the
+  metadata is known. Each image must have its size and the
   signature of its media type; text and settings must be valid as they are
   for a write; and the archive may hold no other entry. A failure is
   `422 validation-failed`, and nothing changes. Its `pointer` names the

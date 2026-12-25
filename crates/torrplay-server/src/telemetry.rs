@@ -60,6 +60,7 @@ pub struct Run {
     started_at: SystemTime,
     started: Instant,
     log_records: Arc<LogRecordCounts>,
+    pub(crate) telemetry: Arc<Telemetry>,
 }
 
 impl Run {
@@ -71,6 +72,7 @@ impl Run {
             started_at: SystemTime::now(),
             started: Instant::now(),
             log_records,
+            telemetry: Arc::default(),
         }
     }
 

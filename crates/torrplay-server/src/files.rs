@@ -15,10 +15,11 @@ use futures_util::TryStreamExt;
 use tokio_util::io::ReaderStream;
 use torrplay_api as api;
 use torrplay_core::engine::{ByteRange, Engine};
+use torrplay_core::id::TorrentId;
 use torrplay_core::lifecycle::{EntityTag, ObservedState};
 use torrplay_core::metadata::Metadata;
 use torrplay_core::pagination::{
-    CURSOR_PARAMETER, FileSortKey, FilterFingerprint, PAGE_SIZE_PARAMETER, PageRequest, paginate,
+    CURSOR_PARAMETER, FileSortKey, FilterFingerprint, PAGE_SIZE_PARAMETER, PageRequest,
 };
 
 use crate::app::{App, TorrentView};
@@ -78,6 +79,7 @@ pub(crate) async fn with_metadata<E: Engine>(
 
 pub(crate) async fn list<E: Engine>(
     State(app): State<Arc<App<E>>>,
+    mobile: Option<axum::Extension<crate::MobileFileLists>>,
     Path(id): Path<String>,
     uri: Uri,
     headers: HeaderMap,
@@ -94,21 +96,12 @@ pub(crate) async fn list<E: Engine>(
         PageRequest::<FileSortKey>::new(paging.page_size, paging.cursor, FilterFingerprint::none())
             .map_err(|error| Problem::malformed(vec![page_error(error)]))?;
     let (view, metadata) = with_metadata(&app, &id).await?;
-    let page = paginate(
-        metadata.files().iter().enumerate(),
-        |(position, _)| FileSortKey(*position as u64),
-        &request,
-    );
+    let (items, next_cursor) = file_page(&view.record.id, &metadata, &request, mobile.is_some());
     let path = format!("{}/files", torrent_path(&view.record.id));
     let body = api::TorrentFilePage {
-        items: page
-            .items
-            .iter()
-            .map(|(_, file)| representation::file(&view.record.id, file))
-            .collect(),
+        items,
         links: api::TorrentFilePageLinks {
-            next: page
-                .next_cursor
+            next: next_cursor
                 .as_deref()
                 .map(|cursor| paging.link(&path, &[], Some(cursor))),
             self_field: paging.link(&path, &[], paging.cursor),
@@ -118,6 +111,39 @@ pub(crate) async fn list<E: Engine>(
         representation::json(StatusCode::OK, &body)?,
         NO_CACHE,
     ))
+}
+
+// Metadata is already in cursor order. Build only the requested slice,
+// and resume after the last returned file even on a byte-limited page.
+fn file_page(
+    id: &TorrentId,
+    metadata: &Metadata,
+    request: &PageRequest<FileSortKey>,
+    mobile: bool,
+) -> (Vec<api::TorrentFile>, Option<String>) {
+    let start = request.after().map_or(0, |key| {
+        usize::try_from(key.0)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+    });
+    let mut items = Vec::new();
+    let mut budget = representation::JsonBudget::new(2 * 1024 * 1024);
+    for (index, file) in metadata.files().iter().enumerate().skip(start) {
+        if items.len() < request.page_size().get() {
+            let item = representation::file(id, file);
+            // One admitted file always fits the bridge, even if larger
+            // than the target for a batch. Never return an empty next page.
+            if !mobile || budget.item(&item, items.is_empty()) || items.is_empty() {
+                items.push(item);
+                continue;
+            }
+        }
+        return (
+            items,
+            Some(request.cursor_after(&FileSortKey((index - 1) as u64))),
+        );
+    }
+    (items, None)
 }
 
 pub(crate) async fn get<E: Engine>(
@@ -362,5 +388,51 @@ impl std::error::Error for StreamEnded {
             Some(reason) => Some(reason),
             None => Some(&self.error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use torrplay_core::metadata::{ReportedFile, ReportedMetadata};
+    use torrplay_core::pagination::PageSize;
+
+    #[test]
+    fn mobile_pages_resume_after_the_last_encoded_path() {
+        let name = vec![b'"'; 48 * 1024];
+        let metadata = Metadata::identify(&ReportedMetadata {
+            files: (0..200)
+                .map(|index| ReportedFile {
+                    path: vec![name.clone(), format!("{index}.mkv").into_bytes()],
+                    size_bytes: 1,
+                    padding: false,
+                })
+                .collect(),
+            name,
+        })
+        .unwrap();
+        let id = TorrentId::from_random_bytes([0; 16]);
+        let mut cursor: Option<String> = None;
+        let mut seen = 0;
+        loop {
+            let request = PageRequest::new(
+                PageSize::new(200).unwrap(),
+                cursor.as_deref(),
+                FilterFingerprint::none(),
+            )
+            .unwrap();
+            let (items, next) = file_page(&id, &metadata, &request, true);
+            assert!(!items.is_empty());
+            assert!(serde_json::to_vec(&items).unwrap().len() < 8 * 1024 * 1024);
+            for item in items {
+                assert_eq!(item.id, metadata.files()[seen].id().to_string());
+                seen += 1;
+            }
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, 200);
     }
 }

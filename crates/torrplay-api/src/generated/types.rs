@@ -257,7 +257,7 @@ pub struct TorrentPreview {
     ///The number of files, including any that files leaves out.
     ///Constraint: minimum=1
     pub file_count: i64,
-    ///The first 1000 files, in metadata order, as the torrent's file listing would order them.
+    ///Up to the first 1000 files in metadata order. Android shortens this list to keep the preview within 2 MiB of JSON. If the other fields alone exceed this limit, Android returns unsupported-torrent.
     ///Constraint: maxItems=1000
     pub files: Vec<PreviewFile>,
     ///Whether the torrent has more files than files lists.
@@ -2274,7 +2274,8 @@ pub struct BackupTorrent {
     ///The torrent's ID, which a restore keeps.
     pub id: String,
     pub info_hash: InfoHash,
-    ///The magnet URI it was created from, or null for an uploaded torrent file, whose torrent file the archive must then hold.
+    ///The original magnet URI, or null if the archive supplies a torrent file instead. Each supplied source must match info_hash, including when the archive supplies both.
+    ///Constraint: maxLength=8192
     pub magnet_uri: Option<String>,
     ///Its poster, whose bytes are a file of the archive, or null if it has none.
     pub poster: Option<BackupTorrentPoster>,

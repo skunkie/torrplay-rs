@@ -415,18 +415,25 @@ fn checkpointed_schema_rejection(path: &Path) -> Option<StoreError> {
 
 /// Reads every stored torrent in creation order, in one transaction.
 pub(crate) fn torrents(connection: &mut Connection) -> Result<Vec<StoredTorrent>, StoreError> {
+    torrent_records(connection, true)
+}
+
+pub(crate) fn torrent_records(
+    connection: &mut Connection,
+    blobs: bool,
+) -> Result<Vec<StoredTorrent>, StoreError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
     let mut categories = labels(&transaction, "torrent_categories")?;
     let mut genres = labels(&transaction, "torrent_genres")?;
     let mut posters = images::all(&transaction, Images::Posters)?;
     let mut statement = transaction.prepare(
         "SELECT t.id, t.info_hash, t.created_at_ns, t.desired_state, t.configuration_version,
-                t.magnet_uri, f.bytes, t.desired_storage_mode, t.storage_mode,
-                t.title, t.kind, t.year, t.description, t.imdb_id
+                t.magnet_uri, CASE WHEN ?1 THEN f.bytes END, t.desired_storage_mode, t.storage_mode,
+                t.title, t.kind, t.year, t.description, t.imdb_id, f.torrent_id IS NOT NULL
          FROM torrents t LEFT JOIN torrent_metainfo f ON f.torrent_id = t.id
          ORDER BY t.created_at_ns, t.id",
     )?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map([blobs], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, Vec<u8>>(1)?,
@@ -434,7 +441,7 @@ pub(crate) fn torrents(connection: &mut Connection) -> Result<Vec<StoredTorrent>
             row.get::<_, String>(3)?,
             row.get::<_, i64>(4)?,
             row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<Vec<u8>>>(6)?,
+            (row.get::<_, Option<Vec<u8>>>(6)?, row.get::<_, bool>(14)?),
             row.get::<_, String>(7)?,
             row.get::<_, String>(8)?,
             (
@@ -455,7 +462,7 @@ pub(crate) fn torrents(connection: &mut Connection) -> Result<Vec<StoredTorrent>
             desired_state,
             version,
             magnet_uri,
-            metainfo,
+            (metainfo, has_metainfo),
             desired_storage_mode,
             storage_mode,
             (title, kind, year, description, imdb_id),
@@ -497,7 +504,7 @@ pub(crate) fn torrents(connection: &mut Connection) -> Result<Vec<StoredTorrent>
                 Configuration::from_stored(desired_state, desired_storage_mode, library, version)
             })
             .ok_or_else(|| corrupt("the configuration version is out of range"))?;
-        if magnet_uri.is_none() && metainfo.is_none() {
+        if magnet_uri.is_none() && !has_metainfo {
             return Err(corrupt("neither a magnet URI nor a torrent file"));
         }
         torrents.push(StoredTorrent {

@@ -22,7 +22,7 @@ use torrplay_core::lifecycle::{Configuration, Retention, StorageMode};
 use crate::WritePause;
 use crate::images::{self, Images};
 use crate::schema::{self, to_ns, version};
-use crate::{Command, StoreError, StoredTorrent};
+use crate::{BackupUsage, Command, StoreError, StoredTorrent};
 use crate::{backup, credentials, profiles, progress_revisions};
 
 pub(crate) struct Worker {
@@ -320,12 +320,20 @@ impl Worker {
                         Ok(())
                     }));
                 }
+                Command::BackupUsage(reply) => {
+                    let _ = reply.send(self.read(BackupUsage::read));
+                }
                 Command::Snapshot(path, reply) => {
                     let _ = reply.send(self.snapshot(&path));
                 }
-                Command::Replace(replacement, reply) => {
-                    let _ = reply
-                        .send(self.write(|connection| backup::replace(connection, *replacement)));
+                Command::Replace(replacement, check, reply) => {
+                    let _ = reply.send(self.write(|connection| {
+                        backup::replace(connection, *replacement)?;
+                        if let Some(check) = check {
+                            check(backup::BackupUsage::read(connection)?)?;
+                        }
+                        Ok(())
+                    }));
                 }
             }
         }

@@ -22,8 +22,8 @@ use torrplay_core::library::{self as core_library, Kind, Library, TextError};
 use torrplay_core::lifecycle::{DesiredState, EntityTag, ObservedState, Retention, StorageMode};
 use torrplay_core::metadata::{Metadata, ReportedMetadata};
 use torrplay_core::pagination::{
-    CURSOR_PARAMETER, Matched, PAGE_SIZE_PARAMETER, PageRequest, SearchSortKey, TorrentFilter,
-    TorrentSortKey, paginate,
+    CURSOR_PARAMETER, Matched, PAGE_SIZE_PARAMETER, PageRequest, SearchSortKey, SortKey,
+    TorrentFilter, TorrentSortKey, paginate,
 };
 use torrplay_core::registry::{
     ConfigurationError, ConfigurationUpdate, NewTorrent, Prepared, TorrentRecord,
@@ -73,6 +73,13 @@ const FILTER_PARAMETERS: [&str; 7] = [
 /// The longest magnet URI accepted, in characters.
 const MAGNET_URI_MAX_CHARS: usize = 8192;
 
+pub(crate) fn check_magnet_length(uri: &str) -> Result<(), &'static str> {
+    if uri.chars().nth(MAGNET_URI_MAX_CHARS).is_some() {
+        return Err("Must be at most 8192 characters.");
+    }
+    Ok(())
+}
+
 /// The media type of merge patches (RFC 7396).
 pub(crate) const MERGE_PATCH: &str = "application/merge-patch+json";
 
@@ -85,6 +92,7 @@ pub(crate) fn not_found() -> Problem {
 
 pub(crate) async fn list<E: Engine>(
     State(app): State<Arc<App<E>>>,
+    mobile: Option<axum::Extension<crate::MobileFileLists>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
@@ -148,6 +156,32 @@ pub(crate) async fn list<E: Engine>(
         return Ok(response);
     }
 
+    let mut parameters: Vec<(&str, &str)> = FILTER_PARAMETERS
+        .iter()
+        .chain(&[SEARCH_PARAMETER, FUZZY_PARAMETER])
+        .flat_map(|&name| query.all(name).map(move |value| (name, value)))
+        .collect();
+    parameters.sort_by_key(|&(name, _)| {
+        FILTER_PARAMETERS
+            .iter()
+            .chain(&[SEARCH_PARAMETER, FUZZY_PARAMETER])
+            .position(|&known| known == name)
+    });
+    let path = torrents_path();
+    let self_link = paging.link(&path, &parameters, paging.cursor);
+    let budget = if mobile.is_some() {
+        // Both links repeat the percent-encoded filters. Reserve the cursor
+        // (at most 1024 ASCII bytes), envelope and total count separately.
+        let overhead = self_link.len() * 2 + 2048;
+        let mut budget =
+            representation::JsonBudget::new((8_usize * 1024 * 1024).saturating_sub(overhead));
+        if !budget.item(&facets, true) {
+            return Err(Problem::internal());
+        }
+        Some(budget)
+    } else {
+        None
+    };
     let listed = base
         .iter()
         .zip(&represented)
@@ -158,15 +192,13 @@ pub(crate) async fn list<E: Engine>(
             let request =
                 PageRequest::<TorrentSortKey>::new(paging.page_size, paging.cursor, fingerprint)
                     .map_err(|error| Problem::malformed(vec![page_error(error)]))?;
-            let listed: Vec<_> = listed.collect();
-            let total = listed.len();
-            let page = paginate(
-                listed,
-                |(view, _)| TorrentSortKey::of(&view.record),
+            torrent_page(
+                listed
+                    .map(|(view, torrent)| (TorrentSortKey::of(&view.record), torrent))
+                    .collect(),
                 &request,
-            );
-            let items = page.items.into_iter().map(|(_, torrent)| torrent).collect();
-            (total, items, page.next_cursor)
+                budget,
+            )?
         }
         Some((_, search)) => {
             let request =
@@ -181,24 +213,9 @@ pub(crate) async fn list<E: Engine>(
                         .map(|rank| (SearchSortKey::of(rank, &view.record), torrent))
                 })
                 .collect();
-            let total = ranked.len();
-            let page = paginate(ranked, |(key, _)| key.clone(), &request);
-            let items = page.items.into_iter().map(|(_, torrent)| torrent).collect();
-            (total, items, page.next_cursor)
+            torrent_page(ranked, &request, budget)?
         }
     };
-    let mut parameters: Vec<(&str, &str)> = FILTER_PARAMETERS
-        .iter()
-        .chain(&[SEARCH_PARAMETER, FUZZY_PARAMETER])
-        .flat_map(|&name| query.all(name).map(move |value| (name, value)))
-        .collect();
-    parameters.sort_by_key(|&(name, _)| {
-        FILTER_PARAMETERS
-            .iter()
-            .chain(&[SEARCH_PARAMETER, FUZZY_PARAMETER])
-            .position(|&known| known == name)
-    });
-    let path = torrents_path();
     let body = api::TorrentPage {
         items: items.into_iter().cloned().collect(),
         total_count: representation::count(total as u64),
@@ -207,7 +224,7 @@ pub(crate) async fn list<E: Engine>(
             next: next_cursor
                 .as_deref()
                 .map(|cursor| paging.link(&path, &parameters, Some(cursor))),
-            self_field: paging.link(&path, &parameters, paging.cursor),
+            self_field: self_link,
         },
     };
     let mut response = with_etag(json(StatusCode::OK, &body)?, &etag)?;
@@ -215,6 +232,25 @@ pub(crate) async fn list<E: Engine>(
         .headers_mut()
         .insert(header::CACHE_CONTROL, NO_CACHE);
     Ok(response)
+}
+
+// Both search and creation order must resume at the last item actually
+// delivered, even if count-based pagination would have ended the listing.
+fn torrent_page<'a, K: SortKey + Clone>(
+    matches: Vec<(K, &'a api::Torrent)>,
+    request: &PageRequest<K>,
+    budget: Option<representation::JsonBudget>,
+) -> Result<(usize, Vec<&'a api::Torrent>, Option<String>), Problem> {
+    let total = matches.len();
+    let mut page = paginate(matches, |(key, _)| key.clone(), request);
+    if let Some(mut budget) = budget {
+        budget.limit_page(&mut page, request)?;
+    }
+    Ok((
+        total,
+        page.items.into_iter().map(|(_, torrent)| torrent).collect(),
+        page.next_cursor,
+    ))
 }
 
 /// Reads the search parameters: the search's text and the parsed query, or
@@ -801,13 +837,10 @@ fn creation_from_json(bytes: &Bytes) -> Result<Creation, Problem> {
         match member.as_str() {
             member if library::is_member(member) => library.read(member, value, &mut errors),
             "magnet_uri" => match value {
-                Value::String(uri) if uri.chars().count() <= MAGNET_URI_MAX_CHARS => {
-                    magnet_uri = Some(uri.clone());
-                }
-                Value::String(_) => errors.push(InvalidValue::pointer(
-                    "/magnet_uri",
-                    "Must be at most 8192 characters.",
-                )),
+                Value::String(uri) => match check_magnet_length(uri) {
+                    Ok(()) => magnet_uri = Some(uri.clone()),
+                    Err(detail) => errors.push(InvalidValue::pointer("/magnet_uri", detail)),
+                },
                 _ => errors.push(InvalidValue::pointer("/magnet_uri", "Must be a string.")),
             },
             "desired_state" => {
@@ -1625,6 +1658,116 @@ mod tests {
 
     fn bytes(value: Value) -> Bytes {
         Bytes::from(serde_json::to_vec(&value).unwrap())
+    }
+
+    #[tokio::test]
+    async fn mobile_torrent_lists_resume_after_the_last_encoded_item() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, contents) = Store::open(directory.path()).unwrap();
+        let engine = Arc::new(FakeEngine::new());
+        let app = Arc::new(App::new(Arc::clone(&engine), store));
+        app.restore(contents.torrents).await.unwrap();
+        for index in 0..9 {
+            let mut spec = torrplay_fixtures::catalog::single_small();
+            spec.torrent_name = format!("sample {index} {}.mkv", "x".repeat(950 * 1024));
+            let hash = engine.add_fixture(&spec);
+            engine.set_metadata_retrievable(hash, true);
+            let magnet =
+                torrplay_fixtures::catalog::single_small().magnet_uri(&spec.metainfo().info_hash);
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(JSON));
+            create(
+                State(app.clone()),
+                headers,
+                Body::from(bytes(json!({
+                    "magnet_uri": magnet, "retention": "temporary"
+                }))),
+            )
+            .await
+            .unwrap();
+        }
+        for query in ["page_size=60", "page_size=24&search=sample"] {
+            let mut next = Some(format!("/api/v1/torrents?retention=any&{query}"));
+            let mut ids = std::collections::HashSet::new();
+            let mut pages = 0;
+            while let Some(link) = next {
+                let response = list(
+                    State(app.clone()),
+                    Some(axum::Extension(crate::MobileFileLists)),
+                    link.parse().unwrap(),
+                    HeaderMap::new(),
+                )
+                .await
+                .unwrap();
+                let data = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                let page: api::TorrentPage = serde_json::from_slice(&data).unwrap();
+                assert_eq!(page.total_count, 9);
+                assert_eq!(page.facets.total_count, 9);
+                assert!(!page.items.is_empty());
+                for torrent in page.items {
+                    assert!(ids.insert(torrent.id));
+                }
+                next = page.links.next;
+                pages += 1;
+            }
+            assert!(pages > 1);
+            assert_eq!(ids.len(), 9);
+        }
+        let viewing = app.viewing().unwrap();
+        let profile = torrplay_core::id::ProfileId::from_random_bytes([1; 16]);
+        viewing.set_profile(torrplay_core::profiles::Profile {
+            id: profile.clone(),
+            name: "Sample".into(),
+            kind: Default::default(),
+            created_at: std::time::SystemTime::now(),
+            avatar: None,
+        });
+        for record in app.registry().unwrap().list() {
+            let file = record.metadata.as_ref().unwrap().files()[0].id();
+            viewing.set_progress(
+                &profile,
+                &record.id,
+                file,
+                torrplay_core::profiles::Progress {
+                    position_ms: 1500,
+                    duration_ms: 5000,
+                    viewed_at: None,
+                    updated_at: std::time::SystemTime::now(),
+                },
+            );
+        }
+        let mut next = Some(format!("/api/v1/profiles/{profile}/up-next?page_size=20"));
+        let mut ids = std::collections::HashSet::new();
+        let mut pages = 0;
+        while let Some(link) = next {
+            let response = crate::up_next::list(
+                State(app.clone()),
+                Path(profile.to_string()),
+                Some(axum::Extension(crate::MobileFileLists)),
+                link.parse().unwrap(),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+            let data = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap();
+            let page: api::UpNextPage = serde_json::from_slice(&data).unwrap();
+            if page.links.next.is_none() {
+                let body: Value = serde_json::from_slice(&data).unwrap();
+                assert!(body["links"].get("next").is_none());
+            }
+            assert!(!page.items.is_empty());
+            for entry in page.items {
+                assert!(ids.insert(entry.id));
+            }
+            next = page.links.next;
+            pages += 1;
+        }
+        assert!(pages > 1);
+        assert_eq!(ids.len(), 9);
     }
 
     #[tokio::test]
