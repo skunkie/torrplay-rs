@@ -52,6 +52,8 @@ export const en = {
     bufferPresets: { standard: "Standard", larger: "Larger", largest: "Largest" },
     bufferPreset: (name: string, time: string, size: string) => `${name} (${time} / ${size})`,
     defaultPlayer: "Default player",
+    external: "External player",
+    playBuiltIn: "Play in the built-in player",
     builtIn: "Built-in player",
     torrplay: "TorrPlayer",
     installed: "Installed player",
@@ -91,6 +93,13 @@ export const en = {
       dlna: "DLNA",
     },
     units: { mib: "MiB", seconds: "s", minutes: "min", days: "days" },
+    foregroundService: {
+      idle: "Download to disk when idle",
+      label: "Keep foreground service on",
+      hint: "Keep TorrPlay running with a notification, even when idle. Starts when you open the app. Android can limit background time.",
+      paused: "Enabled but currently stopped. Reopen TorrPlay to try again.",
+      failed: "Could not change the foreground service setting. Try again.",
+    },
     invalidTrackers:
       "Enter up to eight distinct HTTP, HTTPS, or UDP URLs, each up to 1,024 characters. Omit whitespace, usernames, passwords, and fragments. UDP URLs need a nonzero port and must differ by host or port.",
     fields: {
@@ -422,6 +431,14 @@ export const en = {
   },
   security: {
     password: "Password",
+    screenLock:
+      "Set up a secure screen lock in Android settings before setting a TorrPlay password.",
+    localPasswordSet: "This device requires a password to sign in to TorrPlay.",
+    localPasswordNone: "Anyone using this device can open TorrPlay without a password.",
+    localRemoveBody:
+      "Anyone using this device will be able to open TorrPlay without a password. All access tokens will stop working.",
+    localTokens: "Tokens for sign-ins on this device.",
+    localRevoke: "Sign out all sessions",
     passwordSet: "A password is set, so signing in is required from every device.",
     passwordNone: "No password is set, so anyone on this network can use TorrPlay.",
     setPassword: "Set password",
@@ -533,6 +550,38 @@ export const en = {
     thisComputerHint: "To reach it from a TV or phone, start TorrPlay without --listen 127.0.0.1.",
   },
   backup: {
+    saved: "Backup saved.",
+    capacity: "The library exceeds this device’s backup capacity.",
+    limits: {
+      replacementDatabase: "The restored library database would exceed 8\u00A0MiB.",
+      replacementRows: "The restored library would have more than 4,096 database records.",
+      torrentPath: "A torrent name or file path exceeds the Android limit of 1\u00A0MiB.",
+      database: "The current library database exceeds 8\u00A0MiB.",
+      rows: "The current library has more than 4,096 database records.",
+      torrents: "Android supports up to 256 torrents per backup.",
+      entries: "The ZIP archive exceeds the limit of 512 entries.",
+      metainfo: "A .torrent file exceeds 512\u00A0KiB.",
+      zip: "The ZIP archive exceeds 12\u00A0MiB.",
+      directory: "Android requires a standard ZIP directory up to 256\u00A0KiB without ZIP64.",
+      json: "The backup.json file exceeds 256\u00A0KiB.",
+      inflated: "The backup exceeds 8\u00A0MiB when unpacked.",
+      filename: "A file path in the ZIP archive exceeds 256 bytes.",
+      record: "A record in backup.json exceeds 128\u00A0KiB.",
+      complexity: "The structure of backup.json is too complex for Android.",
+      profiles: "The backup exceeds the limit of 33 profiles including the default profile.",
+      memory: "Android has too little free memory. Close other apps and try again.",
+      inspection16:
+        "Checking the torrents requires more than 16\u00A0MiB of memory. Close other apps and try again.",
+      inspection32:
+        "Checking the torrents requires more than 32\u00A0MiB of memory. Close other apps and try again.",
+      inspection64:
+        "Checking the torrents requires more than 64\u00A0MiB of memory. Close other apps and try again.",
+      inspection128: "Checking the torrents requires more than 128\u00A0MiB of memory.",
+    },
+    foreground: "Turn off the foreground service before using backups.",
+    busy: "TorrPlay is busy. Try again in a moment.",
+    provider: "The transfer failed. Check access to the file and try again.",
+    partial: "A partial backup may remain. Delete it before trying again.",
     downloadTitle: "Download a backup",
     downloadBody:
       "Torrents, profiles, progress, and settings in one zip file. Downloaded files and the password are not in it.",
@@ -551,12 +600,15 @@ export const en = {
     restored: "Restored. TorrPlay is bringing the torrents back.",
     notBackup: "This file is not a backup TorrPlay can restore.",
     noSpace: "The data folder has too little free space for the backup.",
+    transferNoSpace: "There is too little free space for the backup.",
+    uncertain: "The restore may have completed. Check your library after TorrPlay restarts.",
   },
   signIn: {
     title: "Sign in",
     password: "Password",
     submit: "Sign in",
     busy: "Signing in…",
+    androidTokenName: "TorrPlay for Android",
     tokenName: "Web browser",
   },
   notFound: {

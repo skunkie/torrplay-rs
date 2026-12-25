@@ -1,0 +1,28 @@
+<!-- SPDX-FileCopyrightText: 2026 TorrPlay
+     SPDX-License-Identifier: MIT -->
+<resources>
+    <string name="metered">Use this metered network? TorrPlay downloads media and exchanges messages with peers. It does not upload pieces. TorrPlay will remember your choice for this connection.</string>
+    <string name="open_item">Open this torrent in TorrPlay? Loading a magnet link can connect to peers.</string>
+    <string name="reopen_import">Open the torrent file or magnet link again to continue.</string>
+    <string name="invalid_item">Cannot read this torrent file.</string>
+    <string name="bridge_error">Update Android System WebView to use TorrPlay.</string>
+    <string name="startup_error">TorrPlay could not start. Try again?</string>
+    <string name="reset_password">Remove the TorrPlay password and revoke all tokens?</string>
+    <string name="screen_lock">Set up a screen lock before setting a password. Anyone who can unlock this device can remove the TorrPlay password.</string>
+    <string name="save_failed">Could not save playback progress.</string>
+    <string name="restored">Backup restored.</string>
+    <string name="restore_uncertain">The restore may have completed. Check your library after TorrPlay restarts.</string>
+    <string name="replace">Replace the library, profiles and settings? Files for missing torrents and torrents restored to memory may be deleted. The backup contains no downloaded media.</string>
+    <string name="private_zip">Keep this ZIP private. It may contain tracker passwords and access tokens.</string>
+    <string name="partial_zip">A partial backup may remain. Delete it before trying again.</string>
+    <string name="transfer_channel">Transfers</string>
+    <string name="foreground_service">TorrPlay service is running</string>
+    <string name="disable_foreground">Turn off foreground mode</string>
+    <string name="transfer_rates">Downloads: %1$d · ↓ %2$s/s · ↑ %3$s/s</string>
+    <string name="session_timeout">Android stopped transfers because the background time limit was reached.</string>
+    <string name="blocked_archive">Turn off the foreground service before using backups.</string>
+    <string name="transfer_failed">TorrPlay stopped active transfers. Reopen the app to try again.</string>
+    <string name="network_stop">Transfers stopped after a network change.</string>
+    <string name="stopping_transfers">Stopping transfers…</string>
+    <string name="blocked_recovery">Turn off the foreground service and finish any backup or restore before removing the password.</string>
+</resources>

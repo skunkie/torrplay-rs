@@ -11,16 +11,18 @@ SPDX-License-Identifier: MIT
 
   import type { Snippet } from "svelte";
 
+  import type { AndroidPlaybackSession } from "../lib/player/android-session";
   import { exitPlayerFullscreen } from "../lib/player/media";
   import WatchPage from "./WatchPage.svelte";
 
   interface Props {
+    mobileSession: AndroidPlaybackSession;
     torrentId: string;
     fileId: string;
     playbackNotice: Snippet;
   }
 
-  let { torrentId, fileId, playbackNotice }: Props = $props();
+  let { mobileSession, torrentId, fileId, playbackNotice }: Props = $props();
   let container = $state<HTMLElement>();
 
   async function exitPlaybackFullscreen(media: HTMLMediaElement | undefined): Promise<void> {
@@ -36,7 +38,7 @@ SPDX-License-Identifier: MIT
       class="@container-size relative block size-full overflow-hidden"
     >
       {#key `${torrentId}/${fileId}`}
-        <WatchPage {torrentId} {fileId} {exitPlaybackFullscreen} />
+        <WatchPage {mobileSession} {torrentId} {fileId} {exitPlaybackFullscreen} />
       {/key}
       {@render playbackNotice()}
     </media-container>

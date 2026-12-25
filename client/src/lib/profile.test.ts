@@ -36,3 +36,28 @@ it("keeps watching as the only person after another is added", async () => {
   await loadProfiles(fakeBackend({ listProfiles: vi.fn(async () => [ana, ben]) }));
   expect(profiles.current?.id).toBe(ana.id);
 });
+
+it.each(["success", "failure"])(
+  "ignores a late profile %s from before a session reset",
+  async (outcome) => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const old = loadProfiles(
+      fakeBackend({
+        listProfiles: async () => {
+          await pending;
+          if (outcome === "failure") throw new Error("offline");
+          return [ana];
+        },
+      }),
+    );
+    resetProfiles();
+    await loadProfiles(fakeBackend({ listProfiles: async () => [ben] }));
+    finish();
+    await old;
+    expect(profiles.current?.id).toBe(ben.id);
+    expect(profiles.failed).toBe(false);
+  },
+);

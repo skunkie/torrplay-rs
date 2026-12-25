@@ -4,16 +4,46 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
+  import { SvelteSet } from "svelte/reactivity";
+
   import Dotted from "../components/Dotted.svelte";
   import Poster from "../components/Poster.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
   import SelectField from "../components/SelectField.svelte";
+  import { android } from "../lib/android";
   import type { Schemas } from "../lib/api/http";
   import type { Torrent, TorrentKind, TorrentQuery } from "../lib/backend";
   import { stateLabel, torrentDetails, torrentTitle } from "../lib/describe";
   import { t } from "../lib/i18n/index.svelte";
   import { titlePath } from "../lib/routes";
 
+  // Subscribe only near the viewport. Scrolling releases offscreen blobs.
+  const visible = new SvelteSet<string>();
+  function observe(node: HTMLElement, id: string) {
+    if (!android) return;
+    const update = (show: boolean) => {
+      if (show) visible.add(id);
+      else visible.delete(id);
+    };
+    let active = true;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        // One observer per tile. Rapid scrolling can queue both entry and exit.
+        if (!active || !entries.length) return;
+        const latest = entries.reduce((a, b) => (a.time > b.time ? a : b));
+        update(latest.isIntersecting);
+      },
+      { rootMargin: "240px" },
+    );
+    observer.observe(node);
+    return {
+      destroy() {
+        active = false;
+        observer.disconnect();
+        update(false);
+      },
+    };
+  }
   interface Props {
     torrents: Torrent[];
     facets: Schemas["TorrentFacets"] | undefined;
@@ -178,8 +208,8 @@ SPDX-License-Identifier: MIT
 
   <ul class="poster-grid">
     {#each torrents as torrent, index (torrent.id)}
-      {@const url = poster(torrent)}
-      <li>
+      {@const url = !android || visible.has(torrent.id) ? poster(torrent) : undefined}
+      <li use:observe={torrent.id}>
         <a
           href={titlePath(torrent.id)}
           data-focus-start={index === 0 || undefined}

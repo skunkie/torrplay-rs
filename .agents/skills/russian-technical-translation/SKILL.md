@@ -149,6 +149,11 @@ English message.
 | TorrPlayer buffer | Буфер TorrPlayer | Local setting for how much video TorrPlayer reads ahead |
 | Standard / Larger / Largest | Стандартный / Увеличенный / Максимальный | TorrPlayer buffer presets |
 | Installed player | Установленный плеер | An application chosen with the system picker |
+| External player | Внешний плеер | Android playback in another app |
+| Stopping transfers | Останавливаем передачу данных… | Pending service shutdown |
+| Progress saving suspended | Прогресс просмотра пока не сохраняется | Playback without a checkpoint writer |
+| Play in the built-in player | Открыть во встроенном плеере | One-time fallback after Android handoff |
+| Partial ZIP file | Неполный архив | A document provider could not remove an unfinished backup. |
 | Playlist | Плейлист | Keep the M3U format name in Latin letters |
 | Audio track | Звуковая дорожка | `Дорожка` alone once the context is clear; not `аудиотрек`. Menus label a track by its language from `Intl.DisplayNames`, capitalized at the start: `Английский (AC-3, 5.1)` |
 | Mono / Stereo / channels | Моно / Стерео / `6 каналов` | Surround layouts stay `5.1` and `7.1` |
@@ -189,9 +194,14 @@ English message.
 | Transfer rate | Скорость, `МиБ/с` | |
 | Piece | Часть | `Кусок` is informal |
 | Piece cache / cache | Кеш | Dictionary spelling, like `хеш`; never `кэш` |
+| TorrPlay for Android | TorrPlay для Android | Device token name. |
+| Metered network | Сеть с лимитом трафика | Android network consent. |
+| Screen lock | Блокировка экрана | Android device authentication. |
 | Peer / seed | Пир / сид | Standard BitTorrent usage |
 | DHT, DLNA | DHT, DLNA | Stay in Latin letters, as does a command-line option such as `--no-dht` or `--log-level` |
 | Background download | Фоновая загрузка | |
+| Download to disk when idle | Загружать на диск во время простоя | Saved Android setting, separate from the current session. |
+| Keep foreground service on | Оставлять службу TorrPlay включённой | Android foreground service with a notification. |
 | Addon (Stremio) | Аддон | `Stremio` stays in Latin letters, as do `MCP`, `localhost`, and a local address |
 | Log / log record | Журнал / запись | Never `лог` |
 | Standard error (stderr) | Стандартный поток ошибок | Includes log messages written to stderr |
@@ -219,6 +229,7 @@ the application starts, restores, or stops, the banner says
 | Authentication | Аутентификация | Proving who is calling: the password or a token |
 | Authorization | Авторизация | What a token's scope allows; never use it for signing in |
 | Password | Пароль | |
+| Remove the password | Удалить пароль | Android recovery after stopping playback and the foreground service. |
 | Access token | Токен доступа | |
 | Playback token | Токен воспроизведения | |
 | Key (of a Stremio link) | Ключ | The token as the link holds it |
@@ -227,6 +238,13 @@ the application starts, restores, or stops, the banner says
 | Token scope | Доступ | `Полный доступ`, `Только воспроизведение`, `Только метрики` |
 | Metrics | Метрики | |
 | Backup | Резервная копия | The file itself may be `архив` |
+| Torrent inspection | Проверка торрентов | Memory needed to validate torrent metadata. |
+| ZIP directory | Каталог ZIP-архива | Index of files inside an archive. |
+| Uncompressed size | Размер после распаковки | Total across all archive entries. |
+| Restored library | Восстановленная библиотека | Projected size after backup replacement. |
+| Restore capacity | Лимит памяти для восстановления | Explain when a backup exceeds the device budget. |
+| Partial backup | Неполная резервная копия | A canceled export may leave a file. |
+| Document provider | Приложение для работы с файлами | Android file access errors. |
 | Restore (a backup) | Восстановить | |
 
 ### Animacy of Borrowed Nouns

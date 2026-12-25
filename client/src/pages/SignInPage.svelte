@@ -6,6 +6,7 @@ SPDX-License-Identifier: MIT
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
 
+  import { android } from "../lib/android";
   import { useBackend } from "../lib/context";
   import { failureMessage, t } from "../lib/i18n/index.svelte";
   import { leaveSignIn } from "../lib/navigation.svelte";
@@ -31,7 +32,15 @@ SPDX-License-Identifier: MIT
     try {
       // The name the access token is listed under in the settings.
       attempt = beginSignIn();
-      if (!attempt.accept(await backend.signIn(password, t().signIn.tokenName))) return;
+      if (
+        !attempt.accept(
+          await backend.signIn(
+            password,
+            android ? t().signIn.androidTokenName : t().signIn.tokenName,
+          ),
+        )
+      )
+        return;
       // A read refused before signing in is not to stand now.
       resetProfiles();
       leaveSignIn();

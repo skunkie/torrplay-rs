@@ -43,10 +43,14 @@ export function avatarUrl(
   return imageUrl(profile.links.avatar, profile.avatar, grant);
 }
 
+let generation = 0;
+
 /** Reads the profiles and picks the one to watch as. */
 export async function loadProfiles(backend: Backend): Promise<void> {
+  const mine = ++generation;
   try {
     const people = persons(await backend.listProfiles());
+    if (mine !== generation) return;
     profiles.people = people;
     profiles.failed = false;
     // The demo opens on something to see, not on a question.
@@ -62,6 +66,7 @@ export async function loadProfiles(backend: Backend): Promise<void> {
     // After the choice, which everything waits for, and avatars need not.
     await refreshGrant(backend);
   } catch (error) {
+    if (mine !== generation) return;
     // Tells the banner at once, whose polling then sees the engine return,
     // which is when the application reads the profiles again.
     pollFailure(error);
@@ -77,6 +82,7 @@ export function chooseProfile(profile: Profile): void {
 
 /** Forgets the profiles read, as after signing out. */
 export function resetProfiles(): void {
+  generation++;
   profiles.people = undefined;
   profiles.current = undefined;
   profiles.failed = false;

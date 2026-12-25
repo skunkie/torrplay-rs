@@ -7,6 +7,7 @@ SPDX-License-Identifier: MIT
   import { onDestroy, untrack } from "svelte";
 
   import { add, addition, clearAddition } from "../lib/addition.svelte";
+  import { android, importAvailable, pickAndroidTorrent } from "../lib/android";
   import { ApiError } from "../lib/api/http";
   import {
     duplicateOf,
@@ -33,12 +34,13 @@ SPDX-License-Identifier: MIT
 
   const backend = useBackend();
   const pickTorrent = window.__TORRPLAY_PICK_TORRENT__;
-  const pickNativeFile =
-    pickTorrent &&
-    (async () => {
-      const selected = await pickTorrent(t().add.torrentFiles);
-      return selected ? fileOf(selected.name, selected.contents) : null;
-    });
+  const pickNativeFile = android
+    ? pickAndroidTorrent
+    : pickTorrent &&
+      (async () => {
+        const selected = await pickTorrent(t().add.torrentFiles);
+        return selected ? fileOf(selected.name, selected.contents) : null;
+      });
 
   let preview = $state.raw<TorrentContents>();
   let existing = $state.raw<Torrent>();
@@ -54,11 +56,23 @@ SPDX-License-Identifier: MIT
   let generation = 0;
   let retryPreview = $state<number>();
   let stopWaiting: (() => void) | undefined;
-  /** The temporary torrent a magnet URI runs in to get its files, and whether
-   * this page created it, and so may delete it if it goes unused. */
-  let temporary: { id: string; owned: boolean } | undefined;
+  /** Only a temporary torrent created by this page may be deleted on exit. */
+  interface Creation {
+    id: string;
+    owned: boolean;
+  }
+  let temporary: Creation | undefined;
   /** Whether Play waits for the files to open the first video. */
   let playWhenKnown: ((path: string) => void) | undefined;
+
+  // Keep fetching the preview, but a return to Android needs a fresh Play tap.
+  let playbackGeneration = 0;
+  function cancelHiddenPlay() {
+    if (!android || !document.hidden) return;
+    playbackGeneration++;
+    playWhenKnown = undefined;
+    waiting = false;
+  }
 
   /** Whether the server could not read what it was given, for which its
    * own message speaks of the request rather than the torrent. */
@@ -272,30 +286,41 @@ SPDX-License-Identifier: MIT
   /** Creates the torrent and returns its ID, or the ID of the one the
    * application has already, which adding to the library then keeps: it may
    * be temporary, from playing it earlier. */
-  async function createOrFind(source: TorrentSource, keeping: TorrentKeeping): Promise<string> {
+  async function createOrFind(source: TorrentSource, keeping: TorrentKeeping): Promise<Creation> {
     try {
-      return (await backend.createTorrent(source, keeping)).id;
+      return {
+        id: (await backend.createTorrent(source, keeping)).id,
+        owned: keeping.retention === "temporary",
+      };
     } catch (failure) {
       const duplicate = duplicateOf(failure);
       if (!duplicate) throw failure;
       if (keeping.retention === "persisted") {
         await backend.keepTorrent(duplicate, keeping.storageMode);
       }
-      return duplicate;
+      return { id: duplicate, owned: false };
     }
   }
 
   /** Runs {@link createOrFind} for what is being added, reporting a failure. */
-  async function create(keeping: TorrentKeeping): Promise<string | undefined> {
+  async function create(keeping: TorrentKeeping): Promise<Creation | undefined> {
     const source = sourceOf();
     if (!source) return undefined;
     const mine = generation;
     busy = true;
     error = undefined;
     try {
-      const id = await createOrFind(source, keeping);
-      return mine === generation ? id : undefined;
+      const created = await createOrFind(source, keeping);
+      return mine === generation ? created : undefined;
     } catch (failure) {
+      if (mine !== generation) return undefined;
+      if (android && "file" in source && !(await importAvailable(source.file))) {
+        if (mine === generation) {
+          readError = failureMessage(failure);
+          clearAddition();
+        }
+        return undefined;
+      }
       if (mine !== generation) return undefined;
       error = refused(failure)
         ? "magnetUri" in source
@@ -308,6 +333,8 @@ SPDX-License-Identifier: MIT
     }
   }
 </script>
+
+<svelte:document onvisibilitychange={cancelHiddenPlay} />
 
 <AddView
   source={addition.source}
@@ -346,15 +373,21 @@ SPDX-License-Identifier: MIT
       }
       return;
     }
-    const id = await create({ retention: "temporary" });
-    if (!id) return;
+    const intent = playbackGeneration;
+    const created = await create({ retention: "temporary" });
+    if (!created) return;
+    const { id } = created;
     if (fileId) {
-      play(watchPath(id, fileId));
+      if (intent === playbackGeneration) play(watchPath(id, fileId));
+      // A successful upload consumes the Android file handle. Reuse the torrent.
+      else temporary = created;
     } else {
       // Starting the magnet URI failed when it was pasted; this tried again.
-      temporary = { id, owned: false };
-      playWhenKnown = play;
-      waiting = true;
+      temporary = created;
+      if (intent === playbackGeneration) {
+        playWhenKnown = play;
+        waiting = true;
+      }
       watchForFiles(id, generation);
     }
   }}
@@ -362,7 +395,9 @@ SPDX-License-Identifier: MIT
     if (temporary) {
       const held = temporary;
       const mine = generation;
-      // Already on its way to the library: leaving now must not delete it.
+      // A lost reply can hide a committed promotion. Keep the ID for retry,
+      // but leave cleanup to retention even if verification also fails.
+      held.owned = false;
       temporary = undefined;
       busy = true;
       error = undefined;
@@ -379,8 +414,8 @@ SPDX-License-Identifier: MIT
       }
       return;
     }
-    const id = await create({ retention: "persisted", storageMode: storage });
-    if (id) navigate(titlePath(id));
+    const created = await create({ retention: "persisted", storageMode: storage });
+    if (created) navigate(titlePath(created.id));
   }}
   onreset={clearAddition}
 />

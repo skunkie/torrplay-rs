@@ -16,6 +16,14 @@ SPDX-License-Identifier: MIT
   import Logo from "./components/Logo.svelte";
   import RetryAlert from "./components/RetryAlert.svelte";
   import { addFromTransfer, addition, clearAddition } from "./lib/addition.svelte";
+  import {
+    android,
+    androidPromoted,
+    androidPromotionFailed,
+    onAndroidPasswordRemoved,
+    pollInbox,
+    recoverAndroidProgress,
+  } from "./lib/android";
   import { createHttp } from "./lib/api/http";
   import { startArrowNavigation } from "./lib/arrows";
   import { type Backend, httpBackend, type System } from "./lib/backend";
@@ -28,8 +36,16 @@ SPDX-License-Identifier: MIT
   import { i18n, t } from "./lib/i18n/index.svelte";
   import { formatQuery } from "./lib/library-query";
   import { librarySearch } from "./lib/library-search.svelte";
-  import { here, listPath, location, navigate, startNavigation } from "./lib/navigation.svelte";
+  import {
+    here,
+    leaveSignIn,
+    listPath,
+    location,
+    navigate,
+    startNavigation,
+  } from "./lib/navigation.svelte";
   import { pageTitle } from "./lib/page-title.svelte";
+  import { AndroidPlaybackSession } from "./lib/player/android-session";
   import {
     checkLaunchPreparation,
     followPlaybackAction,
@@ -39,8 +55,17 @@ SPDX-License-Identifier: MIT
   } from "./lib/player/choice.svelte";
   import { poll } from "./lib/poll";
   import { loadProfiles, profiles, resetProfiles } from "./lib/profile.svelte";
-  import { addPath, demo, homePath, libraryPath, match, pagePath, signInPath } from "./lib/routes";
-  import { rejectCredential, session } from "./lib/session.svelte";
+  import {
+    addPath,
+    demo,
+    homePath,
+    libraryPath,
+    match,
+    pagePath,
+    settingsPath,
+    signInPath,
+  } from "./lib/routes";
+  import { rejectCredential, session, signOut } from "./lib/session.svelte";
   import { isSettingSection, type SettingSection } from "./lib/settings";
   import { followSystem } from "./lib/theme.svelte";
   import AddPage from "./pages/AddPage.svelte";
@@ -58,6 +83,16 @@ SPDX-License-Identifier: MIT
   import TemporaryTorrentsPage from "./pages/TemporaryTorrentsPage.svelte";
   import TitlePage from "./pages/TitlePage.svelte";
 
+  const mobileSession = new AndroidPlaybackSession();
+  $effect(() => {
+    if (!android) return;
+    const retry = () => {
+      mobileSession.reattached();
+      retryAndroidProfiles();
+    };
+    document.addEventListener("torrplay-android-ready", retry);
+    return () => document.removeEventListener("torrplay-android-ready", retry);
+  });
   const ENGINE_POLL_MS = 5000;
   const ENGINE_DOWN_POLL_MS = 2000;
   /** Grants are renewed an hour before they expire. */
@@ -92,13 +127,15 @@ SPDX-License-Identifier: MIT
   let {
     backend = httpBackend(
       createHttp({ token: () => session.token, unauthorized }),
-      playerChoice.supported
-        ? async (torrent_id, info_hash) => {
-            await updateChoice({ action: "promoted", torrent_id, info_hash }).catch(() => {
-              playerChoice.unconfirmed = true;
-            });
-          }
-        : undefined,
+      android
+        ? androidPromoted
+        : playerChoice.supported
+          ? async (torrent_id, info_hash) => {
+              await updateChoice({ action: "promoted", torrent_id, info_hash }).catch(() => {
+                playerChoice.unconfirmed = true;
+              });
+            }
+          : undefined,
     ),
   }: Props = $props();
 
@@ -106,6 +143,24 @@ SPDX-License-Identifier: MIT
   // svelte-ignore state_referenced_locally
   provideBackend(backend);
 
+  $effect(() =>
+    android ? pollInbox(() => profiles.people !== undefined && page?.name !== "signIn") : undefined,
+  );
+  $effect(() => {
+    if (android && profiles.people !== undefined) {
+      recoverAndroidProgress(session.token);
+    }
+  });
+  $effect(() => {
+    if (!android) return;
+    return onAndroidPasswordRemoved(() => {
+      signOut();
+      resetProfiles();
+      const security = settingsPath("security");
+      if (page?.name === "signIn") leaveSignIn(security);
+      else navigate(security);
+    });
+  });
   $effect(() => startNavigation(followPlaybackAction));
   $effect(() => startArrowNavigation());
   $effect(() => followSystem());
@@ -166,10 +221,33 @@ SPDX-License-Identifier: MIT
     };
   });
 
+  // Import delivery and foreground resumption both require an authorized
+  // profile read. A transient failure need not coincide with a readiness change.
+  let profileRetry: Promise<void> | undefined;
+  function retryAndroidProfiles() {
+    if (
+      !android ||
+      document.hidden ||
+      page?.name === "signIn" ||
+      !profiles.failed ||
+      engine.status !== "ready"
+    )
+      return;
+    profileRetry ??= loadProfiles(backend).finally(() => {
+      profileRetry = undefined;
+    });
+  }
+
   $effect(() => {
     // Sooner while something is wrong, so the banner goes as soon as it can.
     const interval = engine.status === "ready" ? ENGINE_POLL_MS : ENGINE_DOWN_POLL_MS;
-    return untrack(() => poll(() => checkEngine(backend), interval));
+    return untrack(() =>
+      poll(async () => {
+        const retry = profiles.failed;
+        await checkEngine(backend);
+        if (retry) retryAndroidProfiles();
+      }, interval),
+    );
   });
 
   /** What the engine was last seen as, to notice it coming back. */
@@ -179,7 +257,7 @@ SPDX-License-Identifier: MIT
     const status = engine.status;
     // The server refuses profiles while it restores torrents, as after
     // restoring a backup, and answers once they are back.
-    if (status === "ready" && engineWas !== "ready" && untrack(() => profiles.failed)) {
+    if (!android && status === "ready" && engineWas !== "ready" && untrack(() => profiles.failed)) {
       void loadProfiles(backend);
     }
     engineWas = status;
@@ -266,6 +344,13 @@ SPDX-License-Identifier: MIT
   let dropping = $state(false);
 
   $effect(() => {
+    // Android can deliver an intent before the first API request returns
+    // 401. Leave it in the inbox until a profile read confirms access.
+    if (page?.name === "signIn" || (android && profiles.people === undefined)) return;
+    return followDesktop((active) => (dropping = active));
+  });
+
+  $effect(() => {
     // Torrents can be dropped or pasted on any page once signed in.
     if (page?.name === "signIn") return;
     const holdsFile = (event: DragEvent) => event.dataTransfer?.types.includes("Files") ?? false;
@@ -300,7 +385,6 @@ SPDX-License-Identifier: MIT
         event.preventDefault();
       }
     };
-    const unfollow = followDesktop((active) => (dropping = active));
     window.addEventListener("dragenter", entered);
     window.addEventListener("dragover", over);
     window.addEventListener("dragleave", left);
@@ -308,7 +392,6 @@ SPDX-License-Identifier: MIT
     document.addEventListener("paste", pasted);
     return () => {
       dropping = false;
-      unfollow();
       window.removeEventListener("dragenter", entered);
       window.removeEventListener("dragover", over);
       window.removeEventListener("dragleave", left);
@@ -468,7 +551,7 @@ SPDX-License-Identifier: MIT
     <SecurityPage />
   {:else if page?.name === "settingsSection" && page.params.section === "backup"}
     <BackupPage />
-  {:else if page?.name === "settingsSection" && page.params.section === "stremio"}
+  {:else if page?.name === "settingsSection" && !android && page.params.section === "stremio"}
     <StremioPage />
   {:else if page?.name === "settingsSection" && page.params.section === "system"}
     <SystemPage />
@@ -489,6 +572,7 @@ SPDX-License-Identifier: MIT
       <p role="status" class="p-4 text-text-muted md:p-10">{t().common.loading}</p>
     {:then { default: WatchSession }}
       <WatchSession
+        {mobileSession}
         {playbackNotice}
         torrentId={page.params.torrent_id ?? ""}
         fileId={page.params.file_id ?? ""}
@@ -528,7 +612,7 @@ SPDX-License-Identifier: MIT
   <EngineBanner />
 {/if}
 {#snippet playbackNotice()}
-  {#if !playerChoice.preparing && (playerChoice.previousSaveFailed || (page?.name !== "watch" && (launchPending() || playerChoice.options?.saving_stopped || playerChoice.suspendedWriter !== undefined || playerChoice.unconfirmed || playerChoice.options?.unconfirmed)))}
+  {#if !playerChoice.preparing && ((android && androidPromotionFailed()) || playerChoice.previousSaveFailed || (page?.name !== "watch" && (launchPending() || playerChoice.options?.saving_stopped || playerChoice.suspendedWriter !== undefined || playerChoice.unconfirmed || playerChoice.options?.unconfirmed)))}
     <p
       role="status"
       class="fixed right-4 bottom-24 z-20 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4"

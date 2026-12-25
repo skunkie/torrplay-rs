@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+import { android, importHeaders } from "./android";
 import {
   ApiError,
   type Conditional,
@@ -12,6 +13,7 @@ import {
   unwrap,
 } from "./api/http";
 import type { components } from "./api/schema";
+import { CREDENTIAL_WRITE_TIMEOUT_MS } from "./api/timeouts";
 
 export type Torrent = Schemas["Torrent"];
 export type TorrentPage = Schemas["TorrentPage"];
@@ -210,9 +212,6 @@ export const PRELOAD_SECONDS = 120;
 /** What a backup is called if the server gives it no name. */
 const BACKUP_NAME = "torrplay-backup.zip";
 
-// These writes can hold the playback identity queue ahead of menu sign-out.
-const CREDENTIAL_WRITE_TIMEOUT_MS = 12_000;
-
 /** How long a playback token the client asks for lasts. */
 const GRANT_SECONDS = 24 * 60 * 60;
 
@@ -392,6 +391,9 @@ export function httpBackend(
           }),
         );
       }
+      const headers = importHeaders(source.file, options.retention, options.storage_mode);
+      if (headers)
+        return unwrap(await http.POST("/api/v1/torrents", { headers, body: undefined as never }));
       const form = metainfoForm(source.file);
       for (const [name, value] of Object.entries(options)) form.set(name, value);
       return unwrap(await http.POST("/api/v1/torrents", rawBody(form)));
@@ -477,7 +479,13 @@ export function httpBackend(
     },
 
     async previewTorrent(file) {
-      return unwrap(await http.POST("/api/v1/torrent-previews", rawBody(metainfoForm(file))));
+      const headers = importHeaders(file);
+      return unwrap(
+        await http.POST(
+          "/api/v1/torrent-previews",
+          headers ? { headers, body: undefined as never } : rawBody(metainfoForm(file)),
+        ),
+      );
     },
 
     async getFile(torrentId, fileId) {
@@ -689,7 +697,8 @@ export function httpBackend(
       unwrap(
         await http.PUT("/api/v1/password", {
           body: change,
-          signal: AbortSignal.timeout(CREDENTIAL_WRITE_TIMEOUT_MS),
+          // The Android bridge starts this deadline after its native confirmation.
+          ...(!android && { signal: AbortSignal.timeout(CREDENTIAL_WRITE_TIMEOUT_MS) }),
         }),
       );
     },

@@ -206,9 +206,9 @@ export function navigate(target: string): void {
 }
 
 /** Replace the password form so Back cannot reopen it after sign-in. */
-export function leaveSignIn(): void {
+export function leaveSignIn(destination?: string): void {
   if (pageName() !== "signIn") return;
-  const next = returnPath(location.search);
+  const next = destination ?? returnPath(location.search);
   window.history.replaceState(
     window.history.state,
     "",

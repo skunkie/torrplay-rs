@@ -7,6 +7,19 @@ SPDX-License-Identifier: MIT
   import { tick, untrack } from "svelte";
 
   import PlayerChooser from "../components/PlayerChooser.svelte";
+  import {
+    android,
+    androidForeground,
+    androidMedia,
+    androidProgressPath,
+    androidWatch,
+    defaultAndroidPlayer,
+    endAndroidWatch,
+    launchAndroidPlayer,
+    readAndroidSubtitle,
+    recoverAndroidProgress,
+    releaseMedia,
+  } from "../lib/android";
   import { ApiError } from "../lib/api/http";
   import type { PlaybackGrant, Progress, Torrent, TorrentFile } from "../lib/backend";
   import { useBackend } from "../lib/context";
@@ -17,11 +30,13 @@ SPDX-License-Identifier: MIT
     goBack,
     hasPlaybackIntent,
     location,
+    navigate,
     navigatePlayback,
     returnTo,
   } from "../lib/navigation.svelte";
   import { namePage } from "../lib/page-title.svelte";
   import { playbackGrants, posterUrl, withGrant } from "../lib/playback";
+  import type { AndroidPlaybackSession } from "../lib/player/android-session";
   import { trackLabel } from "../lib/player/audio";
   import { AudioTracks } from "../lib/player/audio-tracks.svelte";
   import {
@@ -37,7 +52,13 @@ SPDX-License-Identifier: MIT
     selectPlaybackPlayer,
     updateChoice,
   } from "../lib/player/choice.svelte";
-  import { feedOf, sampleOf, subtitleHost, trackPlayback } from "../lib/player/media";
+  import {
+    feedOf,
+    pausePlayback,
+    sampleOf,
+    subtitleHost,
+    trackPlayback,
+  } from "../lib/player/media";
   import { PlaybackPreload, resumeOffset } from "../lib/player/preload.svelte";
   import { ProgressSaver, type Sample, startPosition } from "../lib/player/progress";
   import { playSource } from "../lib/player/remux";
@@ -45,15 +66,17 @@ SPDX-License-Identifier: MIT
   import { subtitleLabel, Subtitles } from "../lib/player/subtitles.svelte";
   import { profiles } from "../lib/profile.svelte";
   import { addPath, titlePath, watchPath } from "../lib/routes";
+  import { recheckPasswordRemoval, session } from "../lib/session.svelte";
   import WatchView from "./WatchView.svelte";
 
   interface Props {
+    mobileSession: AndroidPlaybackSession;
     torrentId: string;
     fileId: string;
     exitPlaybackFullscreen: (media: HTMLMediaElement | undefined) => Promise<void>;
   }
 
-  let { torrentId, fileId, exitPlaybackFullscreen }: Props = $props();
+  let { torrentId, fileId, exitPlaybackFullscreen, mobileSession }: Props = $props();
 
   const backend = useBackend();
   const grants = playbackGrants(backend);
@@ -73,6 +96,7 @@ SPDX-License-Identifier: MIT
   /** Whether the file is viewed, which every save keeps. */
   let viewed = false;
   let replaying = false;
+  let mobileSave: ReturnType<AndroidPlaybackSession["writer"]> | undefined;
   let writer = $state<number | null>(null);
   let suspended = $state(false);
   let saver: ProgressSaver | undefined;
@@ -93,8 +117,19 @@ SPDX-License-Identifier: MIT
         (!preservingOutgoingPlayback(watchVisit) &&
           (playerChoice.pending || playerChoice.options.external))),
   );
-  let held = $state(false);
-  let playbackRequested = $state(hasPlaybackIntent(watchVisit));
+  // Only an explicit Play may launch another app. Hold the built-in
+  // preload, media grant and writer until a one-time fallback is requested.
+  const preferExternal = android && defaultAndroidPlayer() === "external";
+  const explicit = hasPlaybackIntent(watchVisit);
+  // The browser preserves the current entry when the bridge reloads after
+  // service replacement. Remember only the fallback, never grant or replay.
+  let held = $state(preferExternal || (android && !explicit));
+  let externalAttempted = $state(
+    preferExternal && !explicit && window.history.state?.androidHandoff === true,
+  );
+  let startingMobile = $state(false);
+  let usingFallback = $state(false);
+  let playbackRequested = $state(explicit);
   const waitingForPlay = $derived(torrent?.retention === "temporary" && !playbackRequested);
   const waiting = $derived(held || waitingForPlay);
   const choiceKey = $derived(`watch:${watchPath(torrentId, fileId)}`);
@@ -110,7 +145,164 @@ SPDX-License-Identifier: MIT
       held = true;
   });
 
+  let resumePosition = $state<number>();
+  let opening: AbortController | undefined;
+  $effect(() => {
+    const profile = profileId;
+    const visit = location.visit;
+    const token = session.token;
+    return () => {
+      if (visit === watchVisit || profile !== profileId || token !== session.token)
+        opening?.abort();
+    };
+  });
+  let openingPlayer = $state(false);
+  let externalFailed = $state(false);
+  let handoffProgressFailed = $state(false);
+  $effect(() => {
+    if (!android) return;
+    return mobileSession.observe(() =>
+      untrack(() => {
+        if (openingPlayer) {
+          // The changed visibility epoch prevents dispatch. Wake the launch
+          // to release its preload without interrupting an intent already sent.
+          preload?.skip();
+          return;
+        }
+        playbackRequested = false;
+        // The bridge can detach before even the initial snapshot resolves.
+        // Ignore its result and reload only the held page on return.
+        loadGeneration++;
+        if (!torrent) retryAndroidLoad = true;
+        if (media && !held) {
+          // A profile may have advanced on another device. Only an anonymous
+          // watch has no authoritative snapshot to resume from.
+          const sample = sampleOf(media);
+          if (
+            !profileId &&
+            !profiles.failed &&
+            Number.isFinite(sample.position) &&
+            sample.position > 0 &&
+            sample.position < sample.duration
+          )
+            resumePosition = sample.position;
+          pausePlayback(media);
+        }
+        held = true;
+      }),
+    );
+  });
+
+  async function openAndroidPlayer() {
+    if (!file || openingPlayer || document.hidden) return;
+    const epoch = mobileSession.visibility;
+    const path = file.links.content;
+    const id = profileId;
+    const controller = new AbortController();
+    openingPlayer = true;
+    externalAttempted = true;
+    externalFailed = false;
+    handoffProgressFailed = false;
+    try {
+      // Play can come from a restored page without another load. Resolve
+      // a late password removal before capturing the launch credential.
+      await recheckPasswordRemoval(backend);
+      if (!mobileSession.current(epoch) || watchVisit !== location.visit || id !== profileId)
+        throw new Error();
+      opening = controller;
+      resumePosition = undefined;
+      const outgoing = handoff(false);
+      await outgoing.release;
+      const destination = id ? androidProgressPath(id, torrentId, fileId) : null;
+      if (
+        !(await mobileSession.settled(true, destination, () => {
+          handoffProgressFailed = true;
+        }))
+      ) {
+        suspended = true;
+        const token = session.token;
+        void mobileSession.recover((path) => recoverAndroidProgress(token, path));
+        throw new Error();
+      }
+      if (!mobileSession.current(epoch) || watchVisit !== location.visit || id !== profileId)
+        throw new Error();
+      window.history.replaceState({ ...window.history.state, androidHandoff: true }, "");
+      const token = session.token;
+      const active = () =>
+        !controller.signal.aborted &&
+        mobileSession.current(epoch) &&
+        watchVisit === location.visit &&
+        id === profileId &&
+        session.token === token;
+      const status = await androidForeground("status");
+      if (!active()) throw new Error();
+      if (!status.active && !(await androidForeground("start", undefined, token)).active)
+        throw new Error("Foreground service required");
+      if (!active()) throw new Error();
+      const incoming = new PlaybackPreload(backend, torrentId, fileId, undefined, true);
+      preload = incoming;
+      let dispatched = false;
+      try {
+        controller.signal.addEventListener("abort", () => incoming.skip(), { once: true });
+        await incoming.waiting;
+        if (!active()) throw new Error();
+        // A lost reply cannot tell us whether Android accepted the intent.
+        dispatched = true;
+        dispatched = await launchAndroidPlayer(path, token, controller.signal);
+        if (!dispatched) throw new Error("No external player");
+      } finally {
+        if (dispatched) incoming.destroy();
+        else mobileSession.release(incoming);
+        if (preload === incoming) preload = undefined;
+      }
+    } catch {
+      controller.abort();
+      externalFailed = true;
+    } finally {
+      opening = undefined;
+      openingPlayer = false;
+    }
+  }
+
   async function playBuiltIn() {
+    if (android) {
+      if (startingMobile || openingPlayer) return;
+      startingMobile = true;
+      handoffProgressFailed = false;
+      try {
+        externalFailed = false;
+        const epoch = mobileSession.visibility;
+        // A confirmed password removal changes the credential for this load.
+        try {
+          await recheckPasswordRemoval(backend);
+        } catch (failure) {
+          if (externalAttempted) externalFailed = true;
+          else error = failureMessage(failure);
+          return;
+        }
+        if (!mobileSession.current(epoch) || watchVisit !== location.visit) return;
+        const profile = profileId;
+        const token = session.token;
+        const current = () =>
+          mobileSession.current(epoch) && watchVisit === location.visit && token === session.token;
+        let loaded = await load(profile, true);
+        // Recovery may have selected a profile while the held page loaded.
+        // Retry once under that profile before releasing the player.
+        if (!loaded && current() && !profile && profileId) loaded = await load(profileId, true);
+        if (!current()) return;
+        if (error && externalAttempted && !missingTorrent && file) {
+          error = undefined;
+          externalFailed = true;
+          return;
+        }
+        if (!loaded) return;
+        usingFallback = externalAttempted;
+        held = false;
+      } finally {
+        startingMobile = false;
+      }
+      return;
+    }
     if (!playerChoice.supported || (!held && !blocked)) {
       await load(profileId, true);
       return;
@@ -136,7 +328,7 @@ SPDX-License-Identifier: MIT
 
   function handoff(resumeCurrentFile: boolean) {
     const sample = media && sampleOf(media);
-    if (sample) saver?.flush(sample, true, needsFinalSave(writer));
+    if (sample) saver?.flush(sample, true, android || needsFinalSave(writer));
     const outgoing = preload;
     const exit = exitPlaybackFullscreen(media);
     held = true;
@@ -179,7 +371,21 @@ SPDX-License-Identifier: MIT
   }
 
   let loadGeneration = 0;
-  async function load(profile: string | undefined, startingBuiltIn = false): Promise<void> {
+  let retryAndroidLoad = false;
+  $effect(() => {
+    if (!android) return;
+    const retry = () => {
+      if (document.hidden || !retryAndroidLoad || !profileReady || torrent) return;
+      void load(profileId);
+    };
+    document.addEventListener("visibilitychange", retry);
+    document.addEventListener("torrplay-android-ready", retry);
+    return () => {
+      document.removeEventListener("visibilitychange", retry);
+      document.removeEventListener("torrplay-android-ready", retry);
+    };
+  });
+  async function load(profile: string | undefined, startingBuiltIn = false): Promise<boolean> {
     const generation = ++loadGeneration;
     const currentLoad = () =>
       generation === loadGeneration && watchVisit === location.visit && profile === profileId;
@@ -200,28 +406,58 @@ SPDX-License-Identifier: MIT
           throw failure;
         }),
         backend.listFiles(torrentId),
-        profile && !desktop ? backend.listProgress(profile, torrentId) : [],
+        profile && !desktop && !android ? backend.listProgress(profile, torrentId) : [],
         grants.current(),
       ]);
-      if (read.unchanged || !currentLoad()) return;
+      if (read.unchanged || !currentLoad()) return false;
       const hasFile = listed.some((candidate) => candidate.id === fileId);
+      const external = preferExternal && !startingBuiltIn;
+      const needsWriter = !external && (startingBuiltIn || !held);
+      if (android && needsWriter && !startingBuiltIn) {
+        await recheckPasswordRemoval(backend);
+        if (!currentLoad()) return false;
+      }
+      const mobile =
+        android && needsWriter && profile && hasFile
+          ? await androidWatch(profile, torrentId, fileId, session.token)
+          : undefined;
       const resume =
         desktop && profile && hasFile
           ? await resumeBuiltIn(profile, torrentId, fileId, watchVisit)
           : undefined;
-      if (!currentLoad()) return;
+      if (!currentLoad()) return false;
+      retryAndroidLoad = false;
+      if (android && profile) resumePosition = undefined;
+      mobileSave = undefined;
+      if (mobile?.save && profile) {
+        const write = mobileSession.writer(
+          androidProgressPath(profile, torrentId, fileId),
+          mobile.save,
+          () => {
+            if (mobileSave === write) suspended = true;
+          },
+        );
+        mobileSave = write;
+      }
       writer = resume?.writer ?? null;
       // Late profile recovery cannot safely adopt a revision mid-watch.
-      suspended = resume?.writer === null || (playerChoice.supported && !profile);
+      suspended =
+        (android && needsWriter && (profiles.failed || (!!profile && !mobile?.save))) ||
+        resume?.writer === null ||
+        (playerChoice.supported && !profile);
       torrent = read.data;
       files = listed;
       grant = current;
-      progress = resume?.progress ?? stored.find((entry) => entry.file_id === fileId);
+      progress =
+        mobile?.progress ?? resume?.progress ?? stored.find((entry) => entry.file_id === fileId);
       viewed = progress?.viewed ?? false;
       if (!hasFile) error = t().player.fileNotFound;
       else if (startingBuiltIn) playbackRequested = true;
+      else if (external && playbackRequested && !externalAttempted) void openAndroidPlayer();
+      return hasFile;
     } catch (failure) {
       if (currentLoad()) error = failureMessage(failure);
+      return false;
     }
   }
 
@@ -241,6 +477,10 @@ SPDX-License-Identifier: MIT
   function save(sample: Sample, keepalive: boolean): void {
     const id = profileId;
     if (!id || error) return;
+    if (android) {
+      mobileSave?.(sample.position, sample.duration, keepalive);
+      return;
+    }
     if (playerChoice.supported) {
       if (!held && writer !== null)
         saveBuiltIn(torrentId, fileId, sample, watchVisit, writer, keepalive, replaying);
@@ -287,11 +527,11 @@ SPDX-License-Identifier: MIT
     if (!profileReady || !playerReady) return;
     const profile = profileId;
     untrack(() => {
-      if (!torrent) void load(profile);
+      if (!torrent && (!android || !document.hidden)) void load(profile);
     });
   });
 
-  const startAt = $derived(progress === null ? 0 : startPosition(progress));
+  const startAt = $derived(resumePosition ?? (progress === null ? 0 : startPosition(progress)));
   const startOffset = $derived(
     file ? resumeOffset(startAt, progress?.duration_seconds ?? 0, file.size_bytes) : undefined,
   );
@@ -307,14 +547,53 @@ SPDX-License-Identifier: MIT
     // Reading its progress must not start another one.
     const started = untrack(() => new PlaybackPreload(backend, torrentId, fileId, offset));
     preload = started;
-    return () => started.destroy();
+    return () => {
+      if (android) {
+        mobileSession.release(started);
+        if (preload === started) preload = undefined;
+      } else started.destroy();
+    };
   });
 
-  const url = $derived(
+  const rawUrl = $derived(
     !blocked && !waiting && !error && file && grant !== null && preload?.settled
       ? withGrant(file.links.content, grant)
       : undefined,
   );
+
+  let androidSource = $state<{ url: string; owner: string }>();
+  $effect(() => {
+    if (!android || !rawUrl || !file) return;
+    let closed = false;
+    let owned: string | undefined;
+    androidSource = undefined;
+    const owner = crypto.randomUUID();
+    const epoch = mobileSession.visibility;
+    void androidMedia(file.links.content, session.token, "video", owner).then(
+      (value) => {
+        if (closed || !mobileSession.current(epoch)) releaseMedia(value);
+        else {
+          owned = value;
+          androidSource = { url: value, owner };
+        }
+      },
+      (failure) => {
+        endAndroidWatch(owner);
+        if (closed || !mobileSession.current(epoch)) return;
+        if (usingFallback) {
+          held = true;
+          usingFallback = false;
+          externalFailed = true;
+        } else error = failureMessage(failure);
+      },
+    );
+    return () => {
+      closed = true;
+      endAndroidWatch(owner);
+      if (owned) releaseMedia(owned);
+    };
+  });
+  const url = $derived(android ? rawUrl && androidSource?.url : rawUrl);
 
   $effect(() => {
     const beginPlayback = backend.beginPlayback;
@@ -381,9 +660,18 @@ SPDX-License-Identifier: MIT
     const video = file;
     const held = grant;
     if (!media || !url || !video || !files || held === null) return;
+    const owner = androidSource?.owner;
     const shown = new Subtitles({
       files: subtitleFiles(video, files),
       urlOf: (subtitle) => withGrant(subtitle.links.content, held),
+      ...(android
+        ? {
+            readFile: async (subtitle: TorrentFile, signal: AbortSignal) => {
+              if (!owner) throw new Error("Player unavailable");
+              return readAndroidSubtitle(subtitle.links.content, session.token, owner, signal);
+            },
+          }
+        : {}),
       matroska: ["video/x-matroska", "video/webm"].includes(video.media_type) ? url : undefined,
       host: subtitleHost(media),
     });
@@ -416,7 +704,7 @@ SPDX-License-Identifier: MIT
 
   const subtitle = $derived(playbackSubtitle(torrent, file));
   const progressNotice = $derived(
-    !playerChoice.supported || !file
+    (!playerChoice.supported && !android) || !file
       ? undefined
       : suspended || playerChoice.suspendedWriter === writer || playerChoice.options?.saving_stopped
         ? t().playerChoice.progressStopped
@@ -427,7 +715,27 @@ SPDX-License-Identifier: MIT
 </script>
 
 {#snippet playerControls()}
-  {#if playerChoice.supported && file}
+  {#if android && file}
+    {#if openingPlayer}
+      <p role="status" class="text-meta text-hero-muted">{t().playerChoice.launching}</p>
+    {:else if waiting && !error}
+      {#if handoffProgressFailed}
+        <p role="alert" class="alert text-hero-muted">{t().playerChoice.progressUnconfirmed}</p>
+      {/if}
+      <button
+        type="button"
+        class="btn btn-hero max-w-full whitespace-normal"
+        disabled={startingMobile}
+        onclick={preferExternal && !externalAttempted ? openAndroidPlayer : playBuiltIn}
+      >
+        {externalAttempted && !usingFallback
+          ? t().playerChoice.playBuiltIn
+          : startAt
+            ? t().progress.resume
+            : t().common.play}
+      </button>
+    {/if}
+  {:else if playerChoice.supported && file}
     <div bind:this={playerControlsElement} class="flex min-w-0 flex-wrap items-center gap-2">
       <PlayerChooser
         appearance="player"
@@ -477,9 +785,12 @@ SPDX-License-Identifier: MIT
   {playerControls}
   {progressNotice}
   waitingForPlayer={waiting}
-  launchFailed={playerChoice.supported && !!file && playerChoice.failed}
+  launchFailed={(externalFailed && !handoffProgressFailed) ||
+    (playerChoice.supported && !!file && playerChoice.failed)}
   poster={torrent && posterUrl(torrent, grant)}
-  preloading={!waiting && !blocked && preload && !preload.settled ? preload : undefined}
+  preloading={(!waiting || openingPlayer) && !blocked && preload && !preload.settled
+    ? preload
+    : undefined}
   onskippreload={() => preload?.skip()}
   {error}
   library={error || torrent?.retention !== "temporary"
@@ -496,7 +807,11 @@ SPDX-License-Identifier: MIT
   }}
   onplayed={(sample) => saver?.played(sample)}
   onflush={(sample, closing, hidden) =>
-    saver?.flush(sample, closing || (!!hidden && !playerChoice.supported), needsFinalSave(writer))}
+    saver?.flush(
+      sample,
+      closing || (!!hidden && !playerChoice.supported),
+      android || needsFinalSave(writer),
+    )}
   tracks={audio?.tracks.map(trackLabel) ?? []}
   track={audio?.selected ?? 0}
   trackFailed={audio?.failed ?? false}
@@ -509,6 +824,7 @@ SPDX-License-Identifier: MIT
   subtitlesFailed={subtitles?.failed ?? false}
   onsubtitles={(index) => subtitles?.select(subtitles.tracks[index]?.id ?? null)}
   onmedia={(element) => (media = element)}
+  onautonext={preferExternal ? navigate : navigatePlayback}
   onwatchepisode={navigatePlayback}
   onplaynext={(href) => {
     if (!explicitPlayback(href, undefined, () => handoff(false))) navigatePlayback(href);

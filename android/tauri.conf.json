@@ -1,0 +1,14 @@
+{
+  "productName": "TorrPlay",
+  "version": "0.1.0",
+  "identifier": "org.torrplay.android",
+  "build": { "frontendDist": "../client/dist" },
+  "app": {
+    "windows": [{ "label": "main", "useHttpsScheme": true }],
+    "security": { "csp": "default-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; img-src 'self' blob: data:; connect-src 'self' http://127.0.0.1:*; media-src 'self' blob: http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:" }
+  },
+  "bundle": {
+    "icon": ["../desktop/icons/icon.png"],
+    "android": { "minSdkVersion": 30 }
+  }
+}

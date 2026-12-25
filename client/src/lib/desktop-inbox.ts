@@ -5,6 +5,7 @@
 import { untrack } from "svelte";
 
 import { add, onAddPage } from "./addition.svelte";
+import { androidImport } from "./android";
 import type { Locale } from "./i18n/index.svelte";
 import { parseMagnet } from "./magnet";
 
@@ -20,6 +21,7 @@ type DesktopItem =
        * does not read: only the add page shows it, to say it cannot be added. */
       torrent?: boolean;
     }
+  | { kind: "androidFile"; handle: string }
   | { kind: "magnet"; uri: string };
 
 declare global {
@@ -52,6 +54,8 @@ function openInbox(): void {
   if (item?.kind === "file") {
     if (item.torrent === false && !onAddPage()) return;
     add({ kind: "file", file: fileOf(item.name, item.contents) });
+  } else if (item?.kind === "androidFile") {
+    add({ kind: "file", file: androidImport(item.handle) });
   } else if (item?.kind === "magnet") {
     const magnet = parseMagnet(item.uri);
     if (magnet) add({ kind: "magnet", magnet });

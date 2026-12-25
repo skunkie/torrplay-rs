@@ -41,6 +41,7 @@ export class PlaybackPreload {
   #closed = false;
   #starting: Promise<void>;
   #cancelled: Promise<void> | undefined;
+  #uncertainUntil = 0;
   #bounded: boolean;
   #deadline: ReturnType<typeof setTimeout> | undefined;
   #resolveWait!: () => void;
@@ -86,6 +87,7 @@ export class PlaybackPreload {
     this.#closed = true;
     this.#stopPolling?.();
     await this.#starting;
+    if (performance.now() < this.#uncertainUntil) throw new Error("Preload creation unconfirmed");
     await this.#cancel();
   }
 
@@ -94,7 +96,11 @@ export class PlaybackPreload {
     this.#cancelled ??= this.#backend
       .deletePreload(this.#torrentId, this.#fileId, this.current.id)
       .catch((error: unknown) => {
-        if (!(error instanceof ApiError && error.status === 404)) throw error;
+        if (error instanceof ApiError && error.status === 404) return;
+        // Share concurrent requests, but let a later handoff retry a failed
+        // deletion with the original preload ID after reattachment.
+        this.#cancelled = undefined;
+        throw error;
       });
     return this.#cancelled;
   }
@@ -103,7 +109,22 @@ export class PlaybackPreload {
     try {
       const position = typeof offset === "object" ? await offset : offset;
       if (this.#closed) return;
-      const created = await this.#backend.createPreload(this.#torrentId, this.#fileId, position);
+      let created: Preload;
+      try {
+        created = await this.#backend.createPreload(this.#torrentId, this.#fileId, position);
+      } catch (error) {
+        // A lost response can hide a committed preload with no ID to delete.
+        // A definitive client error means the server declined the operation.
+        if (!(
+          error instanceof ApiError &&
+          error.status >= 400 &&
+          error.status < 500 &&
+          error.status !== 408
+        ))
+          this.#uncertainUntil = performance.now() + PRELOAD_SECONDS * 1000;
+        this.#settle();
+        return;
+      }
       this.current = created;
       if (this.#closed) {
         this.destroy();

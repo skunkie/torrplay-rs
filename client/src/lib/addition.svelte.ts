@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+import { android, discardImport, pickAndroidTorrent } from "./android";
 import { type Magnet, parseMagnet } from "./magnet";
 import { leaveFor, location, navigate } from "./navigation.svelte";
 import { addPath, match, pagePath } from "./routes";
@@ -16,6 +17,9 @@ export const addition = $state<{ source: AdditionSource | undefined }>({ source:
 /** Opens the add page with `source`, if the page shown lets it. */
 export function add(source: AdditionSource): void {
   leaveFor(addPath, () => {
+    const prior = addition.source;
+    if (prior?.kind === "file" && (source.kind !== "file" || prior.file !== source.file))
+      discardImport(prior.file);
     addition.source = source;
     navigate(addPath);
   });
@@ -27,6 +31,7 @@ export function onAddPage(): boolean {
 }
 
 export function clearAddition(): void {
+  if (addition.source?.kind === "file") discardImport(addition.source.file);
   addition.source = undefined;
 }
 
@@ -47,7 +52,10 @@ export function addFromTransfer(transfer: DataTransfer): boolean {
   const files = Array.from(transfer.files);
   const file = onAddPage() ? files[0] : files.find(mayBeTorrentFile);
   if (file) {
-    add({ kind: "file", file });
+    // DataTransfer supplies no content URI. Let Android grant access to
+    // the selected document without reading the file into the WebView.
+    if (android) void pickAndroidTorrent().catch(() => navigate(addPath));
+    else add({ kind: "file", file });
     return true;
   }
   const magnet = parseMagnet(transfer.getData("text/plain"));

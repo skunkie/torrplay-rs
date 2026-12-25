@@ -4,6 +4,7 @@
 
 import createClient, { type Middleware } from "openapi-fetch";
 
+import { android, androidFetch } from "../android";
 import type { components, paths } from "./schema";
 
 export type Schemas = components["schemas"];
@@ -49,7 +50,8 @@ export interface HttpOptions {
  * reporting a refused credential. */
 export function createHttp(options: HttpOptions) {
   const client = createClient<paths>({
-    baseUrl: options.baseUrl ?? "",
+    baseUrl: options.baseUrl ?? (android ? window.location.origin : ""),
+    ...(android ? { fetch: androidFetch } : {}),
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });
   const credentials: Middleware = {

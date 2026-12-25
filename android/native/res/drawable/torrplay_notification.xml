@@ -1,0 +1,19 @@
+<!-- SPDX-FileCopyrightText: 2026 TorrPlay
+     SPDX-License-Identifier: MIT -->
+<!-- Keep the launcher’s monochrome T at 19.5 dp on a 24 dp notification canvas. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="96" android:viewportHeight="96">
+    <group android:translateX="9" android:translateY="9">
+        <path android:fillColor="@android:color/white"
+            android:pathData="M5,0h12a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-12a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z" />
+        <path android:fillColor="@android:color/white"
+            android:pathData="M33,0h12a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-12a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z" />
+        <path android:fillColor="@android:color/white"
+            android:pathData="M61,0h12a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-12a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z" />
+        <path android:fillColor="@android:color/white"
+            android:pathData="M33,28h12a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-12a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z" />
+        <path android:fillColor="@android:color/white"
+            android:pathData="M33,56h12a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-12a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z" />
+    </group>
+</vector>

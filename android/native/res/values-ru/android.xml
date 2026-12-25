@@ -1,0 +1,28 @@
+<!-- SPDX-FileCopyrightText: 2026 TorrPlay
+     SPDX-License-Identifier: MIT -->
+<resources>
+    <string name="metered">Использовать сеть с лимитом трафика? TorrPlay загружает данные и обменивается сообщениями с пирами, но не раздаёт части файлов. Разрешение действует до смены сети или отключения от неё.</string>
+    <string name="open_item">Открыть торрент в TorrPlay? При загрузке по magnet-ссылке TorrPlay может подключиться к пирам.</string>
+    <string name="reopen_import">Чтобы продолжить, снова откройте торрент-файл или magnet-ссылку.</string>
+    <string name="invalid_item">Не удалось прочитать торрент-файл.</string>
+    <string name="bridge_error">Чтобы пользоваться TorrPlay, обновите Android System WebView.</string>
+    <string name="startup_error">Не удалось запустить TorrPlay. Повторить попытку?</string>
+    <string name="reset_password">Удалить пароль TorrPlay и отозвать все токены?</string>
+    <string name="screen_lock">Чтобы задать пароль, настройте блокировку экрана. Любой, кто может разблокировать устройство, сможет удалить пароль TorrPlay.</string>
+    <string name="save_failed">Не удалось сохранить прогресс просмотра.</string>
+    <string name="restored">Данные восстановлены.</string>
+    <string name="restore_uncertain">Возможно, данные уже восстановлены. После перезапуска TorrPlay проверьте библиотеку.</string>
+    <string name="replace">Заменить библиотеку, профили и настройки? Файлы торрентов, которых нет в копии или которые будут восстановлены в памяти, могут быть удалены. В копии нет загруженных файлов.</string>
+    <string name="private_zip">Храните архив в месте с ограниченным доступом. В нём могут быть пароли и токены доступа к трекерам.</string>
+    <string name="partial_zip">Возможно, остался неполный архив. Удалите его перед повторной попыткой.</string>
+    <string name="transfer_channel">Передача данных</string>
+    <string name="foreground_service">Служба TorrPlay работает</string>
+    <string name="disable_foreground">Выключить службу</string>
+    <string name="transfer_rates">Загрузки: %1$d · ↓ %2$s/с · ↑ %3$s/с</string>
+    <string name="session_timeout">Система остановила передачу данных. Время работы в фоне истекло.</string>
+    <string name="blocked_archive">Перед работой с резервными копиями выключите службу TorrPlay.</string>
+    <string name="transfer_failed">TorrPlay остановил передачу данных. Откройте приложение заново и повторите попытку.</string>
+    <string name="network_stop">Сеть изменилась. Передача данных остановлена.</string>
+    <string name="stopping_transfers">Останавливаем передачу данных…</string>
+    <string name="blocked_recovery">Чтобы удалить пароль, выключите службу TorrPlay и дождитесь окончания резервного копирования или восстановления.</string>
+</resources>
