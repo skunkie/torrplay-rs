@@ -726,6 +726,9 @@ SPDX-License-Identifier: MIT
     />
   {:else}
     {@render topBar()}
+    {#if libraryError}
+      <p role="alert" class="mx-auto alert bg-surface">{libraryError}</p>
+    {/if}
     {#if android && waitingForPlayer}
       <div class="m-auto flex flex-col items-center gap-4 p-4">
         {@render playerControls?.()}

@@ -9,13 +9,19 @@ interface WriterSaves {
   latest?: Promise<boolean>;
   pending: number;
   rejected: boolean;
+  needsFinal: boolean;
 }
 
 /** One owner for the app, including trips through the library. Native saves
  * and preload deletion can outlive the entire watch route. */
 export class AndroidPlaybackSession {
   #pending = new Set<Promise<void>>();
-  #unconfirmed = new Map<string, { rejected: boolean; recovering: boolean; outgoing: boolean }>();
+  // Native owns durable receipts. Keep only the outgoing file for prompt
+  // recovery. If another file displaces it, consult native on later launches.
+  #unconfirmed: { path: string; outgoing: boolean } | undefined;
+  #checkDestination = false;
+  #warning = false;
+  #recovering = false;
   #writers = new Map<string, WriterSaves>();
   #releases = new Map<PlaybackPreload, number>();
   #visibility = 0;
@@ -49,19 +55,23 @@ export class AndroidPlaybackSession {
       duration: number,
       final: boolean,
       journalOnly?: boolean,
+      replay?: boolean,
     ) => Promise<boolean>,
     suspend: () => void,
   ) {
     this.#writers.delete(path);
-    this.#unconfirmed.delete(path);
-    const writer: WriterSaves = { pending: 0, rejected: false };
+    if (this.#unconfirmed?.path === path) this.#unconfirmed = undefined;
+    const writer: WriterSaves = { pending: 0, rejected: false, needsFinal: false };
     let state: "active" | "journal" | "unknown" | "stopped" = "active";
-    return (position: number, duration: number, final: boolean) => {
+    const write = (position: number, duration: number, final: boolean, replay = false) => {
+      // A skipped periodic sample while suspended still needs journaling on close.
+      writer.needsFinal = !final && state !== "stopped";
       if (state === "stopped" || (state !== "active" && !final)) return;
       // A missing receipt may mean native never suspended this writer.
       // Keep accepting final samples without restarting remote writes.
-      const work =
-        state === "unknown"
+      const work = replay
+        ? save(position, duration, final, state === "unknown", true)
+        : state === "unknown"
           ? save(position, duration, true, true)
           : save(position, duration, final);
       this.#track(writer, work, path, (reason) => {
@@ -69,6 +79,7 @@ export class AndroidPlaybackSession {
         suspend();
       });
     };
+    return Object.assign(write, { needsFinalSave: () => writer.needsFinal && state !== "stopped" });
   }
 
   // A failed DELETE may have reached the server. Keep the original ID for
@@ -120,15 +131,30 @@ export class AndroidPlaybackSession {
       // Rejection ends the writer, including any newer sample already
       // queued behind this PUT. A new snapshot has its own writer.
       if (!current() || (!rejected && writer.latest !== work)) return;
+      // A lost final receipt still needs a journal-only retry on close.
+      if (!journaled && !rejected) writer.needsFinal = true;
       writer.rejected = rejected;
-      this.#unconfirmed.set(path, { rejected, recovering: false, outgoing: true });
+      if (rejected) {
+        this.#warning = true;
+        if (this.#unconfirmed?.path === path) this.#unconfirmed = undefined;
+      } else {
+        const previous = this.#unconfirmed;
+        if (previous && previous.path !== path) {
+          this.#warning ||= previous.outgoing;
+          this.#checkDestination = true;
+        }
+        this.#unconfirmed = { path, outgoing: true };
+      }
       suspend(rejected ? "stopped" : journaled ? "journal" : "unknown");
     };
     const pending = work
       .then(
         (confirmed) => {
           if (!confirmed) failed(true);
-          else if (current() && writer.latest === work) this.#unconfirmed.delete(path);
+          else if (current() && writer.latest === work) {
+            writer.needsFinal = false;
+            if (this.#unconfirmed?.path === path) this.#unconfirmed = undefined;
+          }
         },
         (error: unknown) => failed(false, error instanceof CheckpointRejected),
       )
@@ -143,38 +169,44 @@ export class AndroidPlaybackSession {
   // Cancel this launch. Only an explicit later launch may use the result.
   // A rejected journal write has no receipt to recover this way.
   async recover(replay: (path: string) => Promise<boolean>) {
-    for (const [path, entry] of this.#unconfirmed) {
-      if (entry.rejected || entry.recovering) continue;
-      entry.recovering = true;
-      try {
-        if ((await replay(path)) && this.#unconfirmed.get(path) === entry)
-          this.#unconfirmed.delete(path);
-      } finally {
-        entry.recovering = false;
-      }
+    const entry = this.#unconfirmed;
+    if (!entry || this.#recovering) return;
+    this.#recovering = true;
+    try {
+      if ((await replay(entry.path)) && this.#unconfirmed === entry) this.#unconfirmed = undefined;
+    } finally {
+      this.#recovering = false;
     }
   }
 
-  async settled(handoff = false, destination?: string | null, onProgressBlocked?: () => void) {
+  async settled(
+    handoff = false,
+    destination?: string | null,
+    onProgressBlocked?: () => void,
+    verify?: (path: string) => Promise<boolean>,
+  ) {
     while (this.#pending.size) await Promise.all(this.#pending);
     this.#expireReleases();
     if (handoff && this.#releases.size) {
       for (const preload of this.#releases.keys()) this.release(preload);
       while (this.#pending.size) await Promise.all(this.#pending);
     }
-    let ready = this.#releases.size === 0;
-    for (const [path, entry] of this.#unconfirmed) {
-      if (!handoff || entry.outgoing || destination === undefined || path === destination) {
-        onProgressBlocked?.();
-        ready = false;
-      }
-      if (!handoff) continue;
-      // A rejected write cancels this handoff. There is no receipt to
-      // wait on forever, especially after the original profile is deleted.
-      // Native snapshots still resolve any lost reply before issuing a writer.
-      if (entry.rejected) this.#unconfirmed.delete(path);
-      else entry.outgoing = false;
+    const entry = this.#unconfirmed;
+    const blocked =
+      this.#warning ||
+      (entry &&
+        (!handoff || entry.outgoing || destination === undefined || entry.path === destination));
+    if (handoff) {
+      this.#warning = false;
+      if (entry) entry.outgoing = false;
     }
-    return ready;
+    if (
+      blocked ||
+      (handoff && destination && this.#checkDestination && !(await verify?.(destination)))
+    ) {
+      onProgressBlocked?.();
+      return false;
+    }
+    return this.#releases.size === 0;
   }
 }

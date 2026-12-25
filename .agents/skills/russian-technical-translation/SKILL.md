@@ -151,6 +151,7 @@ English message.
 | Installed player | Установленный плеер | An application chosen with the system picker |
 | External player | Внешний плеер | Android playback in another app |
 | Stopping transfers | Останавливаем передачу данных… | Pending service shutdown |
+| Streaming (notification) | Воспроизведение | Distinct torrents with active or idle playback readers in the Android notification |
 | Progress saving suspended | Прогресс просмотра пока не сохраняется | Playback without a checkpoint writer |
 | Play in the built-in player | Открыть во встроенном плеере | One-time fallback after Android handoff |
 | Partial ZIP file | Неполный архив | A document provider could not remove an unfinished backup. |
@@ -200,6 +201,7 @@ English message.
 | Peer / seed | Пир / сид | Standard BitTorrent usage |
 | DHT, DLNA | DHT, DLNA | Stay in Latin letters, as does a command-line option such as `--no-dht` or `--log-level` |
 | Background download | Фоновая загрузка | |
+| Background operation | Работа в фоне | Android settings for the foreground service and idle downloads. |
 | Download to disk when idle | Загружать на диск во время простоя | Saved Android setting, separate from the current session. |
 | Keep foreground service on | Оставлять службу TorrPlay включённой | Android foreground service with a notification. |
 | Addon (Stremio) | Аддон | `Stremio` stays in Latin letters, as do `MCP`, `localhost`, and a local address |

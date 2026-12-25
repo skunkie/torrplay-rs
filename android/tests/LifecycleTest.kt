@@ -9,6 +9,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
@@ -34,6 +35,32 @@ private fun pickerReturnRestartsBoundService() {
     started = false
     check(enter(bound))
     check(started && bindings == 1)
+}
+
+private fun failedInitialPolicyOffersRetryAfterStop() {
+    val lifecycle = LifecycleCoordinator()
+    lifecycle.attach()
+    check(lifecycle.policy(true, false) == LifecycleCoordinator.Policy.LIBRARY)
+    lifecycle.fence(1L, library = true)
+    lifecycle.interrupt(offerRetry = true)
+    lifecycle.endSession()
+    lifecycle.invalidate()
+    var retries = 0
+
+    fun stopped() = lifecycle.backendStopped(false, {}, {}, {}) { retries++ }
+    stopped()
+    check(retries == 1)
+    stopped()
+    check(retries == 1)
+    lifecycle.interrupt(offerRetry = true)
+    lifecycle.detach()
+    lifecycle.attach()
+    stopped()
+    check(retries == 1)
+    lifecycle.detach()
+    lifecycle.interrupt(offerRetry = true)
+    stopped()
+    check(retries == 1)
 }
 
 private fun blockedMeteredStartup() {
@@ -1211,21 +1238,22 @@ private fun recreatedArchivePicker() {
 }
 
 private fun clearsRatesAfterLastStream() {
-    val idle = JSONObject().put("count", 0)
-    val streaming = JSONObject().put("count", 0).put("down", 42)
+    val idle = JSONObject().put("streaming_torrents", 0)
+    val streaming = JSONObject().put("streaming_torrents", 1).put("down", 42)
+    val cached = JSONObject().put("streaming_torrents", 1)
     val display = TransferDisplay()
     val shown = mutableListOf<JSONObject?>()
-    for (stats in listOf(idle, streaming, idle, idle)) {
+    for (stats in listOf(idle, cached, streaming, cached, idle, idle)) {
         display.update(stats, allowed = true) { shown.add(it) }
     }
-    check(shown == listOf(idle, streaming, idle))
+    check(shown == listOf(idle, cached, streaming, cached, idle))
 }
 
 private fun restoresRatesAfterNetworkBlock() {
     val display = TransferDisplay()
     val shown = mutableListOf<JSONObject?>()
-    val downloading = JSONObject().put("count", 1).put("down", 42)
-    val idle = JSONObject().put("count", 1).put("down", 0)
+    val downloading = JSONObject().put("streaming_torrents", 0).put("down", 42)
+    val idle = JSONObject().put("streaming_torrents", 0).put("down", 0)
     display.update(downloading, allowed = true) { shown.add(it) }
     display.update(downloading, allowed = false) { shown.add(it) }
     display.update(idle, allowed = false) { shown.add(it) }
@@ -1269,9 +1297,20 @@ private fun importSurvivesLockedWebViewPolls() {
     check(delivery.takeInbox(true) == null)
 }
 
+private fun localizedTransfers() {
+    val units = arrayOf("Б", "КиБ", "МиБ", "ГиБ", "ТиБ")
+    val locale = Locale.forLanguageTag("ru")
+    check(transferSize(1000, locale, units).endsWith("\u00a0Б"))
+    check(transferSize(1024, locale, units) == "1\u00a0КиБ")
+    check(transferSize(1310720, locale, units) == "1,3\u00a0МиБ")
+    check(transferSize(1536, Locale.US, arrayOf("B", "KiB")) == "1.5\u00a0KiB")
+}
+
 fun main() {
+    localizedTransfers()
     importSurvivesLockedWebViewPolls()
     pickerReturnRestartsBoundService()
+    failedInitialPolicyOffersRetryAfterStop()
     blockedMeteredStartup()
     failedLaunchRevokesOnlyItsOwnGrant()
     clearsRatesAfterLastStream()

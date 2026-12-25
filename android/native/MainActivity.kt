@@ -76,6 +76,15 @@ class MainActivity : TauriActivity(), ServiceConnection {
     private var openDialog: AlertDialog? = null
     private var confirmation: String? = null
     private var confirmUntil = 0L
+    private var pendingPlayer: String? = null
+    private var afterPermission: (() -> Unit)? = null
+    private val notification =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            val proceed = afterPermission
+            afterPermission = null
+            // Denial still permits playback with the in-app Stop control.
+            proceed?.invoke()
+        }
     private var web: WebView? = null
     private var service: BackendService? = null
     private var bound = false
@@ -91,6 +100,7 @@ class MainActivity : TauriActivity(), ServiceConnection {
     private var attached = false
     private val meteredPrompt = MeteredPrompt<Network>()
     private val archivePrompt = ActivityPrompt()
+    private val foregroundPrompt = ActivityPrompt()
     private var attachment = 0L
     private var lateWriter: BackendService? = null
     private var lateWindow = FinalSampleWindow()
@@ -462,6 +472,7 @@ class MainActivity : TauriActivity(), ServiceConnection {
     private fun dismissPrompts() {
         meteredPrompt.clear()
         archivePrompt.clear()
+        foregroundPrompt.clear()
     }
 
     override fun onServiceDisconnected(name: ComponentName) {
@@ -491,6 +502,8 @@ class MainActivity : TauriActivity(), ServiceConnection {
         prompt?.cancel()
         prompt = null
         confirmation = null
+        pendingPlayer = null
+        afterPermission = null
         archivePicker.detach()?.let { service?.selected(it, null) }
         val backend = service
         if (wasAttached || immediate || (backend?.foregroundId == null)) {
@@ -524,6 +537,29 @@ class MainActivity : TauriActivity(), ServiceConnection {
         io.shutdownNow()
         web = null
         super.onDestroy()
+    }
+
+    private fun requestNotifications(proceed: () -> Unit) {
+        fun continueWithNotice() {
+            if (getSystemService(android.app.NotificationManager::class.java)?.areNotificationsEnabled() != true) {
+                Toast.makeText(this,R.string.notices_off,Toast.LENGTH_LONG).show()
+            }
+            proceed()
+        }
+        val prefs = getSharedPreferences("notification", 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !prefs.getBoolean("asked", false) &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            prefs.edit().putBoolean("asked", true).apply()
+            afterPermission = ::continueWithNotice
+            runCatching { notification.launch(android.Manifest.permission.POST_NOTIFICATIONS) }.onFailure {
+                afterPermission = null
+                continueWithNotice()
+            }
+        } else {
+            continueWithNotice()
+        }
     }
 
     private fun deferredWriter(
@@ -609,11 +645,25 @@ class MainActivity : TauriActivity(), ServiceConnection {
                 backend.generation == generation && attachment == epoch && backend.networkAllowed()
 
         fun start(tries: Int) {
+            // Local controls must work while the service is blocked or replacing
+            // the backend. A stale Stop can only address its original session.
+            if (action == "foreground" && request.optString("command") in listOf("status","stop")) {
+                if (request.optString("command") == "stop") backend.disableForeground(request.optString("session"))
+                reply(
+                    JSONObject()
+                        .put("status", 200)
+                        .put("session", backend.foregroundSetting)
+                        .put("active", backend.foregroundId != null),
+                )
+                return
+            }
             if (request.revokesToken() && request.optJSONObject("headers")?.optString("x-torrplay-sign-out") == "1") {
+                pendingPlayer = null
                 backend.signingOut(request.getJSONObject("headers").optString("authorization"))
             }
             if (action == "signOut") {
                 val credential = request.optJSONObject("headers")?.optString("authorization").orEmpty()
+                pendingPlayer = null
                 backend.signingOut(credential)
                 showFallback.run()
                 return status(204)
@@ -646,6 +696,12 @@ class MainActivity : TauriActivity(), ServiceConnection {
         }
 
         private fun execute() {
+            // Releasing a local reservation needs no peer access.
+            if (action == "cancelExternal") {
+                val ticket = request.optString("request")
+                if (pendingPlayer == ticket) pendingPlayer = null
+                return status(204)
+            }
             when (action) {
                 "pickTorrent" -> {
                     pickTorrent()
@@ -655,6 +711,20 @@ class MainActivity : TauriActivity(), ServiceConnection {
                     val ready = request.optBoolean("settings")
                     settingsStatus(backend, ready)
                     reply(JSONObject().put("item", delivery.takeInbox(ready)).put("status", 200))
+                }
+
+                "foreground" -> {
+                    foreground()
+                }
+
+                "external" -> {
+                    val ticket = request.getString("request")
+                    pendingPlayer = ticket
+                    val valid = { current() && pendingPlayer == ticket }
+                    backend.launchExternal(request, valid, { startActivity(it) }) { ok ->
+                        if (pendingPlayer == ticket) pendingPlayer = null
+                        status(if (ok) 204 else 503)
+                    }
                 }
 
                 "backup" -> {
@@ -694,6 +764,75 @@ class MainActivity : TauriActivity(), ServiceConnection {
             }.onSuccess { status(204) }.onFailure {
                 delivery.ticket = null
                 status(503)
+            }
+        }
+
+        private fun foreground() {
+            when (request.optString("command")) {
+                "resume" -> {
+                    settingsStatus(backend, true)
+                    backend.enableForeground(request, ::current, reply = reply)
+                }
+
+                "start" -> {
+                    if (afterPermission != null || pendingPlayer != null || foregroundPrompt.active) return status(409)
+                    val expires = SystemClock.elapsedRealtime() + PROMPT_TIMEOUT_MS
+                    lateinit var dialog: AlertDialog
+                    val timeout = Runnable { foregroundPrompt.clear() }
+                    val accept =
+                        foregroundPrompt.begin({ SystemClock.elapsedRealtime() < expires }) {
+                            main.removeCallbacks(timeout)
+                            dialog.dismiss()
+                            status(499)
+                        }
+                    dialog =
+                        AlertDialog
+                            .Builder(this@MainActivity)
+                            .setMessage(R.string.confirm_foreground)
+                            .setCancelable(false)
+                            .setNegativeButton(android.R.string.cancel) { _, _ ->
+                                if (!accept()) return@setNegativeButton
+                                main.removeCallbacks(timeout)
+                                status(499)
+                            }.setPositiveButton(android.R.string.ok) { _, _ ->
+                                if (!accept()) return@setPositiveButton
+                                main.removeCallbacks(timeout)
+                                if (!current() || afterPermission != null || pendingPlayer != null) {
+                                    status(409)
+                                } else {
+                                    startAfterConfirmation()
+                                }
+                            }.show()
+                    main.postDelayed(timeout, PROMPT_TIMEOUT_MS)
+                }
+
+                else -> {
+                    status(400)
+                }
+            }
+        }
+
+        // The system permission dialog and promotion have a fresh budget.
+        // Keep ownership until the service answers so detach can settle the
+        // bridge call even when Android never delivers the permission result.
+        private fun startAfterConfirmation() {
+            val expires = SystemClock.elapsedRealtime() + PROMPT_TIMEOUT_MS
+            val timeout = Runnable { foregroundPrompt.clear() }
+            val start =
+                ForegroundStart(backend.lifecycle, foregroundPrompt) {
+                    afterPermission = null
+                    main.removeCallbacks(timeout)
+                    status(499)
+                }
+            main.postDelayed(timeout, PROMPT_TIMEOUT_MS)
+            requestNotifications {
+                val valid = { current() && SystemClock.elapsedRealtime() < expires }
+                backend.enableForeground(request, valid, start) { result ->
+                    if (start.finish()) {
+                        main.removeCallbacks(timeout)
+                        reply(result)
+                    }
+                }
             }
         }
 

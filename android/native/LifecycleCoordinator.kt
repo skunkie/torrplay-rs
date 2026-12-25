@@ -49,7 +49,11 @@ internal class LifecycleCoordinator {
         recover: () -> Unit,
         restart: () -> Unit,
         release: () -> Unit,
+        retry: () -> Unit = {},
     ) {
+        val notify = retryAfterStop
+        retryAfterStop = false
+        if (notify) retry()
         when {
             recovering -> recover()
             wanted -> restart()
@@ -81,12 +85,16 @@ internal class LifecycleCoordinator {
         visible = true
     }
 
+    private var retryAfterStop = false
+
     fun detach() {
+        retryAfterStop = false
         visible = false
         pending = null
     }
 
-    fun interrupt() {
+    fun interrupt(offerRetry: Boolean = false) {
+        if (offerRetry && visible) retryAfterStop = true
         pending = null
         resumeBlocked = true
     }

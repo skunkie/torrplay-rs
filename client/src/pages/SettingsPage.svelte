@@ -4,6 +4,7 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
+  import { android } from "../lib/android";
   import { ApiError } from "../lib/api/http";
   import { memberErrors, type Settings } from "../lib/backend";
   import { useBackend } from "../lib/context";
@@ -19,6 +20,7 @@ SPDX-License-Identifier: MIT
     type SettingsDraft,
     type SettingSection,
   } from "../lib/settings";
+  import AndroidForeground from "./AndroidForeground.svelte";
   import SettingsView from "./SettingsView.svelte";
 
   interface Props {
@@ -169,4 +171,8 @@ SPDX-License-Identifier: MIT
     saveError = undefined;
     stale = false;
   }}
-/>
+>
+  {#snippet foreground()}
+    {#if android}<AndroidForeground />{/if}
+  {/snippet}
+</SettingsView>

@@ -23,6 +23,7 @@ SPDX-License-Identifier: MIT
     onAndroidPasswordRemoved,
     pollInbox,
     recoverAndroidProgress,
+    resumeAndroidForeground,
   } from "./lib/android";
   import { createHttp } from "./lib/api/http";
   import { startArrowNavigation } from "./lib/arrows";
@@ -149,6 +150,7 @@ SPDX-License-Identifier: MIT
   $effect(() => {
     if (android && profiles.people !== undefined) {
       recoverAndroidProgress(session.token);
+      return resumeAndroidForeground(session.token);
     }
   });
   $effect(() => {

@@ -257,7 +257,7 @@ Preserve manual pauses, failures, and the separate temporary torrent
 The memory idle timeout does not suspend disk downloads.
 When the activity leaves the foreground, allow only work needed for the
 authorized streams or the opt-in disk downloads defined by
-ADR 23. Enforce this limit at runtime without
+[ADR 23](0023-android-background-engine.md). Enforce this limit at runtime without
 changing saved torrent settings or discarding disk resume data. On return,
 recheck network consent before resuming eligible work. Verify that this
 restriction holds even between range requests and during engine startup.
@@ -462,7 +462,7 @@ must never install a writer for that read-only watch.
 
 ### External playback
 
-Require the user-controlled foreground service.
+Require the user-controlled [foreground service](0023-android-background-engine.md).
 When it is off, offer the same opt-in as Settings before preloading.
 A launch never silently changes the preference. Starting another player,
 returning to TorrPlay and closing the player leave the switch unchanged.

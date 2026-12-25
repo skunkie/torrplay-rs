@@ -209,6 +209,8 @@ async fn idle_reader_limits_release_the_oldest_in_their_scope() -> anyhow::Resul
         )
         .await?;
 
+    let playback = engine.playback().expect("a started engine");
+    assert_eq!(playback.streaming_torrents()?, 0);
     // Readers that end before reading anything become idle all the same.
     let mut first = Vec::new();
     for start in [0, 100_000, 200_000] {
@@ -218,7 +220,9 @@ async fn idle_reader_limits_release_the_oldest_in_their_scope() -> anyhow::Resul
                 .await?,
         );
     }
+    assert_eq!(playback.streaming_torrents()?, 1);
     drop(first);
+    assert_eq!(playback.streaming_torrents()?, 1);
     assert_eq!(
         (stats(engine).idle_readers, stats(engine).readers),
         (2, 2),
@@ -232,7 +236,9 @@ async fn idle_reader_limits_release_the_oldest_in_their_scope() -> anyhow::Resul
             .open_reader(&id(2), FileIndex(2), range(0, 1))
             .await?,
     ];
+    assert_eq!(playback.streaming_torrents()?, 2);
     drop(second);
+    assert_eq!(playback.streaming_torrents()?, 2);
     assert_eq!(
         (stats(engine).idle_readers, stats(engine).readers),
         (3, 3),
@@ -247,6 +253,13 @@ async fn idle_reader_limits_release_the_oldest_in_their_scope() -> anyhow::Resul
             .await?,
     );
     assert_eq!(stats(engine).opened_readers, opened);
+    playback.release_idle_readers();
+    assert_eq!(playback.streaming_torrents()?, 0);
+    let internal = engine
+        .open_internal_reader(&id(1), FileIndex(0), range(0, 1))
+        .await?;
+    assert_eq!(playback.streaming_torrents()?, 0);
+    drop(internal);
 
     engine.shutdown().await?;
     Ok(())

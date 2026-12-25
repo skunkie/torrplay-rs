@@ -249,6 +249,21 @@ impl Playback {
         }
     }
 
+    /// Count each torrent once across active and idle playback readers.
+    /// Internal reads such as preloads do not represent player demand.
+    pub fn streaming_torrents(&self) -> anyhow::Result<usize> {
+        if self.readers() == 0 {
+            return Ok(0);
+        }
+        let mut count = 0;
+        for scheduler in self.schedulers() {
+            if scheduler.has_playback_readers()? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// The IDs of a scheduler's idle readers.
     pub(crate) fn idle_reader_ids(&self, scheduler: u64) -> HashSet<u64> {
         self.lock()

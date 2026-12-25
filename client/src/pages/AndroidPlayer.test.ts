@@ -18,11 +18,12 @@ import {
   launchAndroidPlayer,
   pickAndroidTorrent,
   releaseMedia,
+  resumeAndroidForeground,
   setAndroidPlayer,
 } from "../lib/android";
 import { location, navigate, navigatePlayback } from "../lib/navigation.svelte";
 import { loadProfiles, resetProfiles } from "../lib/profile.svelte";
-import { settingsPath, watchPath } from "../lib/routes";
+import { settingsPath, titlePath, watchPath } from "../lib/routes";
 import { beginSignIn, session, signIn, signOut } from "../lib/session.svelte";
 import { fakeBackend, file, preload, profile, progress, torrent } from "../testing";
 
@@ -37,6 +38,7 @@ vi.mock("../lib/android", async (original) => ({
   importAvailable: vi.fn(),
   pickAndroidTorrent: vi.fn(async () => null),
   recoverAndroidProgress: vi.fn(),
+  resumeAndroidForeground: vi.fn(),
   androidForeground: vi.fn(async () => ({ status: 200, active: true })),
   launchAndroidPlayer: launch,
   androidWatch: vi.fn(async () => ({ save: vi.fn(async () => true) })),
@@ -155,6 +157,117 @@ it.each(["built_in", "held", "external", "security", "new login"] as const)(
   },
 );
 
+it("can stop the foreground session after server settings fail to load", async () => {
+  navigate(settingsPath("playback"));
+  const app = backend();
+  vi.mocked(app.getSettings).mockRejectedValue(new Error("offline"));
+  const foreground = vi.mocked(androidForeground);
+  foreground.mockResolvedValueOnce({ status: 200, owner: "one", active: true });
+  render(App, { backend: app });
+  await screen.findByText("Settings could not be loaded.");
+  const control = screen.getByRole("switch", { name: "Keep foreground service on" });
+  await waitFor(() => expect(control).toBeEnabled());
+  foreground.mockResolvedValueOnce({ status: 200, owner: undefined, active: false });
+  await fireEvent.click(control);
+  expect(foreground.mock.calls.at(-1)?.slice(0, 2)).toEqual(["stop", "one"]);
+});
+
+it.each(["external", "built_in"] as const)(
+  "labels saved progress for the %s player",
+  async (player) => {
+    setAndroidPlayer(player);
+    const app = backend();
+    app.listProgress = vi.fn(async () => [progress(movie, 0.5)]);
+    navigate(titlePath(film.id));
+    render(App, { backend: app });
+    await waitFor(() => expect(app.listProgress).toHaveBeenCalled());
+    expect(
+      await screen.findByRole("link", { name: player === "external" ? "Play" : "Resume" }),
+    ).toHaveAttribute("href", path);
+  },
+);
+
+it("stores Android's default immediately without updating server settings", async () => {
+  navigate(settingsPath("playback"));
+  const app = backend();
+  render(App, { backend: app });
+  const picker = await screen.findByRole("combobox", { name: "Default player" });
+  expect(picker).toHaveTextContent("Built-in player");
+  await fireEvent.click(picker);
+  await fireEvent.click(screen.getByRole("option", { name: "External player" }));
+  expect(defaultAndroidPlayer()).toBe("external");
+  expect(app.updateSettings).not.toHaveBeenCalled();
+  await fireEvent.click(picker);
+  await fireEvent.click(screen.getByRole("option", { name: "Built-in player" }));
+  expect(defaultAndroidPlayer()).toBe("built_in");
+});
+
+it("allows saving idle downloads with the foreground service off", async () => {
+  navigate(settingsPath("playback"));
+  const app = backend();
+  vi.mocked(androidForeground).mockResolvedValueOnce({
+    status: 200,
+    owner: undefined,
+    active: false,
+  });
+  render(App, { backend: app });
+  const group = within(await screen.findByRole("region", { name: "Background operation" }));
+  const service = group.getByRole("switch", { name: "Keep foreground service on" });
+  const idle = await group.findByRole("switch", { name: "Download to disk when idle" });
+  await waitFor(() => expect(service).toBeEnabled());
+  expect(service).toHaveAttribute("aria-checked", "false");
+  expect(idle).toBeEnabled();
+  expect(idle).toHaveAccessibleDescription(/turn on the foreground service/);
+  expect(within(screen.getByRole("region", { name: "Cache" })).queryByRole("switch")).toBeNull();
+  await fireEvent.click(idle);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(app.updateSettings).toHaveBeenCalledWith(
+      { background_downloads_enabled: false },
+      expect.any(String),
+    ),
+  );
+  expect(service).toHaveAttribute("aria-checked", "false");
+});
+
+it("keeps the foreground preference independent of the disk setting", async () => {
+  navigate(settingsPath("playback"));
+  const app = backend();
+  const foreground = vi.mocked(androidForeground);
+  foreground.mockResolvedValueOnce({ status: 200, owner: undefined, active: false });
+  render(App, { backend: app });
+  const control = await screen.findByRole("switch", { name: "Keep foreground service on" });
+  const stored = screen.getByRole("switch", { name: "Download to disk when idle" });
+  await waitFor(() => expect(control).toBeEnabled());
+  expect(control).toHaveAttribute("aria-checked", "false");
+  foreground.mockResolvedValueOnce({ status: 499, owner: undefined, active: false });
+  await fireEvent.click(control);
+  expect(control).toHaveAttribute("aria-checked", "false");
+  foreground.mockResolvedValueOnce({ status: 200, owner: "one", active: true });
+  await fireEvent.click(control);
+  expect(control).toHaveAttribute("aria-checked", "true");
+  foreground.mockResolvedValueOnce({ status: 200, owner: undefined, active: false });
+  await fireEvent.click(control);
+  expect(foreground.mock.calls.at(-1)?.slice(0, 2)).toEqual(["stop", "one"]);
+  expect(control).toHaveAttribute("aria-checked", "false");
+  expect(stored).toHaveAttribute("aria-checked", "true");
+  expect(app.updateSettings).not.toHaveBeenCalled();
+});
+
+it("shows an interrupted foreground preference as enabled until explicitly disabled", async () => {
+  navigate(settingsPath("playback"));
+  const foreground = vi.mocked(androidForeground);
+  foreground.mockResolvedValueOnce({ status: 200, owner: "saved", active: false });
+  render(App, { backend: backend() });
+  const control = await screen.findByRole("switch", { name: "Keep foreground service on" });
+  await waitFor(() => expect(control).toHaveAttribute("aria-checked", "true"));
+  expect(control).toHaveAccessibleDescription(/currently stopped/);
+  foreground.mockResolvedValueOnce({ status: 200, owner: undefined, active: false });
+  await fireEvent.click(control);
+  expect(foreground.mock.calls.at(-1)?.slice(0, 2)).toEqual(["stop", "saved"]);
+  expect(control).toHaveAttribute("aria-checked", "false");
+});
+
 it("uses built-in playback for an unknown preference without a switch button", async () => {
   localStorage.setItem("torrplay.android.player", "unknown");
   navigatePlayback(path);
@@ -178,8 +291,180 @@ it("preloads once and launches directly without opening a built-in watch", async
   expect(launch).toHaveBeenCalledOnce();
 });
 
+it("returns to the title after Android accepts the handoff while hidden", async () => {
+  setAndroidPlayer("external");
+  const reply = delayed<boolean>();
+  launch.mockReturnValueOnce(reply.promise);
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  try {
+    navigate(titlePath(film.id));
+    render(App, { backend: backend() });
+    await fireEvent.click(await screen.findByRole("link", { name: "Play" }));
+    await waitFor(() => expect(launch).toHaveBeenCalledOnce());
+    hidden.mockReturnValue(true);
+    await fireEvent(document, new Event("visibilitychange"));
+    reply.finish(true);
+    await waitFor(() => expect(location.path).toBe(titlePath(film.id)));
+    hidden.mockReturnValue(false);
+    await fireEvent(document, new Event("visibilitychange"));
+    await screen.findByRole("link", { name: "Play" });
+    expect(screen.queryByRole("button", { name: "Play in the built-in player" })).toBeNull();
+    window.history.forward();
+    await screen.findByRole("button", { name: "Play" });
+    expect(launch).toHaveBeenCalledOnce();
+    expect(androidWatch).not.toHaveBeenCalled();
+  } finally {
+    hidden.mockRestore();
+  }
+});
+
+function seriesBackend() {
+  const show = torrent(2, { kind: "series", title: "Harbor Lights", file_count: 2 });
+  const first = file(show, "S01E01.mkv", { season: 1, number: 1 });
+  const next = file(show, "S01E02.mkv", { season: 1, number: 2 });
+  first.links.content = "/api/v1/torrents/show/files/first/content";
+  next.links.content = "/api/v1/torrents/show/files/next/content";
+  const app = backend();
+  app.getTorrent = async () => ({ unchanged: false, data: show, etag: '"show"' });
+  app.listFiles = async () => [first, next];
+  return { app, show, first, next };
+}
+
+function mockTrackLists() {
+  // jsdom models track lists as arrays without the browser event API.
+  for (const name of ["audioTracks", "textTracks"] as const) {
+    const tracks = Object.assign(new EventTarget(), { length: 0 });
+    vi.spyOn(HTMLMediaElement.prototype, name, "get").mockReturnValue(tracks as never);
+  }
+}
+
+it("shows library save failures before starting built-in fallback", async () => {
+  const app = backend();
+  const temporary = { ...film, retention: "temporary" as const };
+  app.getTorrent = async () => ({ unchanged: false, data: temporary, etag: '"t"' });
+  vi.mocked(app.keepTorrent).mockRejectedValueOnce(new TypeError("offline"));
+  setAndroidPlayer("external");
+  launch.mockResolvedValueOnce(false);
+  navigate(titlePath(film.id));
+  navigatePlayback(path);
+  render(App, { backend: app });
+  await screen.findByRole("button", { name: "Play in the built-in player" });
+  const add = screen.getByRole("button", { name: "Add to library" });
+  await fireEvent.click(add);
+  expect(await screen.findByText("TorrPlay could not be reached.")).toHaveAttribute(
+    "role",
+    "alert",
+  );
+  expect(document.querySelector("video")).toBeNull();
+  await fireEvent.click(add);
+  await screen.findByText("In the library");
+  expect(screen.queryByText("TorrPlay could not be reached.")).toBeNull();
+});
+
+it("waits for Play when the next episode countdown ends after Android fallback", async () => {
+  const { app, show, first, next } = seriesBackend();
+  setAndroidPlayer("external");
+  launch.mockResolvedValueOnce(false);
+  navigate(titlePath(show.id));
+  navigatePlayback(watchPath(show.id, first.id));
+  mockTrackLists();
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    render(App, { backend: app });
+    await fireEvent.click(
+      await screen.findByRole("button", { name: "Play in the built-in player" }),
+    );
+    await fireEvent.ended(await playingVideo());
+    await screen.findByText(/^Plays in 10/);
+    await vi.advanceTimersByTimeAsync(12000);
+    expect(location.path).toBe(watchPath(show.id, next.id));
+    const play = await screen.findByRole("button", { name: "Play" });
+    expect(launch).toHaveBeenCalledOnce();
+    expect(androidWatch).toHaveBeenCalledOnce();
+    await fireEvent.click(play);
+    await waitFor(() => expect(launch).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(location.path).toBe(titlePath(show.id)));
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
+
+it("returns to the series after launching the next episode from built-in fallback", async () => {
+  const { app, show, first } = seriesBackend();
+  setAndroidPlayer("external");
+  launch.mockResolvedValueOnce(false);
+  navigate("/library?q=Harbor");
+  navigate(titlePath(show.id));
+  navigatePlayback(watchPath(show.id, first.id));
+  render(App, { backend: app });
+  await fireEvent.click(await screen.findByRole("button", { name: "Play in the built-in player" }));
+  await playingVideo();
+  await fireEvent.click(await screen.findByRole("button", { name: "Next episode" }));
+  await waitFor(() => expect(launch).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(location.path).toBe(titlePath(show.id)));
+  expect(screen.queryByRole("button", { name: "Play in the built-in player" })).toBeNull();
+  expect(androidWatch).toHaveBeenCalledOnce();
+  window.history.back();
+  await waitFor(() => expect(location.path).toBe("/library"));
+  expect(location.search).toBe("?q=Harbor");
+  expect(launch).toHaveBeenCalledTimes(2);
+});
+
+it.each(["file", "magnet"])(
+  "returns to the temporary title after launching a %s from Add",
+  async (source) => {
+    const app = backend();
+    const temporary = { ...film, retention: "temporary" as const };
+    app.getTorrent = async () => ({ unchanged: false, data: temporary, etag: '"t"' });
+    vi.mocked(app.createTorrent).mockResolvedValue(temporary);
+    setAndroidPlayer("external");
+    navigate("/add");
+    render(App, { backend: app });
+    await screen.findByLabelText("Magnet link");
+    if (source === "file") {
+      previewImport(app);
+      add({ kind: "file", file: androidImport("staged") });
+    } else {
+      await fireEvent.input(screen.getByLabelText("Magnet link"), {
+        target: { value: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Harbor" },
+      });
+    }
+    const play = await screen.findByRole("button", { name: "Play Harbor Lights.mkv" });
+    await waitFor(() => expect(play).toBeEnabled());
+    await fireEvent.click(play);
+    await waitFor(() => expect(launch).toHaveBeenCalledOnce());
+    await waitFor(() => expect(location.path).toBe(titlePath(film.id)));
+    await screen.findByRole("link", { name: "Play" });
+    expect(app.createTorrent).toHaveBeenCalledOnce();
+    expect(app.deleteTorrent).not.toHaveBeenCalled();
+    expect(androidWatch).not.toHaveBeenCalled();
+  },
+);
+
+it("ignores a late handoff reply after leaving the watch", async () => {
+  setAndroidPlayer("external");
+  const reply = delayed<boolean>();
+  launch.mockReturnValueOnce(reply.promise);
+  navigatePlayback(path);
+  render(App, { backend: backend() });
+  await waitFor(() => expect(launch).toHaveBeenCalledOnce());
+  navigate(settingsPath("playback"));
+  await screen.findByRole("combobox", { name: "Default player" });
+  const back = vi.spyOn(window.history, "back");
+  try {
+    reply.finish(true);
+    await reply.promise;
+    expect(back).not.toHaveBeenCalled();
+    expect(location.path).toBe(settingsPath("playback"));
+  } finally {
+    back.mockRestore();
+  }
+});
+
 it("keeps fallback retryable after a rejected writer", async () => {
   setAndroidPlayer("external");
+  launch.mockResolvedValueOnce(false);
   navigatePlayback(path);
   const app = backend();
   render(App, { backend: app });
@@ -278,6 +563,23 @@ it("keeps the one-time fallback when a service restart reloads a handoff", async
   expect(launch).not.toHaveBeenCalled();
 });
 
+it("keeps the previous choice if local storage refuses the write", async () => {
+  navigate(settingsPath("playback"));
+  render(App, { backend: backend() });
+  const picker = await screen.findByRole("combobox", { name: "Default player" });
+  await fireEvent.click(picker);
+  const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new Error("storage unavailable");
+  });
+  try {
+    await fireEvent.click(screen.getByRole("option", { name: "External player" }));
+    expect(picker).toHaveTextContent("Built-in player");
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  } finally {
+    write.mockRestore();
+  }
+});
+
 function delayed<T>() {
   let finish!: (value: T) => void;
   const promise = new Promise<T>((resolve) => {
@@ -352,10 +654,7 @@ it.each([
 ] as const)(
   "gates the next external episode on the outgoing save (%s, via library %s)",
   async (outcome, viaLibrary) => {
-    const next = file(film, "S01E02.mkv");
-    next.links.content = "/api/v1/torrents/film/files/next/content";
-    const app = backend();
-    app.listFiles = async () => [movie, next];
+    const { app, show, first, next } = seriesBackend();
     vi.spyOn(app, "getTorrent");
     const saving = delayed<boolean>();
     const save = vi.fn(async () => {
@@ -365,27 +664,27 @@ it.each([
     });
     vi.mocked(androidWatch).mockResolvedValueOnce({ progress: undefined, save });
     setAndroidPlayer("external");
-    launch.mockRejectedValueOnce(new Error("no handler"));
-    navigatePlayback(path);
+    launch.mockResolvedValueOnce(false);
+    navigatePlayback(watchPath(show.id, first.id));
     render(App, { backend: app });
     await fireEvent.click(
       await screen.findByRole("button", { name: "Play in the built-in player" }),
     );
-    await waitFor(() => expect(document.querySelector("video")).not.toBeNull());
-    const video = document.querySelector("video");
-    if (!video) throw new Error("Expected a built-in video");
-    Object.defineProperty(video, "duration", { value: 100, configurable: true });
+    const video = await playingVideo();
     video.currentTime = 25;
+    expect(app.deletePreload).toHaveBeenCalledWith(show.id, first.id, preload("ready", 32).id);
     vi.mocked(app.deletePreload).mockClear();
     // The first cleanup attempt races detachment. Retry the same owner
     // before reserving the next episode, even when release initially fails.
     vi.mocked(app.deletePreload).mockRejectedValueOnce(new Error("detached"));
 
     if (viaLibrary) {
-      navigate("/");
+      navigate("/library");
       await waitFor(() => expect(document.querySelector("video")).toBeNull());
+      navigatePlayback(watchPath(show.id, next.id));
+    } else {
+      await fireEvent.click(await screen.findByRole("button", { name: "Next episode" }));
     }
-    navigatePlayback(watchPath(film.id, next.id));
     await waitFor(() => expect(save).toHaveBeenCalledWith(25, 100, true));
     await waitFor(() => expect(app.getTorrent).toHaveBeenCalledTimes(3));
     expect(launch).toHaveBeenCalledOnce();
@@ -393,18 +692,18 @@ it.each([
     if (outcome === "confirmed") {
       await waitFor(() => expect(launch).toHaveBeenCalledTimes(2));
       expect(app.deletePreload).toHaveBeenCalledTimes(2);
-      expect(app.deletePreload).toHaveBeenCalledWith(film.id, movie.id, preload("ready", 32).id);
+      expect(app.deletePreload).toHaveBeenCalledWith(show.id, first.id, preload("ready", 32).id);
     } else {
       await screen.findByText("Some playback progress could not be confirmed.");
       expect(screen.queryByText("The selected player could not start.")).toBeNull();
       expect(launch).toHaveBeenCalledOnce();
       if (outcome === "rejected") {
-        navigate("/");
+        navigate("/library");
         await waitFor(() =>
           expect(screen.queryByText("Some playback progress could not be confirmed.")).toBeNull(),
         );
         app.listFiles = async () => [next];
-        navigatePlayback(watchPath(film.id, next.id));
+        navigatePlayback(watchPath(show.id, next.id));
         await waitFor(() => expect(launch).toHaveBeenCalledTimes(2));
       }
     }
@@ -529,21 +828,10 @@ it("keeps a suspension notice when a profile recovers during a read-only watch",
 });
 
 it("cancels the next episode countdown when Home removes the built-in video", async () => {
-  const show = torrent(2, { kind: "series", title: "Harbor Lights", file_count: 2 });
-  const first = file(show, "S01E01.mkv", { season: 1, number: 1 });
-  const next = file(show, "S01E02.mkv", { season: 1, number: 2 });
-  const app = backend();
-  app.getTorrent = async () => ({ unchanged: false, data: show, etag: '"show"' });
-  app.listFiles = async () => [first, next];
-  first.links.content = "/api/v1/torrents/show/files/first/content";
-  next.links.content = "/api/v1/torrents/show/files/next/content";
+  const { app, show, first } = seriesBackend();
   const current = watchPath(show.id, first.id);
   const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
-  // jsdom models track lists as arrays without the browser event API.
-  for (const name of ["audioTracks", "textTracks"] as const) {
-    const tracks = Object.assign(new EventTarget(), { length: 0 });
-    vi.spyOn(HTMLMediaElement.prototype, name, "get").mockReturnValue(tracks as never);
-  }
+  mockTrackLists();
   vi.useFakeTimers({ shouldAdvanceTime: true });
   try {
     navigatePlayback(current);
@@ -726,7 +1014,7 @@ it("allows external playback without a profile when there are no unsettled saves
   expect(androidForeground).toHaveBeenCalledWith("status");
 });
 
-it("recovers inbox delivery on reattachment", async () => {
+it("recovers inbox delivery and foreground resumption together on reattachment", async () => {
   const app = backend();
   const retry = delayed<ReturnType<typeof profile>[]>();
   vi.spyOn(app, "listProfiles")
@@ -740,8 +1028,10 @@ it("recovers inbox delivery on reattachment", async () => {
     await fireEvent(document, new Event("torrplay-android-ready"));
     await fireEvent(document, new Event("torrplay-android-ready"));
     expect(app.listProfiles).toHaveBeenCalledTimes(2);
+    expect(resumeAndroidForeground).not.toHaveBeenCalled();
     expect(app.previewTorrent).not.toHaveBeenCalled();
     retry.finish([profile(1, "Ana")]);
+    await waitFor(() => expect(resumeAndroidForeground).toHaveBeenCalledOnce());
     await waitFor(() => expect(app.previewTorrent).toHaveBeenCalledOnce());
   } finally {
     delete window.torrplayInbox;
@@ -786,6 +1076,7 @@ it("retries a failed profile read on Add while the engine stays ready", async ()
     expect(read).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(5100);
     expect(read).toHaveBeenCalledTimes(2);
+    expect(resumeAndroidForeground).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(5100);
     expect(read).toHaveBeenCalledTimes(2);
   } finally {

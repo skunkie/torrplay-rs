@@ -18,11 +18,20 @@
     <string name="transfer_channel">Transfers</string>
     <string name="foreground_service">TorrPlay service is running</string>
     <string name="disable_foreground">Turn off foreground mode</string>
-    <string name="transfer_rates">Downloads: %1$d · ↓ %2$s/s · ↑ %3$s/s</string>
+    <string name="transfer_rates">Streaming: %1$d · ↓ %2$s/s · ↑ %3$s/s</string>
     <string name="session_timeout">Android stopped transfers because the background time limit was reached.</string>
     <string name="blocked_archive">Turn off the foreground service before using backups.</string>
     <string name="transfer_failed">TorrPlay stopped active transfers. Reopen the app to try again.</string>
+    <string name="notices_off">Notifications are off. Reopen TorrPlay to stop transfers.</string>
     <string name="network_stop">Transfers stopped after a network change.</string>
+    <string name="confirm_foreground">Keep TorrPlay running with a notification, even when idle? The service starts when you open the app. External players need this service. Disk downloads follow your settings. This uses battery and network data. Android may stop the service after six hours in the background.</string>
     <string name="stopping_transfers">Stopping transfers…</string>
     <string name="blocked_recovery">Turn off the foreground service and finish any backup or restore before removing the password.</string>
+    <string-array name="transfer_units">
+        <item>B</item>
+        <item>KiB</item>
+        <item>MiB</item>
+        <item>GiB</item>
+        <item>TiB</item>
+    </string-array>
 </resources>

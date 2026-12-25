@@ -226,6 +226,15 @@ export function navigatePlayback(target: string): void {
   if (location.visit !== previous) playbackVisit = location.visit;
 }
 
+/** Keep one history entry across an Android external player's episodes.
+ * Retain the original caller, but never inherit the previous fallback
+ * or treat a countdown as permission to launch another app. */
+export function replaceAndroidEpisode(target: string, intent: "play" | "countdown"): void {
+  window.history.replaceState({ ...window.history.state, androidHandoff: false }, "", target);
+  follow();
+  if (intent === "play") playbackVisit = location.visit;
+}
+
 export function hasPlaybackIntent(visit: number): boolean {
   return playbackVisit === visit;
 }
@@ -241,6 +250,22 @@ function cameFrom(): string | undefined {
 export function goBack(fallback: string): void {
   if (cameFrom() === undefined) navigate(fallback);
   else window.history.back();
+}
+
+/** A completed handoff can return to a list or title. An earlier watch
+ * would offer playback again, and Add has already released its preview. */
+export function finishAndroidHandoff(title: string): void {
+  const from = cameFrom();
+  const previous = from && routeAt(from)?.name;
+  const state = { ...window.history.state, androidHandoff: false };
+  if (!previous || previous === "watch" || previous === "add") {
+    window.history.replaceState(state, "", title);
+    follow();
+    window.scrollTo(0, 0);
+    return;
+  }
+  window.history.replaceState(state, "");
+  window.history.back();
 }
 
 /** Shows `target`, going back through the history if that is where this page was

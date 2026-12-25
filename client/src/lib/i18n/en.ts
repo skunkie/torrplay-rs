@@ -94,9 +94,13 @@ export const en = {
     },
     units: { mib: "MiB", seconds: "s", minutes: "min", days: "days" },
     foregroundService: {
+      heading: "Background operation",
+      cache: "Cache",
       idle: "Download to disk when idle",
       label: "Keep foreground service on",
-      hint: "Keep TorrPlay running with a notification, even when idle. Starts when you open the app. Android can limit background time.",
+      hint: "Keep TorrPlay running with a notification when you leave the app.",
+      idleHint:
+        "Playback pauses downloads. To keep downloading when you leave the app, turn on the foreground service.",
       paused: "Enabled but currently stopped. Reopen TorrPlay to try again.",
       failed: "Could not change the foreground service setting. Try again.",
     },

@@ -334,6 +334,23 @@ it("keeps journal recovery scoped to the original file after a cancelled handoff
   await expect(session.settled(true, "p/a")).resolves.toBe(false);
 });
 
+it("bounds recovery after many failed files and checks displaced destinations natively", async () => {
+  const session = new AndroidPlaybackSession();
+  for (let i = 0; i < 200; i++) {
+    session.writer("p/" + i, async () => false, vi.fn())(10, 100, true);
+    await session.settled();
+  }
+  const verify = vi.fn(async () => false);
+  expect(await session.settled(true, "p/0", undefined, verify)).toBe(false);
+  const replay = vi.fn(async () => true);
+  await session.recover(replay);
+  expect(replay).toHaveBeenCalledExactlyOnceWith("p/199");
+  expect(await session.settled(true, "p/0", undefined, verify)).toBe(false);
+  expect(verify).toHaveBeenCalledExactlyOnceWith("p/0");
+  verify.mockResolvedValue(true);
+  expect(await session.settled(true, "p/0", undefined, verify)).toBe(true);
+});
+
 it("checks the journal after a lost reply before reopening the same file", async () => {
   const session = new AndroidPlaybackSession();
   session.writer(

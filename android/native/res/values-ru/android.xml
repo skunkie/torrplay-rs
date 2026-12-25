@@ -18,11 +18,20 @@
     <string name="transfer_channel">Передача данных</string>
     <string name="foreground_service">Служба TorrPlay работает</string>
     <string name="disable_foreground">Выключить службу</string>
-    <string name="transfer_rates">Загрузки: %1$d · ↓ %2$s/с · ↑ %3$s/с</string>
+    <string name="transfer_rates">Воспроизведение: %1$d · ↓ %2$s/с · ↑ %3$s/с</string>
     <string name="session_timeout">Система остановила передачу данных. Время работы в фоне истекло.</string>
     <string name="blocked_archive">Перед работой с резервными копиями выключите службу TorrPlay.</string>
     <string name="transfer_failed">TorrPlay остановил передачу данных. Откройте приложение заново и повторите попытку.</string>
+    <string name="notices_off">Уведомления отключены. Чтобы остановить передачу данных, откройте TorrPlay.</string>
     <string name="network_stop">Сеть изменилась. Передача данных остановлена.</string>
+    <string name="confirm_foreground">Оставлять службу TorrPlay включённой даже во время простоя? При открытии приложения служба запустится и появится уведомление. Без службы внешний плеер не сможет получать видео. Загрузки на диск зависят от настроек. Служба расходует заряд батареи и трафик. Система может остановить службу через шесть часов работы в фоне.</string>
     <string name="stopping_transfers">Останавливаем передачу данных…</string>
     <string name="blocked_recovery">Чтобы удалить пароль, выключите службу TorrPlay и дождитесь окончания резервного копирования или восстановления.</string>
+    <string-array name="transfer_units">
+        <item>Б</item>
+        <item>КиБ</item>
+        <item>МиБ</item>
+        <item>ГиБ</item>
+        <item>ТиБ</item>
+    </string-array>
 </resources>

@@ -10,7 +10,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.text.format.Formatter
 import org.json.JSONObject
 
 internal class TransferNotification(private val service: BackendService) {
@@ -69,11 +68,14 @@ internal class TransferNotification(private val service: BackendService) {
             action("disableForeground",foregroundId,R.string.disable_foreground)
         }
         if (stats != null) {
-            fun rate(key: String) = Formatter.formatShortFileSize(service, stats.getLong(key))
+            val units = service.resources.getStringArray(R.array.transfer_units)
+            val locale = service.resources.configuration.locales[0]
+
+            fun rate(key: String) = transferSize(stats.getLong(key), locale, units)
             builder.setContentText(
                 service.getString(
                     R.string.transfer_rates,
-                    stats.getInt("count"),
+                    stats.getInt("streaming_torrents"),
                     rate("down"),
                     rate("up"),
                 ),
