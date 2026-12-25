@@ -13,7 +13,9 @@ import android.content.pm.ServiceInfo
 import android.text.format.Formatter
 import org.json.JSONObject
 
-internal class TransferNotification(private val service: BackendService) {
+internal class TransferNotification(
+    private val service: BackendService,
+) {
     private var foreground = false
 
     fun update(
@@ -66,7 +68,7 @@ internal class TransferNotification(private val service: BackendService) {
             builder.addAction(Notification.Action.Builder(null, service.getString(label), pending).build())
         }
         if (foregroundId != null) {
-            action("disableForeground",foregroundId,R.string.disable_foreground)
+            action("disableForeground", foregroundId, R.string.disable_foreground)
         }
         if (stats != null) {
             fun rate(key: String) = Formatter.formatShortFileSize(service, stats.getLong(key))

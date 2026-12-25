@@ -80,7 +80,12 @@ class BackendService : Service() {
     ): Boolean
 
     private external fun serviceAlive(alive: Boolean)
-    private external fun serveNative(directory: String, device: String): Boolean
+
+    private external fun serveNative(
+        directory: String,
+        device: String,
+    ): Boolean
+
     private external fun prepareMedia(): String?
 
     private external fun revokeMedia(key: String)
@@ -88,13 +93,22 @@ class BackendService : Service() {
     private external fun revokeCredential(credential: String)
 
     private external fun fenceNetwork(): Long
+
     private external fun stopNative()
-    private external fun resolved(id: Long, addresses: String)
+
+    private external fun resolved(
+        id: Long,
+        addresses: String,
+    )
 
     @Volatile private var dnsNetwork: Network? = null
 
     @Suppress("unused", "DEPRECATION")
-    private fun lookup(id: Long, host: String, signal: android.os.CancellationSignal) {
+    private fun lookup(
+        id: Long,
+        host: String,
+        signal: android.os.CancellationSignal,
+    ) {
         val current = dnsNetwork
         if (current == null || current != approved || current != networks.activeNetwork) {
             resolved(id, "")
@@ -116,19 +130,27 @@ class BackendService : Service() {
                 }
             }
         android.net.DnsResolver.getInstance().query(
-            current, host, android.net.DnsResolver.FLAG_EMPTY,
-            java.util.concurrent.Executor { it.run() }, signal, callback
+            current,
+            host,
+            android.net.DnsResolver.FLAG_EMPTY,
+            java.util.concurrent.Executor { it.run() },
+            signal,
+            callback,
         )
     }
+
     private external fun initVerifier(context: Context)
+
     private external fun removePassword(directory: String): Boolean
+
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val journal = progressOwner.journal
+
     // A wedged provider must never delay Stop, grant revocation or suspension.
     // A stalled provider may occupy both transfer workers after cancellation.
     private val exportCleanup = ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, java.util.concurrent.SynchronousQueue())
-    private val documents = ThreadPoolExecutor(0,2,30,TimeUnit.SECONDS,java.util.concurrent.SynchronousQueue())
+    private val documents = ThreadPoolExecutor(0, 2, 30, TimeUnit.SECONDS, java.util.concurrent.SynchronousQueue())
     private val saves = progressOwner.saves
     private val lanes = RequestWorkers()
     private val requests = lanes.requests
@@ -139,17 +161,21 @@ class BackendService : Service() {
     private var bound = false
 
     @Volatile private var wanted = false
+
     @Volatile private var startup = 0L
     private var running = false
     private var stopping = false
 
     @Volatile private var failure: (() -> Unit)? = null
+
     @Volatile private var endpoint: Endpoint? = null
 
     private val networks by lazy { requireNotNull(getSystemService(ConnectivityManager::class.java)) }
     private val notification by lazy { TransferNotification(this) }
     private val transferDisplay = TransferDisplay()
-    private val observer = ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,ArrayBlockingQueue(1),ThreadPoolExecutor.DiscardOldestPolicy())
+    private val observer =
+        ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(1), ThreadPoolExecutor.DiscardOldestPolicy())
+
     // Only the preference persists. A new service must get fresh
     // authorization before it can acquire a foreground session.
     private val preferences by lazy { getSharedPreferences("engine", MODE_PRIVATE) }
@@ -158,7 +184,7 @@ class BackendService : Service() {
     private val statsByEndpoint = EndpointStats<JSONObject>()
     private var downloadStats: JSONObject?
         get() = statsByEndpoint.read(generation)
-        set(value) = statsByEndpoint.replace(generation,value)
+        set(value) = statsByEndpoint.replace(generation, value)
     val foregroundId get() = lifecycle.active
     internal var ready: (() -> Unit)? = null
     internal var sessionsChanged: (() -> Unit)? = null
@@ -169,13 +195,15 @@ class BackendService : Service() {
     private var device: String? = null
     private var metered: Boolean? = null
     private var blocked: Boolean? = null
+
     // Scope approval to the current connection across service restarts.
     // Android can reuse network handles after reboot. Without a boot
     // count, keep approval only for the lifetime of this service.
     private val approval by lazy { getSharedPreferences("metered", MODE_PRIVATE) }
     private val boot by lazy {
         runCatching { Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT) }
-            .getOrNull()?.takeIf { it >= 0 }
+            .getOrNull()
+            ?.takeIf { it >= 0 }
     }
     private var consent: Long? = null
 
@@ -202,7 +230,11 @@ class BackendService : Service() {
     private fun rememberConsent(current: Network) {
         consent = current.networkHandle
         val count = boot ?: return
-        approval.edit().putInt("boot", count).putLong("network", current.networkHandle).apply()
+        approval
+            .edit()
+            .putInt("boot", count)
+            .putLong("network", current.networkHandle)
+            .apply()
     }
 
     internal fun hasConsent(current: Network) = consent == current.networkHandle
@@ -319,7 +351,7 @@ class BackendService : Service() {
         }
     }
 
-    internal fun fenceTransfers(library: Boolean = false) = lifecycle.fence(fenceNetwork(),library)
+    internal fun fenceTransfers(library: Boolean = false) = lifecycle.fence(fenceNetwork(), library)
 
     private fun showTransfers(force: Boolean = true) {
         transferDisplay.update(downloadStats, networkAllowed(), force) { stats ->
@@ -356,7 +388,7 @@ class BackendService : Service() {
 
     internal fun disableForeground(id: String?) {
         if (!lifecycle.disable(id)) return
-        preferences.edit().putBoolean("keepForeground",false).apply()
+        preferences.edit().putBoolean("keepForeground", false).apply()
         if (foregroundId == null) return
         if (!visible) idle.run()
         endForeground()
@@ -371,8 +403,12 @@ class BackendService : Service() {
         reply: (JSONObject) -> Unit,
     ) {
         fun answer(code: Int) {
-            reply(JSONObject().put("status",code).put("session",foregroundSetting)
-                .put("active",foregroundId != null))
+            reply(
+                JSONObject()
+                    .put("status", code)
+                    .put("session", foregroundSetting)
+                    .put("active", foregroundId != null),
+            )
         }
         val resume = start == null
         val expected = preferenceId
@@ -391,13 +427,20 @@ class BackendService : Service() {
                 .toString()
         try {
             requests.execute {
-                val stats = runCatching {
-                    val snapshot = server.downloads(id)
-                    val auth = server.request(JSONObject().put("method","GET").put("path","/api/v1/settings")
-                        .put("headers",message.getJSONObject("headers")),timeout=5000)
-                    check(auth.getInt("status") == 200)
-                    snapshot
-                }.getOrNull()
+                val stats =
+                    runCatching {
+                        val snapshot = server.downloads(id)
+                        val auth =
+                            server.request(
+                                JSONObject()
+                                    .put("method", "GET")
+                                    .put("path", "/api/v1/settings")
+                                    .put("headers", message.getJSONObject("headers")),
+                                timeout = 5000,
+                            )
+                        check(auth.getInt("status") == 200)
+                        snapshot
+                    }.getOrNull()
                 main.post {
                     if (!lifecycle.finish(attempt)) return@post answer(409)
                     if (!current() || stats == null || server !== endpoint || foregroundBusy()) {
@@ -410,8 +453,8 @@ class BackendService : Service() {
                         return@post answer(503)
                     }
                     lifecycle.promoted()
-                    preferences.edit().putBoolean("keepForeground",true).apply()
-                    observe(server,id)
+                    preferences.edit().putBoolean("keepForeground", true).apply()
+                    observe(server, id)
                     answer(200)
                 }
             }
@@ -424,29 +467,34 @@ class BackendService : Service() {
     // One long poll per session. The service keeps watching through screen
     // lock and activity destruction. Neither the WebView nor a bearer token
     // is needed for these aggregate snapshots.
-    private fun observe(server: Endpoint, id: String) {
+    private fun observe(
+        server: Endpoint,
+        id: String,
+    ) {
         if (observing === server || destroyed) return
         observing = server
         val observedRevision = policyRevision
         observer.execute {
-            val stats = runCatching { server.downloads(id,waitForChange=true) }.getOrNull()
+            val stats = runCatching { server.downloads(id, waitForChange = true) }.getOrNull()
             main.post {
-                val decision = lifecycle.observation(server === endpoint && !destroyed,id,observedRevision)
+                val decision = lifecycle.observation(server === endpoint && !destroyed, id, observedRevision)
                 if (decision == LifecycleCoordinator.Observation.IGNORE) return@post
                 observing = null
-                if (decision == LifecycleCoordinator.Observation.RESTART) return@post observe(server,id)
+                if (decision == LifecycleCoordinator.Observation.RESTART) return@post observe(server, id)
                 if (stats == null) return@post failTransfers()
                 downloadStats = stats
                 refreshNotification(force = false)
                 // A status poll must not cancel an in-flight announce. Only
                 // the engine knows whether the actual allowed set changed.
-                val changed = stats.optBoolean("policy_changed",true) ||
-                    stats.optLong("revision",-1L) != policyRevision
+                val changed =
+                    stats.optBoolean("policy_changed", true) ||
+                        stats.optLong("revision", -1L) != policyRevision
                 if (changed && desiredPolicy() == LifecycleCoordinator.Policy.DOWNLOADS &&
-                    applyingDownloads != policyRevision) {
+                    applyingDownloads != policyRevision
+                ) {
                     reconcile(server)
                 }
-                if (server === endpoint && foregroundId == id) observe(server,id)
+                if (server === endpoint && foregroundId == id) observe(server, id)
             }
         }
     }
@@ -465,7 +513,7 @@ class BackendService : Service() {
         val id = foregroundId
         // Allocate on main, before queueing. A delayed request cannot reopen
         // sockets after another detach, network block, handoff or Stop.
-        val revision = fenceTransfers(library=policy == LifecycleCoordinator.Policy.LIBRARY)
+        val revision = fenceTransfers(library = policy == LifecycleCoordinator.Policy.LIBRARY)
         applyingDownloads = revision.takeIf { downloads }
         lanes.policies.execute {
             if (!lifecycle.accepts(endpoint === server, revision) || !networkAllowed()) return@execute
@@ -489,7 +537,7 @@ class BackendService : Service() {
                     failTransfers()
                 } else {
                     lifecycle.acknowledge(revision)
-                    if (id != null && id == foregroundId) observe(server,id)
+                    if (id != null && id == foregroundId) observe(server, id)
                     if (visible && networkAllowed()) ready?.invoke()
                 }
             }
@@ -498,8 +546,8 @@ class BackendService : Service() {
 
     private val alerts by lazy {
         val prefs = getSharedPreferences("alerts", MODE_PRIVATE)
-        ServiceAlerts({ prefs.getString(it,null) }, { key, value ->
-            prefs.edit().putString(key,value).apply()
+        ServiceAlerts({ prefs.getString(it, null) }, { key, value ->
+            prefs.edit().putString(key, value).apply()
         })
     }
 
@@ -555,7 +603,7 @@ class BackendService : Service() {
         if (preferences.getBoolean("keepForeground", false)) {
             lifecycle.restorePreference()
         }
-        networks.registerDefaultNetworkCallback(changes,main)
+        networks.registerDefaultNetworkCallback(changes, main)
     }
 
     val generation get() = endpoint?.generation
@@ -581,7 +629,11 @@ class BackendService : Service() {
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int,
+    ): Int {
         if (intent?.action == "disableForeground") {
             if (intent.identifier == foregroundId) disableForeground(intent.identifier)
             expireUnclaimed()
@@ -592,8 +644,11 @@ class BackendService : Service() {
         return START_NOT_STICKY
     }
 
-    override fun onTimeout(startId: Int, fgsType: Int) {
-        alerts.remember(getString(R.string.session_timeout),true)
+    override fun onTimeout(
+        startId: Int,
+        fgsType: Int,
+    ) {
+        alerts.remember(getString(R.string.session_timeout), true)
         lifecycle.interrupt()
         idle.run()
         endForeground()
@@ -601,11 +656,16 @@ class BackendService : Service() {
         stopWhenReleased()
     }
 
-    fun attach(approved: Network?, onFailure: () -> Unit) {
+    fun attach(
+        approved: Network?,
+        onFailure: () -> Unit,
+    ) {
         lifecycle.attach()
         if (approved != null && approved == networks.activeNetwork) rememberConsent(approved)
         alerts.take()?.let {
-            android.widget.Toast.makeText(this,it,android.widget.Toast.LENGTH_LONG).show()
+            android.widget.Toast
+                .makeText(this, it, android.widget.Toast.LENGTH_LONG)
+                .show()
         }
         main.removeCallbacks(idle)
         wanted = true
@@ -641,10 +701,11 @@ class BackendService : Service() {
         running = true
         applyingDownloads = null
         worker.execute {
-            val ok = runCatching {
-                initVerifier(applicationContext)
-                serveNative(directory,iface)
-            }.getOrDefault(false)
+            val ok =
+                runCatching {
+                    initVerifier(applicationContext)
+                    serveNative(directory, iface)
+                }.getOrDefault(false)
             main.post {
                 backendStopped(ok)
             }
@@ -679,7 +740,10 @@ class BackendService : Service() {
 
     // Called from the native worker after the private listener has been bound.
     @Suppress("unused")
-    fun listening(port: Int, secret: String) {
+    fun listening(
+        port: Int,
+        secret: String,
+    ) {
         main.post {
             if (bindingOwner !== this) return@post
             // Stop may have arrived before serveNative published its handle.
@@ -753,7 +817,7 @@ class BackendService : Service() {
 
     fun clearWatch() {
         endpoint?.let { it.checkpoints.attempts.detach(it.generation) }
-        builtInSession("","")
+        builtInSession("", "")
     }
 
     fun pickerHidden() {
@@ -826,7 +890,12 @@ class BackendService : Service() {
         archive?.cancel(credential)
     }
 
-    internal fun beginArchive(message: JSONObject, deadline: ArchiveDeadline, pick: () -> Unit, reply: (JSONObject) -> Unit) {
+    internal fun beginArchive(
+        message: JSONObject,
+        deadline: ArchiveDeadline,
+        pick: () -> Unit,
+        reply: (JSONObject) -> Unit,
+    ) {
         val server = endpoint
         val busy = archive != null || foregroundId != null || startingForeground
         if (server == null || server.generation != message.optString("generation") || busy || !networkAllowed()) {
@@ -834,20 +903,20 @@ class BackendService : Service() {
             return
         }
         if (deadline.expired || !lanes.acceptsArchive) {
-            reply(JSONObject().put("status",if (deadline.expired) 499 else 503))
+            reply(JSONObject().put("status", if (deadline.expired) 499 else 503))
             return
         }
-        val task = ArchiveTransfer(this,server,message,deadline,reply)
+        val task = ArchiveTransfer(this, server, message, deadline, reply)
         archive = task
         main.postAtTime({
             if (archive === task) {
                 task.cancel()
                 finishArchive(task, task.timeoutStatus)
             }
-        }, task, android.os.SystemClock.uptimeMillis()+deadline.remaining)
+        }, task, android.os.SystemClock.uptimeMillis() + deadline.remaining)
         val revision = fenceTransfers()
         lanes.archivePreparation.execute {
-            val ready = runCatching { server.transfers(revision,true) }.isSuccess
+            val ready = runCatching { server.transfers(revision, true) }.isSuccess
             main.post {
                 val current = ready && task === archive && lifecycle.accepts(endpoint === server, revision)
                 if (current && !task.cancelled && networkAllowed()) {
@@ -859,7 +928,10 @@ class BackendService : Service() {
         }
     }
 
-    internal fun progress(task: ArchiveTransfer, count: Long) {
+    internal fun progress(
+        task: ArchiveTransfer,
+        count: Long,
+    ) {
         main.post {
             if (archive === task &&
                 !task.cancelled
@@ -869,7 +941,10 @@ class BackendService : Service() {
         }
     }
 
-    internal fun selected(task: ArchiveTransfer, uri: android.net.Uri?) {
+    internal fun selected(
+        task: ArchiveTransfer,
+        uri: android.net.Uri?,
+    ) {
         val current = archive === task && !task.cancelled && visible
         if (!current || !networkAllowed() || task.server !== endpoint) {
             if (!task.restore && uri?.scheme == "content") {
@@ -879,11 +954,11 @@ class BackendService : Service() {
                     { task.deleteOutput(uri) },
                 ) { report(R.string.partial_zip) }
             }
-            finishArchive(task,499)
+            finishArchive(task, 499)
             return
         }
         if (uri == null || uri.scheme != "content") {
-            finishArchive(task,499)
+            finishArchive(task, 499)
             return
         }
         if (task.restore) task.revision = fenceTransfers() else task.selectedExport()
@@ -924,7 +999,10 @@ class BackendService : Service() {
         }
     }
 
-    private fun finishArchive(task: ArchiveTransfer, status: Int) {
+    private fun finishArchive(
+        task: ArchiveTransfer,
+        status: Int,
+    ) {
         if (archive !== task) return
         // The original WebView may be gone when the provider finally replies.
         if (status == 424) report(R.string.partial_zip)
@@ -962,7 +1040,7 @@ class BackendService : Service() {
             { main.post(it) },
         ) { outcome ->
             if (outcome != SaveOutcome.CONFIRMED) report(R.string.save_failed)
-            reply?.invoke(JSONObject().put("status",outcome.status))
+            reply?.invoke(JSONObject().put("status", outcome.status))
         }
     }
 
@@ -978,19 +1056,23 @@ class BackendService : Service() {
 
     // This is a local journal acknowledgment only. No network or bridge
     // authority is restored by accepting a late sample.
-    fun deferCheckpoint(message: JSONObject, reply: (JSONObject) -> Unit) {
+    fun deferCheckpoint(
+        message: JSONObject,
+        reply: (JSONObject) -> Unit,
+    ) {
         try {
             journal.execute {
-                val outcome = runCatching {
-                    checkpoints.defer(message)
-                    SaveOutcome.JOURNALED
-                }.getOrElse { if (it is StaleWriter) SaveOutcome.STALE else SaveOutcome.UNKNOWN }
+                val outcome =
+                    runCatching {
+                        checkpoints.defer(message)
+                        SaveOutcome.JOURNALED
+                    }.getOrElse { if (it is StaleWriter) SaveOutcome.STALE else SaveOutcome.UNKNOWN }
                 if (outcome != SaveOutcome.JOURNALED) report(R.string.save_failed)
-                main.post { reply(JSONObject().put("status",outcome.status)) }
+                main.post { reply(JSONObject().put("status", outcome.status)) }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             report(R.string.save_failed)
-            reply(JSONObject().put("status",503))
+            reply(JSONObject().put("status", 503))
         }
     }
 
@@ -1058,12 +1140,16 @@ class BackendService : Service() {
         return true
     }
 
-    internal fun dispatch(message: JSONObject, reply: (JSONObject) -> Unit, staged: TorrentImport?) {
+    internal fun dispatch(
+        message: JSONObject,
+        reply: (JSONObject) -> Unit,
+        staged: TorrentImport?,
+    ) {
         val server = endpoint
-        val failed = JSONObject().put("status",503)
+        val failed = JSONObject().put("status", 503)
         val action = message.optString("action")
         if (server == null || server.generation != message.optString("generation")) {
-            reply(JSONObject().put("status",410))
+            reply(JSONObject().put("status", 410))
             return
         }
         val owner = message.optString("owner")
@@ -1097,10 +1183,11 @@ class BackendService : Service() {
             return
         }
         try {
-            val executor = when (action) {
-                "checkpoint", "promoted", "recoverProgress" -> journal
-                else -> requests
-            }
+            val executor =
+                when (action) {
+                    "checkpoint", "promoted", "recoverProgress" -> journal
+                    else -> requests
+                }
             executor.execute {
                 val result = processRequest(server, message, staged, reply) ?: return@execute
                 main.post {
@@ -1108,27 +1195,39 @@ class BackendService : Service() {
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            if (video) builtInSession(owner,"")
+            if (video) builtInSession(owner, "")
             if (subtitle) subtitleSession(owner, selection, false)
             reply(failed)
         }
     }
-
 }
 
-internal class Endpoint(port: Int, private val secret: String, val checkpoints: Checkpoints, private val failed: (Endpoint, Long) -> Unit) : CheckpointApi {
-    override fun checkpointRequest(call: JSONObject) = request(call,timeout=4000)
-    override val generation = java.util.UUID.randomUUID().toString()
+internal class Endpoint(
+    port: Int,
+    private val secret: String,
+    val checkpoints: Checkpoints,
+    private val failed: (Endpoint, Long) -> Unit,
+) : CheckpointApi {
+    override fun checkpointRequest(call: JSONObject) = request(call, timeout = 4000)
+
+    override val generation =
+        java.util.UUID
+            .randomUUID()
+            .toString()
     private val origin = "http://127.0.0.1:$port"
 
-    fun connection(path: String, method: String, timeout: Int): HttpURLConnection {
+    fun connection(
+        path: String,
+        method: String,
+        timeout: Int,
+    ): HttpURLConnection {
         val connection = URI(origin + path).toURL().openConnection(Proxy.NO_PROXY) as HttpURLConnection
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         connection.connectTimeout = CONNECT_TIMEOUT_MS
         connection.readTimeout = timeout
         connection.requestMethod = method
-        connection.setRequestProperty("X-TorrPlay-Bridge",secret)
+        connection.setRequestProperty("X-TorrPlay-Bridge", secret)
         return connection
     }
 
@@ -1145,7 +1244,9 @@ internal class Endpoint(port: Int, private val secret: String, val checkpoints: 
             if (waitForChange) link.setRequestProperty("X-TorrPlay-Wait", "1")
             check(link.responseCode == 200)
             return link.inputStream.bufferedReader().use { JSONObject(it.readText()) }
-        } finally { link.disconnect() }
+        } finally {
+            link.disconnect()
+        }
     }
 
     private class Superseded : Exception()
@@ -1269,30 +1370,43 @@ internal class Endpoint(port: Int, private val secret: String, val checkpoints: 
         return Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
     }
 
-    fun request(message: JSONObject, timeout: Int = 30000, staged: TorrentImport? = null): JSONObject {
+    fun request(
+        message: JSONObject,
+        timeout: Int = 30000,
+        staged: TorrentImport? = null,
+    ): JSONObject {
         if (message.optString("action") == "image") prepareImage(message)
         val path = message.getString("path")
         val method = message.getString("method")
         require(method in listOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"))
-        require(path.startsWith("/api/v1/") || path == "/api/v1" || path == "/readyz" ||
-            (method == "DELETE" && path.matches(Regex("/android-media/[0-9a-f]{64}"))))
+        require(
+            path.startsWith("/api/v1/") || path == "/api/v1" || path == "/readyz" ||
+                (method == "DELETE" && path.matches(Regex("/android-media/[0-9a-f]{64}"))),
+        )
         require(path.none { it <= ' ' || it == '\\' || it == '#' })
         if (message.has("grant") && message.getString("grant") == "subtitle") {
             require(path.matches(Regex("/api/v1/torrents/[A-Za-z0-9_-]+/files/[A-Za-z0-9_-]+/content")))
-            val file = request(JSONObject().put("method","GET").put("path",path.removeSuffix("/content"))
-                .put("headers",message.getJSONObject("headers")))
+            val file =
+                request(
+                    JSONObject()
+                        .put("method", "GET")
+                        .put("path", path.removeSuffix("/content"))
+                        .put("headers", message.getJSONObject("headers")),
+                )
             if (file.getInt("status") != 200) return file
-            val metadata = JSONObject(String(Base64.decode(file.getString("body"),Base64.DEFAULT)))
+            val metadata = JSONObject(String(Base64.decode(file.getString("body"), Base64.DEFAULT)))
             val names = metadata.getJSONArray("path")
-            require(names.getString(names.length()-1).substringAfterLast('.',"").lowercase() in
-                listOf("srt","ssa","ass","vtt"))
+            require(
+                names.getString(names.length() - 1).substringAfterLast('.', "").lowercase() in
+                    listOf("srt", "ssa", "ass", "vtt"),
+            )
             require(metadata.getLong("size_bytes") in 0L..MAX_SUBTITLE_BYTES)
         }
         val url = URI(origin + path).toURL()
         require(url.host == "127.0.0.1" && url.path == path.substringBefore('?'))
         // Archives need a streaming document provider, never a bridge message.
         require(url.path != "/api/v1/backup")
-        val connection = connection(path,method,timeout)
+        val connection = connection(path, method, timeout)
         try {
             val headers = message.getJSONObject("headers")
             writeRequest(connection, message, headers, method, path, staged)
@@ -1301,6 +1415,8 @@ internal class Endpoint(port: Int, private val secret: String, val checkpoints: 
                 requireNotNull(staged).complete(status)
             }
             return readResponse(connection, message, method, url.path, status)
-        } finally { connection.disconnect() }
+        } finally {
+            connection.disconnect()
+        }
     }
 }

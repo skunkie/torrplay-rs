@@ -98,17 +98,24 @@ internal fun rejectedTransfer(
 
 // A single elapsed-time budget includes confirmation, provider selection
 // and transfer. Handler time alone does not include device sleep.
-internal class ArchiveDeadline(private val now: () -> Long) {
+internal class ArchiveDeadline(
+    private val now: () -> Long,
+) {
     private val end = now() + 14 * 60 * 1000L
     val remaining get() = (end - now()).coerceAtLeast(0L)
     val expired get() = remaining == 0L
 }
 
-internal class Capacity(val reason: String) : Exception()
+internal class Capacity(
+    val reason: String,
+) : Exception()
 
 // Order sign-out and request admission before opening a restore connection.
 // Never hold this lock during provider or loopback I/O.
-internal class ArchiveSession(private val authorization: String, private val deadline: ArchiveDeadline? = null) {
+internal class ArchiveSession(
+    private val authorization: String,
+    private val deadline: ArchiveDeadline? = null,
+) {
     // An export destination exists before the provider accepts any bytes.
     // A blocked write, close or deletion must not delay the deadline warning.
     @Volatile private var exportPending = false
@@ -130,6 +137,7 @@ internal class ArchiveSession(private val authorization: String, private val dea
 
     @Volatile private var stopped = false
     val cancelled get() = stopped || deadline?.expired == true
+
     @Volatile var submitted = false
         private set
 
@@ -156,8 +164,15 @@ internal class ArchiveSession(private val authorization: String, private val dea
         throw Capacity(reason)
     }
 
-    fun upload(input: InputStream, budget: Int, available: () -> Int, allowed: () -> Boolean,
-               progress: (Long) -> Unit, prepare: () -> Unit = {}, open: () -> OutputStream) {
+    fun upload(
+        input: InputStream,
+        budget: Int,
+        available: () -> Int,
+        allowed: () -> Boolean,
+        progress: (Long) -> Unit,
+        prepare: () -> Unit = {},
+        open: () -> OutputStream,
+    ) {
         fun submit(): OutputStream {
             prepare()
             check(allowed())
@@ -175,10 +190,15 @@ internal class ArchiveSession(private val authorization: String, private val dea
             count += size
             if (count > MAX_ZIP_BYTES) refuse("zip")
             if (output == null) output = submit()
-            output.write(buffer,0,size)
+            output.write(buffer, 0, size)
             progress(count)
         }
-        val remaining = try { available() } catch (error: Capacity) { refuse(error.reason) }
+        val remaining =
+            try {
+                available()
+            } catch (error: Capacity) {
+                refuse(error.reason)
+            }
         if (remaining < budget) refuse("memory")
         check(!cancelled && allowed())
         val stream = output ?: submit()

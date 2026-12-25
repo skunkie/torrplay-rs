@@ -56,7 +56,7 @@ private fun promotionAndAttachment() {
     val signedOut = checkNotNull(lifecycle.begin("A", true))
     check(lifecycle.recoveryBlocked(false))
     lifecycle.signedOut("A")
-    val current = checkNotNull(lifecycle.begin("B",true))
+    val current = checkNotNull(lifecycle.begin("B", true))
     check(!lifecycle.finish(signedOut))
     lifecycle.signedOut("A")
     check(lifecycle.finish(current))
@@ -66,10 +66,10 @@ private fun promotionAndAttachment() {
     lifecycle.interrupt()
     check(!lifecycle.finish(interrupted))
     lifecycle.attach()
-    check(lifecycle.begin("B",true) == null)
+    check(lifecycle.begin("B", true) == null)
     lifecycle.detach()
     lifecycle.attach()
-    val pending = checkNotNull(lifecycle.begin("B",true))
+    val pending = checkNotNull(lifecycle.begin("B", true))
     check(lifecycle.disable(lifecycle.setting))
     check(!lifecycle.finish(pending))
     check(lifecycle.setting == null)
@@ -110,11 +110,11 @@ private fun staleStopDuringNetworkReplacement() {
 
 private fun transferPolicy() {
     val owner = LifecycleCoordinator()
-    check(owner.allowsRequest("cancelExternal",false,false))
-    check(!owner.allowsRequest("reserve",false,false))
-    check(!owner.allowsRequest("external",false,false))
-    check(owner.allowsRequest("external",true,false))
-    for (foreground in listOf(false,true)) {
+    check(owner.allowsRequest("cancelExternal", false, false))
+    check(!owner.allowsRequest("reserve", false, false))
+    check(!owner.allowsRequest("external", false, false))
+    check(owner.allowsRequest("external", true, false))
+    for (foreground in listOf(false, true)) {
         owner.attach()
         if (foreground) owner.promotingSession("foreground")
         check(owner.policy(true, false) == LifecycleCoordinator.Policy.LIBRARY)
@@ -136,26 +136,26 @@ private fun transferPolicy() {
 
 private fun finalSampleDuringDetach() {
     val window = FinalSampleWindow()
-    window.detach("first",1000)
-    check(window.accept("first",true,1001))
-    check(!window.accept("other",true,1001))
-    check(!window.accept("first",false,1001))
-    check(!window.accept("first",true,3000))
-    window.detach("next",3000)
-    check(!window.accept("first",true,3001))
+    window.detach("first", 1000)
+    check(window.accept("first", true, 1001))
+    check(!window.accept("other", true, 1001))
+    check(!window.accept("first", false, 1001))
+    check(!window.accept("first", true, 3000))
+    window.detach("next", 3000)
+    check(!window.accept("first", true, 3001))
 }
 
 private fun nativeImports() {
     val directory = Files.createTempDirectory("imports").toFile()
     try {
-        val bytes = byteArrayOf(0,-1,9,10,13,92)
+        val bytes = byteArrayOf(0, -1, 9, 10, 13, 92)
         val canceled = mutableListOf<String>()
         val slot = ImportSlot { canceled.add(it) }
-        val first = TorrentImport.stage(directory,ByteArrayInputStream(bytes)) { false }
+        val first = TorrentImport.stage(directory, ByteArrayInputStream(bytes)) { false }
         slot.replace(first)
         slot.replace(null)
         check(slot.current === first && first.available(first.id))
-        val replacement = TorrentImport.stage(directory,ByteArrayInputStream(bytes)) { false }
+        val replacement = TorrentImport.stage(directory, ByteArrayInputStream(bytes)) { false }
         slot.replace(replacement)
         slot.discard(first.id)
         check(canceled == listOf(first.id))
@@ -163,9 +163,14 @@ private fun nativeImports() {
         slot.discard()
         check(canceled == listOf(first.id, replacement.id))
         check(!replacement.available(replacement.id))
-        TorrentImport.stage(directory,ByteArrayInputStream(bytes)) { false }.use { staged ->
+        TorrentImport.stage(directory, ByteArrayInputStream(bytes)) { false }.use { staged ->
             check(directory.list()!!.isEmpty())
-            fun write(id:String,create:Boolean, storage:String = "disk"):String {
+
+            fun write(
+                id: String,
+                create: Boolean,
+                storage: String = "disk",
+            ): String {
                 val output = ByteArrayOutputStream()
                 var size = 0L
                 staged.upload(id, create, "persisted", storage) { _, length ->
@@ -175,20 +180,22 @@ private fun nativeImports() {
                 check(output.size().toLong() == size)
                 return output.toString(Charsets.ISO_8859_1)
             }
-            check(runCatching { write("wrong",true) }.isFailure)
-            check(write(staged.id,false).contains(String(bytes,Charsets.ISO_8859_1)))
-            check(runCatching {
-                staged.upload(staged.id,true,"persisted","disk") { _,_ -> error("offline") }
-            }.isFailure)
+            check(runCatching { write("wrong", true) }.isFailure)
+            check(write(staged.id, false).contains(String(bytes, Charsets.ISO_8859_1)))
+            check(
+                runCatching {
+                    staged.upload(staged.id, true, "persisted", "disk") { _, _ -> error("offline") }
+                }.isFailure,
+            )
             check(staged.available(staged.id))
-            check(write(staged.id,true).contains("name=\"storage_mode\"\r\n\r\ndisk"))
-            check(runCatching { write(staged.id,true) }.isFailure)
+            check(write(staged.id, true).contains("name=\"storage_mode\"\r\n\r\ndisk"))
+            check(runCatching { write(staged.id, true) }.isFailure)
             staged.complete(409)
             check(staged.available(staged.id))
-            check(write(staged.id,true,"memory").contains("memory"))
+            check(write(staged.id, true, "memory").contains("memory"))
             staged.complete(201)
             check(!staged.available(staged.id))
-            check(runCatching { write(staged.id,true) }.isFailure)
+            check(runCatching { write(staged.id, true) }.isFailure)
         }
         TorrentImport.stage(directory, ByteArrayInputStream(bytes)) { false }.use { staged ->
             val failed =
@@ -223,51 +230,66 @@ private fun nativeImports() {
                 OutputStream.nullOutputStream()
             }
         }
-        check(runCatching { TorrentImport.stage(directory,sized(TorrentImport.LIMIT+1)) { false } }.exceptionOrNull() is IllegalArgumentException)
-        check(runCatching { TorrentImport.stage(directory,sized(100)) { true } }.isFailure)
-    } finally { check(directory.delete()) }
+        check(
+            runCatching {
+                TorrentImport.stage(directory, sized(TorrentImport.LIMIT + 1)) { false }
+            }.exceptionOrNull() is IllegalArgumentException,
+        )
+        check(runCatching { TorrentImport.stage(directory, sized(100)) { true } }.isFailure)
+    } finally {
+        check(directory.delete())
+    }
 }
 
 private fun overlappingServicesShareJournal() {
     val directory = Files.createTempDirectory("journal").toFile()
-    val owner = CheckpointCoordinator { _:java.io.File -> mutableListOf<String>() }
+    val owner = CheckpointCoordinator { _: java.io.File -> mutableListOf<String>() }
     val old = owner.open(directory)
     val draining = CountDownLatch(1)
     val release = CountDownLatch(1)
     val network = CountDownLatch(1)
     try {
-        val slow = owner.saves.submit { check(network.await(5,TimeUnit.SECONDS)) }
-        val first = owner.journal.submit {
-            draining.countDown()
-            check(release.await(5,TimeUnit.SECONDS))
-            old.add("final")
-        }
-        check(draining.await(5,TimeUnit.SECONDS))
+        val slow = owner.saves.submit { check(network.await(5, TimeUnit.SECONDS)) }
+        val first =
+            owner.journal.submit {
+                draining.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                old.add("final")
+            }
+        check(draining.await(5, TimeUnit.SECONDS))
         val replacement = owner.open(directory)
         val second = owner.journal.submit { replacement.add("next") }
         release.countDown()
-        first.get(2,TimeUnit.SECONDS)
-        second.get(2,TimeUnit.SECONDS)
-        check(replacement == listOf("final","next"))
+        first.get(2, TimeUnit.SECONDS)
+        second.get(2, TimeUnit.SECONDS)
+        check(replacement == listOf("final", "next"))
         network.countDown()
-        slow.get(2,TimeUnit.SECONDS)
+        slow.get(2, TimeUnit.SECONDS)
     } finally {
         release.countDown()
         network.countDown()
-        for (executor in listOf(owner.journal,owner.saves)) {
+        for (executor in listOf(owner.journal, owner.saves)) {
             executor.shutdown()
-            check(executor.awaitTermination(5,TimeUnit.SECONDS))
+            check(executor.awaitTermination(5, TimeUnit.SECONDS))
         }
         check(directory.delete())
     }
 }
 
-private fun replayJournalAfterTimeout(sameProcess: Boolean, deferDuringPut: Boolean = false) {
-    val file = object : CheckpointFile {
-        private var saved: ByteArray? = null
-        override fun read() = saved?.copyOf()
-        override fun write(bytes: ByteArray) { saved = bytes.copyOf() }
-    }
+private fun replayJournalAfterTimeout(
+    sameProcess: Boolean,
+    deferDuringPut: Boolean = false,
+) {
+    val file =
+        object : CheckpointFile {
+            private var saved: ByteArray? = null
+
+            override fun read() = saved?.copyOf()
+
+            override fun write(bytes: ByteArray) {
+                saved = bytes.copyOf()
+            }
+        }
     val path = "/api/v1/profiles/p/torrents/t/progress/f"
     val attempts = mutableListOf<JSONObject>()
     val api =
@@ -307,18 +329,18 @@ private fun replayJournalAfterTimeout(sameProcess: Boolean, deferDuringPut: Bool
             }
         }
     val journal = Checkpoints(file)
-    val message = JSONObject().put("path",path).put("generation",api.generation).put("headers",JSONObject())
-    val snapshot = journal.snapshot(api,message)
-    message.put("writer",snapshot.getString("writer")).put("duration",100.22)
-    journal.record(message.put("position",10.0))
+    val message = JSONObject().put("path", path).put("generation", api.generation).put("headers", JSONObject())
+    val snapshot = journal.snapshot(api, message)
+    message.put("writer", snapshot.getString("writer")).put("duration", 100.22)
+    journal.record(message.put("position", 10.0))
     if (deferDuringPut) {
         api.onPut = {
             api.onPut = null
-            journal.defer(JSONObject(message.toString()).put("final",true).put("position",90.198))
+            journal.defer(JSONObject(message.toString()).put("final", true).put("position", 90.198))
         }
-        check(journal.save(api,message) == SaveOutcome.JOURNALED)
+        check(journal.save(api, message) == SaveOutcome.JOURNALED)
         check(attempts.size == 1 && journal.pending() == listOf(path))
-        journal.recover(api,message,path,handoff=true)
+        journal.recover(api, message, path, handoff = true)
         check(attempts.size == 2 && journal.pending().isEmpty())
         check(attempts.last().getJSONObject("progress").getDouble("position_seconds") == 90.198)
         return
@@ -331,30 +353,42 @@ private fun replayJournalAfterTimeout(sameProcess: Boolean, deferDuringPut: Bool
         check(runCatching { journal.defer(message) }.exceptionOrNull() is IllegalStateException)
         check(before.contentEquals(file.read()))
     }
-    journal.recover(api,message,path)
+    journal.recover(api, message, path)
     check(attempts.size == 2)
-    journal.record(message.put("final",true).put("position",90.198))
-    journal.record(message.put("position",45.0))
-    check(journal.save(api,message) == SaveOutcome.JOURNALED)
+    journal.record(message.put("final", true).put("position", 90.198))
+    journal.record(message.put("position", 45.0))
+    check(journal.save(api, message) == SaveOutcome.JOURNALED)
     check(attempts.size == 2)
     val reopened = if (sameProcess) journal else Checkpoints(file)
-    val replacement = object : CheckpointApi by api { override val generation = "replacement" }
-    reopened.recover(replacement,message,path)
+    val replacement =
+        object : CheckpointApi by api {
+            override val generation = "replacement"
+        }
+    reopened.recover(replacement, message, path)
     check(reopened.pending().isEmpty())
-    check(attempts.take(3).map { it.getString("checkpoint_id") }.distinct().size == 1)
-    check(attempts.drop(2).map { it.getJSONObject("progress").getDouble("position_seconds") } ==
-        listOf(10.0,90.198,45.0))
+    check(
+        attempts
+            .take(3)
+            .map { it.getString("checkpoint_id") }
+            .distinct()
+            .size == 1,
+    )
+    check(
+        attempts.drop(2).map { it.getJSONObject("progress").getDouble("position_seconds") } ==
+            listOf(10.0, 90.198, 45.0),
+    )
     check(attempts.last().getJSONObject("progress").getBoolean("viewed"))
 }
 
 private fun blockedMediaRelease() {
     val lifecycle = LifecycleCoordinator()
-    lifecycle.fence(2, library=true)
+    lifecycle.fence(2, library = true)
     val key = "/android-media/" + "a".repeat(64)
+
     fun allowed(message: JSONObject): Boolean {
         val action = message.optString("action")
-        return lifecycle.allowsRequest(action,false,message.localRelease()) &&
-            !lifecycle.waitsForLibrary(action,message.localRelease()) && message.localRelease()
+        return lifecycle.allowsRequest(action, false, message.localRelease()) &&
+            !lifecycle.waitsForLibrary(action, message.localRelease()) && message.localRelease()
     }
     check(allowed(JSONObject().put("action", "endWatch").put("owner", "watch")))
     check(!allowed(JSONObject().put("action", "endWatch")))
@@ -363,9 +397,9 @@ private fun blockedMediaRelease() {
     check(allowed(cancel.put("selection", "one")))
     val request = JSONObject().put("path", key).put("method", "DELETE")
     check(allowed(request))
-    check(!allowed(request.put("method","GET")))
-    check(!allowed(request.put("method","DELETE").put("path",key+"?extra")))
-    check(!allowed(request.put("path","/api/v1/torrents/t")))
+    check(!allowed(request.put("method", "GET")))
+    check(!allowed(request.put("method", "DELETE").put("path", key + "?extra")))
+    check(!allowed(request.put("path", "/api/v1/torrents/t")))
 }
 
 private fun saveReceiptAfterReplacement() {
@@ -450,7 +484,7 @@ private fun saveReceiptAfterReplacement() {
         journal.submitRecorded(api, first, receipt, {
             if (case == "full") throw java.util.concurrent.RejectedExecutionException()
             it.run()
-        },{sameEndpoint},{ deliver=it }) { replies.add(it) }
+        }, { sameEndpoint }, { deliver = it }) { replies.add(it) }
         sameEndpoint = false
         val next = watch("b")
         check(!journal.owns(first) && journal.owns(next))
@@ -460,12 +494,13 @@ private fun saveReceiptAfterReplacement() {
             check(outcome == SaveOutcome.STALE && puts == 1 && journal.owns(next))
         }
         requireNotNull(deliver).run()
-        val expected = when (case) {
-            "committed" -> SaveOutcome.CONFIRMED
-            "stale" -> SaveOutcome.STALE
-            "unknown", "retirement failure" -> SaveOutcome.UNKNOWN
-            else -> SaveOutcome.JOURNALED
-        }
+        val expected =
+            when (case) {
+                "committed" -> SaveOutcome.CONFIRMED
+                "stale" -> SaveOutcome.STALE
+                "unknown", "retirement failure" -> SaveOutcome.UNKNOWN
+                else -> SaveOutcome.JOURNALED
+            }
         if (case == "retirement failure") check(puts == 1)
         check(replies.single() == expected) { case }
         check(journal.pending().isEmpty() == (case == "committed" || case == "stale"))
@@ -473,9 +508,9 @@ private fun saveReceiptAfterReplacement() {
 }
 
 private fun checkpointRecovery() {
-    check(!reachedEnd(90.197,100.22))
-    check(reachedEnd(90.198,100.22))
-    check(!reachedEnd(10.0,100.22))
+    check(!reachedEnd(90.197, 100.22))
+    check(reachedEnd(90.198, 100.22))
+    check(!reachedEnd(10.0, 100.22))
 }
 
 private fun blockedProviderAndSignOut() {
@@ -483,8 +518,8 @@ private fun blockedProviderAndSignOut() {
     val lifecycle = LifecycleCoordinator()
     check(!session.cancel("Bearer other"))
     check(!session.cancel(""))
-    check(lifecycle.permitsDuringArchive(true,true))
-    check(!lifecycle.permitsDuringArchive(true,false))
+    check(lifecycle.permitsDuringArchive(true, true))
+    check(!lifecycle.permitsDuringArchive(true, false))
     var opened = false
     val provider =
         object : ByteArrayInputStream(byteArrayOf(1)) {
@@ -507,16 +542,21 @@ private fun blockedProviderAndSignOut() {
     check(attempt.isFailure && !opened && !session.submitted)
 
     val uploading = ArchiveSession("Bearer mine")
-    val interrupted = runCatching {
-        uploading.upload(ByteArrayInputStream(byteArrayOf(1)),128,{128},{true},{
-            check(uploading.cancel("Bearer mine"))
-        }) { OutputStream.nullOutputStream() }
-    }
+    val interrupted =
+        runCatching {
+            uploading.upload(ByteArrayInputStream(byteArrayOf(1)), 128, { 128 }, { true }, {
+                check(uploading.cancel("Bearer mine"))
+            }) { OutputStream.nullOutputStream() }
+        }
     check(interrupted.isFailure && uploading.submitted)
 }
 
 private fun restoreCommitBoundary() {
-    fun transfer(bytes: Int, available: Int, loseReply: Boolean = false): String {
+    fun transfer(
+        bytes: Int,
+        available: Int,
+        loseReply: Boolean = false,
+    ): String {
         val session = ArchiveSession("")
         var left = bytes
         val provider =
@@ -574,36 +614,36 @@ private fun restoreCommitBoundary() {
             }
         }
     }
-    check(transfer(12*1024*1024+1,128) == "zip")
-    check(transfer(1024,64) == "memory")
-    check(transfer(1024,128) == "sent")
-    check(transfer(1024,128,true) == "uncertain")
+    check(transfer(12 * 1024 * 1024 + 1, 128) == "zip")
+    check(transfer(1024, 64) == "memory")
+    check(transfer(1024, 128) == "sent")
+    check(transfer(1024, 128, true) == "uncertain")
 }
 
 private fun replacementUnderLoad() {
     val rates = EndpointStats<Int>()
-    rates.replace("old",500)
+    rates.replace("old", 500)
     check(rates.read("old") == 500)
     check(rates.read(null) == null && rates.read("replacement") == null)
-    rates.replace("replacement",12)
+    rates.replace("replacement", 12)
     check(rates.read("replacement") == 12)
 
     val lanes = RequestWorkers()
     val release = CountDownLatch(1)
     try {
-        val workers = List(3) { lanes.requests.submit { check(release.await(5,TimeUnit.SECONDS)) } }
+        val workers = List(3) { lanes.requests.submit { check(release.await(5, TimeUnit.SECONDS)) } }
         val backlog = List(24) { lanes.requests.submit {} }
         check(
             runCatching { lanes.requests.execute {} }.exceptionOrNull() is RejectedExecutionException,
         )
         check(lanes.readiness.submit<Int> { 200 }.get(2, TimeUnit.SECONDS) == 200)
         release.countDown()
-        for (task in workers + backlog) task.get(2,TimeUnit.SECONDS)
+        for (task in workers + backlog) task.get(2, TimeUnit.SECONDS)
     } finally {
         release.countDown()
         lanes.shutdown()
-        check(lanes.requests.awaitTermination(5,TimeUnit.SECONDS))
-        check(lanes.readiness.awaitTermination(5,TimeUnit.SECONDS))
+        check(lanes.requests.awaitTermination(5, TimeUnit.SECONDS))
+        check(lanes.readiness.awaitTermination(5, TimeUnit.SECONDS))
     }
 }
 
@@ -627,9 +667,9 @@ private fun policyBurstDuringArchivePreparation() {
         for (i in 1..1000) lanes.policies.execute { applied.add(i) }
         check(lanes.policies.queue.size == 1)
         latest.countDown()
-        policy.get(2,TimeUnit.SECONDS)
+        policy.get(2, TimeUnit.SECONDS)
         lanes.policies.shutdown()
-        check(lanes.policies.awaitTermination(2,TimeUnit.SECONDS))
+        check(lanes.policies.awaitTermination(2, TimeUnit.SECONDS))
         check(applied == listOf(1000) && !preparation.isDone)
         release.countDown()
         preparation.get(2, TimeUnit.SECONDS)
@@ -652,7 +692,7 @@ private fun libraryAdmissionAfterHome() {
     owner.detach()
     owner.fence(1)
     owner.attach()
-    owner.fence(2,library=true)
+    owner.fence(2, library = true)
     owner.acknowledge(1)
     // A closes during restoration. No delayed grant may displace B afterwards.
     for (grant in listOf("video", "subtitle")) {
@@ -662,16 +702,16 @@ private fun libraryAdmissionAfterHome() {
     check(owner.libraryAdmission("", false, "") == LifecycleCoordinator.Admission.WAIT)
     check(owner.libraryAdmission("external", false, "") == LifecycleCoordinator.Admission.REJECT)
     // Hold the library acknowledgment while Add and both players arrive.
-    for (action in listOf("","bind","snapshot","reserve")) check(owner.waitsForLibrary(action,false))
-    for (action in listOf("cancelExternal","endWatch","checkpoint")) check(!owner.waitsForLibrary(action,false))
-    check(!owner.waitsForLibrary("",true))
-    owner.fence(3,library=true)
+    for (action in listOf("", "bind", "snapshot", "reserve")) check(owner.waitsForLibrary(action, false))
+    for (action in listOf("cancelExternal", "endWatch", "checkpoint")) check(!owner.waitsForLibrary(action, false))
+    check(!owner.waitsForLibrary("", true))
+    owner.fence(3, library = true)
     owner.acknowledge(2)
-    check(owner.waitsForLibrary("reserve",false))
+    check(owner.waitsForLibrary("reserve", false))
     owner.acknowledge(3)
     check(owner.libraryAdmission("", false, "video") == LifecycleCoordinator.Admission.RUN)
-    check(!owner.waitsForLibrary("reserve",false))
-    check(!owner.waitsForLibrary("",false))
+    check(!owner.waitsForLibrary("reserve", false))
+    check(!owner.waitsForLibrary("", false))
 }
 
 private fun promoteDuringPlayback() {
@@ -695,10 +735,10 @@ private fun promoteDuringPlayback() {
     check(runCatching { Checkpoints(file).promoted("saved", "test") }.isFailure)
     check(Checkpoints(file).pending() == listOf(path))
     file.writable = true
-    Checkpoints(file).promoted(notice.getString("torrent"),notice.getString("hash"))
+    Checkpoints(file).promoted(notice.getString("torrent"), notice.getString("hash"))
     file.writable = false
-    Checkpoints(file).promoted("saved","test")
-    val saved = path.replace("/t/","/saved/")
+    Checkpoints(file).promoted("saved", "test")
+    val saved = path.replace("/t/", "/saved/")
     check(Checkpoints(file).pending() == listOf(saved))
     check(!JSONObject(String(file.bytes)).getJSONObject(saved).getBoolean("temporary"))
 }
@@ -830,10 +870,10 @@ private fun snapshotUnderPressure() {
     checkpoints.record(replacement.put("duration", 100).put("position", 42).put("final", true))
     val abandoned = checkpoints.attempts.begin(api.generation)
     checkpoints.attempts.detach(api.generation)
-    check(runCatching { checkpoints.snapshot(api,message("c"),abandoned) }.isFailure)
+    check(runCatching { checkpoints.snapshot(api, message("c"), abandoned) }.isFailure)
     check(checkpoints.owns(replacement))
 
-    for (condition in listOf("full","queued","running","healthy")) {
+    for (condition in listOf("full", "queued", "running", "healthy")) {
         var timer: (() -> Unit)? = null
         var delayed: Runnable? = null
         val replies = mutableListOf<JSONObject>()
@@ -861,10 +901,13 @@ private fun snapshotUnderPressure() {
         timer?.invoke()
         val reply = replies.single()
         check(reply.getInt("status") == 200 && reply.has("writer") == (condition == "healthy"))
-        check(JSONObject(String(Base64.getDecoder().decode(reply.getString("body"))))
-            .getJSONObject("progress").getInt("position_seconds") == 12)
+        check(
+            JSONObject(String(Base64.getDecoder().decode(reply.getString("body"))))
+                .getJSONObject("progress")
+                .getInt("position_seconds") == 12,
+        )
         val other = message("other")
-        other.put("writer",checkpoints.snapshot(api,other).getString("writer"))
+        other.put("writer", checkpoints.snapshot(api, other).getString("writer"))
         delayed?.run()
         check(replies.size == 1 && checkpoints.owns(other))
     }
@@ -880,9 +923,11 @@ private fun signOutBeforeDetach() {
 }
 
 private fun restoreRefusals() {
-    for (status in listOf(413,507,204,500,null)) {
+    for (status in listOf(413, 507, 204, 500, null)) {
         val session = ArchiveSession("")
-        session.upload(ByteArrayInputStream(byteArrayOf(1)),16,{16},{true},{}) { OutputStream.nullOutputStream() }
+        session.upload(ByteArrayInputStream(byteArrayOf(1)), 16, { 16 }, { true }, {}) {
+            OutputStream.nullOutputStream()
+        }
         if (status != null) session.response(status)
         check(session.submitted == (status != 413 && status != 507))
     }
@@ -1017,13 +1062,13 @@ private fun archiveAdmission() {
     val deadline = ArchiveDeadline { now }
     now += 2 * 60_000
     check(deadline.remaining == 12 * 60_000L)
-    val delayed = ArchiveSession("",deadline)
+    val delayed = ArchiveSession("", deadline)
     now += 13 * 60_000
     check(deadline.expired && delayed.cancelled)
     var opened = false
-    for (scenario in listOf("expired","policy","cancel","late","network")) {
+    for (scenario in listOf("expired", "policy", "cancel", "late", "network")) {
         val budget = ArchiveDeadline { now }
-        val session = if (scenario == "expired") delayed else ArchiveSession("",budget)
+        val session = if (scenario == "expired") delayed else ArchiveSession("", budget)
         var online = true
         var prepared = false
         val result =
@@ -1047,7 +1092,10 @@ private fun archiveAdmission() {
 }
 
 private fun checkedJournalPublication() {
-    val directory = java.nio.file.Files.createTempDirectory("checkpoints").toFile()
+    val directory =
+        java.nio.file.Files
+            .createTempDirectory("checkpoints")
+            .toFile()
     try {
         val destination = directory.resolve("checkpoints-v1.json")
         var syncs = 0
@@ -1072,7 +1120,8 @@ private fun checkedJournalPublication() {
 }
 
 private fun hiddenInterruptionSurvivesCleanupAndRecreation() {
-    val prefs = mutableMapOf<String,String?>()
+    val prefs = mutableMapOf<String, String?>()
+
     fun alerts() = ServiceAlerts({ prefs[it] }, { key, value -> prefs[key] = value })
     for (reason in listOf("timeout", "network", "transfer_failed")) {
         alerts().remember(reason, true)
@@ -1283,7 +1332,7 @@ fun main() {
     restoreRefusals()
     libraryAdmissionAfterHome()
     promoteDuringPlayback()
-    replayJournalAfterTimeout(true,deferDuringPut=true)
+    replayJournalAfterTimeout(true, deferDuringPut = true)
     replayJournalAfterTimeout(false)
     replayJournalAfterTimeout(true)
     blockedMediaRelease()
@@ -1314,6 +1363,6 @@ private fun readOnlySnapshot(
     checkpoints.record(prior.put("final", true))
     checkpoints.promoted("previous", "hash")
     later.remove("pendingPromotions")
-    check(checkpoints.snapshot(api,later).has("writer"))
+    check(checkpoints.snapshot(api, later).has("writer"))
     check(!checkpoints.owns(prior))
 }

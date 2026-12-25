@@ -17,10 +17,10 @@ internal class ArchiveTransfer(
     val server: Endpoint,
     private val message: JSONObject,
     val deadline: ArchiveDeadline,
-    val reply: (JSONObject) -> Unit
+    val reply: (JSONObject) -> Unit,
 ) {
     var revision = 0L
-    private val session = ArchiveSession(message.getJSONObject("headers").optString("authorization"),deadline)
+    private val session = ArchiveSession(message.getJSONObject("headers").optString("authorization"), deadline)
     val submitted get() = session.submitted
     val timeoutStatus get() = session.timeoutStatus
 
@@ -32,6 +32,7 @@ internal class ArchiveTransfer(
     val cancelled get() = session.cancelled || document.cancelled
     private val inspectionTiersMiB = intArrayOf(128, 64, 32, 16)
     private var lastProgress = 0L
+
     @Volatile private var active: HttpURLConnection? = null
     val restore = message.optBoolean("restore")
     private val resolver = service.contentResolver
@@ -42,7 +43,10 @@ internal class ArchiveTransfer(
         active?.let { link -> Thread { link.disconnect() }.start() }
     }
 
-    private fun copy(input: InputStream, output: OutputStream): Long {
+    private fun copy(
+        input: InputStream,
+        output: OutputStream,
+    ): Long {
         val buffer = ByteArray(ARCHIVE_CHUNK_BYTES)
         var count = 0L
         while (true) {
@@ -51,7 +55,7 @@ internal class ArchiveTransfer(
             if (size < 0) return count
             count += size
             check(!cancelled)
-            output.write(buffer,0,size)
+            output.write(buffer, 0, size)
             progress(count)
         }
     }
@@ -60,7 +64,7 @@ internal class ArchiveTransfer(
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastProgress >= 200) {
             lastProgress = now
-            service.progress(this,count)
+            service.progress(this, count)
         }
     }
 
@@ -82,17 +86,27 @@ internal class ArchiveTransfer(
         return if (capacityReason != null) 413 else code
     }
 
-    private fun stream(uri: Uri, link: HttpURLConnection, budget: Int): Int {
+    private fun stream(
+        uri: Uri,
+        link: HttpURLConnection,
+        budget: Int,
+    ): Int {
         val headers = message.getJSONObject("headers")
-        if (headers.has("authorization")) link.setRequestProperty("Authorization",headers.getString("authorization"))
+        if (headers.has("authorization")) link.setRequestProperty("Authorization", headers.getString("authorization"))
         if (restore) {
-            link.setRequestProperty("Content-Type","application/zip")
+            link.setRequestProperty("Content-Type", "application/zip")
             link.setChunkedStreamingMode(ARCHIVE_CHUNK_BYTES)
             link.doOutput = true
-            document.use(resolver,uri,"r") { file ->
+            document.use(resolver, uri, "r") { file ->
                 file.createInputStream().use { input ->
-                    session.upload(input,budget,::inspectionBudget,service::networkAllowed,::progress,
-                        prepare = { server.transfers(revision,false,preserve=true) }) { link.outputStream }
+                    session.upload(
+                        input,
+                        budget,
+                        ::inspectionBudget,
+                        service::networkAllowed,
+                        ::progress,
+                        prepare = { server.transfers(revision, false, preserve = true) },
+                    ) { link.outputStream }
                 }
             }
             val code = status(link)
@@ -104,16 +118,16 @@ internal class ArchiveTransfer(
         val length = link.contentLengthLong
         check(length > 0)
         link.inputStream.use { input ->
-            document.use(resolver,uri,"wt") { file ->
+            document.use(resolver, uri, "wt") { file ->
                 file.createOutputStream().use { output ->
-                    check(copy(input,output) == length)
+                    check(copy(input, output) == length)
                 }
             }
         }
         return 200
     }
 
-    fun deleteOutput(uri: Uri) = runCatching { DocumentsContract.deleteDocument(resolver,uri) }.getOrDefault(false)
+    fun deleteOutput(uri: Uri) = runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
 
     // Document providers can propagate arbitrary exceptions across Binder.
     // Always finish the request and attempt to remove an incomplete export.

@@ -11,14 +11,30 @@ import java.util.concurrent.TimeUnit
 // replacement. Only the newest queued startup generation may run.
 internal class RequestWorkers {
     // Only policy snapshots supersede one another.
-    val policies = ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,ArrayBlockingQueue(1),
-        ThreadPoolExecutor.DiscardOldestPolicy())
+    val policies =
+        ThreadPoolExecutor(
+            1,
+            1,
+            0,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(1),
+            ThreadPoolExecutor.DiscardOldestPolicy(),
+        )
+
     // One archive at a time. A timed-out preparation may still be draining.
     val archivePreparation = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(1))
     val acceptsArchive get() = !archivePreparation.isShutdown && archivePreparation.queue.isEmpty()
-    val requests = ThreadPoolExecutor(3,3,0,TimeUnit.SECONDS,ArrayBlockingQueue(24))
-    val readiness = ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,ArrayBlockingQueue(1),
-        ThreadPoolExecutor.DiscardOldestPolicy())
+    val requests = ThreadPoolExecutor(3, 3, 0, TimeUnit.SECONDS, ArrayBlockingQueue(24))
+    val readiness =
+        ThreadPoolExecutor(
+            1,
+            1,
+            0,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(1),
+            ThreadPoolExecutor.DiscardOldestPolicy(),
+        )
+
     fun shutdown() {
         policies.shutdownNow()
         archivePreparation.shutdown()
@@ -65,8 +81,10 @@ internal class LifecycleCoordinator {
         private set
     var resumeBlocked = false
         private set
+
     @Volatile var policyRevision = 0L
         private set
+
     @Volatile var active: String? = null
         private set
     var preference: String? = null
@@ -74,7 +92,12 @@ internal class LifecycleCoordinator {
     val setting get() = active ?: preference
     private var pending: Promotion? = null
     val promoting get() = pending != null
-    class Promotion(val credential: String, val preference: String?, val resume: Boolean)
+
+    class Promotion(
+        val credential: String,
+        val preference: String?,
+        val resume: Boolean,
+    )
 
     fun attach() {
         if (!visible) resumeBlocked = false
@@ -92,7 +115,10 @@ internal class LifecycleCoordinator {
     }
 
     fun restorePreference() {
-        preference = java.util.UUID.randomUUID().toString()
+        preference =
+            java.util.UUID
+                .randomUUID()
+                .toString()
     }
 
     fun disable(id: String?): Boolean {
@@ -102,10 +128,13 @@ internal class LifecycleCoordinator {
         return true
     }
 
-    fun begin(credential: String, resume: Boolean): Promotion? {
+    fun begin(
+        credential: String,
+        resume: Boolean,
+    ): Promotion? {
         val blocked = resume && (preference == null || resumeBlocked)
         if (!visible || active != null || promoting || blocked) return null
-        return Promotion(credential,preference,resume).also { pending = it }
+        return Promotion(credential, preference, resume).also { pending = it }
     }
 
     fun signedOut(credential: String) {
@@ -118,7 +147,9 @@ internal class LifecycleCoordinator {
         return visible && preference == attempt.preference && !(attempt.resume && resumeBlocked)
     }
 
-    fun promotingSession(id: String) { active = id }
+    fun promotingSession(id: String) {
+        active = id
+    }
 
     fun promoted() {
         resumeBlocked = false
@@ -153,7 +184,10 @@ internal class LifecycleCoordinator {
 
     private var restoring = false
 
-    fun fence(revision: Long, library: Boolean = false): Long {
+    fun fence(
+        revision: Long,
+        library: Boolean = false,
+    ): Long {
         restoring = library
         policyRevision = revision
         return revision
@@ -163,8 +197,10 @@ internal class LifecycleCoordinator {
         if (revision == policyRevision) restoring = false
     }
 
-    fun waitsForLibrary(action: String, revocation: Boolean) =
-        restoring && !revocation && action !in listOf("cancelExternal","endWatch","checkpoint","promoted","inbox")
+    fun waitsForLibrary(
+        action: String,
+        revocation: Boolean,
+    ) = restoring && !revocation && action !in listOf("cancelExternal", "endWatch", "checkpoint", "promoted", "inbox")
 
     enum class Admission { RUN, WAIT, REJECT }
 
@@ -185,14 +221,20 @@ internal class LifecycleCoordinator {
         restoring = false
     }
 
-    fun accepts(sameBackend: Boolean, revision: Long) =
-        sameBackend && revision == policyRevision
+    fun accepts(
+        sameBackend: Boolean,
+        revision: Long,
+    ) = sameBackend && revision == policyRevision
 
     enum class Observation { IGNORE, RESTART, APPLY }
 
     // An obsolete response cannot publish rates or fail its replacement.
     // Only a poll for the same session needs to be restarted here.
-    fun observation(sameBackend: Boolean, id: String, revision: Long) = when {
+    fun observation(
+        sameBackend: Boolean,
+        id: String,
+        revision: Long,
+    ) = when {
         !sameBackend || id != active -> Observation.IGNORE
         revision != policyRevision -> Observation.RESTART
         else -> Observation.APPLY
@@ -200,10 +242,16 @@ internal class LifecycleCoordinator {
 
     // The bridge checks the backend generation and activity attachment first.
     // Local release operations remain available through a temporary block.
-    fun allowsRequest(action: String, current: Boolean, revocation: Boolean) =
-        current || revocation || action == "cancelExternal"
+    fun allowsRequest(
+        action: String,
+        current: Boolean,
+        revocation: Boolean,
+    ) = current || revocation || action == "cancelExternal"
 
-    fun permitsDuringArchive(archive: Boolean, revocation: Boolean) = !archive || revocation
+    fun permitsDuringArchive(
+        archive: Boolean,
+        revocation: Boolean,
+    ) = !archive || revocation
 
     fun unclaimed(
         bound: Boolean,
@@ -237,16 +285,25 @@ internal fun restoredMeteredHandle(
         boot != null && boot == savedBoot && it != 0L && (activeHandle == null || activeHandle == it)
     }
 
-internal fun showForegroundStop(fallback: Boolean, settings: Boolean, attached: Boolean, allowed: Boolean) =
-    fallback && (!settings || !attached || !allowed)
+internal fun showForegroundStop(
+    fallback: Boolean,
+    settings: Boolean,
+    attached: Boolean,
+    allowed: Boolean,
+) = fallback && (!settings || !attached || !allowed)
 
 internal class EndpointStats<T : Any> {
     private var generation: String? = null
     private var value: T? = null
-    fun replace(owner: String?, stats: T?) {
+
+    fun replace(
+        owner: String?,
+        stats: T?,
+    ) {
         generation = owner
         value = stats
     }
+
     fun read(owner: String?): T? = if (owner != null && owner == generation) value else null
 }
 
@@ -255,12 +312,20 @@ internal class EndpointStats<T : Any> {
 internal class FinalSampleWindow {
     private var generation: String? = null
     private var until = 0L
-    fun detach(owner: String?, now: Long) {
+
+    fun detach(
+        owner: String?,
+        now: Long,
+    ) {
         generation = owner
         until = now + LATE_WRITER_MS
     }
-    fun accept(owner: String, final: Boolean, now: Long) =
-        final && owner == generation && now < until
+
+    fun accept(
+        owner: String,
+        final: Boolean,
+        now: Long,
+    ) = final && owner == generation && now < until
 }
 
 // Only a dialog belonging to the current attachment may act on a click.

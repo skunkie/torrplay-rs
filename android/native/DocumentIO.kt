@@ -13,7 +13,9 @@ import java.io.Closeable
 // waiting for a provider or a pipe to acknowledge cancellation on the UI thread.
 internal class DocumentIO {
     private val signal = CancellationSignal()
+
     @Volatile private var opened: Closeable? = null
+
     @Volatile var cancelled = false
         private set
 
@@ -24,14 +26,21 @@ internal class DocumentIO {
         opened?.let { file -> Thread { runCatching { file.close() } }.start() }
     }
 
-    fun <T> use(resolver: ContentResolver, uri: Uri, mode: String, block: (AssetFileDescriptor) -> T): T {
+    fun <T> use(
+        resolver: ContentResolver,
+        uri: Uri,
+        mode: String,
+        block: (AssetFileDescriptor) -> T,
+    ): T {
         check(!cancelled)
-        return requireNotNull(resolver.openAssetFileDescriptor(uri,mode,signal)).use { file ->
+        return requireNotNull(resolver.openAssetFileDescriptor(uri, mode, signal)).use { file ->
             opened = file
             try {
                 check(!cancelled)
                 block(file)
-            } finally { opened = null }
+            } finally {
+                opened = null
+            }
         }
     }
 }
