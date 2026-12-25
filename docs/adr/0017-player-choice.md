@@ -352,9 +352,9 @@ Applications may reuse a running process, so TorrPlay can
 reliably observe neither playback position nor the end of that playback
 session. Desktop generic launches therefore leave application viewings
 and estimated progress to integrations with a reliable return signal.
-The planned Android handoff in [ADR 11](0011-web-client.md#flows) uses the
-existing [application-viewing API](../lifecycle.md#viewings). Settings
-explains the desktop behavior, and the primary action says **Play** when
+[Android external playback](0020-android-delivery.md#external-playback)
+also skips application viewings and progress tracking. Settings explains
+the desktop behavior, and the primary action says **Play** when
 this choice is the default.
 
 #### External-player preload

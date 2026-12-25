@@ -61,8 +61,11 @@ function texts(messages: object, path = ""): [string, string][] {
 it("has every message in Russian, in Russian typography", () => {
   for (const [at, text] of texts(ru)) {
     // The translation skill keeps these names, and the IMDb ID's form, in Latin letters.
-    const words = text.replaceAll(
-      /TorrPlay(?:er)?|\bplayer\.json\b|magnet|\bID\b|IMDb|tt0000000|DLNA|DHT|\bHTTPS?\b|\bUDP\b|--no-dht|--log-level|--log-filter|--listen|127\.0\.0\.1|Stremio|MCP|localhost|\b(?:error|warn|info|debug|trace)\b/gi,
+    const message = at.startsWith("backup.limits.")
+      ? text.replaceAll(/\bZIP(?:64)?\b|\.torrent\b|\bbackup\.json\b/g, "")
+      : text;
+    const words = message.replaceAll(
+      /TorrPlay(?:er)?|\bAndroid\b|\bplayer\.json\b|magnet|\bID\b|IMDb|tt0000000|DLNA|DHT|\bHTTPS?\b|\bUDP\b|--no-dht|--log-level|--log-filter|--listen|127\.0\.0\.1|Stremio|MCP|localhost|\b(?:error|warn|info|debug|trace)\b/gi,
       "",
     );
     expect(words, at).not.toMatch(/[A-Za-z]/);

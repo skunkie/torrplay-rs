@@ -1,0 +1,19 @@
+<!-- SPDX-FileCopyrightText: 2026 TorrPlay
+     SPDX-License-Identifier: MIT -->
+<!-- Center the 78-unit brand grid inside the 66 dp adaptive icon safe circle. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="180" android:viewportHeight="180">
+    <group android:translateX="51" android:translateY="51">
+        <path android:fillColor="@android:color/white"
+            android:pathData="M5,0h12a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-12a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z" />
+        <path android:fillColor="@android:color/white"
+            android:pathData="M33,0h12a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-12a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z" />
+        <path android:fillColor="@android:color/white"
+            android:pathData="M61,0h12a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-12a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z" />
+        <path android:fillColor="@android:color/white"
+            android:pathData="M33,28h12a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-12a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z" />
+        <path android:fillColor="@android:color/white"
+            android:pathData="M33,56h12a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-12a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z" />
+    </group>
+</vector>

@@ -4,6 +4,7 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
+  import { android, recoverPassword } from "../lib/android";
   import { t } from "../lib/i18n/index.svelte";
   interface Props {
     busy: boolean;
@@ -44,4 +45,9 @@ SPDX-License-Identifier: MIT
   <button type="submit" disabled={busy || password === ""} class="btn btn-primary">
     {busy ? t().signIn.busy : t().signIn.submit}
   </button>
+  {#if android}
+    <button class="btn" type="button" onclick={recoverPassword}
+      >{t().security.removePassword}</button
+    >
+  {/if}
 </form>

@@ -6,6 +6,7 @@ SPDX-License-Identifier: MIT
 <script lang="ts">
   import type { Snippet } from "svelte";
 
+  import { android } from "../lib/android";
   import { t } from "../lib/i18n/index.svelte";
   import { settingsPath } from "../lib/routes";
   import { SETTINGS_PAGES, type SettingsPage } from "../lib/settings";
@@ -31,7 +32,7 @@ SPDX-License-Identifier: MIT
     class="w-full shrink-0 flex-col gap-0.5 md:flex md:w-58 {section ? 'hidden' : 'flex'}"
   >
     <h1 class="mb-3 text-display-small font-bold md:hidden">{t().settings.title}</h1>
-    {#each SETTINGS_PAGES as name (name)}
+    {#each SETTINGS_PAGES.filter((name) => !android || name !== "stremio") as name (name)}
       <a
         href={settingsPath(name)}
         aria-current={name === section ? "page" : undefined}

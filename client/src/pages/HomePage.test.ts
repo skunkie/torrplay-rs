@@ -28,7 +28,7 @@ function upNextPage(items: UpNextEntry[]): Conditional<UpNextPage> {
   return { unchanged: false, data: { items, links: { self: "" } }, etag: '"u"' };
 }
 
-function torrentPage(item?: Torrent): Conditional<TorrentPage> {
+function torrentPage(item?: Torrent): Extract<Conditional<TorrentPage>, { unchanged: false }> {
   const items = item ? [item] : [];
   const version = item?.id ?? "empty";
   return {
@@ -98,6 +98,103 @@ it("shows up next and recently added for the only person profile", async () => {
   expect(screen.queryByRole("region", { name: "Temporary torrents" })).not.toBeInTheDocument();
   expect(fake.listUpNext).toHaveBeenCalledWith(ana.id, expect.anything());
   expect(screen.queryByRole("combobox", { name: "Profile", hidden: true })).not.toBeInTheDocument();
+});
+
+it("fills Recently added across short pages and revalidates the whole listing", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const fake = backend([ana]);
+  const pages = vi.fn<Backend["listTorrents"]>(async (_, { cursor, etag }) => {
+    if (etag === '"listing"') return { unchanged: true };
+    const page = torrentPage();
+    const ids =
+      cursor === "tail" ? [24] : cursor ? [23] : Array.from({ length: 23 }, (_, i) => i + 1);
+    page.data.items = ids.map((id) => torrent(id));
+    page.data.links.next =
+      cursor === "tail" ? "?cursor=beyond" : cursor ? "?cursor=tail" : "?cursor=middle";
+    page.etag = cursor ? '"later"' : '"listing"';
+    return page;
+  });
+  fake.listTorrents = (query, request) =>
+    query.retention === "temporary" ? Promise.resolve(torrentPage()) : pages(query, request);
+  render(App, { backend: fake });
+  expect(await screen.findByText("Title 24")).toBeInTheDocument();
+  expect(pages).toHaveBeenNthCalledWith(2, {}, { cursor: "middle", pageSize: 1 });
+  expect(pages).toHaveBeenNthCalledWith(3, {}, { cursor: "tail", pageSize: 1 });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(pages).toHaveBeenCalledTimes(4);
+  expect(pages).toHaveBeenLastCalledWith({}, { pageSize: 24, etag: '"listing"' });
+});
+
+it("rechecks Recently added when a later page came from another listing version", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const fake = backend([ana]);
+  let changed = true;
+  fake.listTorrents = vi.fn<Backend["listTorrents"]>(async (query, { cursor, etag }) => {
+    if (query.retention === "temporary") return torrentPage();
+    if (etag) return { unchanged: true };
+    const page = torrentPage(torrent(cursor ? (changed ? 3 : 2) : 1));
+    page.data.facets.listing_version = cursor && changed ? "transient" : "original";
+    if (!cursor) page.data.links.next = "?cursor=last";
+    return page;
+  });
+  render(App, { backend: fake });
+  expect(await screen.findByText("Title 3")).toBeInTheDocument();
+  changed = false;
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(screen.queryByText("Title 3")).not.toBeInTheDocument();
+  expect(screen.getByText("Title 2")).toBeInTheDocument();
+});
+
+it("fills short Up Next pages and revalidates later pages independently", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const fake = backend([ana]);
+  let second = 2;
+  fake.listUpNext = vi.fn<Backend["listUpNext"]>(async (_, { cursor, etag }) => {
+    if (!cursor && etag === '"first"') return { unchanged: true };
+    return {
+      unchanged: false,
+      etag: cursor ? `"${second}"` : '"first"',
+      data: {
+        items: [upNext(torrent(cursor ? second : 1), 0.5)],
+        links: cursor ? { self: "" } : { self: "", next: "?cursor=second" },
+      },
+    };
+  });
+  render(App, { backend: fake });
+  expect(await screen.findByText("Title 2")).toBeInTheDocument();
+  second = 3;
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(screen.getByText("Title 3")).toBeInTheDocument();
+  expect(screen.queryByText("Title 2")).not.toBeInTheDocument();
+  expect(fake.listUpNext).toHaveBeenCalledWith(ana.id, {
+    pageSize: 19,
+    cursor: "second",
+    etag: '"2"',
+  });
+});
+
+it("counts each Up Next entry once and stops after 20 even with another cursor", async () => {
+  const fake = backend([ana]);
+  fake.listUpNext = vi.fn<Backend["listUpNext"]>(async (_, { cursor }) => {
+    const ids =
+      cursor === "tail" ? [20] : cursor ? [19] : Array.from({ length: 19 }, (_, i) => i + 1);
+    return {
+      unchanged: false,
+      etag: undefined,
+      data: {
+        items: ids.map((id) => upNext(torrent(id), 0.5)),
+        links: {
+          self: "",
+          next: cursor === "tail" ? "?cursor=beyond" : cursor ? "?cursor=tail" : "?cursor=middle",
+        },
+      },
+    };
+  });
+  render(App, { backend: fake });
+  const row = within(await screen.findByRole("region", { name: "Up next" }));
+  expect(row.getAllByRole("link")).toHaveLength(19);
+  expect(row.getByText("Title 20")).toBeInTheDocument();
+  expect(fake.listUpNext).toHaveBeenCalledTimes(3);
 });
 
 it("shows temporary torrents between Up next and Recently added until they expire", async () => {

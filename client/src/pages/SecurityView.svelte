@@ -32,6 +32,8 @@ SPDX-License-Identifier: MIT
   }
 
   interface Props {
+    android?: boolean;
+    recoveryAvailable?: boolean | undefined;
     /** The password, or `undefined` while none is set. */
     password: Password | undefined;
     /** Every access token, or `undefined` before they are read. */
@@ -53,6 +55,8 @@ SPDX-License-Identifier: MIT
   }
 
   let {
+    android = false,
+    recoveryAvailable,
     password,
     tokens,
     ownToken,
@@ -197,9 +201,22 @@ SPDX-License-Identifier: MIT
       <h2 class="text-lg font-bold">{t().security.password}</h2>
       <div class="flex flex-col gap-4 rounded-2xl bg-tile p-4">
         <p class="text-sm text-text-muted">
-          {password ? t().security.passwordSet : t().security.passwordNone}
+          {android
+            ? password
+              ? t().security.localPasswordSet
+              : t().security.localPasswordNone
+            : password
+              ? t().security.passwordSet
+              : t().security.passwordNone}
         </p>
-        {#if changing || !password}
+        {#if android && !recoveryAvailable}
+          <p class="text-sm text-text-muted">
+            {recoveryAvailable === undefined ? t().common.loading : t().security.screenLock}
+          </p>
+        {/if}
+        {#if android && !recoveryAvailable && !password}
+          <button type="button" class="btn btn-primary" disabled>{t().security.setPassword}</button>
+        {:else if (changing || !password) && (!android || recoveryAvailable)}
           <form class="flex max-w-100 flex-col gap-3" novalidate onsubmit={submitPassword}>
             {#if password}
               <label class="flex flex-col gap-1.5 text-meta font-semibold">
@@ -243,7 +260,9 @@ SPDX-License-Identifier: MIT
               <label class="flex items-start gap-2.5 text-sm">
                 <input type="checkbox" bind:checked={revokeAll} class="mt-1" />
                 <span>
-                  <span class="font-semibold">{t().security.revokeAll}</span>
+                  <span class="font-semibold"
+                    >{android ? t().security.localRevoke : t().security.revokeAll}</span
+                  >
                   <span class="block text-meta text-text-muted">{t().security.revokeAllNote}</span>
                 </span>
               </label>
@@ -274,6 +293,7 @@ SPDX-License-Identifier: MIT
               bind:this={changeButton}
               type="button"
               class="btn btn-secondary"
+              disabled={android && !recoveryAvailable}
               onclick={openPasswordForm}
             >
               {t().security.changePassword}
@@ -294,7 +314,7 @@ SPDX-License-Identifier: MIT
     <section class="flex flex-col gap-3">
       <div class="flex items-center justify-between gap-3">
         <h2 class="text-lg font-bold">{t().security.tokens}</h2>
-        {#if password && !creating}
+        {#if !android && password && !creating}
           <button
             bind:this={newTokenButton}
             type="button"
@@ -308,7 +328,9 @@ SPDX-License-Identifier: MIT
       {#if !password}
         <p class="text-sm text-text-muted">{t().security.tokensNeedPassword}</p>
       {:else}
-        <p class="-mt-1 text-sm text-text-muted">{t().security.tokensIntro}</p>
+        <p class="-mt-1 text-sm text-text-muted">
+          {android ? t().security.localTokens : t().security.tokensIntro}
+        </p>
 
         {#if creating}
           <form
@@ -493,7 +515,9 @@ SPDX-License-Identifier: MIT
   }}
   oncancel={() => (removing = false)}
 >
-  <p class="text-sm text-text-muted">{t().security.removeBody}</p>
+  <p class="text-sm text-text-muted">
+    {android ? t().security.localRemoveBody : t().security.removeBody}
+  </p>
 </ConfirmDialog>
 
 <ConfirmDialog

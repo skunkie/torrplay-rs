@@ -74,6 +74,11 @@ files. Both receive what the `log_level` setting and `--log-filter` let
 through, and both carry the same members, so a collector, a person reading
 a file, and a client of the API see the same record.
 
+On Android, the log viewer reads the embedded server's rotating files in
+app-private storage. The writer and run ID belong to the app process.
+Restarting the service in that process continues the same log sequence
+and reapplies the saved log level. The viewer excludes Android system logs.
+
 Each HTTP response, the DLNA and Stremio interfaces' included, is logged as a
 `response` record with its method, route template, status, and elapsed
 milliseconds once its headers are ready. It is a `debug` record, since

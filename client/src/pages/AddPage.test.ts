@@ -324,6 +324,20 @@ describe("a magnet link", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("failed with status 500");
   });
 
+  it("never deletes a torrent after an unconfirmed promotion", async () => {
+    const fake = peers(() => true);
+    fake.keepTorrent = vi.fn().mockRejectedValue(new Error("Lost response"));
+    open(fake);
+    await pasteMagnet();
+    await screen.findByText("e1.mkv");
+    await fireEvent.click(screen.getByRole("button", { name: "Add to library" }));
+    await screen.findByRole("alert");
+    await fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    await screen.findByLabelText("Magnet link");
+    expect(fake.keepTorrent).toHaveBeenCalledWith(created.id, "memory");
+    expect(fake.deleteTorrent).not.toHaveBeenCalled();
+  });
+
   it("keeps the torrent, and stays put, when it is left while joining the library", async () => {
     let finish: () => void = () => {};
     const fake = peers(() => false);

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+import { android, androidImage } from "./android";
 import type { Backend, PlaybackGrant, Torrent } from "./backend";
 import { session } from "./session.svelte";
 
@@ -22,6 +23,7 @@ export class PlaybackGrants {
 
   /** The grant to use now, or `undefined` while no password is set. */
   async current(now = new Date()): Promise<PlaybackGrant | undefined> {
+    if (android) return undefined;
     const held =
       this.#grant && this.#session === session.token ? await this.#grant.catch(() => null) : null;
     if (
@@ -69,6 +71,7 @@ export function imageUrl(
 ): string | undefined {
   if (!image || grant === null) return undefined;
   if (link.startsWith("blob:")) return link;
+  if (android) return androidImage(link, image.updated_at, session.token);
   return withGrant(`${link}?v=${encodeURIComponent(image.updated_at)}`, grant);
 }
 

@@ -43,6 +43,7 @@ export interface SubtitleOptions {
   files: readonly TorrentFile[];
   /** The URL that reads `file`, with any credential it needs. */
   urlOf: (file: TorrentFile) => string;
+  readFile?: (file: TorrentFile, signal: AbortSignal) => Promise<Uint8Array>;
   /** The URL of the file playing when it is Matroska, whose subtitle
    * tracks are read from it. */
   matroska: string | undefined;
@@ -270,9 +271,14 @@ export class Subtitles {
     try {
       if ("file" in track.source) {
         const { file, format } = track.source;
-        const response = await this.#fetch(this.#options.urlOf(file), { signal: scan.signal });
-        if (!response.ok) throw new Error(`The subtitle file answered ${response.status}`);
-        const bytes = new Uint8Array(await response.arrayBuffer());
+        let bytes: Uint8Array;
+        if (this.#options.readFile) bytes = await this.#options.readFile(file, scan.signal);
+        else {
+          const response = await this.#fetch(this.#options.urlOf(file), { signal: scan.signal });
+          if (!response.ok) throw new Error(`The subtitle file answered ${response.status}`);
+          bytes = new Uint8Array(await response.arrayBuffer());
+        }
+        if (scan.signal.aborted) return;
         // A file naming no language is most likely in the client's.
         const russian = track.language ? isRussian(track.language) : i18n.locale === "ru";
         add(parseSubtitles(decodeSubtitles(bytes, russian), format));

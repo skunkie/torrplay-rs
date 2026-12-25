@@ -1,0 +1,9 @@
+<!-- SPDX-FileCopyrightText: 2026 TorrPlay
+     SPDX-License-Identifier: MIT -->
+<resources>
+    <color name="torrplay_tile">#F1F5F9</color>
+    <color name="torrplay_downloaded">#0284C7</color>
+    <color name="torrplay_arriving">#DB2777</color>
+    <color name="torrplay_empty">#CBD5E1</color>
+    <color name="torrplay_surface">#F8FAFC</color>
+</resources>

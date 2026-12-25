@@ -156,7 +156,7 @@ endpoint, and check live tracker updates and settings persistence.
 | Light and dark themes, following the system or chosen per device | Not present | Implemented | Tokens per theme in `client/src/app.css`, chosen in the menu; `client/public/theme.js` sets the theme, native controls, and the browser bar before the first paint; `client/src/lib/contrast.test.ts` checks each text and surface pair in both themes |
 | Client in American English and Russian, following the browser or chosen per device | Not present | Implemented | Typed message catalogs in `client/src/lib/i18n`, with Vitest tests of language detection, problem messages, and a Russian catalog checked for completeness and typography; problems are shown by their type rather than the server's English detail, and library data as stored |
 | Desktop application | Tauri | Deferred | After standalone backend behavior is stable |
-| Android application | Capacitor | Deferred | After the desktop application, on Tauri |
+| Android application | Capacitor | Implemented | Standalone Tauri [test APK](development.md#android-test-apk) with an in-process backend. [ADR 20](adr/0020-android-delivery.md#validation-before-release) lists the remaining release checks |
 
 ## Intentional differences
 

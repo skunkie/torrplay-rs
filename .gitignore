@@ -8,3 +8,6 @@
 /desktop/gen/
 __pycache__/
 /desktop/binaries/
+
+/android/target/
+/android/gen/

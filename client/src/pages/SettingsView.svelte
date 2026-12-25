@@ -4,10 +4,14 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
+  import type { Snippet } from "svelte";
+
   import InlineError from "../components/InlineError.svelte";
   import PlayerSettings from "../components/PlayerSettings.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
   import SettingsShell from "../components/SettingsShell.svelte";
+  import SettingSwitch from "../components/SettingSwitch.svelte";
+  import { android } from "../lib/android";
   import { t } from "../lib/i18n/index.svelte";
   import {
     sectionOf,
@@ -20,6 +24,7 @@ SPDX-License-Identifier: MIT
   } from "../lib/settings";
 
   interface Props {
+    foreground?: Snippet;
     /** The section shown, or `undefined` on the page of sections, which a
      * phone shows as a list and a wider window as the first section. */
     section: SettingSection | undefined;
@@ -47,6 +52,7 @@ SPDX-License-Identifier: MIT
   }
 
   let {
+    foreground,
     section,
     draft,
     loaded,
@@ -68,7 +74,10 @@ SPDX-License-Identifier: MIT
 
   const current = $derived<SettingSection>(section ?? "playback");
   const groups = $derived(
-    Object.entries(SETTING_SECTIONS[current]) as [string, readonly SettingField[]][],
+    Object.entries(SETTING_SECTIONS[current]).filter(([key]) => !android || key !== "dlna") as [
+      string,
+      readonly SettingField[],
+    ][],
   );
   const invalid = $derived(Object.keys(problems).length > 0);
   /** A problem or a refusal may be on a section not shown, where saving would
@@ -99,6 +108,10 @@ SPDX-License-Identifier: MIT
 
 {#snippet row(field: SettingField)}
   {@const label = t().settings.fields[field.key]}
+  {@const title =
+    android && field.key === "background_downloads_enabled"
+      ? t().settings.foregroundService.idle
+      : label.label}
   {@const hintId = `setting-${field.key}-hint`}
   {@const errorId = `setting-${field.key}-error`}
   {@const problem = problems[field.key]}
@@ -110,7 +123,7 @@ SPDX-License-Identifier: MIT
       "col-start-1 row-start-1 field h-auto min-w-0 w-full py-3 whitespace-pre-wrap wrap-anywhere"}
     <div class="flex flex-col gap-2 border-t border-empty py-3.5">
       <div class="flex flex-col gap-0.5">
-        <label for="setting-{field.key}" class="font-semibold">{label.label}</label>
+        <label for="setting-{field.key}" class="font-semibold">{title}</label>
         <p id={hintId} class="text-meta text-text-muted">
           {label.hint}
           {#if trackersOverridden}
@@ -143,7 +156,7 @@ SPDX-License-Identifier: MIT
   {:else}
     <div class="flex items-center gap-4 border-t border-empty py-3.5 md:gap-6">
       <div class="flex min-w-0 grow flex-col gap-0.5">
-        <label for="setting-{field.key}" class="font-semibold">{label.label}</label>
+        <label for="setting-{field.key}" class="font-semibold">{title}</label>
         <p id={hintId} class="text-meta text-text-muted">
           {label.hint}
           {#if overridden}
@@ -160,25 +173,14 @@ SPDX-License-Identifier: MIT
         {#if field.kind === "toggle"}
           <!-- An override states what is in effect, not what is stored. -->
           {@const on = !overridden && draft[field.key] === true}
-          <button
+          <SettingSwitch
             id="setting-{field.key}"
-            type="button"
-            role="switch"
-            aria-label={label.label}
-            aria-checked={on}
-            aria-describedby={hintId}
+            label={title}
+            {hintId}
+            {on}
             disabled={overridden}
-            class="relative h-7 w-11 cursor-pointer rounded-full disabled:cursor-default disabled:opacity-50 {on
-              ? 'bg-accent'
-              : 'bg-empty'}"
             onclick={() => onchange(field.key, !on)}
-          >
-            <span
-              class="absolute top-0.75 size-5.5 rounded-full {on
-                ? 'left-4.75 bg-on-accent'
-                : 'left-0.75 bg-text'}"
-            ></span>
-          </button>
+          />
         {:else}
           {@const unit = unitOf(field)}
           <!-- One width and one right edge for every field, whatever its unit. -->
@@ -211,6 +213,7 @@ SPDX-License-Identifier: MIT
 <SettingsShell {section} {current} {marked}>
   {#if current === "playback"}
     <PlayerSettings />
+    {@render foreground?.()}
   {/if}
   {#if loadError}
     <RetryAlert message={loadError} {onretry} />

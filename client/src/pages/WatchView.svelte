@@ -10,6 +10,7 @@ SPDX-License-Identifier: MIT
   import Icon from "../components/Icon.svelte";
   import PreloadScreen from "../components/PreloadScreen.svelte";
   import TrackMenu from "../components/TrackMenu.svelte";
+  import { android } from "../lib/android";
   import { isBackKey } from "../lib/arrows";
   import type { Preload } from "../lib/backend";
   import { t } from "../lib/i18n/index.svelte";
@@ -73,6 +74,7 @@ SPDX-License-Identifier: MIT
     onmedia: (media: HTMLMediaElement | undefined) => void;
     /** Moves to an adjacent episode in the built-in player. */
     onwatchepisode: (href: string) => void;
+    onautonext?: (href: string) => void;
     onmediaerror?: () => void;
     /** Handles an explicit Play now action when the desktop owns playback. */
     onplaynext: (href: string) => boolean;
@@ -112,6 +114,7 @@ SPDX-License-Identifier: MIT
     onsubtitles,
     onmedia,
     onwatchepisode,
+    onautonext,
     onmediaerror,
     onplaynext,
     onback,
@@ -130,7 +133,8 @@ SPDX-License-Identifier: MIT
   const seekTimeWidth = $derived(
     `${6.25 + Math.max(2, String(Math.floor(duration / 3600)).length)}ch`,
   );
-  let ended = $state(false);
+  let completedVideo = $state<HTMLVideoElement>();
+  const ended = $derived(video !== undefined && video === completedVideo);
   let secondsLeft = $state(NEXT_SECONDS);
   /** Whether the viewer chose to stay at the end of this episode. */
   let staying = $state(false);
@@ -256,7 +260,7 @@ SPDX-License-Identifier: MIT
   });
 
   $effect(() => {
-    if (!ended || !next || staying) return;
+    if (!url || !ended || !next || staying || waitingForPlayer) return;
     const { href } = next;
     secondsLeft = NEXT_SECONDS;
     const timer = setInterval(() => {
@@ -265,7 +269,7 @@ SPDX-License-Identifier: MIT
       secondsLeft -= 1;
       if (secondsLeft <= 0) {
         clearInterval(timer);
-        onwatchepisode(href);
+        (onautonext ?? onwatchepisode)(href);
       }
     }, 1000);
     return () => clearInterval(timer);
@@ -289,6 +293,7 @@ SPDX-License-Identifier: MIT
       window.removeEventListener("pagehide", closing);
       window.removeEventListener("torrplay-close", closing);
       document.removeEventListener("visibilitychange", hidden);
+      if (completedVideo === media) completedVideo = undefined;
       // Leaving the page within the client saves where playback stopped.
       closing();
     };
@@ -312,7 +317,7 @@ SPDX-License-Identifier: MIT
         <p class="truncate text-meta text-hero-muted">{subtitle}</p>
       {/if}
     </div>
-    {@render playerControls?.()}
+    {#if !android}{@render playerControls?.()}{/if}
     {#if library === "added"}
       <p role="status" class="ml-auto flex shrink-0 items-center gap-2 text-sm font-semibold">
         <svg
@@ -406,6 +411,7 @@ SPDX-License-Identifier: MIT
     </div>
   {:else if url}
     <video
+      crossorigin={android ? "anonymous" : undefined}
       onerror={onmediaerror}
       bind:this={video}
       autoplay
@@ -420,14 +426,16 @@ SPDX-License-Identifier: MIT
       onpause={(event) => onflush(sampleOf(event.currentTarget), false)}
       onplay={() => {
         if (ended) onreplay?.();
-        ended = false;
+        completedVideo = undefined;
         staying = false;
       }}
       onended={(event) => {
-        ended = true;
+        completedVideo = event.currentTarget;
         // The bars go, whatever had focus in them.
         amongBars = false;
-        onflush(sampleOf(event.currentTarget), false);
+        // A replay can replace the position before teardown. Journal the
+        // completion even if an earlier pause already saw the same sample.
+        onflush(sampleOf(event.currentTarget), android);
       }}
     ></video>
 
@@ -718,7 +726,11 @@ SPDX-License-Identifier: MIT
     />
   {:else}
     {@render topBar()}
-    {#if !waitingForPlayer}
+    {#if android && waitingForPlayer}
+      <div class="m-auto flex flex-col items-center gap-4 p-4">
+        {@render playerControls?.()}
+      </div>
+    {:else if !waitingForPlayer}
       <p class="m-auto text-hero-muted" role="status">{t().common.loading}</p>
     {/if}
   {/if}

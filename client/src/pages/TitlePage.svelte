@@ -6,6 +6,7 @@ SPDX-License-Identifier: MIT
 <script lang="ts">
   import { untrack } from "svelte";
 
+  import { android, defaultAndroidPlayer } from "../lib/android";
   import { ApiError } from "../lib/api/http";
   import {
     type Backend,
@@ -165,7 +166,9 @@ SPDX-License-Identifier: MIT
     : undefined}
   {missing}
   {error}
-  canResume={playerChoice.options?.player !== "installed"}
+  canResume={android
+    ? defaultAndroidPlayer() === "built_in"
+    : playerChoice.options?.player !== "installed"}
   selectedPlayer={selectedPlaybackPlayer}
   onselectplayer={selectPlaybackPlayer}
   poster={torrent && posterUrl(torrent, imageGrant.current)}

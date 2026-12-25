@@ -844,9 +844,10 @@ those served with a `video/` media type:
 
 ## Viewings
 
-An application that launches a player which reports no progress, such as
-an external video player, creates an application viewing of the file and
-gives the player the viewing's content link, the content URL with
+[Android external playback](adr/0020-android-delivery.md#external-playback)
+does not create a viewing or save progress. An application that needs
+estimated progress from a player can create a viewing of the file and
+give the player the viewing's content link, the content URL with
 `viewing_id`. The player needs no knowledge of viewings:
 
 1. `POST .../files/{file_id}/viewings` answers `201` with the viewing, its
