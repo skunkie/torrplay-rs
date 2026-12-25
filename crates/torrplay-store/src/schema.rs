@@ -889,7 +889,8 @@ mod tests {
         drop(open_with_schema(&path, &[BASELINE]).unwrap());
     }
 
-    #[cfg(unix)]
+    // The macOS runner rejects non-UTF-8 directory names before migration starts.
+    #[cfg(target_os = "linux")]
     #[test]
     fn migration_preserves_unix_directory_bytes() {
         use std::os::unix::ffi::OsStrExt;
