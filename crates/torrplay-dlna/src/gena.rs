@@ -161,9 +161,9 @@ impl Notification {
 
     /// Sends the event to the first callback that answers with a success,
     /// each try bounded by [`DELIVERY_TIMEOUT`]. Returns whether one did.
-    pub async fn deliver(&self) -> bool {
+    pub async fn deliver_on(&self, device: Option<&str>) -> bool {
         for callback in &self.callbacks {
-            match tokio::time::timeout(DELIVERY_TIMEOUT, self.send(callback)).await {
+            match tokio::time::timeout(DELIVERY_TIMEOUT, self.send(callback, device)).await {
                 Ok(Ok(true)) => return true,
                 Ok(Ok(false)) => tracing::debug!("a GENA callback refused an event"),
                 Ok(Err(error)) => tracing::debug!(%error, "a GENA event could not be sent"),
@@ -173,8 +173,30 @@ impl Notification {
         false
     }
 
-    async fn send(&self, callback: &Callback) -> std::io::Result<bool> {
-        let mut stream = TcpStream::connect((callback.host, callback.port)).await?;
+    async fn send(&self, callback: &Callback, device: Option<&str>) -> std::io::Result<bool> {
+        let address = std::net::SocketAddr::new(callback.host, callback.port);
+        let mut stream = if let Some(device) = device {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let socket = tokio::net::TcpSocket::new_v4()?;
+                socket2::SockRef::from(&socket).bind_device(Some(device.as_bytes()))?;
+                // A subscriber may spell its IPv4 address as mapped IPv6.
+                // Keep its original authority in Host, but connect via AF_INET.
+                socket
+                    .connect(std::net::SocketAddr::new(
+                        callback.host.to_canonical(),
+                        callback.port,
+                    ))
+                    .await?
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                device.to_owned(),
+            ));
+        } else {
+            TcpStream::connect(address).await?
+        };
         let host = match callback.host {
             IpAddr::V6(v6) => format!("[{v6}]:{}", callback.port),
             v4 => format!("{v4}:{}", callback.port),
@@ -563,6 +585,16 @@ mod tests {
 
     #[tokio::test]
     async fn an_event_reaches_its_callback() {
+        check_delivery("127.0.0.1", None).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mapped_callback_uses_the_bound_ipv4_socket() {
+        check_delivery("[::ffff:127.0.0.1]", Some("lo")).await;
+    }
+
+    async fn check_delivery(host: &str, device: Option<&str>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let receiving = tokio::spawn(async move {
@@ -577,7 +609,7 @@ mod tests {
         });
         let subscriptions = Subscriptions::default();
         let now = Instant::now();
-        let callback = format!("<http://127.0.0.1:{port}/notify>");
+        let callback = format!("<http://{host}:{port}/notify>");
         subscriptions
             .subscribe(
                 Service::ContentDirectory,
@@ -588,8 +620,12 @@ mod tests {
             )
             .unwrap();
         let events = subscriptions.due(1, "", now);
-        assert!(events[0].deliver().await);
+        assert!(events[0].deliver_on(device).await);
         let request = receiving.await.unwrap();
+        assert!(
+            request.contains(&format!("HOST: {host}:{port}\r\n")),
+            "{request}"
+        );
         assert!(
             request.starts_with("NOTIFY /notify HTTP/1.1\r\n"),
             "{request}"
@@ -630,7 +666,7 @@ mod tests {
                 sid(8),
             )
             .unwrap();
-        assert!(!subscriptions.due(1, "", now)[0].deliver().await);
+        assert!(!subscriptions.due(1, "", now)[0].deliver_on(None).await);
         refusing.await.unwrap();
     }
 }

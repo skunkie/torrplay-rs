@@ -34,7 +34,7 @@ it.each(["Download a backup", "Restore from a backup"])(
 
 it.each([
   [409, "TorrPlay is busy. Try again in a moment."],
-  [507, "There is too little free space for the backup."],
+  [507, "Check that the device has enough free space for the backup."],
   [424, "A partial backup may remain. Delete it before trying again."],
   [502, "The transfer failed. Check access to the file and try again."],
 ] as const)("distinguishes Android backup status %i", async (status, message) => {
@@ -68,6 +68,15 @@ it.each([502, 499, 507])(
 );
 
 it.each([
+  ["pickerZip:100663296:100728832", /app’s maximum size.*device may allow less.*96\sMiB/],
+  ["zip:50331648:55574528", /The limit is 48\sMiB. At least 53\sMiB detected/],
+  ["replacementRows:8192:9000", /The limit is 8,192. At least 9,000 detected/],
+  ["currentTorrents:256:257", /current library has too many torrents.*limit is 256.*257 detected/],
+  ["torrents:256:257", /backup contains too many torrents/],
+  ["inspection16", /Close other apps or free up storage/],
+  ["inspection32", /Close other apps or free up storage/],
+  ["inspection64", /Close other apps or free up storage/],
+  ["zip:12582912:13893632", /At least 13\.2\sMiB detected/],
   ["torrentPath", /torrent name or file path exceeds/],
   ["replacementDatabase", /restored library database/],
   ["replacementRows", /restored library would have/],

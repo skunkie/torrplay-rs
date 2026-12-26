@@ -217,6 +217,33 @@ it("returns to choosing when a torrent file cannot be read", async () => {
   expect(screen.getByLabelText("Magnet link")).toBeInTheDocument();
 });
 
+it.each([
+  [429, "torrent-upload-busy", 1, "processing another torrent file"],
+  [503, "engine-unavailable", 2, "TorrPlay is busy"],
+] as const)(
+  "keeps a busy preview for manual retry after %s even if ready",
+  async (status, type, attempts, message) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const previewTorrent = vi.fn().mockRejectedValue(
+      new ApiError(status, {
+        type: `tag:skunkie.github.io,2026:torrplay/problems/${type}`,
+        status,
+        title: "Busy",
+      }),
+    );
+    open(backend({ getReadiness: async () => true, previewTorrent }));
+    await chooseFile();
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(previewTorrent).toHaveBeenCalledTimes(attempts);
+    previewTorrent.mockResolvedValue(PREVIEW);
+    await fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("heading", { level: 1, name: PREVIEW.name })).toBeVisible();
+    expect(previewTorrent).toHaveBeenCalledTimes(attempts + 1);
+    expect(previewTorrent).toHaveBeenLastCalledWith(torrentFile);
+  },
+);
+
 it("previews a torrent opened at startup once the engine is ready", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   let ready = false;
@@ -423,7 +450,7 @@ describe("a magnet link", () => {
     expect(fake.deleteTorrent).not.toHaveBeenCalled();
   });
 
-  it("deletes the torrent it started when going back", async () => {
+  it("leaves cleanup to retention when going back", async () => {
     const fake = peers(() => false);
     open(fake);
     await pasteMagnet();
@@ -431,12 +458,11 @@ describe("a magnet link", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Back" }));
 
-    await waitFor(() => {
-      expect(fake.deleteTorrent).toHaveBeenCalledWith(created.id);
-    });
+    await tick();
+    expect(fake.deleteTorrent).not.toHaveBeenCalled();
   });
 
-  it("deletes the torrent it started when leaving the page", async () => {
+  it("leaves cleanup to retention when leaving the page", async () => {
     const fake = peers(() => false);
     open(fake);
     await pasteMagnet();
@@ -444,9 +470,8 @@ describe("a magnet link", () => {
 
     navigate("/library");
 
-    await waitFor(() => {
-      expect(fake.deleteTorrent).toHaveBeenCalledWith(created.id);
-    });
+    await tick();
+    expect(fake.deleteTorrent).not.toHaveBeenCalled();
   });
 
   it("leaves a temporary torrent that was already there", async () => {
@@ -520,6 +545,10 @@ describe("a magnet link", () => {
     await pasteMagnet();
 
     expect(await screen.findByRole("alert")).toHaveTextContent("No tracker.");
+    await fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    await waitFor(() => expect(fake.getTorrent).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("alert")).toHaveTextContent("No tracker.");
+    expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
   });
 });
 

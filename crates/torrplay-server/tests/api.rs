@@ -487,7 +487,8 @@ mod scenario {
 
     pub use super::backup::{
         backups_hold_the_records, backups_restore_elsewhere, invalid_backups_change_nothing,
-        restore_bounds, restore_preparation_gates_writes, restored_settings_apply_at_once,
+        mobile_archive_contention_and_discovery_conflict, restore_bounds,
+        restore_preparation_gates_writes, restored_settings_apply_at_once,
         restores_keep_credentials_and_change_etags, restores_need_the_engine_and_a_write,
         restores_replace_what_the_backup_lacks,
     };
@@ -1072,6 +1073,35 @@ mod scenario {
         let kept = server.get(&format!("{temporary_path}/metainfo")).await;
         assert_eq!(kept.status, StatusCode::OK);
         assert_eq!(kept.body, temporary.metainfo().bytes);
+        server.stop().await;
+    }
+
+    pub async fn concurrent_mobile_uploads_receive_a_retryable_response() {
+        use tower::ServiceExt;
+        let server = TestServer::start_mobile(Duration::from_secs(30)).await;
+        let pending = axum::body::Body::from_stream(futures_util::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >());
+        let request = http::Request::post("/api/v1/torrent-previews")
+            .header("host", "localhost")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(pending)
+            .unwrap();
+        let mut held =
+            Box::pin(torrplay_server::private_router(server.app.clone()).oneshot(request));
+        assert!(futures_util::poll!(&mut held).is_pending());
+        for path in ["/api/v1/torrent-previews", "/api/v1/torrents"] {
+            let response = server.upload_before_reading(path, 8 * 1024 * 1024).await;
+            assert_problem(
+                &response,
+                StatusCode::TOO_MANY_REQUESTS,
+                "torrent-upload-busy",
+            );
+        }
+        drop(held);
         server.stop().await;
     }
 
@@ -10895,6 +10925,7 @@ scenarios!(
     backups_hold_the_records,
     backups_restore_elsewhere,
     restore_preparation_gates_writes,
+    mobile_archive_contention_and_discovery_conflict,
     restores_replace_what_the_backup_lacks,
     restores_keep_credentials_and_change_etags,
     invalid_backups_change_nothing,
@@ -10915,6 +10946,7 @@ scenarios!(
     duplicates,
     metainfo,
     torrent_previews,
+    concurrent_mobile_uploads_receive_a_retryable_response,
     rejected_sources,
     invalid_creation_bodies,
     torrent_pages,

@@ -9,7 +9,7 @@ SPDX-License-Identifier: MIT
 - Status: accepted
 - Accepted: 2026-12-24
 - Date: 2026-12-20
-- Revised: 2026-12-24
+- Revised: 2026-12-26
 
 ## Context
 
@@ -26,15 +26,19 @@ and upgrades untested. [ADR 13](0013-packaging.md) covers desktop packages.
 
 ## Decision
 
-Deliver one standalone application for ARM64 Android phones and tablets.
-Users can add a torrent and play a file on the same device without running
-a separate server. Distribute a signed APK directly with project releases.
-Keep x86_64 for emulator tests. Defer Android TV, 32-bit devices, a separate
-service client, and Google Play distribution.
+Deliver one standalone ARM64 Android application. Users can add a torrent
+and play a file on the same device without running a separate server.
+Distribute a signed APK directly with project releases. Keep x86_64 for
+emulator tests. Defer 32-bit devices, a separate service client and
+Google Play distribution.
 
-The planned Android TV installation will serve API clients while its UI
-is hidden. Define its listener, authentication and service lifetime
-separately. The private bridge below applies to phones and tablets.
+Start with phones and tablets.
+[ADR 24](0024-android-lan-server-mode.md) extends the same APK to Android
+TV with remote navigation and optional LAN access on all three device
+types. Share the release application ID, signing identity, upgrade path
+and data directory on each installation. Device type changes presentation
+only. It grants no network access. The private bridge below applies on
+every device, including while serving API clients.
 
 ### Application and engine
 
@@ -73,9 +77,9 @@ path with the pinned runtime before shipping the single-process design.
 
 ### Loopback access
 
-Bind only to an ephemeral loopback port. Other apps can reach it, and the
-[shared authentication policy](../lifecycle.md#authentication) ignores
-credentials when no password is set. Install an Android admission check
+Bind the private listener only to an ephemeral loopback port. Other apps
+can reach it. The [shared authentication policy](../lifecycle.md#authentication)
+ignores credentials when no password is set. Install an Android admission check
 outside the entire router before accepting the first connection. Generate
 a fresh random secret for each backend start. Fail startup if the check
 cannot be installed. Never expose an unguarded second listener.
@@ -102,19 +106,30 @@ it through the trusted service after authorization. Bind it to the backend
 instance, built-in watch or foreground service, and file. Allow only `GET` and `HEAD`. Resolve
 the content target in the service and reject caller overrides. Revoke
 grants on session end, loss of authorization, or backend shutdown.
+Under [ADR 24](0024-android-lan-server-mode.md#local-playback-after-credential-changes),
+apply grant revocation to committed credential changes from either
+listener, even if the caller disconnects. Cancel affected streams and
+prevent pending grants from restoring access.
 Only a valid media grant or the limited preflight below may bypass the
-secret check. Direct content URLs always require the secret.
-Disable LAN serving, discovery, and the profiler in the shipping app.
+secret check. Direct content URLs on this listener always require the
+secret. Keep discovery off this listener and the profiler disabled.
+Keep LAN serving off by default. Require ADR 24 validation before release. Its HTTP listener
+uses the shared server access rules and never accepts the bridge secret
+or Android media grants. It does not relax WebView navigation or cleartext
+restrictions.
 
 ### Forgotten passwords
 
 Keep password setup optional. The APK has no command line for the
 [offline recovery procedure](../lifecycle.md#authentication). Offer a
 native recovery action from the sign-in screen even without a valid token.
-Before enabling a password, check that the device supports recovery and
+Before enabling a password in the local UI, check for recovery support and
 explain that anyone who can authenticate to Android can remove the local
 password. If unavailable, leave setup disabled and explain how to configure
-a secure screen lock.
+a secure screen lock. Under ADR 24, this local recovery
+check does not change who can set a password through the shared API.
+Explain the risk of losing access on a device without recovery before
+enabling LAN access.
 
 Require explicit confirmation and a fresh [Android system prompt][prompt]
 for a strong biometric or device credential. Use an authenticator supported
@@ -255,7 +270,7 @@ Preserve manual pauses, failures, and the separate temporary torrent
 [grace period](0017-player-choice.md#temporary-torrent-grace).
 
 The memory idle timeout does not suspend disk downloads.
-When the activity leaves the foreground, allow only work needed for the
+When hidden without an active ADR 24 listener, allow only work for the
 authorized streams or the opt-in disk downloads defined by
 [ADR 23](0023-android-background-engine.md). Enforce this limit at runtime without
 changing saved torrent settings or discarding disk resume data. On return,
@@ -271,7 +286,10 @@ WebView requests an operation and receives progress and the result. Keep
 the archive and granted URI in native code. Use only the URI returned by
 the picker for that operation. Recheck the session after the picker closes
 and apply the bridge secret and normal API authorization to each transfer.
-Playback grants cannot authorize backups.
+Playback grants cannot authorize backups. The separate
+[LAN backup API](0024-android-lan-server-mode.md#remote-backup-and-restore)
+shares the same inspection and storage budgets. Browser uploads and
+downloads use the client device’s file controls.
 
 Use one native 14-minute deadline from dispatch through confirmation,
 document selection and transfer. Dismiss an expired prompt and ignore
@@ -304,11 +322,17 @@ against the same process budget.
 
 Check available disk space for the snapshot and temporary ZIP together.
 Release the snapshot before streaming the completed ZIP to the destination.
-Allow for the destination copy if it shares the same volume. Handle space
-running out during either phase and clean up both temporary files on
+Treat the picker destination as local even if a provider might save it
+elsewhere. Subtract the completed ZIP length from the initial free space
+to project the next restore tier. If it is lower, check the current
+library, snapshot, archive and rebuilt database against it as well.
+Return 507 if saving the ZIP would leave too little space for that
+restore. Once the snapshot is gone, check remaining free space with the
+staged ZIP still occupying the data volume. Handle space running out
+during either phase and clean up both temporary files on
 success, cancellation, or failure.
 
-Preserve the guarantee that the device can restore its own exports.
+Verify that the device could restore its own export under these conditions.
 Before returning a successful download, apply the same format limits and
 restore memory checks to the completed archive that an import would use.
 Include the cost of replacing the current library. Run this check without
@@ -323,9 +347,12 @@ restoring replaces the library, profiles, and settings and may remove
 disk data for torrents the backup omits or restores in memory. The ZIP
 contains no downloaded media. Stream the selected input to
 `PUT /api/v1/backup` as `application/zip`. Enforce the device input limit
-while reading even when the provider reports no size. The [test APK](../development.md#android-test-apk)
-accepts up to 12 MiB of ZIP input, 8 MiB inflated and 256 KiB of
-`backup.json`, subject to the other device limits. Leave validation,
+while reading even when the provider reports no size. The picker stops
+at the absolute ZIP ceiling supplied by Rust. Explain that this is the
+app maximum and the device may have a lower limit. The server enforces
+the selected tier even for chunked transfers. Stop staging at the selected
+limit. Allow draining only up to the absolute ceiling within the transfer
+timeout so the picker can read the refusal. Leave validation,
 atomic replacement, and preservation of local credentials to the backend.
 
 **Restore memory budget.** The 16 GiB archive limit and the 512 MiB
@@ -336,11 +363,37 @@ memory tier. Identify whether the current or restored library exceeds
 database or record limits.
 An archive that fits on disk can exhaust the app process before commit.
 
-Give the Android backend a separate budget for peak restore memory.
-Set and document it from measurements on the lowest-memory supported
-devices. Reserve headroom for the running library, engine, cache, WebView,
-and system. Admit only one restore at a time. Account for the overlap
-between the old and restored libraries through database replacement and
+**Shared backup limits.** After acquiring the single transfer slot, Rust
+selects the highest row that fits both available RAM above Android's
+low-memory threshold and free data storage. All sizes below are MiB.
+The expanded archive, current live database pages and replacement live
+pages each have the listed limit.
+
+| RAM | Free storage | Inspection | ZIP | Expanded or database | Torrent file | JSON | Torrents | Related rows |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 32 | 16 | 12 | 8 | 0.5 | 0.25 | 256 | 4096 |
+| 128 | 64 | 32 | 24 | 16 | 1 | 0.5 | 512 | 8192 |
+| 256 | 128 | 64 | 48 | 32 | 2 | 1 | 1024 | 16384 |
+| 512 | 256 | 128 | 96 | 64 | 4 | 2 | 2048 | 32768 |
+
+Scale the base limits of 512 ZIP entries, 256 KiB of directory data,
+128 KiB per JSON record and 16,384 structural tokens by the same factor.
+Keep 256-byte entry names, 1 MiB images, profile and path limits fixed.
+Refuse missing measurements or low memory. Freeze the row and recheck
+RAM before offline inspection. Never promote an ongoing transfer.
+Storage covers a database and two ZIPs or two databases and one ZIP.
+Before any deletion, recheck the current library inside the replacement
+transaction. After installing the records, check the replacement before
+commit. Both checks use the admitted tier. A concurrent write during a
+slow upload can therefore cause a refusal without losing that write.
+
+Require four times the inspection budget above the system threshold
+to leave room for concurrent allocations. The inspection budget is an
+estimate of metadata costs, not a process RSS cap. The Linux benchmark
+in the [development guide](../development.md#android-test-apk) exercises
+all four tiers. Verify the reserve on low-memory devices before release
+with the running library, cache, WebView and playback active. Include the
+overlap between the old and restored libraries through replacement and
 engine recovery, including the memory needed to reopen the new library.
 
 Enforce the budget before allocating. Bound ZIP directory processing,
@@ -395,7 +448,8 @@ session still needs it.
 ### File progress
 
 Use [ADR 21 checkpoints](0021-playback-checkpoints.md) for a person
-profile in the built-in player only. The shared web client still needs checkpoint support.
+profile in the built-in player only. The Android server’s bundled web
+client uses revision-checked checkpoints under [ADR 24](0024-android-lan-server-mode.md#browser-playback-across-a-restore).
 A library file has no required catalog title key. The title estimate API
 would update a different record.
 
@@ -611,8 +665,8 @@ its SHA-256 checksum with the release.
   before consent, lazy registration after consent, and suspension of
   unrelated disk transfers during background playback. Verify that manual
   pauses survive restart.
-- From another app, try the first request on a fresh install, password
-  setup, recovery, and direct media access. Repeat after password removal
+- From another app on a fresh install, try the private listener for
+  password setup, recovery and direct media access. Repeat after password removal
   and with stale credentials after restart. Require denial in each case. Verify
   that untrusted WebViews cannot invoke the bridge, authorized WebView
   playback can seek, and grants fail for sibling files and after Stop.

@@ -41,19 +41,34 @@ below; everything it does not name is unsupported.
   carries the new name. The device's UUID is drawn once and stored, so a
   television recognizes the server after a restart or a rename.
 
+On Android the approved LAN listener must be on an RFC 1918 IPv4
+address. Bind SSDP and callbacks to that interface. Advertise its HTTP
+origin for descriptions, media and artwork even when an allowed alias
+is used. Discovery failure closes only DLNA, including active streams
+and subscriptions. The saved preference survives until changed or a
+backup is restored. Retry from Network and DLNA. Other platforms retry
+automatically and continue to serve direct requests during discovery
+failures. On desktop and standalone servers, a slow event callback
+does not delay discovery failure reporting or automatic retries. Only
+one batch of notifications runs at a time. Check `GET /api/v1/system`
+for discovery status.
+
 ## Access
 
-Televisions cannot sign in, so enabling the media server grants read-only
-access to the library to the local network, whether or not a password is
-set. That is the setting's explicit purpose, and its description says so.
+Enabling the media server lets local devices browse the library and play
+media without signing in, even when a password is set. Playback can
+update the device profile's viewing history.
 
 - `/dlna` resources are served only to clients with private addresses:
   RFC 1918 and link-local IPv4, unique-local and link-local IPv6, and
   loopback. Other clients are `403 Forbidden`.
 - They answer the allowed hosts check like every request, so a web page
   cannot reach them through DNS rebinding.
-- They expose torrents' playable files and posters, never profiles,
-  progress, settings, credentials, or any change.
+- They expose persisted torrents’ playable audio, video and image files
+  and posters. Direct media GET and HEAD reject other files with 404.
+  Browsing includes recently viewed files and resume positions from the
+  device profile. Other profiles, credentials and administrative
+  operations remain private.
 
 ## Discovery
 
@@ -67,8 +82,9 @@ ContentDirectory and ConnectionManager services.
 - It answers `M-SEARCH` for `ssdp:all`, `upnp:rootdevice`, its UUID, and
   its device and service types, after a random delay of up to `MX`
   seconds, at most 5.
-- On stop, including shutdown, it sends `ssdp:byebye` for each before the
-  listener closes.
+- On an orderly stop, it sends `ssdp:byebye` for each announcement while
+  the network is still approved. If Android withdraws network access,
+  discovery stops without sending further announcements.
 - `LOCATION` is `http://<address>:<port>/dlna/description.xml`, with the
   advertised address and the API's listen port.
 - The listener shares port 1900 with other UPnP programs on the host, such

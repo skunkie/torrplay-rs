@@ -235,6 +235,10 @@ export function replaceAndroidEpisode(target: string, intent: "play" | "countdow
   if (intent === "play") playbackVisit = location.visit;
 }
 
+export function clearPlaybackIntent() {
+  playbackVisit = undefined;
+}
+
 export function hasPlaybackIntent(visit: number): boolean {
   return playbackVisit === visit;
 }
@@ -312,8 +316,7 @@ export function leaveFor(path: string, proceed: () => void, cancel?: () => void)
   }
   const visit = location.visit;
   void confirmLeaving().then((accepted) => {
-    if (location.visit !== visit) return;
-    if (accepted) proceed();
+    if (accepted && location.visit === visit) proceed();
     else cancel?.();
   });
 }

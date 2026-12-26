@@ -20,12 +20,15 @@ anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 getrandom = { version = "0.3", features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
-torrplay = { path = "../crates/torrplay", default-features = false }
+torrplay = { path = "../crates/torrplay", features = ["embed-client-in-debug"] }
 torrplay-engine = { path = "../crates/torrplay-engine" }
 torrplay-store = { path = "../crates/torrplay-store" }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-tokio-util = "0.7"
+socket2 = { version = "0.6", features = ["all"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -39,6 +42,7 @@ tauri = { version = "2", features = [] }
 rustix = { version = "1", features = ["time"] }
 
 [dev-dependencies]
+torrplay-server = { path = "../crates/torrplay-server", features = ["test-support"] }
 jni = "0.21"
 serde_json = "1"
 

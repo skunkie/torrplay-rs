@@ -7,6 +7,7 @@ import { tick } from "svelte";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
 import App from "../App.svelte";
+import { ApiError } from "../lib/api/http";
 import type { Backend, Profile, Progress, Torrent, TorrentFile } from "../lib/backend";
 import { demoBackend } from "../lib/demo/backend";
 import { torrentId } from "../lib/demo/fixtures";
@@ -22,8 +23,18 @@ import {
 import type * as Media from "../lib/player/media";
 import { PlaybackPreload } from "../lib/player/preload.svelte";
 import { loadProfiles, resetProfiles } from "../lib/profile.svelte";
+import type * as Routes from "../lib/routes";
 import { watchPath } from "../lib/routes";
 import { fakeBackend, file, preload, profile, progress, torrent } from "../testing";
+
+const platform = vi.hoisted(() => ({ androidServer: false, demo: false }));
+vi.mock("../lib/server-platform", () => platform);
+vi.mock("../lib/routes", async (original) => ({
+  ...(await original<typeof Routes>()),
+  get demo() {
+    return platform.demo;
+  },
+}));
 
 const probed = vi.hoisted(() => ({ tracks: [] as AudioTrack[] }));
 const decoding = vi.hoisted(() => ({ tracks: [] as number[], works: true }));
@@ -966,3 +977,86 @@ it.each(["home", "episode", "close"])(
     }
   },
 );
+
+it.each(["home", "episode"])(
+  "reports a late LAN checkpoint failure after navigating to %s",
+  async (destination) => {
+    platform.androidServer = true;
+    try {
+      const fake = backend(show, [e1, e2]);
+      fake.progressSnapshot = async () => ({
+        revision: "first",
+        temporary: false,
+        progress: null,
+        links: { self: "", progress: "" },
+      });
+      let fail!: () => void;
+      const pending = new Promise<Progress>((_, reject) => {
+        fail = () => reject(new TypeError("disconnected"));
+      });
+      const save = vi
+        .mocked(fake.setProgress)
+        .mockReturnValueOnce(pending)
+        .mockRejectedValueOnce(new TypeError("disconnected"));
+      navigate(watchPath(show.id, e1.id));
+      render(App, { backend: fake });
+      (await video()).currentTime = 20;
+      navigate(destination === "home" ? "/" : watchPath(show.id, e2.id));
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
+      expect(save.mock.calls[0]?.[4]?.keepalive).toBe(true);
+      fail();
+      const notice = await screen.findByText(/Progress for the previous video/);
+      expect(save).toHaveBeenCalledTimes(2);
+      if (destination === "episode") expect(notice.closest("media-container")).not.toBeNull();
+      await fireEvent.click(screen.getByRole("button", { name: "Got it" }));
+      expect(screen.queryByText(/Progress for the previous video/)).toBeNull();
+    } finally {
+      platform.androidServer = false;
+      playerChoice.previousSaveFailed = false;
+    }
+  },
+);
+
+it("warns the LAN browser when a restore invalidates the current watch", async () => {
+  platform.androidServer = true;
+  try {
+    const fake = backend(show, [e1]);
+    fake.progressSnapshot = async () => ({
+      revision: "first",
+      temporary: false,
+      progress: null,
+      links: { self: "", progress: "" },
+    });
+    vi.mocked(fake.setProgress).mockRejectedValue(
+      new ApiError(409, { status: 409, type: "/stale-progress-save", title: "stale" }),
+    );
+    navigate(watchPath(show.id, e1.id));
+    render(App, { backend: fake });
+    const media = await video();
+    media.currentTime = 120;
+    await fireEvent.pause(media);
+    expect(await screen.findByText(/Progress saving stopped/)).toBeInTheDocument();
+    expect(fake.setProgress).toHaveBeenCalledOnce();
+    expect(fake.listProgress).not.toHaveBeenCalled();
+  } finally {
+    platform.androidServer = false;
+  }
+});
+
+it("plays and saves simulated progress in the demo hosted on Android", async () => {
+  platform.androidServer = true;
+  platform.demo = true;
+  try {
+    const fake = backend(show, [e1]);
+    navigate(watchPath(show.id, e1.id));
+    render(App, { backend: fake });
+    const media = await video();
+    expect(fake.listProgress).toHaveBeenCalledOnce();
+    media.currentTime = 120;
+    await fireEvent.pause(media);
+    expect(fake.setProgress).toHaveBeenCalledOnce();
+  } finally {
+    platform.demo = false;
+    platform.androidServer = false;
+  }
+});

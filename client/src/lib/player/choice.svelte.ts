@@ -721,21 +721,12 @@ export async function changePlaybackIdentity<T>(change: () => Promise<T>): Promi
 }
 
 /** Keeps the user's Play action while the Add page is waiting for file metadata. */
-export function playbackAction(
-  open: (path: string) => void,
-  retainTorrent: () => void,
-): (path: string) => void {
+export function playbackAction(open: (path: string) => void): (path: string) => void {
   const invoke = window.__TORRPLAY_PLAYER_CHOICE__?.playbackAction();
   const profile = profiles.current?.id;
   const credential = session.token;
   const player = playerChoice.options?.player;
   const generation = playerChoice.options?.generation;
-  const launch: InvokeChoice | undefined =
-    invoke &&
-    ((choice, before) => {
-      retainTorrent();
-      return invoke(choice, before);
-    });
   return (path) => {
     if (
       invoke &&
@@ -744,6 +735,6 @@ export function playbackAction(
         (generation !== undefined && playerChoice.options?.generation !== generation))
     )
       return;
-    if (!explicitPlayback(path, player, undefined, launch)) open(path);
+    if (!explicitPlayback(path, player, undefined, invoke)) open(path);
   };
 }

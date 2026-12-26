@@ -42,6 +42,7 @@ pub mod installer_settings;
 mod logging;
 mod media_server;
 use connections::ClosableListener;
+pub use torrplay_core::engine::TransferOwner;
 use torrplay_core::id::TorrentId;
 use torrplay_core::lifecycle::StorageMode;
 use torrplay_core::settings::{
@@ -51,8 +52,11 @@ pub use torrplay_core::settings::{LogLevel, LogOverride, Overrides};
 use torrplay_engine::{EngineConfig, LibrqbitEngine, NetworkConfig, PEER_PORT_DEFAULT};
 pub use torrplay_server::Run;
 pub use torrplay_server::log_files::{LogFiles, LogWriter};
+pub use torrplay_server::{
+    ANDROID_MAX_BACKUP_BYTES, BackupCounts, LanBinding, MediaRevocation, MobileFileLists,
+    MobileServices, MutationBudget, Platform, lan_router,
+};
 use torrplay_server::{App, delete_temporary_files};
-pub use torrplay_server::{BackupCounts, MobileFileLists};
 use torrplay_store::{Contents, Store};
 
 /// The offline help installed beside the Windows CLI.
@@ -1114,8 +1118,12 @@ pub type PrivateApp = App<LibrqbitEngine>;
 /// A private shell installs its access checks before the listener serves
 /// any requests. Private listeners never advertise a DLNA service.
 pub trait PrivateApi: std::fmt::Debug + Send + Sync {
+    fn platform(&self) -> Platform;
     fn bind_app(&self, app: std::sync::Weak<PrivateApp>);
     fn protect(&self, api: axum::Router) -> axum::Router;
+    /// Close any shell-owned listeners and finish admitted writes within
+    /// the same shutdown deadline as the private listener and store.
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 /// The requests to stop that [`serve`] follows.
@@ -1506,6 +1514,12 @@ pub async fn serve(
     }
     let app = Arc::new(
         with_client(App::new(engine.clone(), store))
+            .with_platform(
+                options
+                    .private_api
+                    .as_ref()
+                    .map_or(Platform::Standard, |shell| shell.platform()),
+            )
             .with_overrides(options.overrides)
             .with_settings(settings)
             .with_viewing(profiles, progress, titles, temporary_progress, dismissals)
@@ -1534,14 +1548,18 @@ pub async fn serve(
     // Saves the progress inferred from DLNA playback until shutdown.
     let mut inference = app.spawn_inference();
     let (stop_media_server, media_server_stopped) = oneshot::channel::<()>();
-    let api = torrplay_server::router(app.clone());
-    let (api, media_server) = if let Some(private) = options.private_api {
+
+    let (api, media_server) = if let Some(private) = &options.private_api {
         private.bind_app(Arc::downgrade(&app));
-        (private.protect(api), None)
+        (
+            private.protect(torrplay_server::private_router(app.clone())),
+            None,
+        )
     } else {
         let notifying = Arc::clone(&app);
         let task = tokio::spawn(media_server::supervise(
             app.media_server_setting(),
+            app.discovery_sender(),
             media_server_udn,
             listen,
             media_server_stopped,
@@ -1550,7 +1568,7 @@ pub async fn serve(
                 async move { app.notify_media_server_subscribers().await }
             },
         ));
-        (api, Some(task))
+        (torrplay_server::router(app.clone()), Some(task))
     };
     let (close_listener, listener_closed) = oneshot::channel::<()>();
     let (listener, connections) = ClosableListener::new(listener);
@@ -1644,6 +1662,12 @@ pub async fn serve(
         tokio::time::Instant::now() + timings.timeout.saturating_sub(SHUTDOWN_FINISH_RESERVE);
     let sequence = async {
         app.begin_shutdown();
+        if let Some(private) = &options.private_api {
+            // A detached write may still be reading an upload. Release
+            // private request bodies before joining committed operations.
+            connections.close();
+            private.shutdown().await;
+        }
         let shutdown_drain = timings.drain.unwrap_or_else(|| app.shutdown_drain());
         let hurrying = tokio::select! {
             () = drain(&engine, shutdown_drain) => false,

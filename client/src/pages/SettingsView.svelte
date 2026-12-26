@@ -7,6 +7,7 @@ SPDX-License-Identifier: MIT
   import type { Snippet } from "svelte";
 
   import BackgroundSwitch from "../components/BackgroundSwitch.svelte";
+  import ConfirmDialog from "../components/ConfirmDialog.svelte";
   import InlineError from "../components/InlineError.svelte";
   import PlayerSettings from "../components/PlayerSettings.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
@@ -26,6 +27,9 @@ SPDX-License-Identifier: MIT
 
   interface Props {
     foreground?: Snippet;
+    network?: Snippet;
+    discovery?: Snippet;
+    dlnaPrerequisite?: string | undefined;
     /** The section shown, or `undefined` on the page of sections, which a
      * phone shows as a list and a wider window as the first section. */
     section: SettingSection | undefined;
@@ -54,6 +58,9 @@ SPDX-License-Identifier: MIT
 
   let {
     foreground,
+    network,
+    discovery,
+    dlnaPrerequisite,
     section,
     draft,
     loaded,
@@ -73,12 +80,10 @@ SPDX-License-Identifier: MIT
     ondiscard,
   }: Props = $props();
 
+  let confirmingDlna = $state(false);
   const current = $derived<SettingSection>(section ?? "playback");
   const groups = $derived(
-    Object.entries(SETTING_SECTIONS[current]).filter(([key]) => !android || key !== "dlna") as [
-      string,
-      readonly SettingField[],
-    ][],
+    Object.entries(SETTING_SECTIONS[current]) as [string, readonly SettingField[]][],
   );
   const invalid = $derived(Object.keys(problems).length > 0);
   /** A problem or a refusal may be on a section not shown, where saving would
@@ -157,6 +162,9 @@ SPDX-License-Identifier: MIT
         <label for="setting-{field.key}" class="font-semibold">{label.label}</label>
         <p id={hintId} class="text-meta text-text-muted">
           {label.hint}
+          {#if field.key === "dlna_enabled" && dlnaPrerequisite}
+            <span class="block text-arriving-text">{dlnaPrerequisite}</span>
+          {/if}
           {#if overridden}
             <span class="block text-arriving-text">{t().settings.dhtOverride}</span>
           {/if}
@@ -176,8 +184,11 @@ SPDX-License-Identifier: MIT
             label={label.label}
             {hintId}
             {on}
-            disabled={overridden}
-            onclick={() => onchange(field.key, !on)}
+            disabled={overridden || (field.key === "dlna_enabled" && !on && !!dlnaPrerequisite)}
+            onclick={() => {
+              if (field.key === "dlna_enabled" && !on) confirmingDlna = true;
+              else onchange(field.key, !on);
+            }}
           />
         {:else}
           {@const unit = unitOf(field)}
@@ -230,6 +241,14 @@ SPDX-License-Identifier: MIT
       </section>
     {/if}
   {/if}
+  {#if current === "network" && android}
+    <section class="flex flex-col" aria-labelledby="settings-group-external">
+      <h2 id="settings-group-external" class="mb-2.5 text-lg font-bold">
+        {t().settings.foregroundService.external}
+      </h2>
+      {@render network?.()}
+    </section>
+  {/if}
   {#if loadError}
     <RetryAlert message={loadError} {onretry} />
   {:else if !loaded}
@@ -248,6 +267,7 @@ SPDX-License-Identifier: MIT
       {#each groups as [name, fields] (name)}
         <section class="flex flex-col" aria-labelledby="settings-group-{name}">
           <h2 id="settings-group-{name}" class="mb-2.5 text-lg font-bold">{groupName(name)}</h2>
+          {#if name === "dlna"}{@render discovery?.()}{/if}
           {#each fields as field (field.key)}
             {#if !android || field.key !== "background_downloads_enabled"}
               {@render row(field)}
@@ -258,6 +278,21 @@ SPDX-License-Identifier: MIT
     </form>
   {/if}
 </SettingsShell>
+
+<ConfirmDialog
+  open={confirmingDlna}
+  title={t().settings.dlnaConfirmation.title}
+  confirm={t().settings.dlnaConfirmation.confirm}
+  cancel={t().common.cancel}
+  busy={false}
+  oncancel={() => (confirmingDlna = false)}
+  onconfirm={() => {
+    confirmingDlna = false;
+    if (!dlnaPrerequisite) onchange("dlna_enabled", true);
+  }}
+>
+  <p class="text-sm text-text-muted">{t().settings.dlnaConfirmation.body}</p>
+</ConfirmDialog>
 
 {#if changes > 0 || saved || saveError || stale}
   <div class="pointer-events-none fixed inset-x-4 bottom-4 z-20 flex justify-center">

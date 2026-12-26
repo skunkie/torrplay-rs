@@ -213,7 +213,7 @@ fn method_label(method: &Method) -> &'static str {
 
 tokio::task_local! {
     /// The ID of the request being served.
-    static CURRENT_REQUEST: String;
+    pub(crate) static CURRENT_REQUEST: String;
 }
 
 /// The ID of the request the caller serves, if any.

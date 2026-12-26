@@ -89,6 +89,10 @@ struct State {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    next_teardown: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     transition_entered: Arc<tokio::sync::Notify>,
     cache_statistics: CacheStatistics,
     engine_statistics: EngineStatistics,
@@ -170,6 +174,7 @@ impl FakeEngine {
                 transition_failure: None,
                 transition_gate: None,
                 next_add: None,
+                next_teardown: None,
                 next_index: None,
                 next_release: None,
                 transition_entered: Arc::default(),
@@ -426,6 +431,19 @@ impl FakeEngine {
         let (entered, wait) = tokio::sync::oneshot::channel();
         let (release, gate) = tokio::sync::oneshot::channel();
         self.lock().next_add = Some((entered, gate));
+        (wait, release)
+    }
+
+    /// Pause the next bulk removal until the caller releases it.
+    pub fn hold_next_teardown(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        self.lock().next_teardown = Some((entered, gate));
         (wait, release)
     }
 
@@ -1005,6 +1023,11 @@ impl Engine for FakeEngine {
     }
 
     async fn remove_all(&self, keep: &HashSet<TorrentId>) -> Result<(), EngineError> {
+        let gate = self.lock().next_teardown.take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         let mut state = self.ready()?;
         state.trackers_at_remove_all = Some(state.additional_trackers.clone());
         state.torrents.clear();

@@ -176,45 +176,162 @@ pub(crate) async fn update<E: Engine>(
     let _gate = app.mutation(generation)?;
     app.require_engine()?;
 
-    let _lane = app.write_lane().await;
-    let current = app.settings();
-    let overrides = *app.overrides();
-    if !if_match
-        .is_ok_and(|tags| tags.matches_strongly(settings_etag(&current, &overrides).opaque()))
+    // Never queue behind a retiring discovery worker with the library
+    // write lane held. Re-read settings and validate If-Match only after
+    // both resources are available, since other writes can pass us.
+    let touches_discovery = app.platform.is_android()
+        && patch.iter().any(|change| {
+            matches!(
+                change,
+                Change::Switch(settings::DLNA_ENABLED, _) | Change::Name(_)
+            )
+        });
+    // The lifecycle read guard excludes restore, which otherwise takes
+    // the write lane before closing discovery. Keep our place in the FIFO
+    // session queue until the edit has committed or failed validation.
+    let enabling = patch
+        .iter()
+        .any(|change| matches!(change, Change::Switch(settings::DLNA_ENABLED, Some(true))));
+    let overlap = (enabling && touches_discovery).then(|| app.discovery.pending());
+    let mut discovery = if touches_discovery {
+        Some(app.discovery.session.lock().await)
+    } else {
+        None
+    };
+    let mut lane = app.write_lane().await;
+    // A worker can exit while this edit queues for the write lane. Reap
+    // before reading the ETag. The session lock excludes replacement, so
+    // there is at most one worker to drain and one requeue.
+    if let Some(session) = discovery.as_mut()
+        && session.finished()
     {
-        return Err(Problem::new(
-            ProblemType::PreconditionFailed,
-            "The settings changed since the ETag was issued.",
-        ));
+        drop(lane);
+        session.close(&app, crate::Discovery::Failed).await;
+        lane = app.write_lane().await;
     }
-    let mut explicit = current.explicit.clone();
-    for change in patch {
-        match change {
-            Change::Number(name, value) => {
-                if let Some(slot) = explicit.slot(name) {
-                    *slot = value;
+    let proposal = || {
+        let current = app.settings();
+        let overrides = *app.overrides();
+        if !if_match
+            .as_ref()
+            .is_ok_and(|tags| tags.matches_strongly(settings_etag(&current, &overrides).opaque()))
+        {
+            return Err(Problem::new(
+                ProblemType::PreconditionFailed,
+                "The settings changed since the ETag was issued.",
+            ));
+        }
+        let mut explicit = current.explicit.clone();
+        for change in patch.iter().cloned() {
+            match change {
+                Change::Number(name, value) => {
+                    if let Some(slot) = explicit.slot(name) {
+                        *slot = value;
+                    }
                 }
+                Change::Switch(name, value) => match name {
+                    settings::DLNA_ENABLED => {
+                        explicit.dlna_enabled = value;
+                    }
+                    settings::DHT_ENABLED => explicit.dht_enabled = value,
+                    _ => explicit.background_downloads_enabled = value,
+                },
+                Change::Name(value) => explicit.dlna_name = value,
+                Change::AdditionalTrackers(value) => explicit.additional_trackers = value,
+                Change::LogLevel(value) => explicit.log_level = value,
             }
-            Change::Switch(name, value) => match name {
-                settings::DLNA_ENABLED => explicit.dlna_enabled = value,
-                settings::DHT_ENABLED => explicit.dht_enabled = value,
-                _ => explicit.background_downloads_enabled = value,
-            },
-            Change::Name(value) => explicit.dlna_name = value,
-            Change::AdditionalTrackers(value) => explicit.additional_trackers = value,
-            Change::LogLevel(value) => explicit.log_level = value,
+        }
+        let effective = explicit.validate().map_err(|invalid| {
+            Problem::invalid_body(
+                invalid
+                    .into_iter()
+                    .map(|invalid| InvalidValue::pointer(pointer(invalid.name), invalid.detail))
+                    .collect(),
+            )
+        })?;
+        Ok((current, explicit, effective))
+    };
+    let mut proposed = proposal()?;
+    let mut attempt = None;
+    if enabling && let Some(session) = &discovery {
+        // A platform call can stall. Let unrelated writes pass, then
+        // recheck If-Match and rebase wildcard patches on the latest state.
+        drop(lane);
+        let prepared = session.prepare(&app, overlap).await;
+        lane = app.write_lane().await;
+        proposed = match proposal().and_then(|proposal| {
+            session.verify()?;
+            Ok(proposal)
+        }) {
+            Ok(proposal) => proposal,
+            Err(error) => {
+                drop(lane);
+                if let Ok(Some(attempt)) = prepared {
+                    attempt.discard().await;
+                }
+                return Err(error);
+            }
+        };
+        attempt = prepared?;
+    }
+    let (current, explicit, effective) = proposed;
+    let overrides = *app.overrides();
+    let renamed = explicit.dlna_name() != current.explicit.dlna_name();
+    let disabling = current.explicit.effective().dlna_enabled && !effective.dlna_enabled;
+    if !(enabling || disabling || (renamed && effective.dlna_enabled)) {
+        discovery = None;
+    }
+    let result = commit(
+        &app,
+        discovery.as_deref(),
+        current,
+        explicit,
+        &effective,
+        enabling,
+    )
+    .await;
+    drop(lane);
+    let stored = match result {
+        Ok(stored) => stored,
+        Err(error) => {
+            if let Some(attempt) = attempt {
+                attempt.discard().await;
+            }
+            return Err(error);
+        }
+    };
+    // Publication is complete. Keep DLNA transitions ordered without
+    // blocking unrelated library writes on network I/O or reader teardown.
+    if let Some(mut session) = discovery {
+        if let Some(attempt) = attempt {
+            session.activate(&app, attempt).await;
+        } else if disabling {
+            session.close(&app, crate::Discovery::Disabled).await;
+        } else if renamed {
+            session.renamed();
         }
     }
-    let effective = explicit.validate().map_err(|invalid| {
-        Problem::invalid_body(
-            invalid
-                .into_iter()
-                .map(|invalid| InvalidValue::pointer(pointer(invalid.name), invalid.detail))
-                .collect(),
-        )
-    })?;
+    with_etag(
+        json(StatusCode::OK, &representation(&stored, &overrides))?,
+        &settings_etag(&stored, &overrides),
+    )
+    .map(no_store)
+}
+
+async fn commit<E: Engine>(
+    app: &App<E>,
+    discovery: Option<&crate::discovery::Session>,
+    current: Stored,
+    explicit: Explicit,
+    effective: &settings::Settings,
+    enabling: bool,
+) -> Result<Stored, Problem> {
+    let overrides = *app.overrides();
     let stored = if explicit == current.explicit {
-        // Setting the current values again keeps the entity tag.
+        // A retry commits on acceptance, without a store write or a new ETag.
+        if enabling && let Some(session) = discovery {
+            session.verify()?;
+        }
         current
     } else {
         let stored = Stored {
@@ -227,7 +344,7 @@ pub(crate) async fn update<E: Engine>(
         // after.
         let shrinks = effective.cache_capacity_bytes < previous.cache_capacity_bytes;
         if shrinks {
-            apply(&app, &effective)?;
+            apply(app, effective)?;
         }
         let dht = effective.overridden(&overrides).dht_enabled;
         let dht_before = previous.overridden(&overrides).dht_enabled;
@@ -240,7 +357,22 @@ pub(crate) async fn update<E: Engine>(
             }
             return Err(Problem::internal());
         }
-        if let Err(error) = app.store().set_settings(stored.clone()).await {
+        // Serialize a native confirmation with the store and its in-memory
+        // publication. The session lock already serializes settings writers.
+        let preference = if discovery.is_some() && previous.dlna_enabled != effective.dlna_enabled {
+            Some(app.discovery.preference_commit.lock().await)
+        } else {
+            None
+        };
+        let commit = if enabling && let Some(session) = discovery {
+            session.commit_enable(app.store(), stored.clone()).await
+        } else {
+            app.store()
+                .set_settings(stored.clone())
+                .await
+                .map_err(store_failed)
+        };
+        if let Err(error) = commit {
             if shrinks && let Err(error) = app.engine().apply_settings(&previous) {
                 tracing::error!(%error, "the previous settings could not be applied again");
             }
@@ -249,20 +381,17 @@ pub(crate) async fn update<E: Engine>(
             {
                 tracing::error!(%error, "the DHT could not be turned {} again", on_off(dht_before));
             }
-            return Err(store_failed(error));
+            return Err(error);
         }
         app.set_settings(stored.clone());
+        drop(preference);
         app.apply_additional_trackers();
         if !shrinks {
-            apply(&app, &effective)?;
+            apply(app, effective)?;
         }
         stored
     };
-    with_etag(
-        json(StatusCode::OK, &representation(&stored, &overrides))?,
-        &settings_etag(&stored, &overrides),
-    )
-    .map(no_store)
+    Ok(stored)
 }
 
 // Saved tracker URLs can contain credentials in their paths or queries.
@@ -301,6 +430,7 @@ fn apply<E: Engine>(app: &App<E>, settings: &settings::Settings) -> Result<(), P
 
 /// One member of a settings patch: its new value, or `None` to return it to
 /// its default.
+#[derive(Clone)]
 enum Change {
     /// A numeric setting, by name.
     Number(&'static str, Option<u64>),

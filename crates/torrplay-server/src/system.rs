@@ -58,12 +58,14 @@ pub(crate) const METRICS_PATH: &str = "/metrics";
 
 pub(crate) async fn get_system<E: Engine>(
     State(app): State<Arc<App<E>>>,
+    binding: Option<axum::Extension<crate::LanBinding>>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
     negotiate(&headers, JSON)?;
     let process = read_process().await;
     let run = app.run();
     let representation = api::System {
+        dlna: app.discovery_status().await,
         version: VERSION.to_owned(),
         commit: COMMIT.map(str::to_owned),
         commit_date: COMMIT_DATE.and_then(|date| date.parse().ok()),
@@ -73,7 +75,10 @@ pub(crate) async fn get_system<E: Engine>(
         started_at: run.started_at().into(),
         uptime_seconds: count(run.uptime().as_secs()),
         resident_memory_bytes: process.resident_memory_bytes.map(count),
-        urls: crate::addresses::read_urls(app.listen_address()).await,
+        urls: match binding {
+            Some(axum::Extension(binding)) => vec![format!("http://{}", binding.address)],
+            None => crate::addresses::read_urls(app.listen_address()).await,
+        },
         links: api::SystemLinks {
             self_field: system_path(),
             statistics: statistics_path(),

@@ -1071,6 +1071,8 @@ pub struct System {
     pub commit: Option<String>,
     ///The date of that commit, in UTC, or null when commit is null. It says how old the code is, whenever it was compiled.
     pub commit_date: Option<chrono::NaiveDate>,
+    ///Observed discovery state, independent of the settings ETag.
+    pub dlna: SystemDlna,
     ///Links from the system resource.
     pub links: SystemLinks,
     ///The operating system the build targets, as Rust names it, such as linux, macos, windows, or android.
@@ -1084,7 +1086,7 @@ pub struct System {
     ///How long the process has run, from a monotonic clock, so it is right even when the system clock or the client's is not.
     ///Constraint: minimum=0
     pub uptime_seconds: i64,
-    ///The URLs other devices may reach the application at, read from the network interfaces on each request, the likeliest first: IPv4 before IPv6, an interface with a hardware address before a tunnel, the address that routes to the local network's multicast group, and then the ranges a local network usually uses. Listening on every interface lists every address but loopback and link-local ones, and global IPv6 ones while any other remains, since those are mostly temporary. It may include addresses no other device can reach, such as a container bridge's. Listening on one address lists that address. It is empty while the application listens on loopback or the interfaces cannot be read. A reverse proxy's name is not among them.
+    ///On the Android LAN listener, only its active bound origins. Otherwise, the URLs other devices may reach the application at, read from the network interfaces on each request, the likeliest first: IPv4 before IPv6, an interface with a hardware address before a tunnel, the address that routes to the local network's multicast group, and then the ranges a local network usually uses. Listening on every interface lists every address but loopback and link-local ones, and global IPv6 ones while any other remains, since those are mostly temporary. It may include addresses no other device can reach, such as a container bridge's. Listening on one address lists that address. It is empty while the application listens on loopback or the interfaces cannot be read. A reverse proxy's name is not among them.
     ///Constraint: maxItems=32
     pub urls: Vec<String>,
     ///The application's version, as its package declares it.
@@ -1102,6 +1104,86 @@ pub struct SystemLinks {
     pub self_field: String,
     ///The application's statistics.
     pub statistics: String,
+}
+///Observed discovery state, independent of the settings ETag.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SystemDlna {
+    ///lan_inactive, permission_required or no_eligible_ipv4 when unavailable, multicast_unavailable or discovery_failed when failed, otherwise null.
+    pub reason: Option<DlnaDiscoveryReason>,
+    ///Running means the worker sent its first announcements.
+    pub status: SystemDlnaStatus,
+}
+///Running means the worker sent its first announcements.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+pub enum SystemDlnaStatus {
+    #[default]
+    #[serde(rename = "disabled")]
+    Disabled,
+    #[serde(rename = "unavailable")]
+    Unavailable,
+    #[serde(rename = "starting")]
+    Starting,
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "failed")]
+    Failed,
+}
+impl SystemDlnaStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Unavailable => "unavailable",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Failed => "failed",
+        }
+    }
+}
+impl ::std::fmt::Display for SystemDlnaStatus {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl AsRef<str> for SystemDlnaStatus {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+///Why DLNA discovery is unavailable or failed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+pub enum DlnaDiscoveryReason {
+    #[default]
+    #[serde(rename = "lan_inactive")]
+    LanInactive,
+    #[serde(rename = "permission_required")]
+    PermissionRequired,
+    #[serde(rename = "no_eligible_ipv4")]
+    NoEligibleIpv4,
+    #[serde(rename = "multicast_unavailable")]
+    MulticastUnavailable,
+    #[serde(rename = "discovery_failed")]
+    DiscoveryFailed,
+}
+impl DlnaDiscoveryReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LanInactive => "lan_inactive",
+            Self::PermissionRequired => "permission_required",
+            Self::NoEligibleIpv4 => "no_eligible_ipv4",
+            Self::MulticastUnavailable => "multicast_unavailable",
+            Self::DiscoveryFailed => "discovery_failed",
+        }
+    }
+}
+impl ::std::fmt::Display for DlnaDiscoveryReason {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl AsRef<str> for DlnaDiscoveryReason {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
 }
 ///Measurements across every torrent and reader. Totals count from when the process started, the started_at of the system resource, and restart at zero after a restart.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1321,7 +1403,7 @@ pub struct Settings {
     ///Whether torrents find peers through the BitTorrent DHT. A magnet may use it to find peers while retrieving metadata. DHT discovery ends once verified metadata identifies the torrent as private. Turning it off ends every torrent's DHT search at once, while its trackers and connected peers remain. Turning it on applies to torrents as they start: when created, started, or restored after a restart. The --no-dht option overrides it.
     #[serde(default)]
     pub dht_enabled: bool,
-    ///Whether the DLNA media server announces the library to the local network, as docs/dlna.md describes. Turning it on grants every client with a private address read-only access to torrents' playable files and posters without a token, even while a password is set. Applies at once.
+    ///Whether the DLNA media server announces the library to the local network, as docs/dlna.md describes. When enabled, clients with private addresses can browse the library and access playable files and posters without a token, even with a password set. They can see the device profile's recently viewed files and resume positions. Playback can update that profile's history. Applies at once. Android preserves this setting across restarts but disables it during restore.
     #[serde(default)]
     pub dlna_enabled: bool,
     ///The name televisions show for the DLNA media server: 1 to 64 characters, none of them control characters. Applies at once: a running media server announces itself again under the new name.

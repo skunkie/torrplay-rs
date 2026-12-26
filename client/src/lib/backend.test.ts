@@ -282,6 +282,30 @@ it("sends a backup as a zip archive whatever the file calls itself", async () =>
   expect(await request?.text()).toBe("PK");
 });
 
+it("preserves the Android server's selected ZIP limit", async () => {
+  const { backend } = answering(() =>
+    Response.json({}, { status: 413, headers: { "TorrPlay-Backup-Limit-Bytes": "25165824" } }),
+  );
+  await expect(backend.restoreBackup(new File(["PK"], "library.zip"))).rejects.toMatchObject({
+    status: 413,
+    backupLimitBytes: 25165824,
+  });
+});
+
+it("refuses redirects before a restore can be sent to another URL", async () => {
+  const { backend, fetch } = answering(() => new Response(null, { status: 204 }));
+  await backend.restoreBackup(new File(["PK"], "library.zip"));
+  expect(fetch.mock.lastCall?.[0].redirect).toBe("error");
+});
+
+it.each([200, 202])("does not confirm a restore from an unexpected %i", async (status) => {
+  const { backend, fetch } = answering(() => Response.json({}, { status }));
+  const result = backend.restoreBackup(new File(["PK"], "library.zip"));
+  await expect(result).rejects.toThrow();
+  await expect(result).rejects.not.toBeInstanceOf(ApiError);
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
 it("names a downloaded backup as the server does", async () => {
   const { backend } = answering(
     () =>

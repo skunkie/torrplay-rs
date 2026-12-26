@@ -31,8 +31,8 @@ use std::time::{Duration, SystemTime};
 
 use axum::body::{Body, Bytes, HttpBody};
 use http_body::{Frame, SizeHint};
-use tokio::io::AsyncReadExt;
-use torrplay_core::engine::{ByteRange, Engine};
+use tokio::{io::AsyncReadExt, sync::watch};
+use torrplay_core::engine::{ByteRange, Engine, TransferOwner};
 use torrplay_core::id::{FileId, TorrentId, ViewingId};
 use torrplay_core::metadata::FileIndex;
 use torrplay_media::{SeekIndex, Source};
@@ -84,6 +84,9 @@ struct State {
     apps: HashMap<ViewingId, AppViewing>,
     indexes: Indexes,
     next_stream: u64,
+    // Keep cancellation reachable even if a pending index is evicted
+    // while an internal reader is waiting for a piece.
+    reading: HashMap<u64, watch::Sender<()>>,
 }
 
 /// Whose viewing a stream feeds.
@@ -159,6 +162,8 @@ pub(crate) struct AppStatus {
 #[derive(Clone)]
 enum IndexState {
     Pending {
+        // None represents independent private or standalone demand.
+        owners: Vec<Option<TransferOwner>>,
         stream: u64,
         file: FileIndex,
         name: String,
@@ -293,16 +298,24 @@ impl Inference {
         if streams.len() > KEPT_STREAM_LIMIT {
             streams.pop_front();
         }
-        if !state.indexes.entries.contains_key(&key) {
-            state.indexes.insert(
-                key.clone(),
-                IndexState::Pending {
-                    stream: number,
-                    file,
-                    name,
-                    size,
-                },
-            );
+        let transfer = TransferOwner::current();
+        if transfer.as_ref().is_none_or(|owner| !owner.retired()) {
+            if let Some(IndexState::Pending { owners, .. }) = state.indexes.entries.get_mut(&key) {
+                if !owners.contains(&transfer) {
+                    owners.push(transfer);
+                }
+            } else if !state.indexes.entries.contains_key(&key) {
+                state.indexes.insert(
+                    key.clone(),
+                    IndexState::Pending {
+                        owners: vec![transfer],
+                        stream: number,
+                        file,
+                        name,
+                        size,
+                    },
+                );
+            }
         }
         Some(Watched {
             inference: self.clone(),
@@ -532,6 +545,7 @@ impl Inference {
                     file,
                     name,
                     size,
+                    ..
                 } => Some(PendingIndex {
                     key: key.clone(),
                     stream: *stream,
@@ -542,6 +556,68 @@ impl Inference {
                 _ => None,
             })
             .collect()
+    }
+
+    pub(crate) fn start_index(&self, pending: &PendingIndex) -> Option<watch::Receiver<()>> {
+        let mut state = self.lock();
+        let IndexState::Pending { stream, owners, .. } = state.indexes.entries.get(&pending.key)?
+        else {
+            return None;
+        };
+        if *stream != pending.stream
+            || owners
+                .iter()
+                .all(|owner| owner.as_ref().is_some_and(TransferOwner::retired))
+        {
+            return None;
+        }
+        state
+            .reading
+            .retain(|_, sender| sender.receiver_count() > 0);
+        let sender = state
+            .reading
+            .entry(pending.stream)
+            .or_insert_with(|| watch::channel(()).0);
+        Some(sender.subscribe())
+    }
+
+    /// Only the last owner cancels a shared index. Wait for the sweep to
+    /// drop its reader before the listener hands off network admission.
+    pub(crate) async fn release_indexes(&self, owner: &TransferOwner) {
+        let closing =
+            {
+                let mut state = self.lock();
+                let State {
+                    indexes, reading, ..
+                } = &mut *state;
+                indexes.entries.retain(|_, entry| {
+                    let IndexState::Pending { owners, .. } = entry else {
+                        return true;
+                    };
+                    owners.retain(|held| held.as_ref() != Some(owner));
+                    !owners.is_empty()
+                });
+                indexes
+                    .order
+                    .retain(|key| indexes.entries.contains_key(key));
+                let mut closing = Vec::new();
+                reading.retain(|number, sender| {
+                    if sender.receiver_count() == 0 {
+                        return false;
+                    }
+                    if !indexes.entries.values().any(
+                        |entry| matches!(entry,IndexState::Pending{stream,..} if stream==number),
+                    ) {
+                        sender.send_replace(());
+                        closing.push(sender.clone());
+                    }
+                    true
+                });
+                closing
+            };
+        for sender in closing {
+            sender.closed().await;
+        }
     }
 
     /// Forgets unfinished reads before storage is paused. Completed indexes
@@ -1283,6 +1359,52 @@ mod tests {
         harness.inference.set_index(other, None);
         assert!(harness.inference.pending_indexes().is_empty());
         assert!(harness.positions().is_empty(), "no index, no estimate");
+    }
+
+    #[tokio::test]
+    async fn retired_index_demand_cancels_active_reads_and_prevents_new_ones() {
+        let harness = Harness::new();
+        harness.inference.reset();
+        let owner = TransferOwner::default();
+        owner.scope(async { drop(harness.stream(0)) }).await;
+        let pending = harness.inference.pending_indexes().pop().unwrap();
+        let mut read = harness.inference.start_index(&pending).unwrap();
+        owner.retire();
+        let mut release = std::pin::pin!(harness.inference.release_indexes(&owner));
+        assert!(futures_util::poll!(&mut release).is_pending());
+        assert!(read.has_changed().unwrap());
+        assert!(harness.inference.start_index(&pending).is_none());
+        read.changed().await.unwrap();
+        drop(read);
+        release.await;
+        owner.scope(async { drop(harness.stream(0)) }).await;
+        assert!(harness.inference.pending_indexes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_or_other_listener_demand_keeps_the_shared_index_alive() {
+        for private in [true, false] {
+            let harness = Harness::new();
+            harness.inference.reset();
+            let owner = TransferOwner::default();
+            let other = TransferOwner::default();
+            owner.scope(async { drop(harness.stream(0)) }).await;
+            let pending = harness.inference.pending_indexes().pop().unwrap();
+            let read = harness.inference.start_index(&pending).unwrap();
+            if private {
+                drop(harness.stream(0));
+            } else {
+                other.scope(async { drop(harness.stream(0)) }).await;
+            }
+            owner.retire();
+            harness.inference.release_indexes(&owner).await;
+            assert!(!read.has_changed().unwrap());
+            assert!(harness.inference.index_pending(&pending));
+            drop(read);
+            other.retire();
+            harness.inference.release_indexes(&other).await;
+            assert_eq!(harness.inference.index_pending(&pending), private);
+        }
     }
 
     #[test]

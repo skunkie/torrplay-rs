@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 use torrplay_api as api;
-use torrplay_core::engine::{Engine, EngineError};
+use torrplay_core::engine::{Engine, EngineError, TransferOwner};
 use torrplay_core::id::{PreloadId, TorrentId, random_torrent_id_bytes};
 use torrplay_core::metadata::{FileIndex, Metadata};
 use torrplay_core::preload::{self, PreloadRequest, PreloadStatus};
@@ -179,7 +179,15 @@ pub(crate) async fn create<E: Engine>(
         .engine()
         .reserve_preload(&torrent, file, &preload)
         .map_err(problem)?;
-    let playback = app.begin_playback(&torrent, gate, || Ok(())).await?;
+    // Retirement can race acquisition of the activation lane.
+    let playback = app
+        .begin_playback(&torrent, gate, || {
+            if TransferOwner::current().is_some_and(|owner| owner.retired()) {
+                return Err(problem(EngineError::Unavailable { retry_after: None }));
+            }
+            Ok(())
+        })
+        .await?;
     let status = app
         .engine()
         .create_preload(&torrent, file, preload.clone(), request)

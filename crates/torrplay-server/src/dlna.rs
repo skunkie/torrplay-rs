@@ -84,8 +84,15 @@ pub(crate) async fn notify<E: Engine>(app: &App<E>) {
     let Some(server) = app.media_server() else {
         return;
     };
+    let binding = app.dlna_binding();
+    if app.platform.is_android() && binding.is_none() {
+        return;
+    }
+    let subscriptions = binding.as_ref().map_or(&server.subscriptions, |binding| {
+        binding.subscriptions.as_ref()
+    });
     if !app.settings().explicit.effective().dlna_enabled
-        || !server.subscriptions.any(std::time::Instant::now())
+        || !subscriptions.any(std::time::Instant::now())
     {
         return;
     }
@@ -98,16 +105,15 @@ pub(crate) async fn notify<E: Engine>(app: &App<E>) {
         }
     };
     let update_id = server.update_id(&catalog);
-    let due = server.subscriptions.due(
+    let due = subscriptions.due(
         update_id,
         &services::source_protocol_info(),
         std::time::Instant::now(),
     );
-    let mut deliveries = tokio::task::JoinSet::new();
-    for notification in due {
-        deliveries.spawn(async move { notification.deliver().await });
-    }
-    while deliveries.join_next().await.is_some() {}
+    // Keep deliveries inside the supervisor future so cancellation drops
+    // the sockets immediately, including while a callback stalls.
+    let device = binding.as_ref().map(|binding| binding.device.as_str());
+    futures_util::future::join_all(due.iter().map(|event| event.deliver_on(device))).await;
 }
 
 pub(crate) async fn content_directory_events<E: Engine>(
@@ -154,6 +160,17 @@ async fn events<E: Engine>(
         .as_ref()
         .map(|Extension(ConnectInfo(address))| address.ip());
     let server = gate(&app, client)?;
+    let binding = app.dlna_binding();
+    if app.platform.is_android()
+        && binding.as_ref().is_none_or(|binding| {
+            Some(binding.owner.clone()) != torrplay_core::engine::TransferOwner::current()
+        })
+    {
+        return Err(Problem::not_found("No resource has this path."));
+    }
+    let subscriptions = binding.as_ref().map_or(&server.subscriptions, |binding| {
+        binding.subscriptions.as_ref()
+    });
     let subscriber = subscriber.ok_or_else(Problem::internal)?;
     let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let refused = |refusal: Refusal| {
@@ -172,7 +189,7 @@ async fn events<E: Engine>(
                 nt: text("nt"),
                 timeout: text("timeout"),
             };
-            let granted = server.subscriptions.subscribe(
+            let granted = subscriptions.subscribe(
                 service,
                 request,
                 subscriber,
@@ -203,12 +220,10 @@ async fn events<E: Engine>(
                 Err(refusal) => refused(refusal),
             })
         }
-        "UNSUBSCRIBE" => Ok(
-            match server.subscriptions.unsubscribe(service, text("sid")) {
-                Ok(()) => StatusCode::OK.into_response(),
-                Err(refusal) => refused(refusal),
-            },
-        ),
+        "UNSUBSCRIBE" => Ok(match subscriptions.unsubscribe(service, text("sid")) {
+            Ok(()) => StatusCode::OK.into_response(),
+            Err(refusal) => refused(refusal),
+        }),
         _ => Ok((
             StatusCode::METHOD_NOT_ALLOWED,
             [(
@@ -257,7 +272,10 @@ fn gate<E: Engine>(
 ) -> Result<&MediaServer, Problem> {
     let server = app
         .media_server()
-        .filter(|_| app.settings().explicit.effective().dlna_enabled)
+        .filter(|_| {
+            app.settings().explicit.effective().dlna_enabled
+                && (!app.platform.is_android() || app.dlna_binding().is_some())
+        })
         .ok_or_else(|| Problem::not_found("No resource has this path."))?;
     let private = client.is_some_and(|Extension(ConnectInfo(address))| {
         torrplay_dlna::network::is_private(address.ip())
@@ -364,7 +382,10 @@ pub(crate) async fn content_directory<E: Engine>(
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let base = format!("http://{host}");
+    let base = app.dlna_binding().map_or_else(
+        || format!("http://{host}"),
+        |binding| format!("http://{}", binding.address),
+    );
     Ok(answered(services::content_directory(
         &action,
         &Directory {
@@ -510,10 +531,8 @@ async fn media<E: Engine>(
     let (_, found) = metadata
         .file(&file)
         .ok_or_else(|| Problem::not_found("The torrent has no file with this ID."))?;
-    if file_name(found) != name {
-        return Err(Problem::not_found(
-            "The path's file name is not the file's name.",
-        ));
+    if file_name(found) != name || !playable::is_playable(crate::content::media_type(&name).0) {
+        return Err(Problem::not_found("The media server has no such file."));
     }
     let mut response =
         files::content(&app, &torrent, &file, &headers, stream, Watcher::Device).await?;

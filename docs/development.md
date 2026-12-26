@@ -279,9 +279,9 @@ uses the ports 17910 to 17913 and stops at once if something holds one. The
 application and tracker's own ports listen on loopback, while the peer port and
 the seeder's listen on every interface for as long as the test runs.
 
-`TORRPLAY_BIN_DIR` names another directory for the two binaries, by default
-`target/debug`. A debug build reads the client from `client/dist`, so CI tests a
-release build, which embeds it as what ships does. After a failed run,
+`TORRPLAY_BIN_DIR` overrides the default directory for the two binaries,
+`target/debug`. CI tests a release build with the web client embedded.
+After a failed run,
 `client/test-results` holds a trace, which `pnpm exec playwright show-trace`
 opens, and `client/test-logs` each process's log; CI keeps both as an artifact.
 
@@ -302,12 +302,16 @@ ellipses, or a breaking space between a number and its unit, and ESLint
 requires non-breaking spaces to be written as `\u00A0`. Pin new dependencies to exact versions at least two
 weeks old.
 
-`torrplay` serves the bundle at `/`, outside the API's paths, through its
-default `client` feature. A debug build reads `client/dist` as it is, so a
-rebuilt client shows on reload, and before the first `pnpm build` the
-client's paths are `not-found`; a release build embeds it and, without it,
-stops with a message saying to build it, and `--no-default-features` builds
-the server without the client. While developing, `pnpm dev` serves the client with hot reloading and
+`torrplay` serves the bundle at `/` through its default `client` feature.
+Ordinary debug builds read `client/dist` at runtime. Reload the page after
+rebuilding the client. Before the first `pnpm build`, client paths return
+`not-found`. Release builds require the bundle at compile time and embed it
+in the binary. Android also embeds the bundle in debug builds, as does
+`torrplay` with `--features embed-client-in-debug` or `--all-features`.
+Rebuild those binaries after changing `client/dist`. To build the server
+without the client, use `--no-default-features`.
+
+During development, `pnpm dev` serves the client with hot reloading and
 passes `/api`, `/livez`, and `/readyz` to a running TorrPlay at
 `TORRPLAY_URL`, by default `http://127.0.0.1:8642`.
 
@@ -426,7 +430,9 @@ The artifact expires after 14 days. Each runner uses its own debug key.
 [ADR 20](adr/0020-android-delivery.md) describes the standalone Android
 app. The Android workspace has its own lockfile. Keep its librqbit and
 shared path dependencies synchronized with the root workspace. Run the
-adapter tests on a host with loopback networking available. From the
+adapter tests on a host with loopback networking available. Build the web
+client first (`cd client && pnpm build` in a subshell). Android embeds
+the LAN web client even in debug builds and host adapter tests. From the
 repository root, check the Android dependency graph separately using the
 same Tauri policy as the desktop app.
 
@@ -458,8 +464,8 @@ project. The script reads Cargo's effective target directory and checks
 that the APK contains a nonempty native library for the requested ABI.
 Gradle 9.6.1 signs the test build using its debug key. Find the
 APK under `android/gen/android/app/build/outputs/apk/<arch>/debug/`.
-Only the ARM64 build targets phones and tablets. The x86_64 APK is for
-emulators. Both require Android 11 or later and a current System WebView.
+The same ARM64 APK targets phones, tablets and Android TV. The x86_64
+APK is for emulators. Both require Android 11 or later and a current System WebView.
 
 Under **Settings → Playback and cache → Default player**, choose **Built-in player**
 (the default) or **External player**. The choice is saved on the device.
@@ -477,7 +483,9 @@ The test APK disables disk seeding for the whole registration because the
 engine sets upload policy when it opens a torrent. Android 13 and later
 prompt for notification permission on foreground service opt-in. Stop
 remains available in the app if denied.
-Android hides DLNA and Stremio settings because the service is private.
+Android serves the bundled web client, API and backups on the approved
+LAN listener. Stremio is excluded. Optional DLNA requires an approved
+private IPv4 address. The system resource reports discovery status.
 
 Under **Playback and cache**, **Keep foreground service on** defaults
 to off. Enabling it saves a device preference and keeps the engine
@@ -486,7 +494,35 @@ takes effect again when you open TorrPlay and authorize access. Rebooting
 alone never launches TorrPlay. Turning it off in the notification also
 clears the preference and revokes all external playback URLs.
 
-To test [ADR 23](adr/0023-android-background-engine.md), enable the
+**Allow access from other devices** is a separate, off-by-default switch
+under **Network and DLNA**. It offers to start the foreground service
+if necessary. Confirm the proposed HTTP address and optional allowed host
+names only on a trusted network. Android 17 and later may ask for local
+network permission. A password is optional. HTTP does not encrypt traffic.
+Without a password, any local client can set one, download backups,
+replace the library or enable DLNA. DLNA bypasses sign-in and shares the
+device profile’s viewing history. Block the entire `/dlna` subtree at
+reverse proxies.
+With a password, any reachable client can attempt to sign in.
+Check inbound firewall rules, especially on IPv6. A device without a
+secure screen lock may have no way to recover a forgotten password.
+
+The listener uses one address on the approved default Wi-Fi or Ethernet
+interface. Choose an address when several are available. IPv4 is the
+default. If the kernel refuses interface binding, the listener stays
+closed. The active origin appears in Settings. A temporary system block
+can resume on the same approved network and foreground session. After a
+failed replacement, confirm the desired address again. Turning off access
+keeps the foreground service.
+Stopping the foreground service clears both preferences.
+
+Follow the [ADR 24 device checks](adr/0024-android-lan-server-mode.md#validation-before-release)
+before releasing TV or LAN support. Check both launcher entries, remote
+navigation, permission withdrawal, a competing interface with the same
+destination address, and the first remote stream after a long idle period.
+Linux loopback tests cannot establish device reachability or isolation.
+
+With LAN access off, to test [ADR 23](adr/0023-android-background-engine.md), enable the
 service with an empty library and lock the screen. Check that it stays
 idle without peer traffic. Enable **Download to disk when idle**, save
 and start an incomplete disk torrent. Verify progress with the screen
@@ -495,7 +531,7 @@ that **Streaming** stays at zero during disk downloads alone. Play a torrent
 and seek. The count should stay at one across overlapping requests and
 return to zero after the last idle playback reader expires.
 External playback suspends unrelated transfers until the last reader
-expires. Turn off foreground mode and stop playback before using backups.
+expires.
 
 Metered approval lasts for the current network connection, including
 when the service exits. Reconnecting or rebooting requires fresh approval.
@@ -510,20 +546,80 @@ Android's foreground service timeout end the session. Follow the ADR's
 device test matrix, including denial of notification permission and
 Android 17 local network restrictions.
 
-Use the system document picker for backup and restore. The test APK has
-provisional limits of 8 MiB for live SQLite pages, 12 MiB
-for ZIP input, 8 MiB inflated, 512 entries, 256 KiB each for the directory
-and JSON, 128 KiB per JSON record, 256 torrents, 512 KiB per torrent
-file, 4,096 related rows and a dynamic budget for torrent inspection.
-The estimate counts eight times the torrent metadata size plus a per-file
-allowance for paths and validation. The service allows 16, 32, 64 or 128 MiB
-for inspection when available memory exceeds Android's low-memory threshold
-by at least 64, 80, 112 or 176 MiB respectively. It refuses transfers under
-memory pressure and checks the selected tier again before ending an upload.
+For local backup and restore, turn off foreground mode and stop playback
+before using the system document picker. Test remote backup and restore
+separately with foreground mode and external access on. Use the browser
+or API on another device. Both paths share the same capacity limits.
+
+Use the [ADR 20 table](adr/0020-android-delivery.md#manual-backup-and-restore)
+for the shared Android backup limits. Rust selects a tier at admission
+using storage and available memory above Android's low-memory threshold.
+Offline inspection charges eight times the encoded metadata size plus
+file, path and validation costs. Recheck memory after staging. A drop
+below the selected tier stops the operation. A rise cannot promote it.
+
+To measure peak RSS on a Linux host, run each synthetic case in a fresh
+process with the isolated engine. Match Android's suspended startup and
+128 MiB registration inspection budget. The shared offline archive budget
+still depends on the selected tier. The attachment case uses seven 256 KiB
+padded torrent files with 800 KiB posters per scale unit. The record case
+fills the torrent count. The file case uses five torrents of 1,000 files
+each per unit. These three cases export the current library and restore
+it. The mixed case exports the attachment library and restores a different
+archive prepared in a child process. The restore-only case uses that
+same replacement workload without exporting in the measured process.
+Per unit the incoming library has five 1,000-file torrents with 1 MiB
+posters, 350 file progress records, 60 title progress records and 50
+dismissals. In the tier-drop case, the attachment library fits the next
+lower tier. Start with exactly the storage reserve for the upper tier.
+Saving the ZIP triggers a second verification for the lower tier.
+Simulate the saved ZIP occupying storage for the restore. The test waits
+for engine recovery and verifies installed counts.
+
+Allow space in `/dev/shm` for temporary databases and ZIPs. Record the
+base commit, a fingerprint including untracked crate sources, toolchain
+and test binary. Run this Bash recipe from the repository root.
+
+```bash
+set -eo pipefail
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
+out=target/backup-memory-expanded
+mkdir -p "$out"
+git ls-files -co --exclude-standard -z -- Cargo.toml Cargo.lock rust-toolchain.toml crates | \
+  LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum > "$out/source.sha256"
+cargo test --locked -p torrplay-engine -p torrplay-store -p torrplay-server \
+  --lib --no-run --message-format=json > "$out/build.jsonl"
+binary=$(jq -r 'select(.target.name == "torrplay_server" and .executable != null) | .executable' "$out/build.jsonl")
+sha256sum "$binary" > "$out/executable.sha256"
+{ git rev-parse HEAD; rustc -Vv; uname -sm; echo 'CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 TMPDIR=/dev/shm'; } > "$out/environment.txt"
+for workload in attachments records files mixed restore-only tier-drop; do
+  for scale in 1 2 4 8; do
+    if [[ $workload == tier-drop && $scale == 1 ]]; then continue; fi
+    for trial in 1 2 3; do
+      TMPDIR=/dev/shm BACKUP_SCALE=$scale BACKUP_WORKLOAD=$workload \
+        "$binary" --ignored --exact backup::benchmark::peak_memory --nocapture \
+        > "$out/$workload-$scale-$trial.log" 2>&1
+    done
+  done
+done
+```
+
+Each `MEMORY` line gives scale, workload, initial torrent count, initial
+live database and incoming ZIP bytes, then four values in KiB. These are
+resident memory before the operation and process high-water marks before
+export, before restore and after recovery. `RESTORED` gives installed
+torrent count, live bytes and related rows. High-water marks include
+setup in the measured process. Free storage and Android memory readings
+are simulated. Linux measurements exclude the Android UI, document
+provider, active playback and system memory pressure.
+
 Verify peak process memory during export and replacement on the
-lowest-memory supported device before
-release. Test cancellation, low storage and provider failures. A committed
-or uncertain restore restarts the backend. Check the library before retrying.
+lowest-memory supported device before release. Test cancellation, low
+storage and provider failures. A committed or uncertain picker restore
+restarts the backend. After a remote restore, the approved listener
+remains available for readiness checks during engine recovery. If the
+reply is lost, check the library before retrying. Readiness alone cannot
+confirm the outcome.
 
 Use a disposable device profile for development. The package ID
 `org.torrplay.android.test` separates test data from a future release.
@@ -2648,8 +2744,10 @@ have no effect. [Docker host networking](https://docs.docker.com/engine/network/
 On the Docker host, replace the example IP with the private IPv4 address of
 the interface the second device can reach. Use a fresh named volume and
 allow SSDP multicast on UDP 1900 and HTTP on TCP 8642 within the test LAN.
-Keep DLNA routes off public proxies. Enabling DLNA grants local clients
-read-only library access even when TorrPlay has a password.
+Keep DLNA routes off public proxies. Even when TorrPlay has a password,
+local DLNA clients can browse and play media without signing in. They can
+see the device profile’s recently viewed files and resume positions.
+Playback can update that history and those positions.
 
 ```bash
 lan_ipv4=192.168.1.10

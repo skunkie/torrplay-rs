@@ -9,6 +9,7 @@ SPDX-License-Identifier: MIT
 - Status: accepted
 - Accepted: 2026-12-24
 - Date: 2026-12-24
+- Revised: 2026-12-26
 
 ## Context
 
@@ -24,11 +25,39 @@ Changing the shared setting alone cannot keep the service alive.
 
 ## Decision
 
-On Android phones and tablets, offer **Keep foreground service on**
+On Android, offer **Keep foreground service on**
 under Settings → Playback and cache. Default it to off. This amends
 ADR 20's rules for activity detachment and leaving foreground mode after
 playback. Apply the network isolation rules below throughout the Android
 engine's lifetime, including while the app is visible.
+
+### Relationship to LAN access
+
+[ADR 24](0024-android-lan-server-mode.md) adds an
+**Allow access from other devices** switch in the same APK for phones,
+tablets and Android TV. The private listener stays available. Foreground
+promotion, disk downloads and external player grants never authorize
+LAN access on their own. Each new session needs fresh local approval.
+
+Enabling LAN access requires a running foreground
+session. Obtain the owner's consent to both if the service is off.
+Turning off LAN access closes the LAN listener and its connections,
+then reapplies the ordinary transfer policy. Keep the foreground session
+and valid local player grants. An explicit foreground Stop clears both
+preferences and closes LAN access before demotion. Network replacement
+cannot transfer LAN approval to the new network.
+
+Apply the same requirement for interface isolation before listening to
+both incoming peer sockets and the
+[LAN listener](0024-android-lan-server-mode.md#network-boundary).
+If isolation cannot be enforced, leave the affected listener closed.
+The private loopback listener remains independent.
+
+While serving, use the normal library policy even when hidden. Allow the
+first remote request after idle to activate a torrent. Apply the hidden
+transfer restrictions below whenever the LAN listener is inactive.
+Keep the network restrictions, upload policy, download setting, reader
+priorities, single notification and Android service limits in both modes.
 
 ### User controls
 
@@ -47,9 +76,9 @@ when the preference is on but the service has been interrupted.
 Keep the engine available through screen lock, app switches, rotation
 and removal of the activity from Recents while Android permits it.
 An empty library, completion of the last download or disabling **Download
-to disk when idle** does not turn off the foreground service. With no
-eligible work while hidden, suspend peer traffic and discovery. Preserve
-the Android upload policy and private loopback access.
+to disk when idle** does not turn off the foreground service. When hidden
+without LAN serving or eligible work, suspend peer traffic and discovery.
+Preserve the Android upload policy and private loopback access.
 
 Turning the switch off or using the matching notification or native
 action clears the preference and ends the foreground session. Revoke
@@ -105,11 +134,12 @@ of completion, failure, and storage changes. Reconcile at session start,
 on changes, and after reattachment. Subscribe before taking the initial
 snapshot and reconcile again on missed events. Keep this working without a
 WebView. Use a private native interface for status and control. Do not add
-a public listener, expose credentials, or depend on UI polling.
+a public listener for service control, expose credentials or depend on UI polling.
 
 When hidden without the foreground service, suspend transfers and shut
-down after the reattachment interval. With the service active, allow
-eligible disk transfers and on-demand reads through valid ADR 20 grants.
+down after the reattachment interval. With the service active and LAN serving
+off, allow eligible disk transfers and on-demand reads through valid
+ADR 20 grants.
 Allow memory and disk torrents for these reads even with downloads off.
 A grant alone never keeps a torrent running. While a content GET is open,
 admit its torrent under the same network fence. Validate the request
@@ -144,7 +174,8 @@ Reuse valid consent. Declining a fresh prompt must leave Stop accessible
 for any session still active. Remove controls for ended sessions.
 Reattaching for control alone must never resume suspended transfers.
 
-Foreground Stop revokes external access immediately. It leaves built-in
+Foreground Stop immediately revokes external player grants and closes
+any active LAN listener. It leaves built-in
 checkpoints intact. A failed player launch does not end foreground mode.
 
 ### Transfer policy ownership
@@ -252,8 +283,12 @@ change. Bytes sent before that notification may still be charged.
 
 ### Other interruptions and recovery
 
-- End foreground mode before backup or restore. Do not start it during
-  an archive operation or backend replacement.
+- End foreground mode before a local picker backup or restore. Do not
+  start it during a picker operation or backend replacement. Under
+  [ADR 24](0024-android-lan-server-mode.md#remote-backup-and-restore),
+  remote archives use the existing approved session. They cannot start
+  or extend foreground mode. Detaching cancels picker transfers and
+  built-in grants while remote clients and external grants remain active.
 - Use Android's [dataSync service type][types] for the transfers. On
   Android 15 and later, for apps targeting API 35 or higher, Android allows
   [six hours of background dataSync work in 24 hours][timeouts] across
@@ -285,19 +320,18 @@ already covers uploads and downloads under `dataSync`.
 
 The user can leave a download running without keeping the screen on.
 This consumes battery and data, and Android can interrupt the transfer.
-Android TV is intended to serve API clients even when the activity is
-hidden. That requires a separate policy for listener exposure, authorization
-and engine availability independent of local playback. The phone and
-tablet switch does not enable API serving. Unattended startup and changes
-to seeding policy remain separate decisions.
+The LAN listener shares the same foreground session and time
+allowance. Unattended startup and changes to seeding policy remain
+separate decisions.
 
 ## Validation before release
 
 Use controlled seeders and peers on an isolated test network. On Android 17
 and later, [local network protections][lan] can block LAN traffic for apps
-targeting API 37 or higher before TorrPlay handles it. Use routed peers
-outside the LAN or grant `ACCESS_LOCAL_NETWORK` only to a dedicated test
-build for LAN tests.
+targeting API 37 or higher before TorrPlay handles it. Run the isolation
+tests with the same APK before and after granting `ACCESS_LOCAL_NETWORK`.
+Use routed peers outside the LAN when permission is absent. Verify that
+permission alone never starts serving.
 
 Before each isolation test, verify reachability independently of TorrPlay's
 transfer restrictions. Use control sockets in the same app with the same
@@ -308,7 +342,7 @@ to its initial state. If a control fails, mark the affected case
 inconclusive, fix the setup, and rerun it. Silence alone cannot establish
 isolation.
 
-Separately test the shipping APK on Android 17 or later without adding
+Separately test the shipping APK on Android 17 or later without granting
 LAN permission. Verify that approved transfers work with a routed seeder.
 Record any platform denial of LAN access separately from TorrPlay's
 isolation results.

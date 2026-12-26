@@ -10,7 +10,6 @@ import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val EXPORT_CLEANUP_TIMEOUT_MS = 5000L
-private const val MAX_ZIP_BYTES = 12L * 1024 * 1024
 internal const val ARCHIVE_CHUNK_BYTES = 65536
 
 internal fun archiveConflict(foreground: Boolean): JSONObject =
@@ -119,7 +118,17 @@ internal class ArchiveSession(
     // An export destination exists before the provider accepts any bytes.
     // A blocked write, close or deletion must not delay the deadline warning.
     @Volatile private var exportPending = false
-    val timeoutStatus get() = if (exportPending) 424 else 499
+
+    // The HTTP reply can precede both disconnect and delivery on main.
+    // Once committed, even a queued timeout must report success.
+    @Volatile private var committed = false
+    val timeoutStatus get() =
+        when {
+            committed -> 204
+            exportPending -> 424
+            else -> 499
+        }
+    val expiredStatus get() = if (deadline?.expired == true) timeoutStatus else null
 
     fun selectedExport() {
         exportPending = true
@@ -155,7 +164,8 @@ internal class ArchiveSession(
     // Only an actual server reply proves the upload was rejected. An
     // ENOSPC from the provider after dispatch cannot establish rollback.
     fun response(status: Int) {
-        if (status == 413 || status == 507) submitted = false
+        if (status == 204) committed = true
+        if (status == 408 || status == 413 || status == 507) submitted = false
     }
 
     @Synchronized private fun refuse(reason: String): Nothing {
@@ -165,9 +175,8 @@ internal class ArchiveSession(
     }
 
     fun upload(
+        maxZipBytes: Long,
         input: InputStream,
-        budget: Int,
-        available: () -> Int,
         allowed: () -> Boolean,
         progress: (Long) -> Unit,
         prepare: () -> Unit = {},
@@ -188,18 +197,11 @@ internal class ArchiveSession(
             check(!cancelled && allowed())
             if (size < 0) break
             count += size
-            if (count > MAX_ZIP_BYTES) refuse("zip")
+            if (count > maxZipBytes) refuse("pickerZip:$maxZipBytes:$count")
             if (output == null) output = submit()
             output.write(buffer, 0, size)
             progress(count)
         }
-        val remaining =
-            try {
-                available()
-            } catch (error: Capacity) {
-                refuse(error.reason)
-            }
-        if (remaining < budget) refuse("memory")
         check(!cancelled && allowed())
         val stream = output ?: submit()
         // The server waits for the complete chunked body before validation.

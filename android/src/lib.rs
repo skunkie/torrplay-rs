@@ -11,6 +11,8 @@ mod dns;
 mod gate;
 #[cfg(any(test, target_os = "android"))]
 mod grant_deadline;
+#[cfg(any(test, target_os = "android"))]
+mod lan;
 
 #[cfg(target_os = "android")]
 mod shell;

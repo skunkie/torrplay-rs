@@ -133,6 +133,17 @@ describe("startArrowNavigation", () => {
     expect(document.activeElement?.id).toBe("b");
   });
 
+  it("reaches a native select and leaves Enter to open its picker", () => {
+    document.body.innerHTML = `<button id="toggle">LAN</button><select id="address"><option>IPv4</option><option>IPv6</option></select><input id="port">`;
+    place({ toggle: box(0, 0), address: box(0, 100), port: box(0, 200) });
+    document.getElementById("toggle")?.focus();
+    press("ArrowDown");
+    expect(document.activeElement?.id).toBe("address");
+    expect(press("Enter").defaultPrevented).toBe(false);
+    press("ArrowDown");
+    expect(document.activeElement?.id).toBe("port");
+  });
+
   it("passes over what cannot take focus", () => {
     document.body.innerHTML = `<a id="a" href="/a">A</a><button id="off" disabled>Off</button><button id="roving" tabindex="-1">R</button><div inert><a id="inert" href="/i">I</a></div><a id="b" href="/b">B</a>`;
     place({

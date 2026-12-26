@@ -533,7 +533,7 @@ pub(crate) async fn set<E: Engine>(
     let mutation = app.mutation(generation)?;
     // Once accepted, finish updating both the store and the in-memory view
     // even if the HTTP client disconnects before receiving its response.
-    let (resolved, file, progress, created, revision) = tokio::spawn(async move {
+    let (resolved, file, progress, created, revision) = crate::request_task::spawn(async move {
         let _mutation = mutation;
         let _lane = app.write_lane().await;
         app.require_running()?;

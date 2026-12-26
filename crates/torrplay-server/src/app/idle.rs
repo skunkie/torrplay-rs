@@ -261,7 +261,7 @@ impl<E: Engine> App<E> {
         // guards in the worker until the waiter acknowledges the offer.
         let (offer, ready) = tokio::sync::oneshot::channel();
         let (accept, accepted) = tokio::sync::oneshot::channel();
-        let worker = self.idle.spawn(async move {
+        let worker = self.idle.spawn(crate::request_task::inherit(async move {
             let _slot = slot;
             let previous = app
                 .registry
@@ -296,7 +296,7 @@ impl<E: Engine> App<E> {
                 app.rollback_stage(&id, previous).await;
             }
             None
-        });
+        }));
         tokio::time::timeout(self.idle.deadline, ready)
             .await
             .map_err(|_| lifecycle_busy())?

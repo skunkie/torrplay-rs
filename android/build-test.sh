@@ -36,7 +36,15 @@ export "$linker=${!linker:-$tools/${triple}30-clang}"
 export "$cc=${!cc:-$tools/${triple}30-clang}"
 export "$ar=${!ar:-$tools/llvm-ar}"
 export "CARGO_TARGET_${target^^}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
-cargo build --locked --target "$triple" --features custom-protocol
+build_args=(--locked --target "$triple" --features custom-protocol)
+# Host HTTP tests can read client/dist even if the device build would
+# silently depend on that directory. Check the actual target graph too.
+embedded=$(cargo tree "${build_args[@]}" -i rust-embed --edges no-dev --depth 0 --format '{f}')
+if [[ ,$embedded, != *,debug-embed,* ]]; then
+    echo 'Android LAN serving requires rust-embed/debug-embed' >&2
+    exit 1
+fi
+cargo build "${build_args[@]}"
 python3 kotlin_sources.py "$WRY_ANDROID_KOTLIN_FILES_OUT_DIR"
 python3 native_library.py link "$abi" "$triple"
 cd gen/android

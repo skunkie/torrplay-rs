@@ -564,6 +564,7 @@ impl TorrentScheduler {
         self.playback.opened();
         self.readers_changed(1, 0);
         Ok(Reader {
+            owner: torrplay_core::engine::TransferOwner::current(),
             stream,
             id,
             file_index,
@@ -845,6 +846,7 @@ impl PieceSelector for TorrentScheduler {
 /// Once its scheduler closes, reads fail with
 /// [`std::io::ErrorKind::ConnectionAborted`].
 pub struct Reader {
+    pub(crate) owner: Option<torrplay_core::engine::TransferOwner>,
     stream: FileStream,
     id: u64,
     file_index: usize,
@@ -901,9 +903,7 @@ impl Reader {
     /// later stream of the same file can continue it. A canceled reader is
     /// released instead.
     pub fn park(self) {
-        if !self.is_canceled() {
-            self.scheduler.playback.clone().park(self);
-        }
+        self.scheduler.playback.clone().park(self);
     }
 
     /// The reader's ID in its scheduler.

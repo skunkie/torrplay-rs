@@ -46,7 +46,7 @@ use std::time::Duration;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::{
     AddTorrent, AddTorrentOptions, ListenerMode, ListenerOptions, ManagedTorrent,
-    PeerConnectionOptions, Session, SessionOptions, TorrentStatsState,
+    PeerConnectionOptions, Session, SessionOptions, TorrentStats, TorrentStatsState,
 };
 use tokio::io::AsyncSeekExt;
 use tokio::sync::mpsc;
@@ -577,9 +577,9 @@ pub struct LibrqbitEngine {
     // Whether disk torrents start from their resume bitfields; not after an
     // unclean shutdown, when a bitfield may be newer than its data.
     trust_bitfields: std::sync::atomic::AtomicBool,
-    /// Whether the session runs a DHT, which `start` reads and `set_dht`
-    /// changes; the lock serializes them, since both await the session.
-    dht_enabled: tokio::sync::Mutex<bool>,
+    /// Requested DHT setting. The lock serializes startup and runtime changes
+    /// even when the listener is unavailable.
+    dht_requested: tokio::sync::Mutex<bool>,
     additional_trackers: Mutex<HashSet<url::Url>>,
     /// Every reader's waits for missing pieces.
     piece_waits: Arc<PieceWaitRecorder>,
@@ -789,7 +789,7 @@ impl LibrqbitEngine {
             torrents: Mutex::default(),
             trust_bitfields: std::sync::atomic::AtomicBool::new(true),
             admission: config.start_suspended.then(Arc::default),
-            dht_enabled: tokio::sync::Mutex::new(config.network.dht),
+            dht_requested: tokio::sync::Mutex::new(config.network.dht),
             additional_trackers: Mutex::new(config.network.additional_trackers.clone()),
             piece_waits: Arc::default(),
             config,
@@ -808,7 +808,7 @@ impl LibrqbitEngine {
     pub async fn start(&self) -> anyhow::Result<()> {
         let network = &self.config.network;
         // Held until the session exists, so set_dht waits for it.
-        let dht_enabled = self.dht_enabled.lock().await;
+        let dht_requested = self.dht_requested.lock().await;
         let options = SessionOptions {
             network_gate: self.admission.clone(),
             // Share the maximum encoded size of a single admissible source
@@ -818,7 +818,7 @@ impl LibrqbitEngine {
                 Arc::new(move |bytes: &[u8]| inspect::peer_info(bytes, limit).map_err(Into::into))
                     as _
             }),
-            dht: (*dht_enabled && self.admission.is_none()).then(|| dht_config(network)),
+            dht: (*dht_requested && self.admission.is_none()).then(|| dht_config(network)),
             bind_device_name: self.config.bind_device.clone(),
             disable_trackers: !network.trackers,
             disable_local_service_discovery: true,
@@ -840,7 +840,7 @@ impl LibrqbitEngine {
         // The bound session can still use outbound TCP and HTTP trackers
         // when the device does not permit an isolated DHT socket.
         if self.admission.is_some()
-            && *dht_enabled
+            && *dht_requested
             && session.set_dht(Some(dht_config(network))).await.is_err()
         {
             tracing::warn!("DHT binding unavailable; keeping DHT disabled");
@@ -1047,6 +1047,9 @@ impl LibrqbitEngine {
     /// open no readers afterward.
     pub fn cancel_streams(&self) -> anyhow::Result<()> {
         let torrents: Vec<_> = self.lock_torrents().all.values().cloned().collect();
+        // A failed replan on one old torrent must not leave the others
+        // serving data after a restore has committed.
+        let mut outcome = Ok(());
         for torrent in torrents {
             let scheduler = torrent
                 .state()
@@ -1054,13 +1057,13 @@ impl LibrqbitEngine {
                 .as_ref()
                 .map(|live| live.scheduler.clone());
             if let Some(scheduler) = scheduler {
-                scheduler.close()?;
+                outcome = outcome.and(scheduler.close());
             }
         }
         if let Ok(running) = self.running() {
             running.playback.release_idle_readers();
         }
-        Ok(())
+        outcome
     }
 
     async fn start_from_grace(
@@ -1285,10 +1288,9 @@ impl LibrqbitEngine {
                     .and_then(|s| s.completion_ratio)
                     .is_none_or(|ratio| ratio.get() < 1.0)
                 && state.failure.is_none()
-                && Self::engine_failure(&mut state).is_none()
                 // A BEP 53 selection can finish with zero selected bytes.
-                // Use the same completion signal as wait_until_completed.
-                && state.live.as_ref().is_none_or(|live| !live.handle.stats().finished)
+                // Check failure and completion on one per-file snapshot.
+                && Self::live_stats(&mut state).is_ok_and(|live| live.is_none_or(|stats| !stats.finished))
         })
     }
 
@@ -1470,12 +1472,14 @@ impl LibrqbitEngine {
         Ok(gate.current(revision))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn restrict_transfers(&self, selected: Option<&str>) -> Result<(), EngineError> {
         let ids = selected.map(|id| HashSet::from([id.to_owned()]));
         self.apply_restriction(ids.as_ref(), None, false, None)
             .await
     }
 
+    #[cfg(test)]
     pub async fn restrict_to_downloads(
         &self,
         allowed: &HashSet<String>,
@@ -2588,18 +2592,24 @@ impl LibrqbitEngine {
     /// Reports a live torrent's storage failure or librqbit's error, which
     /// is logged once.
     fn engine_failure(state: &mut TorrentState) -> Option<Failure> {
-        let live = state.live.as_ref()?;
-        let failure = Failure {
+        Self::live_stats(state).err()
+    }
+
+    fn live_stats(state: &mut TorrentState) -> Result<Option<TorrentStats>, Failure> {
+        let Some(live) = state.live.as_ref() else {
+            return Ok(None);
+        };
+        let failure = || Failure {
             detail: ENGINE_FAILURE.to_owned(),
         };
         if live.cached.as_ref().is_some_and(CachedTorrent::has_failed)
             || live.files.as_ref().is_some_and(|files| files.has_failed())
         {
-            return Some(failure);
+            return Err(failure());
         }
         let stats = live.handle.stats();
         if !matches!(stats.state, TorrentStatsState::Error) {
-            return None;
+            return Ok(Some(stats));
         }
         if !state.engine_error_logged {
             state.engine_error_logged = true;
@@ -2608,7 +2618,7 @@ impl LibrqbitEngine {
                 "the torrent engine stopped a torrent"
             );
         }
-        Some(failure)
+        Err(failure())
     }
 
     /// Cancels playback after a failed write to the piece cache.
@@ -2802,6 +2812,13 @@ fn oversized_piece(piece_length: u32, capacity: u64) -> String {
     format!("The torrent's {piece_length}-byte pieces exceed the {capacity}-byte cache capacity.")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    New,
+    Restore,
+    Deferred,
+}
+
 impl LibrqbitEngine {
     fn registration(running: &Running, torrent: &Torrent) -> Option<Arc<ManagedTorrent>> {
         running
@@ -2894,8 +2911,9 @@ impl LibrqbitEngine {
         source: &Source,
         desired_state: DesiredState,
         storage_mode: StorageMode,
-        deferred: bool,
+        registration: Registration,
     ) -> Result<(), EngineError> {
+        let deferred = registration == Registration::Deferred;
         let running = self.running()?;
         let directory = self.config.download_dir.join(id.as_str());
         let mut deferred_registration = None;
@@ -2955,10 +2973,18 @@ impl LibrqbitEngine {
                 previously_uploaded_bytes: 0,
             }),
         });
+        // Join any in-flight policy transition before publishing a restored
+        // handle. A later transition sees it and waits for its operation lock.
+        let restoring = registration != Registration::New && self.config.start_suspended;
+        let policy = if restoring {
+            Some(self.transfer_policy.lock().await)
+        } else {
+            None
+        };
         let _operations = torrent.operations.lock().await;
         let desired_state = {
             let mut torrents = self.lock_torrents();
-            if torrents.restriction.is_some() {
+            if torrents.restriction.is_some() && !restoring {
                 return Err(EngineError::NotStarted);
             }
             if torrents.all.contains_key(id) {
@@ -2969,7 +2995,7 @@ impl LibrqbitEngine {
                 torrents.registered.insert(id.clone());
             }
             if self.config.start_suspended
-                && !torrents.initialized
+                && (!torrents.initialized || torrents.restriction.is_some())
                 && !deferred
                 && desired_state == DesiredState::Started
             {
@@ -2981,6 +3007,7 @@ impl LibrqbitEngine {
                 desired_state
             }
         };
+        drop(policy);
         torrent.state().desired = desired_state;
         if deferred {
             return Ok(());
@@ -3164,16 +3191,16 @@ impl Engine for LibrqbitEngine {
     }
 
     async fn set_dht(&self, enabled: bool) -> Result<(), EngineError> {
-        let mut current = self.dht_enabled.lock().await;
-        if *current == enabled {
-            return Ok(());
-        }
+        let mut current = self.dht_requested.lock().await;
         let running = match &*self.lock_phase() {
             Phase::Ready(running) => Some(Arc::clone(running)),
             Phase::Starting | Phase::Stopped => None,
         };
-        // Before the engine starts, start reads the switch.
-        if let Some(running) = running {
+        // Startup can continue without DHT after a bind failure. Reapplying
+        // the requested setting must retry if the live session differs.
+        if let Some(running) = running
+            && running.session.get_dht().is_some() != enabled
+        {
             running
                 .session
                 .set_dht(enabled.then(|| dht_config(&self.config.network)))
@@ -3215,16 +3242,39 @@ impl Engine for LibrqbitEngine {
         desired_state: DesiredState,
         storage_mode: StorageMode,
     ) -> Result<(), EngineError> {
-        self.register(id, source, desired_state, storage_mode, false)
+        self.register(id, source, desired_state, storage_mode, Registration::New)
             .await
+    }
+
+    async fn restore_in(
+        &self,
+        id: &TorrentId,
+        source: &Source,
+        desired_state: DesiredState,
+        storage_mode: StorageMode,
+    ) -> Result<(), EngineError> {
+        self.register(
+            id,
+            source,
+            desired_state,
+            storage_mode,
+            Registration::Restore,
+        )
+        .await
     }
 
     async fn defer_memory(&self, id: &TorrentId, source: &Source) -> Result<(), EngineError> {
         if !matches!(source, Source::Metainfo(_)) {
             return Err(EngineError::MetadataUnavailable);
         }
-        self.register(id, source, DesiredState::Started, StorageMode::Memory, true)
-            .await
+        self.register(
+            id,
+            source,
+            DesiredState::Started,
+            StorageMode::Memory,
+            Registration::Deferred,
+        )
+        .await
     }
 
     fn is_deferred(&self, id: &TorrentId) -> bool {
@@ -3705,6 +3755,22 @@ impl Engine for LibrqbitEngine {
             .map_err(internal)
     }
 
+    fn retire_library_transfers(&self) {
+        if let Ok(running) = self.running() {
+            running.preloads.clear_library();
+        }
+        if let Err(error) = self.cancel_streams() {
+            tracing::error!(%error, "could not close old streams after restore");
+        }
+    }
+
+    fn release_transfers(&self, owner: &torrplay_core::engine::TransferOwner) {
+        if let Ok(running) = self.running() {
+            running.preloads.release_owner(owner);
+            running.playback.release_owner(owner);
+        }
+    }
+
     async fn open_reader(
         &self,
         id: &TorrentId,
@@ -3762,6 +3828,9 @@ impl Engine for LibrqbitEngine {
         };
         // A transition may be adding the torrent again; its layout stays.
         let layout = scheduler.layout().ok_or(EngineError::NotStarted)?;
+        if torrplay_core::engine::TransferOwner::current().is_some_and(|owner| owner.retired()) {
+            return Err(EngineError::Unavailable { retry_after: None });
+        }
         if let Some(handle) = scheduler.torrent() {
             // As for a stream: the preload needs peers now.
             handle.reconnect_peers();
@@ -3954,6 +4023,22 @@ mod tests {
         let paused = engine.torrent_statistics(&id).await?.downloaded_bytes;
         engine.shutdown().await?;
         assert_eq!([during, paused], [before; 2]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapplying_enabled_dht_recovers_a_missing_listener() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = EngineConfig::new(dir.path().to_owned(), NetworkConfig::isolated(vec![]));
+        config.start_suspended = true;
+        config.network.dht = true;
+        let engine = LibrqbitEngine::new(config);
+        engine.start().await?;
+        engine.running()?.session.set_dht(None).await?;
+        assert!(engine.dht_address().is_none());
+        engine.set_dht(true).await?;
+        assert!(engine.dht_address().is_some());
+        engine.shutdown().await?;
         Ok(())
     }
 
@@ -4424,6 +4509,80 @@ mod tests {
         result?
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_continues_when_library_access_changes_to_downloads_only() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let mut config =
+            EngineConfig::new(directory.path().to_owned(), NetworkConfig::isolated(vec![]));
+        config.start_suspended = true;
+        let engine = LibrqbitEngine::new(config);
+        engine.start().await?;
+        let first = TorrentId::from_random_bytes([1; 16]);
+        let disk = TorrentId::from_random_bytes([2; 16]);
+        let deferred = TorrentId::from_random_bytes([3; 16]);
+        engine.restore_transfers().await?;
+        engine
+            .defer_memory(
+                &first,
+                &Source::Metainfo(catalog::single_small().metainfo().bytes),
+            )
+            .await?;
+        engine.restrict_to_downloads(&HashSet::new()).await?;
+        let source = Source::Metainfo(catalog::multi_boundary().metainfo().bytes);
+        assert!(matches!(
+            engine
+                .add_in(&disk, &source, DesiredState::Started, StorageMode::Disk)
+                .await,
+            Err(EngineError::NotStarted)
+        ));
+        engine
+            .restore_in(&disk, &source, DesiredState::Started, StorageMode::Disk)
+            .await?;
+        assert_eq!(engine.torrent(&disk)?.state().desired, DesiredState::Paused);
+        engine
+            .defer_memory(
+                &deferred,
+                &Source::Metainfo(catalog::media_names().metainfo().bytes),
+            )
+            .await?;
+        assert!(engine.is_deferred(&deferred));
+        // A registration racing the return to full access must not miss
+        // the policy's resume snapshot and remain suspended indefinitely.
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        *engine.resume_started.lock().unwrap() = Some(entered);
+        let mut resume = pin!(engine.restore_transfers());
+        let release = tokio::select! {
+            sender = wait => sender?,
+            result = &mut resume => anyhow::bail!("resume not held: {result:?}"),
+        };
+        let late = TorrentId::from_random_bytes([4; 16]);
+        let source = Source::Metainfo(catalog::hybrid().metainfo().bytes);
+        let mut reopen =
+            pin!(engine.restore_in(&late, &source, DesiredState::Started, StorageMode::Memory));
+        tokio::select! {
+            biased;
+            result = &mut reopen => anyhow::bail!("registration bypassed in-flight policy: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(resume, reopen)
+        })
+        .await??;
+        assert_eq!(
+            engine.torrent(&late)?.state().desired,
+            DesiredState::Started
+        );
+        assert_eq!(
+            engine.torrent(&disk)?.state().desired,
+            DesiredState::Started
+        );
+        assert!(engine.is_deferred(&deferred));
+        engine.shutdown().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn service_restriction_preserves_selected_and_user_paused_state() -> anyhow::Result<()> {
         let (engine, id, _dir, _) = downloaded_torrent().await?;
@@ -4686,6 +4845,62 @@ mod tests {
         seeder.stop().await;
         observed?;
         assert!(!incomplete);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_retires_readers_and_preloads_before_removal() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let engine = LibrqbitEngine::new(EngineConfig::new(
+            directory.path().to_owned(),
+            NetworkConfig::isolated(Vec::new()),
+        ));
+        engine.start().await?;
+        let id = TorrentId::from_random_bytes([17; 16]);
+        engine
+            .add(
+                &id,
+                &Source::Metainfo(catalog::single_small().metainfo().bytes),
+                DesiredState::Started,
+            )
+            .await?;
+        let file = FileIndex(0);
+        let mut reader = engine
+            .open_reader(&id, file, ByteRange::new(0, 1).unwrap())
+            .await?;
+        engine
+            .create_preload(
+                &id,
+                file,
+                PreloadId::from_random_bytes([1; 16]),
+                PreloadRequest {
+                    offset_bytes: None,
+                    expires_in: Duration::from_secs(60),
+                },
+            )
+            .await?;
+        assert_eq!(engine.preloads(&id, file).await?.len(), 1);
+        // Model a stream that finished before restore but has not yet
+        // acquired the idle pool lock to return its reader.
+        let (scheduler, handle) = {
+            let torrent = engine.torrent(&id)?;
+            let state = torrent.state();
+            let live = state.live.as_ref().unwrap();
+            (live.scheduler.clone(), live.handle.clone())
+        };
+        let late = scheduler.open_reader(&handle, file.0, false).await.unwrap();
+        assert!(!late.is_canceled());
+        engine.retire_library_transfers();
+        let playback = engine.playback().unwrap();
+        playback.park(late);
+        let idle = playback.stats().idle_readers;
+        let read = tokio::time::timeout(Duration::from_secs(1), reader.read_u8()).await;
+        let remaining = engine.preloads(&id, file).await?;
+        drop(reader);
+        engine.shutdown().await?;
+        assert_eq!(idle, 0, "restore must prevent late idle reader returns");
+        assert!(read?.is_err());
+        assert!(remaining.is_empty());
         Ok(())
     }
 

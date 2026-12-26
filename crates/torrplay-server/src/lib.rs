@@ -41,7 +41,11 @@ mod body;
 mod client;
 mod content;
 mod credentials;
+mod discovery;
 mod dlna;
+pub use backup::ANDROID_MAX_BACKUP_BYTES;
+pub use discovery::Discovery;
+pub use platform::{MobileServices, Platform};
 mod files;
 mod headers;
 mod images;
@@ -49,6 +53,8 @@ mod inference;
 mod library;
 pub mod log_files;
 mod metainfo;
+mod mutations;
+mod platform;
 mod playable;
 mod posters;
 mod preloads;
@@ -59,6 +65,7 @@ mod progress;
 mod query;
 mod reference;
 mod representation;
+mod request_task;
 mod retention;
 mod service;
 mod settings;
@@ -90,17 +97,154 @@ pub use crate::backup::{
 pub use crate::client::{ClientFile, ClientFiles};
 use crate::problem::{Problem, ProblemType};
 pub use crate::telemetry::Run;
+pub use mutations::MutationBudget;
 
-/// Bound serialized previews, torrent listings, Up Next and file pages for an embedded WebView.
+/// Bound serialized previews, torrent listings, Up Next and file pages on both Android listeners.
 #[derive(Clone, Copy)]
 pub struct MobileFileLists;
 
+/// Per-listener address and extra hostnames, independent of the private app.
+#[derive(Clone)]
+pub struct LanBinding {
+    pub owner: torrplay_core::engine::TransferOwner,
+    pub address: std::net::SocketAddr,
+    pub hosts: torrplay_core::credentials::AllowedHosts,
+}
+
+/// An embedded service must invalidate its local grants at the point where
+/// the credentials change, even when a different listener handled the write.
+#[derive(Clone)]
+pub struct MediaRevocation {
+    pub password: Arc<dyn Fn() + Send + Sync>,
+    pub tokens: Arc<dyn Fn() + Send + Sync>,
+}
+
 /// Returns the router of the API over `app`.
 pub fn router<E: Engine>(app: Arc<App<E>>) -> Router {
+    standard_routes(native_routes(false), app)
+}
+
+/// Loopback administration uses the bridge, never a public adapter or SPA.
+pub fn private_router<E: Engine>(app: Arc<App<E>>) -> Router {
+    common_layers(native_routes(true), app, false)
+}
+
+/// Shared HTTP handlers without Stremio or its cross-origin policy.
+pub fn lan_router<E: Engine>(app: Arc<App<E>>, binding: LanBinding) -> Router {
+    common_layers(
+        dlna_routes(native_routes(true))
+            .fallback(client::serve::<E>)
+            // Run admission inside the shared Host checks and request log,
+            // including when discovery is disabled.
+            .layer(axum::middleware::from_fn_with_state(
+                app.clone(),
+                lan_request::<E>,
+            )),
+        app,
+        false,
+    )
+    .layer(axum::Extension(binding))
+}
+
+const FILE_CONTENT: &str = "/api/v1/torrents/{torrent_id}/files/{file_id}/content";
+
+async fn lan_request<E: Engine>(
+    State(app): State<Arc<App<E>>>,
+    axum::Extension(binding): axum::Extension<LanBinding>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    use tokio_util::sync::CancellationToken;
+    if binding.owner.retired() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    request.headers_mut().remove("x-torrplay-inspection-mib");
+    let driver = request
+        .extensions()
+        .get::<tokio::sync::watch::Sender<Option<CancellationToken>>>();
+    let mut response = if request.uri().path().starts_with("/dlna/") {
+        use http_body_util::BodyExt;
+        let Some((admit, lease)) = app.admit_dlna() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        // A stalled HTTP peer may never poll the response body again.
+        // Wake the connection driver itself when this discovery attempt ends.
+        if let Some(driver) = driver {
+            driver.send_replace(Some(admit.stop.clone()));
+        }
+        let response = tokio::select! {
+            biased;
+            ()=admit.stop.cancelled()=>return StatusCode::NOT_FOUND.into_response(),
+            response=admit.owner.scope(next.run(request))=>response,
+        };
+        response.map(|body| {
+            axum::body::Body::new(body.map_frame(move |frame| {
+                let _held_until_body_drop = &lease;
+                frame
+            }))
+        })
+    } else {
+        if let Some(driver) = driver
+            && request.method() == axum::http::Method::GET
+            && request
+                .extensions()
+                .get::<MatchedPath>()
+                .is_some_and(|route| route.as_str() == FILE_CONTENT)
+        {
+            let stop = app
+                .library_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            driver.send_replace(Some(stop.clone()));
+        }
+        binding.owner.scope(next.run(request)).await
+    };
+    response.headers_mut().remove("x-torrplay-capacity");
+    response
+}
+
+fn dlna_routes<E: Engine>(api: Router<Arc<App<E>>>) -> Router<Arc<App<E>>> {
+    api.route("/dlna/description.xml", get(dlna::device::<E>))
+        .route("/dlna/icons/{icon}", get(dlna::get_icon::<E>))
+        .route(
+            "/dlna/content-directory.xml",
+            get(dlna::content_directory_description::<E>),
+        )
+        .route(
+            "/dlna/connection-manager.xml",
+            get(dlna::connection_manager_description::<E>),
+        )
+        .route(
+            "/dlna/content-directory/control",
+            post(dlna::content_directory::<E>),
+        )
+        .route(
+            "/dlna/connection-manager/control",
+            post(dlna::connection_manager::<E>),
+        )
+        .route(
+            "/dlna/content-directory/events",
+            any(dlna::content_directory_events::<E>),
+        )
+        .route(
+            "/dlna/connection-manager/events",
+            any(dlna::connection_manager_events::<E>),
+        )
+        .route(
+            "/dlna/media/{torrent_id}/{file_id}/{file_name}",
+            get(dlna::get_media::<E>).head(dlna::head_media::<E>),
+        )
+        .route(
+            "/dlna/posters/{torrent_id}",
+            get(dlna::get_poster::<E>).head(dlna::head_poster::<E>),
+        )
+}
+
+fn native_routes<E: Engine>(embedded: bool) -> Router<Arc<App<E>>> {
     let torrent = "/api/v1/torrents/{torrent_id}";
-    Router::new()
+    mutations::NativeRoutes::new(embedded)
+        .route("/api/v1/backup", get(backup::get::<E>).put(backup::set::<E>))
         .route("/api/v1", get(service::get_entry_point))
-        .route("/api/v1/", any(service::redirect_to_entry_point))
         .route("/api/v1/openapi.yaml", get(service::get_openapi_document))
         .route(service::API_CATALOG_PATH, get(service::get_api_catalog))
         .route("/api/v1/reference", get(reference::get_page))
@@ -135,10 +279,11 @@ pub fn router<E: Engine>(app: Arc<App<E>>) -> Router {
             get(files::get::<E>),
         )
         .route(
-            &format!("{torrent}/files/{{file_id}}/content"),
+            FILE_CONTENT,
             get(files::get_content::<E>).head(files::head_content::<E>),
         )
-        .route(
+        // Disconnect cancels the reservation until preload creation succeeds.
+        .connection_route(
             &format!("{torrent}/files/{{file_id}}/preloads"),
             get(preloads::list::<E>).post(preloads::create::<E>),
         )
@@ -168,10 +313,6 @@ pub fn router<E: Engine>(app: Arc<App<E>>) -> Router {
         .route(
             "/api/v1/settings",
             get(settings::get::<E>).patch(settings::update::<E>),
-        )
-        .route(
-            "/api/v1/backup",
-            get(backup::get::<E>).put(backup::set::<E>),
         )
         .route(
             "/api/v1/profiles",
@@ -244,6 +385,15 @@ pub fn router<E: Engine>(app: Arc<App<E>>) -> Router {
             "/api/v1/playback-tokens",
             post(credentials::create_playback_token::<E>),
         )
+        .route("/metrics", get(system::get_metrics::<E>))
+        .route("/livez", get(service::get_liveness))
+        .route("/readyz", get(service::get_readiness::<E>))
+        .finish()
+        .route("/api/v1/", any(service::redirect_to_entry_point))
+}
+
+fn standard_routes<E: Engine>(api: Router<Arc<App<E>>>, app: Arc<App<E>>) -> Router {
+    let api = api
         .route("/stremio/manifest.json", get(stremio::manifest::<E>))
         .route(
             "/stremio/{token}/manifest.json",
@@ -276,57 +426,29 @@ pub fn router<E: Engine>(app: Arc<App<E>>) -> Router {
         .route(
             "/stremio/{token}/play/{torrent}/{file}/{name}",
             get(stremio::get_play::<E>).head(stremio::head_play::<E>),
-        )
-        .route("/dlna/description.xml", get(dlna::device::<E>))
-        .route("/dlna/icons/{icon}", get(dlna::get_icon::<E>))
-        .route(
-            "/dlna/content-directory.xml",
-            get(dlna::content_directory_description::<E>),
-        )
-        .route(
-            "/dlna/connection-manager.xml",
-            get(dlna::connection_manager_description::<E>),
-        )
-        .route(
-            "/dlna/content-directory/control",
-            post(dlna::content_directory::<E>),
-        )
-        .route(
-            "/dlna/connection-manager/control",
-            post(dlna::connection_manager::<E>),
-        )
-        .route(
-            "/dlna/content-directory/events",
-            any(dlna::content_directory_events::<E>),
-        )
-        .route(
-            "/dlna/connection-manager/events",
-            any(dlna::connection_manager_events::<E>),
-        )
-        .route(
-            "/dlna/media/{torrent_id}/{file_id}/{file_name}",
-            get(dlna::get_media::<E>).head(dlna::head_media::<E>),
-        )
-        .route(
-            "/dlna/posters/{torrent_id}",
-            get(dlna::get_poster::<E>).head(dlna::head_poster::<E>),
-        )
-        .route("/metrics", get(system::get_metrics::<E>))
-        .route("/livez", get(service::get_liveness))
-        .route("/readyz", get(service::get_readiness::<E>))
-        .fallback(client::serve::<E>)
+        );
+    let api = dlna_routes(api).fallback(client::serve::<E>);
+    common_layers(api, app, true)
+}
+
+fn common_layers<E: Engine>(api: Router<Arc<App<E>>>, app: Arc<App<E>>, adapters: bool) -> Router {
+    let api = api
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&app),
             authentication::guard::<E>,
         ))
-        .layer(axum::middleware::map_response(method_not_allowed))
-        .layer(axum::middleware::from_fn(allow_stremio_origins))
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&app),
-            log_response::<E>,
-        ))
-        .layer(axum::middleware::from_fn(telemetry::assign_request_id))
-        .with_state(app)
+        .layer(axum::middleware::map_response(method_not_allowed));
+    let api = if adapters {
+        api.layer(axum::middleware::from_fn(allow_stremio_origins))
+    } else {
+        api
+    };
+    api.layer(axum::middleware::from_fn_with_state(
+        Arc::clone(&app),
+        log_response::<E>,
+    ))
+    .layer(axum::middleware::from_fn(telemetry::assign_request_id))
+    .with_state(app)
 }
 
 /// Logs each response by method, route template, and status, when its

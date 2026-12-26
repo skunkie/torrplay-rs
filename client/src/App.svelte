@@ -21,6 +21,7 @@ SPDX-License-Identifier: MIT
     androidPromoted,
     androidPromotionFailed,
     onAndroidPasswordRemoved,
+    onAndroidUnauthorized,
     pollInbox,
     recoverAndroidProgress,
     resumeAndroidForeground,
@@ -38,6 +39,7 @@ SPDX-License-Identifier: MIT
   import { formatQuery } from "./lib/library-query";
   import { librarySearch } from "./lib/library-search.svelte";
   import {
+    clearPlaybackIntent,
     here,
     leaveSignIn,
     listPath,
@@ -47,6 +49,7 @@ SPDX-License-Identifier: MIT
   } from "./lib/navigation.svelte";
   import { pageTitle } from "./lib/page-title.svelte";
   import { AndroidPlaybackSession } from "./lib/player/android-session";
+  import { BrowserCheckpoints } from "./lib/player/browser-checkpoints";
   import {
     checkLaunchPreparation,
     followPlaybackAction,
@@ -66,6 +69,7 @@ SPDX-License-Identifier: MIT
     settingsPath,
     signInPath,
   } from "./lib/routes";
+  import { androidServer } from "./lib/server-platform";
   import { rejectCredential, session, signOut } from "./lib/session.svelte";
   import { isSettingSection, type SettingSection } from "./lib/settings";
   import { followSystem } from "./lib/theme.svelte";
@@ -84,7 +88,9 @@ SPDX-License-Identifier: MIT
   import TemporaryTorrentsPage from "./pages/TemporaryTorrentsPage.svelte";
   import TitlePage from "./pages/TitlePage.svelte";
 
+  const browserSession = new BrowserCheckpoints();
   const mobileSession = new AndroidPlaybackSession();
+  $effect(() => (android ? mobileSession.trackVisibility(clearPlaybackIntent) : undefined));
   $effect(() => {
     if (!android) return;
     const retry = () => {
@@ -115,6 +121,10 @@ SPDX-License-Identifier: MIT
     return () => finishConfirmation(false);
   });
 
+  $effect(() => {
+    if (android) return onAndroidUnauthorized(() => session.token, unauthorized);
+  });
+
   /** Signs out and asks for the password, coming back here after. */
   function unauthorized(): void {
     if (match(pagePath(location.path))?.name === "signIn" && !session.token) return;
@@ -130,13 +140,15 @@ SPDX-License-Identifier: MIT
       createHttp({ token: () => session.token, unauthorized }),
       android
         ? androidPromoted
-        : playerChoice.supported
-          ? async (torrent_id, info_hash) => {
-              await updateChoice({ action: "promoted", torrent_id, info_hash }).catch(() => {
-                playerChoice.unconfirmed = true;
-              });
-            }
-          : undefined,
+        : androidServer
+          ? async (id, hash) => browserSession.promoted(id, hash)
+          : playerChoice.supported
+            ? async (torrent_id, info_hash) => {
+                await updateChoice({ action: "promoted", torrent_id, info_hash }).catch(() => {
+                  playerChoice.unconfirmed = true;
+                });
+              }
+            : undefined,
     ),
   }: Props = $props();
 
@@ -259,7 +271,13 @@ SPDX-License-Identifier: MIT
     const status = engine.status;
     // The server refuses profiles while it restores torrents, as after
     // restoring a backup, and answers once they are back.
-    if (!android && status === "ready" && engineWas !== "ready" && untrack(() => profiles.failed)) {
+    if (
+      !android &&
+      !unavailableStremio &&
+      status === "ready" &&
+      engineWas !== "ready" &&
+      untrack(() => profiles.failed)
+    ) {
       void loadProfiles(backend);
     }
     engineWas = status;
@@ -267,12 +285,18 @@ SPDX-License-Identifier: MIT
 
   $effect(() => {
     const timer = setInterval(() => {
-      if (profiles.people) void refreshGrant(backend);
+      if (!unavailableStremio && profiles.people) void refreshGrant(backend);
     }, IMAGE_GRANT_POLL_MS);
     return () => clearInterval(timer);
   });
 
-  const page = $derived(match(pagePath(location.path)));
+  const route = $derived(match(pagePath(location.path)));
+  const unavailableStremio = $derived(
+    (android || androidServer) &&
+      route?.name === "settingsSection" &&
+      route.params.section === "stremio",
+  );
+  const page = $derived(unavailableStremio ? undefined : route);
   /** What the document's title names, or `undefined` for the application alone. */
   const documentSubject = $derived.by(() => {
     switch (page?.name) {
@@ -414,7 +438,8 @@ SPDX-License-Identifier: MIT
 
   $effect(() => {
     // Needs a credential too. A line nobody needs is not worth reporting a failure.
-    if (page?.name === "signIn" || readingBuild || untrack(() => build)) return;
+    if (unavailableStremio || page?.name === "signIn" || readingBuild || untrack(() => build))
+      return;
     readingBuild = true;
     backend
       .getSystem()
@@ -426,9 +451,13 @@ SPDX-License-Identifier: MIT
   });
 
   $effect(() => {
-    // The profiles need a credential while a password is set, so they are
-    // read on any page but sign-in, and again after signing in.
-    if (page?.name !== "signIn" && profiles.people === undefined && !profiles.failed) {
+    // Loading profiles also issues an image playback token on protected servers.
+    if (
+      !unavailableStremio &&
+      page?.name !== "signIn" &&
+      profiles.people === undefined &&
+      !profiles.failed
+    ) {
       void loadProfiles(backend);
     }
   });
@@ -553,7 +582,7 @@ SPDX-License-Identifier: MIT
     <SecurityPage />
   {:else if page?.name === "settingsSection" && page.params.section === "backup"}
     <BackupPage />
-  {:else if page?.name === "settingsSection" && !android && page.params.section === "stremio"}
+  {:else if page?.name === "settingsSection" && page.params.section === "stremio"}
     <StremioPage />
   {:else if page?.name === "settingsSection" && page.params.section === "system"}
     <SystemPage />
@@ -575,6 +604,7 @@ SPDX-License-Identifier: MIT
     {:then { default: WatchSession }}
       <WatchSession
         {mobileSession}
+        {browserSession}
         {playbackNotice}
         torrentId={page.params.torrent_id ?? ""}
         fileId={page.params.file_id ?? ""}

@@ -34,7 +34,7 @@ export function isBackKey(event: KeyboardEvent): boolean {
 }
 
 /** What could take focus. Whether each one can is for {@link focusable}. */
-const CANDIDATES = "a[href],button,input,textarea,summary,[tabindex]";
+const CANDIDATES = "a[href],button,input,select,textarea,summary,[tabindex]";
 
 /** How much distance across the direction counts against an element when crossing
  * to another column, compared with distance along it. */

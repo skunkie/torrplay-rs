@@ -73,7 +73,11 @@ it("explains local access and labels the automatic sign-in after setting a passw
   expect(screen.queryByText(en.security.tokensIntro)).toBeNull();
   expect(screen.queryByRole("button", { name: "New token" })).toBeNull();
   await fireEvent.click(screen.getByRole("button", { name: "Remove password" }));
-  expect(await screen.findByText(en.security.localRemoveBody)).toBeVisible();
+  expect(await screen.findByText(en.security.localRemoveBody)).toHaveTextContent("restore backups");
+  expect(en.security.localRemoveBody).toContain("other devices");
+  expect(en.security.localPasswordNone).toContain("other devices");
+  expect(en.security.localPasswordSet).toContain("other devices");
+  expect(await screen.findByText(en.security.localTokens)).toHaveTextContent("other devices");
 });
 
 it("waits for a secure screen lock before accepting a new password", async () => {

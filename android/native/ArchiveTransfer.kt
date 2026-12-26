@@ -22,7 +22,7 @@ internal class ArchiveTransfer(
     var revision = 0L
     private val session = ArchiveSession(message.getJSONObject("headers").optString("authorization"), deadline)
     val submitted get() = session.submitted
-    val timeoutStatus get() = session.timeoutStatus
+    val expiredStatus get() = session.expiredStatus
 
     fun selectedExport() = session.selectedExport()
 
@@ -30,7 +30,6 @@ internal class ArchiveTransfer(
         private set
     private val document = DocumentIO()
     val cancelled get() = session.cancelled || document.cancelled
-    private val inspectionTiersMiB = intArrayOf(128, 64, 32, 16)
     private var lastProgress = 0L
 
     @Volatile private var active: HttpURLConnection? = null
@@ -68,18 +67,6 @@ internal class ArchiveTransfer(
         }
     }
 
-    // Fixed record limits bound native allocations. Also reject transfers
-    // under current system pressure, including while a remote picker is open.
-    private fun inspectionBudget(): Int {
-        val info = android.app.ActivityManager.MemoryInfo()
-        val manager = service.getSystemService(android.app.ActivityManager::class.java)
-        manager?.getMemoryInfo(info)
-        if (manager == null || info.lowMemory) throw Capacity("memory")
-        // Leave 48 MiB above Android's threshold for other restore work.
-        val available = (info.availMem - info.threshold) / (1024 * 1024) - 48
-        return inspectionTiersMiB.firstOrNull { available >= it } ?: throw Capacity("memory")
-    }
-
     private fun status(link: HttpURLConnection): Int {
         val code = link.responseCode
         capacityReason = link.getHeaderField("X-TorrPlay-Capacity")
@@ -89,7 +76,6 @@ internal class ArchiveTransfer(
     private fun stream(
         uri: Uri,
         link: HttpURLConnection,
-        budget: Int,
     ): Int {
         val headers = message.getJSONObject("headers")
         if (headers.has("authorization")) link.setRequestProperty("Authorization", headers.getString("authorization"))
@@ -100,9 +86,8 @@ internal class ArchiveTransfer(
             document.use(resolver, uri, "r") { file ->
                 file.createInputStream().use { input ->
                     session.upload(
+                        service.maxArchiveBytes(),
                         input,
-                        budget,
-                        ::inspectionBudget,
                         service::networkAllowed,
                         ::progress,
                         prepare = { server.transfers(revision, false, preserve = true) },
@@ -138,9 +123,7 @@ internal class ArchiveTransfer(
                 val link = server.connection("/api/v1/backup", if (restore) "PUT" else "GET", 120000)
                 active = link
                 check(!cancelled && service.networkAllowed())
-                val budget = inspectionBudget()
-                link.setRequestProperty("X-TorrPlay-Inspection-MiB", budget.toString())
-                stream(uri, link, budget)
+                stream(uri, link)
             } catch (error: Capacity) {
                 capacityReason = error.reason
                 413

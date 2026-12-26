@@ -40,7 +40,6 @@ use torrplay_store::{
     ImageReader, Replacement, Store, StoreError, StoredCredentials, StoredDismissal,
     StoredProgress, StoredSettings, StoredTemporaryProgress, StoredTitleProgress, StoredTorrent,
 };
-use tracing::Instrument;
 
 use crate::inference::{Due, EngineSource, INDEX_TIMEOUT, Inference, PendingIndex};
 use crate::problem::Problem;
@@ -52,6 +51,15 @@ pub(crate) const LIFECYCLE_WAIT_MAX: Duration = Duration::from_secs(5);
 
 pub(crate) fn lifecycle_busy() -> Problem {
     Problem::engine_unavailable("The torrent lifecycle operation is still settling.", None)
+}
+
+/// Detached archive requests retain their listener identity across waits.
+/// Only a live listener can start disruptive work on the shared library.
+pub(crate) fn require_active_archive_owner() -> Result<(), Problem> {
+    if torrplay_core::engine::TransferOwner::current().is_some_and(|owner| owner.retired()) {
+        return Err(lifecycle_busy());
+    }
+    Ok(())
 }
 
 mod idle;
@@ -89,8 +97,10 @@ pub struct App<E> {
     /// Serializes writing backups, so one temporary archive exists at a
     /// time.
     backup_writes: Arc<tokio::sync::Mutex<()>>,
+    torrent_upload: Arc<tokio::sync::Mutex<()>>,
     restore_gate: Arc<RwLock<()>>,
     restore_generation: AtomicU64,
+    pub(crate) library_streams: Mutex<tokio_util::sync::CancellationToken>,
     disk_changes: tokio::sync::Notify,
     // Subscribers own internal reads, never a restore lock. The writer
     // cancels and drains them before replacing the library.
@@ -119,6 +129,8 @@ pub struct App<E> {
     allowed_hosts: AllowedHosts,
     clock: Clock,
     pub(crate) estimate_revisions: Mutex<crate::titles::EstimateRevisions>,
+    pub(crate) platform: crate::Platform,
+    pub(crate) discovery: crate::discovery::Supervisor,
     media_server: Option<crate::dlna::MediaServer>,
     /// The address the API's listener is bound to, when the caller told it.
     listen_address: Option<std::net::SocketAddr>,
@@ -279,8 +291,10 @@ impl<E: Engine> App<E> {
             store,
             writes: Arc::new(tokio::sync::Mutex::new(())),
             backup_writes: Arc::default(),
+            torrent_upload: Arc::default(),
             restore_gate: Arc::default(),
             restore_generation: AtomicU64::new(0),
+            library_streams: Mutex::default(),
             disk_changes: Default::default(),
             cancel_indexes: watch::Sender::new(()),
             restore_restart_required: AtomicBool::new(false),
@@ -300,6 +314,8 @@ impl<E: Engine> App<E> {
             allowed_hosts: AllowedHosts::default(),
             clock: Arc::new(SystemTime::now),
             estimate_revisions: Mutex::default(),
+            platform: Default::default(),
+            discovery: Default::default(),
             media_server: None,
             listen_address: None,
             media_server_setting: watch::Sender::new(MediaServerSetting {
@@ -439,6 +455,17 @@ impl<E: Engine> App<E> {
         self.credentials.is_enabled()
     }
 
+    /// Match the sign-in state shown during local listener confirmation.
+    pub fn permits_listener_setup(&self, bearer: Option<&str>) -> bool {
+        if !self.authentication_enabled() {
+            return bearer.is_none();
+        }
+        bearer.is_some_and(|secret| {
+            self.credentials.access_token_scope(secret, self.now())
+                == Some(torrplay_core::credentials::Scope::Api)
+        })
+    }
+
     /// Revalidate existing private media grants after credential revocation.
     pub fn media_credential_valid(&self, bearer: Option<&str>) -> bool {
         if !self.authentication_enabled() {
@@ -500,11 +527,16 @@ impl<E: Engine> App<E> {
                 };
                 (claim, self.cancel_indexes.subscribe())
             };
+            let Some(mut retired) = self.inference.start_index(&pending) else {
+                continue;
+            };
             let result = tokio::select! {
                 biased;
                 _ = cancel.changed() => return,
+                _ = retired.changed() => continue,
                 result = self.read_seek_index(&pending) => result,
             };
+            drop(retired);
             let Ok(_gate) = self.mutation(generation) else {
                 return;
             };
@@ -811,9 +843,11 @@ impl<E: Engine> App<E> {
         if grace {
             let engine = Arc::clone(&self.engine);
             let torrent = id.clone();
-            let task = playback.pending.insert(tokio::spawn(async move {
-                engine.resume_from_grace(&torrent).await
-            }));
+            let task = playback
+                .pending
+                .insert(crate::request_task::spawn(async move {
+                    engine.resume_from_grace(&torrent).await
+                }));
             let result = tokio::time::timeout(LIFECYCLE_WAIT_MAX, task)
                 .await
                 .map_err(|_| lifecycle_busy())?;
@@ -960,7 +994,7 @@ impl<E: Engine> App<E> {
         let lane = self.torrent_lane(id).await?;
         let app = Arc::clone(self);
         let id = id.clone();
-        tokio::spawn(async move {
+        crate::request_task::spawn(async move {
             let (_gate, _lane) = (gate, lane);
             app.remove_claimed(&id, None).await
         })
@@ -1200,7 +1234,10 @@ impl<E: Engine> App<E> {
         self.log_level.send_if_modified(|level| {
             std::mem::replace(level, effective.log_level) != effective.log_level
         });
-        if !on && let Some(server) = &self.media_server {
+        if !on
+            && !self.platform.is_android()
+            && let Some(server) = &self.media_server
+        {
             // Turned off, the media server forgets its control points.
             server.subscriptions.clear();
         }
@@ -1279,7 +1316,7 @@ impl<E: Engine> App<E> {
                     self.engine.defer_memory(&stored.id, &source).await
                 } else {
                     self.engine
-                        .add_in(&stored.id, &source, desired_state, stored.storage_mode)
+                        .restore_in(&stored.id, &source, desired_state, stored.storage_mode)
                         .await
                 };
                 match restored {
@@ -1317,12 +1354,14 @@ impl<E: Engine> App<E> {
         self: &Arc<Self>,
         restored: crate::backup::Restored,
         images: ImageReader,
-        admission: Option<tokio::sync::OwnedMutexGuard<()>>,
+        admission: Option<crate::backup::RestoreAdmission>,
     ) -> Result<(), Problem> {
         let app = Arc::clone(self);
-        tokio::spawn(async move { app.commit_restore(restored, images, admission).await })
-            .await
-            .map_err(|_| Problem::internal())?
+        crate::request_task::spawn(
+            async move { app.commit_restore(restored, images, admission).await },
+        )
+        .await
+        .map_err(|_| Problem::internal())?
     }
 
     pub(crate) fn restore_versions(&self) -> (u64, u64) {
@@ -1342,12 +1381,14 @@ impl<E: Engine> App<E> {
         self: &Arc<Self>,
         restored: crate::backup::Restored,
         images: ImageReader,
-        admission: Option<tokio::sync::OwnedMutexGuard<()>>,
+        admission: Option<crate::backup::RestoreAdmission>,
     ) -> Result<(), Problem> {
+        require_active_archive_owner()?;
         let restore =
             tokio::time::timeout(LIFECYCLE_WAIT_MAX, self.restore_gate.clone().write_owned())
                 .await
                 .map_err(|_| lifecycle_busy())?;
+        require_active_archive_owner()?;
         // No new index can subscribe under the exclusive restore guard.
         // An in-flight range must drop its reader before IDs can be reused.
         self.cancel_indexes.send_replace(());
@@ -1363,6 +1404,7 @@ impl<E: Engine> App<E> {
             explicit: restored.explicit,
             version: settings_version,
         };
+        require_active_archive_owner()?;
         self.store
             .replace_checked(
                 Replacement {
@@ -1375,19 +1417,41 @@ impl<E: Engine> App<E> {
                     dismissals: restored.dismissals.clone(),
                     images,
                 },
-                if cfg!(target_os = "android") {
-                    Some(crate::backup::replacement_fits)
-                } else {
-                    None
-                },
+                admission
+                    .as_ref()
+                    .map(|admission| admission.limits.replacement_check()),
             )
             .await
-            .map_err(|error| match error {
-                StoreError::BackupCapacity(reason) => crate::backup::capacity(reason),
-                other => store_failed(other),
-            })?;
+            .map_err(crate::backup::store_failed)?;
         self.restoring.store(true, Ordering::SeqCst);
         self.restore_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(mobile) = self.mobile_services() {
+            // A stalled response may never poll its reader again. Wake the
+            // connection driver and retire engine demand before returning
+            // success, even if later disk cleanup needs a restart.
+            let previous = std::mem::take(
+                &mut *self
+                    .library_streams
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            previous.cancel();
+            self.engine().retire_library_transfers();
+            mobile.revoke_media_grants();
+            // The journal syncs its file and parent directory. Keep this
+            // off the runtime and finish cleanup even after a worker failure.
+            let mobile = Arc::clone(mobile);
+            let mut session = self.discovery.session.lock().await;
+            let withdrawal = async move { session.close(self, crate::Discovery::Disabled).await };
+            let reset =
+                async { tokio::task::spawn_blocking(move || mobile.reset_checkpoints()).await };
+            // Close admission first, then drain outstanding DLNA responses
+            // alongside checkpoint cleanup. Publish only once both finish.
+            let ((), result) = tokio::join!(biased; withdrawal, reset);
+            if let Err(error) = result {
+                tracing::error!(%error, "checkpoint reset worker failed after restore");
+            }
+        }
         self.inference.reset();
         for record in self.registry.list() {
             self.registry.remove(record.id.as_str());
@@ -1403,6 +1467,17 @@ impl<E: Engine> App<E> {
             restored.dismissals,
         );
         self.set_settings(settings);
+        if let Some(mobile) = self.mobile_services() {
+            // A WebView reload may read settings immediately. Capture the
+            // request origin before crossing the blocking JNI boundary.
+            let remote = torrplay_core::engine::TransferOwner::current().is_some();
+            let mobile = Arc::clone(mobile);
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || mobile.library_replaced(remote)).await
+            {
+                tracing::error!(%error, "could not notify the shell of the restored library");
+            }
+        }
         let keep: HashSet<TorrentId> = torrents
             .iter()
             .filter(|torrent| torrent.storage_mode == StorageMode::Disk)
@@ -1429,12 +1504,17 @@ impl<E: Engine> App<E> {
                     app.engine.remove_all(&keep).await
                 }
             });
-            if !matches!(
-                tokio::time::timeout(LIFECYCLE_WAIT_MAX, &mut cleanup).await,
-                Ok(Ok(Ok(())))
-            ) {
+            let outcome = tokio::time::timeout(LIFECYCLE_WAIT_MAX, &mut cleanup).await;
+            if !matches!(outcome, Ok(Ok(Ok(())))) {
                 app.restore_restart_required.store(true, Ordering::SeqCst);
                 tracing::error!("backup committed but torrent teardown did not finish");
+                // A deadline changes readiness, not ownership. Keep the
+                // restore gate and archive permit until the disk sweep exits.
+                if outcome.is_err()
+                    && let Err(error) = cleanup.await
+                {
+                    tracing::error!(%error, "delayed torrent teardown task failed");
+                }
                 return;
             }
             // The engine holds no torrent now, so it refuses no capacity.
@@ -1456,6 +1536,7 @@ impl<E: Engine> App<E> {
                     app.resume_transitions();
                 }
                 Err(error) => {
+                    app.restore_restart_required.store(true, Ordering::SeqCst);
                     tracing::error!(%error, "the restored torrents could not be added");
                 }
             }
@@ -1493,17 +1574,22 @@ impl<E: Engine> App<E> {
         &self.engine
     }
 
-    /// The registry, once the stored torrents are restored: until then,
-    /// `engine-unavailable`.
-    pub(crate) fn registry(&self) -> Result<&Registry, Problem> {
+    fn require_restored(&self) -> Result<(), Problem> {
         if self.restoring.load(Ordering::SeqCst) {
             let detail = if self.restore_restart_required.load(Ordering::SeqCst) {
-                "The backup committed, but torrent cleanup could not be confirmed. Restart the application."
+                "The backup committed, but torrent recovery could not finish. Restart the application."
             } else {
                 "The stored torrents are being restored."
             };
             return Err(Problem::engine_unavailable(detail, None));
         }
+        Ok(())
+    }
+
+    /// The registry, once the stored torrents are restored: until then,
+    /// `engine-unavailable`.
+    pub(crate) fn registry(&self) -> Result<&Registry, Problem> {
+        self.require_restored()?;
         Ok(&self.registry)
     }
 
@@ -1574,12 +1660,30 @@ impl<E: Engine> App<E> {
     {
         let lane = Arc::clone(&self.writes).lock_owned().await;
         self.require_running()?;
-        tokio::spawn(write(Arc::clone(self), lane).in_current_span())
+        crate::request_task::spawn(write(Arc::clone(self), lane))
             .await
             .map_err(|error| {
                 tracing::error!(%error, "a write task did not finish");
                 Problem::internal()
             })?
+    }
+
+    /// A multipart body and its expanded metadata can each occupy tens of
+    /// MiB. Both Android listeners draw from the same device memory.
+    pub(crate) fn admit_torrent_upload(&self) -> Result<Option<OwnedMutexGuard<()>>, Problem> {
+        if !self.platform.is_android() {
+            return Ok(None);
+        }
+        self.torrent_upload
+            .clone()
+            .try_lock_owned()
+            .map(Some)
+            .map_err(|_| {
+                Problem::new(
+                    crate::problem::ProblemType::TorrentUploadBusy,
+                    "Another torrent upload is in progress.",
+                )
+            })
     }
 
     /// Transfer ownership to the archive worker so disconnect cannot
@@ -1640,14 +1744,7 @@ impl<E: Engine> App<E> {
     /// Fails with `engine-unavailable` unless the engine can serve requests
     /// that read its state, which shutdown leaves served.
     pub(crate) fn require_engine_ready(&self) -> Result<(), Problem> {
-        if self.restoring.load(Ordering::SeqCst) {
-            let detail = if self.restore_restart_required.load(Ordering::SeqCst) {
-                "The backup committed, but torrent cleanup could not be confirmed. Restart the application."
-            } else {
-                "The stored torrents are being restored."
-            };
-            return Err(Problem::engine_unavailable(detail, None));
-        }
+        self.require_restored()?;
         match self.engine.readiness() {
             Readiness::Ready => Ok(()),
             Readiness::Unavailable { retry_after } => Err(Problem::engine_unavailable(
@@ -2124,6 +2221,89 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn retired_restore_leaves_private_indexes_and_library_alone() {
+        use axum::response::IntoResponse;
+        use torrplay_core::engine::TransferOwner;
+
+        struct Device(std::sync::Mutex<Option<TransferOwner>>);
+        impl crate::MobileServices for Device {
+            fn backup_headroom_mib(&self) -> Option<usize> {
+                if let Some(owner) = self.0.lock().unwrap().take() {
+                    owner.retire();
+                }
+                Some(64)
+            }
+            fn multicast(&self, _: bool) -> bool {
+                false
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let device = Arc::new(Device(Default::default()));
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::new()), store)
+                .with_platform(crate::Platform::Android(device.clone())),
+        );
+        app.set_data_free_bytes(Some(Arc::new(|| 1 << 30)));
+        app.restore(vec![]).await.unwrap();
+        let export = crate::backup::get(State(app.clone()), Method::GET, HeaderMap::new())
+            .await
+            .unwrap();
+        let archive = axum::body::to_bytes(export.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let versions = app.restore_versions();
+        for during_inspection in [true, false] {
+            let owner = TransferOwner::default();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/zip"),
+            );
+            let inspection = device.clone();
+            let retiring = owner.clone();
+            let bytes = archive.clone();
+            let body = Body::from_stream(futures_util::stream::once(async move {
+                if during_inspection {
+                    *inspection.0.lock().unwrap() = Some(retiring);
+                }
+                Ok::<_, std::io::Error>(bytes)
+            }));
+            let mut restore =
+                std::pin::pin!(owner.scope(crate::backup::set(State(app.clone()), headers, body)));
+            let mut index = app.cancel_indexes.subscribe();
+            let reader = app.lifecycle().unwrap();
+            if !during_inspection {
+                // A queued writer prevents new readers while this one is active.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while app.lifecycle().is_ok() {
+                        tokio::select! {
+                            _ = &mut restore => panic!("restore finished before admission"),
+                            _ = tokio::task::yield_now() => {}
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                owner.retire();
+            }
+            drop(reader);
+            let response = tokio::select! {
+                result = &mut restore => result.into_response(),
+                _ = index.changed() => panic!("retired restore canceled a private index"),
+            };
+            assert!(owner.retired());
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(!index.has_changed().unwrap());
+            assert_eq!(app.restore_versions(), versions);
+        }
+        app.close_store().await.unwrap();
+    }
+
     async fn unopened_disk_torrent() -> (tempfile::TempDir, Arc<App<FakeEngine>>, TorrentId) {
         restored_torrent(StorageMode::Disk).await
     }
@@ -2131,12 +2311,13 @@ mod tests {
     async fn restored_torrent(
         mode: StorageMode,
     ) -> (tempfile::TempDir, Arc<App<FakeEngine>>, TorrentId) {
-        restored_library(mode, None).await
+        restored_library(mode, None, crate::Platform::Standard).await
     }
 
     async fn restored_library(
         mode: StorageMode,
         second: Option<TorrentId>,
+        platform: crate::Platform,
     ) -> (tempfile::TempDir, Arc<App<FakeEngine>>, TorrentId) {
         let directory = tempfile::tempdir().unwrap();
         let (store, _) = Store::open(directory.path()).unwrap();
@@ -2168,9 +2349,155 @@ mod tests {
             store.insert(other.clone()).await.unwrap();
             records.push(other);
         }
-        let app = Arc::new(App::new(engine, store));
+        let app = Arc::new(App::new(engine, store).with_platform(platform));
         app.restore(records).await.unwrap();
         (directory, app, id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_restore_keeps_shutdown_and_archives_behind_teardown() {
+        let (_dir, app, _) = unopened_disk_torrent().await;
+        let (entered, release) = app.engine().hold_next_teardown();
+        let lane = Arc::new(tokio::sync::Mutex::new(()));
+        let replacement = crate::backup::Restored {
+            torrents: vec![],
+            explicit: Default::default(),
+            profiles: vec![],
+            progress: vec![],
+            titles: vec![],
+            temporary_progress: vec![],
+            dismissals: vec![],
+        };
+        app.restore_backup(
+            replacement,
+            Box::new(|_| unreachable!()),
+            Some(crate::backup::RestoreAdmission {
+                _permit: lane.clone().lock_owned().await,
+                limits: crate::backup::AndroidLimits::BASE,
+            }),
+        )
+        .await
+        .unwrap();
+        entered.await.unwrap();
+        tokio::time::advance(LIFECYCLE_WAIT_MAX + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            app.require_engine_ready()
+                .unwrap_err()
+                .detail()
+                .contains("Restart the application")
+        );
+        assert!(lane.try_lock().is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), app.settle_lifecycle())
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        app.settle_lifecycle().await;
+        assert!(lane.try_lock().is_ok());
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_restore_reports_restart_when_registration_fails() {
+        let (_dir, app, _) = unopened_disk_torrent().await;
+        app.set_data_free_bytes(Some(Arc::new(|| 1 << 30)));
+        let export = crate::backup::get(State(app.clone()), Method::GET, HeaderMap::new())
+            .await
+            .unwrap();
+        let archive = axum::body::to_bytes(export.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let (entered, release) = app.engine().hold_next_add();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/zip"),
+        );
+        let response = crate::backup::set(State(app.clone()), headers, Body::from(archive))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        app.engine().inject_fault(Some("registration failed"));
+        release.send(()).unwrap();
+        app.settle_lifecycle().await;
+        app.engine().inject_fault(None);
+        let readiness = app.require_engine_ready().unwrap_err();
+        assert!(readiness.detail().contains("Restart the application"));
+        assert_eq!(app.registry().err().unwrap().detail(), readiness.detail());
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_restore_interrupts_lan_media_without_stopping_http() {
+        use axum::{
+            extract::ConnectInfo,
+            http::{Request, StatusCode},
+        };
+        use tokio_util::sync::CancellationToken;
+        use tower::ServiceExt;
+
+        let (_dir, app, id) = restored_library(
+            StorageMode::Memory,
+            None,
+            crate::Platform::Android(Arc::new(crate::discovery::tests::Blocked)),
+        )
+        .await;
+        app.activate(&id, DesiredState::Started).await.unwrap();
+        let record = app.registry().unwrap().get(id.as_str()).unwrap();
+        let file = record.metadata.as_ref().unwrap().files()[0].id();
+        let address = "192.168.0.12:8642".parse::<std::net::SocketAddr>().unwrap();
+        let api = crate::lan_router(
+            app.clone(),
+            crate::LanBinding {
+                address,
+                owner: Default::default(),
+                hosts: Default::default(),
+            },
+        );
+        let (driver, monitor) = watch::channel::<Option<CancellationToken>>(None);
+        let read = |path: String| {
+            api.clone().oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", address.to_string())
+                    .extension(ConnectInfo(address))
+                    .extension(driver.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let response = read(format!("/api/v1/torrents/{id}/files/{file}/content"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let old = monitor.borrow().clone().unwrap();
+        assert!(!old.is_cancelled());
+        let replacement = crate::backup::Restored {
+            torrents: vec![],
+            explicit: Default::default(),
+            profiles: vec![],
+            progress: vec![],
+            titles: vec![],
+            temporary_progress: vec![],
+            dismissals: vec![],
+        };
+        app.restore_backup(replacement, Box::new(|_| unreachable!()), None)
+            .await
+            .unwrap();
+        assert!(old.is_cancelled());
+        drop(response);
+        assert_eq!(
+            read("/livez".into()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        app.settle_lifecycle().await;
+        app.close_store().await.unwrap();
     }
 
     #[tokio::test]
@@ -2434,7 +2761,12 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_release_bounds_waiters_and_preserves_ownership_after_the_deadline() {
         let other = TorrentId::from_random_bytes([8; 16]);
-        let (_dir, mut app, id) = restored_library(StorageMode::Memory, Some(other.clone())).await;
+        let (_dir, mut app, id) = restored_library(
+            StorageMode::Memory,
+            Some(other.clone()),
+            crate::Platform::Standard,
+        )
+        .await;
         Arc::get_mut(&mut app).unwrap().idle.deadline = Duration::from_millis(100);
         app.activate(&id, DesiredState::Started).await.unwrap();
         app.activate(&other, DesiredState::Started).await.unwrap();
@@ -2963,8 +3295,12 @@ mod tests {
 
         for cancel in [true, false] {
             let second = TorrentId::from_random_bytes([8; 16]);
-            let (_dir, app, first) =
-                restored_library(StorageMode::Memory, Some(second.clone())).await;
+            let (_dir, app, first) = restored_library(
+                StorageMode::Memory,
+                Some(second.clone()),
+                crate::Platform::Standard,
+            )
+            .await;
             // Hold 15 reservations on the other four files of multi_boundary.
             let pending: Vec<_> = (0..preload::TOTAL_LIMIT - 1)
                 .map(|n| PreloadId::from_random_bytes([n as u8; 16]))

@@ -101,8 +101,11 @@ internal class Checkpoints(
         .put("expected_revision", base)
         .put("progress", sample.put("viewed", viewed))
 
-    // Upgrade old path-only entries in place only when opening that same
-    // registration. Never infer a promotion from a matching hash alone.
+    // A path alone cannot establish which registration owned an interrupted save.
+    private fun JSONObject.belongsTo(hash: String): Boolean =
+        opt("hash") == hash && opt("temporary") is Boolean &&
+            optJSONObject("body")?.opt("checkpoint_id") is String
+
     @Synchronized private fun rebind(
         path: String,
         hash: String,
@@ -122,7 +125,7 @@ internal class Checkpoints(
                 val previous = route.matchEntire(key)?.groupValues ?: return@firstOrNull false
                 val record = entries.getJSONObject(key)
                 previous[1] == parts[1] && previous[3] == parts[3] &&
-                    temporary && record.optBoolean("temporary") && record.optString("hash") == hash
+                    temporary && record.belongsTo(hash) && record.getBoolean("temporary")
             }
         if (old != null && old != path) {
             require(!entries.has(path))
@@ -131,12 +134,7 @@ internal class Checkpoints(
         }
         if (!entries.has(path)) return false
         val entry = entries.getJSONObject(path)
-        if (!entry.has("body")) {
-            entries.put(path, JSONObject().put("body", entry).put("hash", hash).put("temporary", temporary))
-            persist(entries)
-        } else {
-            require(entry.getString("hash") == hash)
-        }
+        require(entry.belongsTo(hash) && entry.getBoolean("temporary") == temporary)
         return true
     }
 
@@ -147,20 +145,22 @@ internal class Checkpoints(
     ): Boolean =
         entries.keys().asSequence().any { key ->
             val record = entries.getJSONObject(key)
-            record.optBoolean("temporary") && record.optString("hash") == hash &&
+            record.belongsTo(hash) && record.getBoolean("temporary") &&
                 route.matchEntire(key)?.groupValues?.get(2) == id
         }
 
     @Synchronized fun promoted(
         id: String,
         hash: String,
+        uncertain: Boolean = false,
     ) {
+        check(!uncertain || !conflictingPromotion(id, hash))
         require(id.matches(Regex("[A-Za-z0-9_-]{1,64}")))
         val entries = load()
         var changed = false
         for (key in entries.keys().asSequence().toList()) {
             val record = entries.getJSONObject(key)
-            if (!record.optBoolean("temporary") || record.optString("hash") != hash) continue
+            if (!record.belongsTo(hash) || !record.getBoolean("temporary")) continue
             val path = key.substringBefore("/torrents/") + "/torrents/$id/progress/" + key.substringAfterLast('/')
             require(path == key || !entries.has(path))
             entries.remove(key)
@@ -169,6 +169,33 @@ internal class Checkpoints(
         }
         if (changed) persist(entries)
         active?.takeIf { it.hash == hash }?.temporary = false
+    }
+
+    @Synchronized fun resetLibrary() {
+        // The endpoint survives a remote restore. Reject snapshots already
+        // in flight under the same lock used for writer publication.
+        attempts.reset()
+        active?.receipt?.rejected = true
+        active = null
+        persist(JSONObject())
+    }
+
+    // Only the journal can establish that a missing WebView recovery
+    // marker is safe to recreate. A final sample may still follow a watch.
+    @Synchronized fun journalClear() = active?.temporary != true && load().length() == 0
+
+    @Synchronized private fun conflictingPromotion(
+        torrent: String,
+        hash: String,
+    ): Boolean {
+        val entries = load()
+
+        fun different(path: String) = route.matchEntire(path)?.groupValues?.get(2) != torrent
+        if (active?.let { it.temporary && it.hash == hash && different(it.path) } == true) return true
+        return entries.keys().asSequence().any { path ->
+            val entry = entries.getJSONObject(path)
+            different(path) && entry.belongsTo(hash) && entry.getBoolean("temporary")
+        }
     }
 
     @Synchronized fun pending(): List<String> = load().keys().asSequence().toList()
@@ -231,14 +258,14 @@ internal class Checkpoints(
             return
         }
         val hash = decode(torrent).getJSONArray("info_hashes").getJSONObject(0).getString("value")
-        if (entry.has("hash") && entry.getString("hash") != hash) return
+        if (!entry.belongsTo(hash)) return
         val snapshot = request(server, call, "$path/snapshot")
         if (snapshot.getInt("status") != 200) {
             if (missing(snapshot)) retireIfRemoved(server, call, path)
             return
         }
         val temporary = decode(snapshot).getBoolean("temporary")
-        if (temporary && entry.has("temporary") && !entry.getBoolean("temporary")) return
+        if (temporary && !entry.getBoolean("temporary")) return
         if (rebind(path, hash, temporary)) check(flush(server, call) == SaveOutcome.CONFIRMED)
     }
 
@@ -321,6 +348,9 @@ internal class Checkpoints(
                 // A later registration may share a hash with an unresolved
                 // promotion. Keep it read-only until the older journal is bound.
                 if (message.optJSONObject("pendingPromotions")?.has(hash) == true) return@runCatching false
+                if (message.optBoolean("uncertainPromotions") && conflictingPromotion(parts[2], hash)) {
+                    return@runCatching false
+                }
                 if (rebind(path, hash, temporary)) {
                     if (flush(server, message) != SaveOutcome.CONFIRMED) return@runCatching false
                     reply = request(server, message, "$path/snapshot")

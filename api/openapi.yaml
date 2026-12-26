@@ -17,6 +17,19 @@ info:
     operations answer only clients on a local network (loopback, private,
     and link-local addresses, and the shared address space 100.64.0.0/10),
     and others 403 forbidden, setting the password included.
+    Android LAN access is opt-in. It uses the same credentials and local
+    address rules. Its listener serves the native API, catalog, reference,
+    metrics, probes, backup and restore, the bundled web client and
+    optional DLNA. Device administration remains local. Stremio is absent.
+    Closing the LAN listener cancels its streams and nonterminal or ready
+    preloads. Canceled preload IDs subsequently return 404.
+    After routing and authorization, Android can reject a native API
+    write with 503 engine-unavailable when that listener's concurrent
+    write limit is reached. Private and LAN requests have separate limits.
+    On Android both listeners also share one multipart torrent upload
+    slot for creation and preview. A concurrent upload receives 429
+    torrent-upload-busy. The server drains its body without buffering it,
+    subject to the same request size and time limits.
     docs/lifecycle.md describes access tokens, playback tokens, local
     networks, and the allowed hosts. The host check accepts configured exact
     names and DNS suffix wildcards alongside the built-in names and IP literals.
@@ -490,6 +503,8 @@ paths:
           $ref: '#/components/responses/UnsupportedMediaType'
         '422':
           $ref: '#/components/responses/UnprocessableTorrent'
+        '429':
+          $ref: '#/components/responses/TorrentUploadBusy'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -591,6 +606,8 @@ paths:
           $ref: '#/components/responses/UnsupportedMediaType'
         '422':
           $ref: '#/components/responses/UnprocessableTorrent'
+        '429':
+          $ref: '#/components/responses/TorrentUploadBusy'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -1436,6 +1453,10 @@ paths:
         minutes, at most 16 of them. The collection is never paginated.
         Preloads are not stored, so a restart empties it. In grace the
         collection is empty and former preload IDs return not-found.
+        On Android, closing or replacing the LAN listener, even temporarily,
+        removes that listener's queued, downloading, and ready preloads.
+        Expired and failed records keep their usual retention period.
+        Preloads from other listeners are unaffected.
       tags: [Preloads]
       responses:
         '200':
@@ -1499,6 +1520,9 @@ paths:
         torrent or resuming one in grace. A transient activation failure
         returns 503. Permanently invalid or missing saved metainfo returns
         409 lifecycle-conflict and marks the torrent failed until recovery.
+        Disconnecting after creation leaves the preload in place. On Android,
+        closing or replacing the LAN listener cancels its queued, downloading,
+        and ready preloads. Reopening access does not recreate them.
       tags: [Preloads]
       requestBody:
         description: >-
@@ -1611,7 +1635,9 @@ paths:
       description: >-
         Returns a preload's state and progress. An expired or failed preload
         stays readable for 5 minutes after it ended; a canceled one is gone
-        at once.
+        at once. On Android, this includes preloads canceled when the LAN
+        listener closes or is replaced. Subsequent authorized reads of
+        those IDs return 404.
       tags: [Preloads]
       responses:
         '200':
@@ -1690,6 +1716,9 @@ paths:
         Cancels a preload, whatever its state, and removes it: its pins and
         piece priorities are released at once, and the pieces it fetched
         become ordinary eviction candidates.
+        On Android, closing or replacing the LAN listener automatically
+        cancels its queued, downloading, and ready preloads in the same way.
+        A subsequent authorized delete returns 404.
       tags: [Preloads]
       responses:
         '204':
@@ -3307,6 +3336,7 @@ paths:
                     started_at: '2026-10-29T12:00:00Z'
                     uptime_seconds: 86400
                     resident_memory_bytes: 402653184
+                    dlna: {status: disabled, reason: null}
                     urls:
                       - http://192.168.1.10:8642
                       - http://100.84.7.2:8642
@@ -3467,7 +3497,11 @@ paths:
         changes, and the change is stored before this returns and survives
         restarts. A change the engine refuses, or one that cannot be stored,
         leaves every setting as it was. Each setting's description says when
-        a change takes effect.
+        a change takes effect. On Android, explicit dlna_enabled true also
+        retries failed discovery. It requires an approved private IPv4
+        listener (409). Discovery preparation failure rejects the patch
+        (503). After commit, announcement failure leaves the patch successful
+        and is reported by the system resource. Retry alone keeps the ETag.
       tags: [Settings]
       parameters:
         - $ref: '#/components/parameters/SettingsIfMatch'
@@ -3528,6 +3562,8 @@ paths:
           $ref: '#/components/responses/MalformedRequest'
         '408':
           $ref: '#/components/responses/RequestTimeout'
+        '409':
+          $ref: '#/components/responses/LifecycleConflict'
         '412':
           $ref: '#/components/responses/SettingsPreconditionFailed'
         '413':
@@ -3563,7 +3599,15 @@ paths:
         writing the archive, and so without Content-Length. Saved tracker
         URLs appear in full, and torrent sources can also carry tracker
         credentials. Treat a backup as a secret. Playback tokens cannot read
-        it, and caches do not store it.
+        it, and caches do not store it. Android shares archive capacity
+        and inspection memory limits across both listeners. If the snapshot
+        or its verification exceeds those limits, export fails with 500
+        backup-capacity-exceeded. For a local picker export Android also
+        verifies that the archive and library fit the projected restore
+        tier after saving a copy on the same volume. Insufficient or
+        unknown storage returns 507. A LAN download requires no local
+        destination copy. Android stops streaming an unfinished
+        download after five minutes. Discard any incomplete archive.
       tags: [Backup]
       responses:
         '200':
@@ -3583,7 +3627,9 @@ paths:
                 type: string
                 contentMediaType: application/zip
         '500':
-          $ref: '#/components/responses/InternalError'
+          $ref: '#/components/responses/BackupError'
+        '503':
+          $ref: '#/components/responses/EngineUnavailable'
         '507':
           $ref: '#/components/responses/BackupInsufficientStorage'
     put:
@@ -3602,17 +3648,30 @@ paths:
         and attempts to remove orphaned disk data outside the disk torrent
         IDs in the backup. Torrent and profile requests receive
         engine-unavailable during restore. /readyz reports when it is done.
-        A restore blocks new conflicting work before the write. If old
-        torrent teardown cannot be confirmed after the write, /readyz
+        A restore blocks new conflicting work before the write. If teardown or
+        registration fails after the write, /readyz
         stays unavailable and reports that a restart is required.
+        Android resets DLNA to disabled in the restore transaction. Android
+        selects a ZIP limit of 12, 24, 48 or 96 MiB from memory and free
+        storage at admission. Larger uploads return 413 content-too-large
+        even if the current library exceeds its limit. If no tier fits,
+        uploads up to 96 MiB return 500 backup-capacity-exceeded for
+        insufficient or unknown memory or 507 insufficient-storage for
+        insufficient or unknown storage. Larger uploads return 413.
+        The same rules apply with or without Content-Length. An archive
+        within that limit can exceed device inspection capacity and return
+        500 backup-capacity-exceeded.
       tags: [Backup]
       requestBody:
         description: >-
-          A backup archive, at most 17179869184 bytes, which the server
+          A backup archive, at most the selected limit (up to 100663296 bytes) on Android and
+          17179869184 bytes on other platforms, which the server
           writes to a temporary file in the data directory as it arrives.
           Larger bodies are content-too-large, a body the data directory has
           no room for is insufficient-storage, and a body that stops arriving
-          for 30 seconds is request-timeout.
+          for 30 seconds is request-timeout. On Android the same error
+          applies after five minutes of upload staging, even if data
+          keeps arriving. Validation and commit have no upload deadline.
         required: true
         content:
           application/zip:
@@ -3625,13 +3684,24 @@ paths:
         '408':
           $ref: '#/components/responses/RequestTimeout'
         '413':
-          $ref: '#/components/responses/ContentTooLarge'
+          description: The request body exceeds the ZIP limit.
+          headers:
+            TorrPlay-Backup-Limit-Bytes:
+              description: Android ZIP limit in bytes, 100663296 if no tier fits.
+              schema:
+                type: integer
+                format: int64
+                minimum: 1
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '415':
           $ref: '#/components/responses/UnsupportedMediaType'
         '422':
           $ref: '#/components/responses/ValidationFailed'
         '500':
-          $ref: '#/components/responses/InternalError'
+          $ref: '#/components/responses/BackupError'
         '503':
           $ref: '#/components/responses/EngineUnavailable'
         '507':
@@ -4070,7 +4140,7 @@ paths:
         Reports whether the application can serve API requests. It reports
         unavailable while the engine is starting, while stored torrents are
         restored after a start or backup restore, and while the application
-        shuts down. If a backup committed but cleanup could not be confirmed,
+        shuts down. If a backup committed but recovery could not finish,
         the response explains that a restart is required.
       tags: [Health]
       security:
@@ -5186,10 +5256,45 @@ components:
                 detail: >-
                   The torrent's files need 1073740800 bytes, and the download
                   directory has 52428800 free.
+    TorrentUploadBusy:
+      description: >-
+        Another torrent file upload occupies the Android preview and
+        creation slot. Retry the same file after that operation finishes.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            busy:
+              summary: Another torrent file is being uploaded
+              value:
+                type: tag:skunkie.github.io,2026:torrplay/problems/torrent-upload-busy
+                title: Torrent upload busy
+                status: 429
+                detail: Another torrent upload is in progress.
+    BackupError:
+      description: >-
+        Android reports backup-capacity-exceeded when the archive or
+        library exceeds device limits. Specific device limits remain
+        private. Other unexpected failures use internal-error.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            capacity:
+              summary: The archive exceeds Android device limits
+              value:
+                type: tag:skunkie.github.io,2026:torrplay/problems/backup-capacity-exceeded
+                title: Backup capacity exceeded
+                status: 500
+                detail: The backup exceeds this device's capacity.
     BackupInsufficientStorage:
       description: >-
-        The data directory's filesystem has less free space than the backup's
-        temporary file needs. Nothing changed.
+        The data directory lacks space for the operation, or Android
+        cannot verify the required storage reserve. The reserve covers
+        temporary files and, for local exports, the projected restore
+        after saving the ZIP. Nothing changed.
       content:
         application/problem+json:
           schema:
@@ -5298,7 +5403,8 @@ components:
     EngineUnavailable:
       description: >-
         The torrent engine cannot serve the request right now, or, after a
-        start, the stored torrents are still being restored.
+        start, the stored torrents are still being restored. Android also
+        returns this response when a listener's write limit is reached.
       headers:
         Retry-After:
           $ref: '#/components/headers/RetryAfter'
@@ -6482,10 +6588,13 @@ components:
           default: false
           description: >-
             Whether the DLNA media server announces the library to the local
-            network, as docs/dlna.md describes. Turning it on grants every
-            client with a private address read-only access to torrents'
-            playable files and posters without a token, even while a
-            password is set. Applies at once.
+            network, as docs/dlna.md describes. When enabled, clients with
+            private addresses can browse the library and access playable
+            files and posters without a token, even with a password set.
+            They can see the device profile's recently viewed files and
+            resume positions. Playback can update that profile's history.
+            Applies at once. Android preserves this setting across restarts
+            but disables it during restore.
           examples: [false]
         dlna_name:
           type: string
@@ -7925,10 +8034,16 @@ components:
               description: The piece cache capacity and usage behind these totals.
               examples: [/api/v1/cache/statistics]
 
+    DlnaDiscoveryReason:
+      type: string
+      enum: [lan_inactive, permission_required, no_eligible_ipv4, multicast_unavailable, discovery_failed]
+      description: Why DLNA discovery is unavailable or failed.
+      examples: [discovery_failed]
+
     System:
       type: object
       description: The running process's build, platform, and resource use.
-      required: [version, commit, commit_date, os, architecture, run_id, started_at, uptime_seconds, resident_memory_bytes, urls, links]
+      required: [version, commit, commit_date, os, architecture, run_id, started_at, uptime_seconds, resident_memory_bytes, dlna, urls, links]
       properties:
         version:
           type: string
@@ -7977,6 +8092,23 @@ components:
             How long the process has run, from a monotonic clock, so it is
             right even when the system clock or the client's is not.
           examples: [86400]
+        dlna:
+          type: object
+          required: [status, reason]
+          description: Observed discovery state, independent of the settings ETag.
+          properties:
+            status:
+              type: string
+              enum: [disabled, unavailable, starting, running, failed]
+              description: Running means the worker sent its first announcements.
+            reason:
+              anyOf:
+                - $ref: '#/components/schemas/DlnaDiscoveryReason'
+                - type: 'null'
+              description: >-
+                lan_inactive, permission_required or no_eligible_ipv4 when unavailable,
+                multicast_unavailable or discovery_failed when failed, otherwise null.
+          examples: [{status: failed, reason: discovery_failed}]
         resident_memory_bytes:
           type: [integer, 'null']
           format: int64
@@ -7990,7 +8122,8 @@ components:
           type: array
           maxItems: 32
           description: >-
-            The URLs other devices may reach the application at, read from the
+            On the Android LAN listener, only its active bound origins.
+            Otherwise, the URLs other devices may reach the application at, read from the
             network interfaces on each request, the likeliest first: IPv4
             before IPv6, an interface with a hardware address before a tunnel,
             the address that routes to the local network's multicast group,

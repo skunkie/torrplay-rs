@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import App from "../App.svelte";
@@ -14,6 +15,7 @@ import {
   androidWatch,
   CheckpointRejected,
   defaultAndroidPlayer,
+  discardImport,
   importAvailable,
   launchAndroidPlayer,
   pickAndroidTorrent,
@@ -21,20 +23,24 @@ import {
   resumeAndroidForeground,
   setAndroidPlayer,
 } from "../lib/android";
-import { location, navigate, navigatePlayback } from "../lib/navigation.svelte";
+import { ApiError } from "../lib/api/http";
+import { finishConfirmation } from "../lib/confirmation.svelte";
+import { i18n } from "../lib/i18n/index.svelte";
+import { guardNavigation, location, navigate, navigatePlayback } from "../lib/navigation.svelte";
 import { loadProfiles, resetProfiles } from "../lib/profile.svelte";
 import { settingsPath, titlePath, watchPath } from "../lib/routes";
 import { beginSignIn, session, signIn, signOut } from "../lib/session.svelte";
-import { fakeBackend, file, preload, profile, progress, torrent } from "../testing";
+import { fakeBackend, file, preload, profile, progress, settings, torrent } from "../testing";
 
 // The test setup loads the session through the shared image grant.
 vi.hoisted(() => vi.resetModules());
 afterEach(cleanup);
-const launch = vi.hoisted(() => vi.fn(async () => true));
+const launch = vi.hoisted(() => vi.fn(async (): Promise<boolean | undefined> => true));
 vi.mock("../lib/android", async (original) => ({
   ...(await original<typeof Android>()),
   android: true,
   pollInbox: vi.fn(),
+  discardImport: vi.fn(),
   importAvailable: vi.fn(),
   pickAndroidTorrent: vi.fn(async () => null),
   recoverAndroidProgress: vi.fn(),
@@ -157,6 +163,67 @@ it.each(["built_in", "held", "external", "security", "new login"] as const)(
   },
 );
 
+it.each(["built_in", "external", "LAN"] as const)(
+  "drops a credential revoked by remote password removal before %s",
+  async (destination) => {
+    signIn({ secret: "old", id: "first" });
+    try {
+      const app = backend();
+      const foreground = vi.mocked(androidForeground);
+      if (destination === "LAN") {
+        navigate(settingsPath("network"));
+        foreground.mockResolvedValueOnce({
+          status: 200,
+          owner: "one",
+          lan: { enabled: false, network: "wifi", host: "192.0.2.1", port: 8642, hosts: "" },
+        });
+      } else {
+        setAndroidPlayer(destination);
+        navigatePlayback(path);
+      }
+      render(App, { backend: app });
+      if (destination === "LAN") {
+        await fireEvent.click(
+          await screen.findByRole("switch", { name: "Allow access from other devices" }),
+        );
+        await waitFor(() =>
+          expect(foreground).toHaveBeenCalledWith(
+            "start",
+            "one",
+            undefined,
+            expect.objectContaining({ network: "wifi" }),
+          ),
+        );
+      } else {
+        const media = destination === "external" ? launchAndroidPlayer : androidMedia;
+        await waitFor(() => expect(media).toHaveBeenCalledOnce());
+        expect(vi.mocked(media).mock.calls[0]?.[1]).toBeUndefined();
+      }
+      expect(session.token).toBeUndefined();
+      expect(localStorage.getItem("torrplay.access-token")).toBeNull();
+    } finally {
+      signOut();
+    }
+  },
+);
+
+it("offers a foreground status retry and restores Stop for the current owner", async () => {
+  navigate(settingsPath("playback"));
+  const foreground = vi
+    .mocked(androidForeground)
+    .mockResolvedValueOnce({ status: 200, owner: "old", active: true })
+    .mockResolvedValueOnce({ status: 503 })
+    .mockResolvedValueOnce({ status: 200, owner: "new", active: true });
+  render(App, { backend: backend() });
+  const control = { name: "Keep foreground service on" };
+  await waitFor(() => expect(screen.getByRole("switch", control)).toBeEnabled());
+  await fireEvent(document, new Event("visibilitychange"));
+  await screen.findByText("Could not check the foreground service.");
+  await fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await fireEvent.click(await screen.findByRole("switch", control));
+  expect(foreground.mock.calls.at(-1)?.slice(0, 2)).toEqual(["stop", "new"]);
+});
+
 it("can stop the foreground session after server settings fail to load", async () => {
   navigate(settingsPath("playback"));
   const app = backend();
@@ -230,6 +297,344 @@ it("allows saving idle downloads with the foreground service off", async () => {
   expect(service).toHaveAttribute("aria-checked", "false");
 });
 
+const wifi = { network: "wifi", host: "192.168.1.22", enabled: false, port: 8642, hosts: "" };
+const running = { ...wifi, enabled: true, origin: "http://192.168.1.22:8642" };
+const access = { name: "Allow access from other devices" };
+const sharing = { name: "Share with TVs over DLNA" };
+
+it("keeps a previous LAN address visible but never offers it as a network choice", async () => {
+  navigate(settingsPath("network"));
+  const saved = {
+    enabled: false,
+    savedHost: "[2001:db8::1]",
+    port: 9876,
+    hosts: "tv.example, media.example",
+  };
+  const foreground = vi
+    .mocked(androidForeground)
+    .mockResolvedValueOnce({ status: 200, lan: saved });
+  render(App, { backend: backend() });
+  const control = await screen.findByRole("switch", access);
+  expect(control).toBeDisabled();
+  expect(screen.getByText("Saved address")).toBeInTheDocument();
+  expect(screen.getByText("[2001:db8::1]:9876")).toBeInTheDocument();
+  expect(screen.getByText(saved.hosts)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+
+  foreground.mockResolvedValueOnce({ status: 200, lan: { ...wifi, ...saved } });
+  await fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(control).toBeEnabled());
+  expect(screen.getByText("[2001:db8::1]:9876")).toBeInTheDocument();
+  expect(control).toHaveAccessibleDescription(/confirm the address again/);
+  expect(screen.getByText("Proposed address http://192.168.1.22:9876")).toBeInTheDocument();
+  foreground.mockResolvedValueOnce({ status: 499 });
+  await fireEvent.click(control);
+  await waitFor(() => expect(foreground.mock.calls.at(-1)?.[3]?.network).toBe(wifi.network));
+});
+
+it("keeps Stop available while approved LAN access waits to resume automatically", async () => {
+  navigate(settingsPath("network"));
+  const waiting = {
+    status: 200,
+    owner: "one",
+    lan: { ...wifi, enabled: true, savedHost: wifi.host },
+  };
+  const foreground = vi.mocked(androidForeground).mockResolvedValueOnce(waiting);
+  render(App, { backend: backend() });
+  const control = await screen.findByRole("switch", access);
+  expect(control).toHaveAttribute("aria-checked", "true");
+  expect(control).toBeEnabled();
+  expect(control).toHaveAccessibleDescription(/automatically/);
+  expect(screen.getByText(`${wifi.host}:${wifi.port}`)).toBeVisible();
+  const confirm = { name: "Confirm address" };
+  expect(screen.queryByRole("button", confirm)).toBeNull();
+  const port = screen.getByLabelText("Port");
+  await fireEvent.input(port, { target: { value: "9876" } });
+  expect(screen.getByRole("button", confirm)).toBeEnabled();
+  await fireEvent.input(port, { target: { value: String(wifi.port) } });
+  expect(screen.queryByRole("button", confirm)).toBeNull();
+
+  foreground.mockResolvedValueOnce({ ...waiting, lan: running });
+  await fireEvent(document, new Event("visibilitychange"));
+  await screen.findByText(running.origin);
+  expect(screen.queryByText("Saved address")).toBeNull();
+  expect(foreground.mock.calls.map(([command]) => command)).toEqual(["status", "status"]);
+  foreground.mockResolvedValueOnce(waiting).mockResolvedValueOnce({ ...waiting, lan: wifi });
+  await fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(control).toHaveAccessibleDescription(/automatically/));
+  await fireEvent.click(control);
+  expect(foreground).toHaveBeenCalledWith("lanStop", "one");
+  expect(control).toHaveAttribute("aria-checked", "false");
+});
+
+it("drops reverted LAN edits when a notification Stop clears the binding", async () => {
+  navigate(settingsPath("network"));
+  const lan = { ...running, port: 9876, hosts: "tv.example", origin: "http://192.168.1.22:9876" };
+  const foreground = vi
+    .mocked(androidForeground)
+    .mockResolvedValueOnce({ status: 200, owner: "one", lan });
+  render(App, { backend: backend() });
+  const control = await screen.findByRole("switch", access);
+  const port = screen.getByLabelText("Port");
+  const hosts = screen.getByLabelText(/Allowed hosts/);
+  await fireEvent.input(port, { target: { value: "9999" } });
+  await fireEvent.input(hosts, { target: { value: "new.example" } });
+  foreground.mockResolvedValueOnce({ status: 200, owner: "one", lan });
+  await fireEvent(document, new Event("visibilitychange"));
+  expect(port).toHaveValue(9999);
+  expect(hosts).toHaveValue("new.example");
+
+  await fireEvent.input(port, { target: { value: String(lan.port) } });
+  await fireEvent.input(hosts, { target: { value: lan.hosts } });
+  expect(screen.queryByRole("button", { name: "Confirm address" })).toBeNull();
+  foreground.mockResolvedValueOnce({ status: 200, lan: wifi });
+  await fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(control).toHaveAttribute("aria-checked", "false"));
+  expect(port).toHaveValue(wifi.port);
+  expect(hosts).toHaveValue("");
+});
+
+it("preserves only unsaved LAN fields across a failed status read and notification Stop", async () => {
+  navigate(settingsPath("network"));
+  vi.mocked(androidForeground)
+    .mockResolvedValueOnce({ status: 200, owner: "one", lan: { ...running, hosts: "tv.example" } })
+    .mockResolvedValueOnce({ status: 503 })
+    .mockResolvedValueOnce({ status: 200, lan: wifi });
+  render(App, { backend: backend() });
+  await fireEvent.input(await screen.findByLabelText("Port"), { target: { value: "9999" } });
+  await fireEvent(document, new Event("visibilitychange"));
+  await screen.findByText("Could not check external access.");
+  const external = screen.getByRole("region", { name: "External access" });
+  await fireEvent.click(within(external).getByRole("button", { name: "Try again" }));
+  expect(await screen.findByLabelText("Port")).toHaveValue(9999);
+  expect(screen.getByLabelText(/Allowed hosts/)).toHaveValue("");
+});
+
+it("blocks LAN edits until the owner retries a failed foreground Stop", async () => {
+  navigate(settingsPath("network"));
+  const blocked = { status: 200, owner: "one", lan: { ...wifi, reason: "stop_required" as const } };
+  const foreground = vi.mocked(androidForeground).mockResolvedValueOnce(blocked);
+  render(App, { backend: backend() });
+  const toggle = await screen.findByRole("switch", access);
+  expect(toggle).toBeDisabled();
+  expect(toggle).toHaveAccessibleDescription(/Playback and cache/);
+  expect(screen.queryByLabelText("Port")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Reset access" })).toBeNull();
+  foreground.mockResolvedValueOnce(blocked).mockResolvedValueOnce({ status: 200, lan: wifi });
+  navigate(settingsPath("playback"));
+  const service = await screen.findByRole("switch", { name: "Keep foreground service on" });
+  await waitFor(() => expect(service).toBeEnabled());
+  expect(service).toHaveAccessibleDescription(/turn off the foreground service again/i);
+  await fireEvent.click(service);
+  expect(foreground).toHaveBeenCalledWith("stop", "one", undefined);
+});
+
+it("reports a denied clipboard write and clears the warning after copying", async () => {
+  navigate(settingsPath("network"));
+  vi.mocked(androidForeground).mockResolvedValueOnce({ status: 200, lan: running });
+  render(App, { backend: backend() });
+  const copy = await screen.findByRole("button", { name: "Copy" });
+  const writeText = vi.fn(async () => {}).mockRejectedValueOnce(new Error("denied"));
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  try {
+    await fireEvent.click(copy);
+    expect(await screen.findByText(/Could not copy the address/)).toBeInTheDocument();
+    expect(screen.getByText(running.origin)).toBeInTheDocument();
+    await fireEvent.click(copy);
+    await screen.findByRole("button", { name: "Copied" });
+    expect(screen.queryByText(/Could not copy the address/)).toBeNull();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("localizes a DLNA enable conflict after LAN access stops before Save", async () => {
+  navigate(settingsPath("network"));
+  vi.mocked(androidForeground)
+    .mockResolvedValueOnce({ status: 200, owner: "one", lan: running })
+    .mockResolvedValueOnce({ status: 200, owner: "one", lan: wifi });
+  const app = backend();
+  vi.mocked(app.updateSettings).mockRejectedValueOnce(
+    new ApiError(409, {
+      status: 409,
+      title: "Conflict",
+      type: "/lifecycle-conflict",
+      detail: "DLNA requires active LAN access on a private IPv4 address.",
+    }),
+  );
+  render(App, { backend: app });
+  await screen.findByText(running.origin);
+  await fireEvent.click(await screen.findByRole("switch", sharing));
+  await fireEvent.click(screen.getByRole("button", { name: "Enable DLNA" }));
+  await fireEvent.click(screen.getByRole("switch", access));
+  const locale = i18n.locale;
+  try {
+    i18n.locale = "ru";
+    await fireEvent.click(await screen.findByRole("button", { name: "Сохранить" }));
+    expect(await screen.findByText(/Для DLNA.*частн.*IPv4/)).toBeInTheDocument();
+    expect(screen.queryByText(/DLNA requires/)).toBeNull();
+  } finally {
+    i18n.locale = locale;
+  }
+});
+
+it("ignores a late LAN start reply after reopening Network and DLNA", async () => {
+  navigate(settingsPath("network"));
+  const start = delayed<Awaited<ReturnType<typeof androidForeground>>>();
+  const foreground = vi
+    .mocked(androidForeground)
+    .mockResolvedValueOnce({ status: 200, lan: wifi })
+    .mockReturnValueOnce(start.promise);
+  render(App, { backend: backend() });
+  await fireEvent.click(await screen.findByRole("switch", access));
+  await waitFor(() => expect(foreground).toHaveBeenCalledTimes(2));
+  navigate(settingsPath("playback"));
+  await screen.findByRole("switch", { name: "Keep foreground service on" });
+  foreground.mockResolvedValueOnce({ status: 200, lan: wifi });
+  navigate(settingsPath("network"));
+  await screen.findByRole("switch", access);
+  const share = await screen.findByRole("switch", sharing);
+  expect(share).toBeDisabled();
+  start.finish({ status: 200, lan: running });
+  await start.promise;
+  await tick();
+  expect(share).toBeDisabled();
+});
+
+it("requires an active private IPv4 binding for new sharing and drops stale addresses on read failure", async () => {
+  navigate(settingsPath("network"));
+  const foreground = vi.mocked(androidForeground).mockResolvedValueOnce({ status: 200, lan: wifi });
+  const app = backend();
+  render(App, { backend: app });
+  const external = await screen.findByRole("region", { name: "External access" });
+  const share = await screen.findByRole("switch", sharing);
+  expect(share).toBeDisabled();
+  expect(share).toHaveAccessibleDescription(/Allow access from other devices/);
+  const reads = vi.mocked(app.getSystem).mock.calls.length;
+  foreground.mockResolvedValueOnce({ status: 200, owner: "one", lan: running });
+  await fireEvent.click(await within(external).findByRole("switch", access));
+  await screen.findByText(running.origin);
+  expect(share).toBeEnabled();
+  expect(app.getSystem).toHaveBeenCalledTimes(reads + 1);
+  foreground.mockResolvedValueOnce({ status: 503 });
+  await fireEvent(document, new Event("visibilitychange"));
+  await screen.findByText("Could not check external access.");
+  expect(screen.queryByText(running.origin)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+  expect(share).toBeDisabled();
+  foreground.mockResolvedValueOnce({ status: 200, lan: { ...wifi, reason: "binding_changed" } });
+  await fireEvent.click(within(external).getByRole("button", { name: "Try again" }));
+  expect(await within(external).findByRole("switch", access)).toHaveAccessibleDescription(
+    /network or address changed/,
+  );
+});
+
+it("can disable or rename saved sharing while inactive", async () => {
+  navigate(settingsPath("network"));
+  vi.mocked(androidForeground).mockResolvedValueOnce({
+    status: 200,
+    lan: { ...wifi, reason: "listener_failed" },
+  });
+  const app = backend();
+  vi.mocked(app.getSettings).mockResolvedValue({
+    data: settings({ dlna_enabled: true }),
+    etag: '"s"',
+  });
+  render(App, { backend: app });
+  expect(await screen.findByRole("switch", access)).toHaveAccessibleDescription(
+    /stopped accepting connections/,
+  );
+  await fireEvent.input(await screen.findByLabelText("Name on the network"), {
+    target: { value: "Home" },
+  });
+  await fireEvent.click(screen.getByRole("switch", sharing));
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(app.updateSettings).toHaveBeenCalledWith(
+    { dlna_enabled: false, dlna_name: "Home" },
+    '"s"',
+  );
+});
+
+it("retries a failed LAN reset without stopping the foreground service", async () => {
+  navigate(settingsPath("network"));
+  const foreground = vi
+    .mocked(androidForeground)
+    .mockResolvedValueOnce({
+      status: 200,
+      owner: "one",
+      lan: { ...wifi, reason: "reset_required" },
+    })
+    .mockResolvedValueOnce({ status: 200, owner: "one", lan: wifi });
+  render(App, { backend: backend() });
+  expect(await screen.findByRole("switch", access)).toBeDisabled();
+  await fireEvent.click(screen.getByRole("button", { name: "Reset access" }));
+  expect(foreground).toHaveBeenCalledWith("lanStop", "one");
+  await waitFor(() => expect(screen.getByRole("switch", access)).toBeEnabled());
+  expect(screen.queryByRole("button", { name: "Reset access" })).toBeNull();
+});
+
+it("offers LAN access separately and leaves the foreground session running after LAN Stop", async () => {
+  navigate(settingsPath("network"));
+  const foreground = vi.mocked(androidForeground);
+  const lan = {
+    enabled: false,
+    network: "connection",
+    host: "192.0.2.20",
+    addresses: [
+      { network: "connection", host: "192.0.2.20" },
+      { network: "v6", host: "[2001:db8::1]" },
+    ],
+    port: 8642,
+    hosts: "",
+  };
+  foreground.mockResolvedValueOnce({ status: 200, lan });
+  render(App, { backend: backend() });
+  const control = await screen.findByRole("switch", { name: "Allow access from other devices" });
+  expect(control).toHaveAttribute("aria-checked", "false");
+  await fireEvent.input(screen.getByLabelText("Port"), { target: { value: "0" } });
+  expect(control).toBeDisabled();
+  await fireEvent.input(screen.getByLabelText("Port"), { target: { value: "9876" } });
+  foreground.mockResolvedValueOnce({ status: 499 });
+  await fireEvent.click(control);
+  expect(control).toHaveAttribute("aria-checked", "false");
+  await fireEvent.change(screen.getByLabelText("Listen address"), { target: { value: "v6" } });
+  expect(screen.getByText(/Proposed address http:\/\/\[2001:db8::1\]:9876/)).toBeInTheDocument();
+  const origin = "http://[2001:db8::1]:9876";
+  foreground.mockResolvedValueOnce({
+    status: 200,
+    owner: "one",
+    active: true,
+    lan: { ...lan, network: "v6", host: "[2001:db8::1]", port: 9876, enabled: true, origin },
+  });
+  await fireEvent.click(control);
+  expect(foreground.mock.calls.at(-1)?.[3]).toEqual({
+    network: "v6",
+    port: 9876,
+    hosts: "",
+  });
+  const address = screen.getByText(origin);
+  const share = screen.getByRole("switch", { name: "Share with TVs over DLNA" });
+  expect(share).toBeDisabled();
+  expect(share).toHaveAccessibleDescription(/private IPv4/);
+  const peers = screen.getByLabelText("Peers per torrent");
+  expect(address.compareDocumentPosition(share) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(share.compareDocumentPosition(peers) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  try {
+    await fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith(origin);
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeInTheDocument();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  foreground.mockResolvedValueOnce({ status: 200, owner: "one", active: true, lan });
+  await fireEvent.click(control);
+  expect(foreground.mock.calls.at(-1)?.slice(0, 2)).toEqual(["lanStop", "one"]);
+  expect(screen.queryByRole("switch", { name: "Keep foreground service on" })).toBeNull();
+  expect(screen.queryByText(origin)).toBeNull();
+});
+
 it("keeps the foreground preference independent of the disk setting", async () => {
   navigate(settingsPath("playback"));
   const app = backend();
@@ -275,6 +680,30 @@ it("uses built-in playback for an unknown preference without a switch button", a
   await waitFor(() => expect(androidMedia).toHaveBeenCalledOnce(), { timeout: 5000 });
   expect(launch).not.toHaveBeenCalled();
   expect(screen.queryByRole("button", { name: /installed player|external player/i })).toBeNull();
+});
+
+it("forgets Play if Home and return precede the first Watch mount", async () => {
+  setAndroidPlayer("external");
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  try {
+    const app = backend();
+    navigate(titlePath(film.id));
+    render(App, { backend: app });
+    await screen.findByRole("link", { name: "Play" });
+    // Deliver both events synchronously, before even the import can resolve.
+    navigatePlayback(path);
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    const play = await screen.findByRole("button", { name: "Play" });
+    expect(app.createPreload).not.toHaveBeenCalled();
+    expect(launch).not.toHaveBeenCalled();
+    await fireEvent.click(play);
+    await waitFor(() => expect(launch).toHaveBeenCalledOnce());
+  } finally {
+    hidden.mockRestore();
+  }
 });
 
 it("preloads once and launches directly without opening a built-in watch", async () => {
@@ -493,11 +922,14 @@ it("abandons the external preload on Home even if creation replies later", async
 
 it("lets the preload expire when dispatch confirmation is lost", async () => {
   setAndroidPlayer("external");
-  launch.mockRejectedValueOnce(new Error("lost reply"));
+  launch.mockResolvedValueOnce(undefined);
+  navigate(titlePath(film.id));
   navigatePlayback(path);
   const app = backend();
   render(App, { backend: app });
-  await screen.findByText("The selected player could not start.");
+  await waitFor(() => expect(location.path).toBe(titlePath(film.id)));
+  expect(screen.queryByText("The selected player could not start.")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Play in the built-in player" })).toBeNull();
   expect(app.createPreload).toHaveBeenCalledOnce();
   expect(app.deletePreload).not.toHaveBeenCalled();
 });
@@ -943,8 +1375,55 @@ function previewImport(app: ReturnType<typeof backend>) {
   } as Awaited<ReturnType<typeof app.previewTorrent>>);
 }
 
-it.each(["Play", "Add to library"])(
-  "reuses a completed native import for %s after Home",
+it.each([false, true])(
+  "discards a canceled import even after a redirect (%s)",
+  async (redirect) => {
+    navigate(settingsPath("network"));
+    const stop = guardNavigation();
+    const file = androidImport("declined");
+    try {
+      vi.mocked(discardImport).mockClear();
+      add({ kind: "file", file });
+      if (redirect) navigate("/");
+      finishConfirmation(false);
+      await tick();
+      expect(discardImport).toHaveBeenCalledExactlyOnceWith(file);
+      expect(location.path).toBe(redirect ? "/" : settingsPath("network"));
+    } finally {
+      stop();
+    }
+  },
+);
+
+it("asks for a fresh selection when a staged preview expires after a busy upload", async () => {
+  const app = backend();
+  vi.mocked(app.previewTorrent)
+    .mockRejectedValueOnce(
+      new ApiError(429, { type: "tag:example/torrent-upload-busy", title: "Busy", status: 429 }),
+    )
+    .mockRejectedValueOnce(new ApiError(503, undefined));
+  vi.mocked(importAvailable).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  navigate("/add");
+  render(App, { backend: app });
+  const staged = androidImport("expired");
+  add({ kind: "file", file: staged });
+  await fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  await screen.findByText("Select the torrent file again to continue.");
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  expect(discardImport).toHaveBeenCalledWith(staged);
+});
+
+it("explains malformed Android magnet intents in Add", async () => {
+  navigate("/");
+  window.torrplayInbox = [{ kind: "magnet", uri: "magnet:?dn=Movie" }];
+  const app = backend();
+  render(App, { backend: app });
+  await screen.findByText("This magnet link could not be read.");
+  expect(app.createTorrent).not.toHaveBeenCalled();
+});
+
+it.each(["Play", "Add to library", "Leave"])(
+  "handles %s after a native import completes while hidden",
   async (action) => {
     const app = backend();
     previewImport(app);
@@ -966,6 +1445,13 @@ it.each(["Play", "Add to library"])(
       creation.finish(film);
       await waitFor(() => expect(play).toBeEnabled());
       expect(location.path).toBe("/add");
+      if (action === "Leave") {
+        // Another client may already have promoted the same registration.
+        navigate("/library");
+        await tick();
+        expect(app.deleteTorrent).not.toHaveBeenCalled();
+        return;
+      }
       await fireEvent.click(
         action === "Play" ? play : screen.getByRole("button", { name: action }),
       );

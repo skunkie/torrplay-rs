@@ -84,14 +84,14 @@ export const SETTING_SECTIONS = {
     ],
   },
   network: {
+    dlna: [
+      { key: "dlna_enabled", kind: "toggle" },
+      { key: "dlna_name", kind: "text", maxLength: 64 },
+    ],
     peers: [
       { key: "torrent_peer_limit", kind: "number", min: 1, max: 500 },
       { key: "dht_enabled", kind: "toggle" },
       { key: "additional_trackers", kind: "trackers" },
-    ],
-    dlna: [
-      { key: "dlna_enabled", kind: "toggle" },
-      { key: "dlna_name", kind: "text", maxLength: 64 },
     ],
   },
 } as const satisfies Record<string, Record<string, readonly SettingField[]>>;

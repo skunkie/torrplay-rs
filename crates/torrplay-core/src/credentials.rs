@@ -501,12 +501,18 @@ impl Credentials {
 
     /// Check a previously authorized access token without updating last use.
     pub fn has_access_token(&self, secret: &str, now: SystemTime) -> bool {
+        self.access_token_scope(secret, now).is_some()
+    }
+
+    /// Check the current scope without changing the last-use timestamp.
+    pub fn access_token_scope(&self, secret: &str, now: SystemTime) -> Option<Scope> {
         let state = self.state();
         state
             .by_digest
             .get(&SecretDigest::of(secret))
             .and_then(|id| state.tokens.get(id))
-            .is_some_and(|token| !token.is_expired(now))
+            .filter(|token| !token.is_expired(now))
+            .map(|token| token.scope)
     }
 
     /// The access token `id`, unless it has expired at `now`.

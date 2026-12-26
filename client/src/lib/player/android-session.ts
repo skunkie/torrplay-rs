@@ -25,15 +25,28 @@ export class AndroidPlaybackSession {
     return this.#visibility;
   }
 
-  observe(pause: () => void) {
+  #pause: (() => void) | undefined;
+
+  // WatchSession loads lazily. Home must invalidate a pending Play even
+  // when no player has mounted yet to observe the transition.
+  trackVisibility(clearIntent: () => void) {
     const changed = () => {
       if (!document.hidden) return;
       this.#visibility++;
-      pause();
+      clearIntent();
+      this.#pause?.();
     };
     document.addEventListener("visibilitychange", changed);
     changed();
     return () => document.removeEventListener("visibilitychange", changed);
+  }
+
+  observe(pause: () => void) {
+    this.#pause = pause;
+    if (document.hidden) pause();
+    return () => {
+      if (this.#pause === pause) this.#pause = undefined;
+    };
   }
 
   current(epoch: number) {

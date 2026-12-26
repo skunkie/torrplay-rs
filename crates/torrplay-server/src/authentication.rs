@@ -21,6 +21,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use torrplay_core::credentials::{Grant, Scope};
 use torrplay_core::engine::Engine;
+use torrplay_core::id::AccessTokenId;
 
 use crate::app::App;
 use crate::problem::{Problem, ProblemType};
@@ -127,15 +128,21 @@ pub(crate) async fn guard<E: Engine>(
                 .authority()
                 .map(|authority| Some(authority.as_str()))
         });
+    let hosts = request
+        .extensions()
+        .get::<crate::LanBinding>()
+        .map_or_else(|| app.allowed_hosts(), |binding| &binding.hosts);
     if let Some(authority) = authority
-        && !authority.is_some_and(|authority| app.allowed_hosts().allows(authority))
+        && !authority.is_some_and(|authority| hosts.allows(authority))
     {
-        return Problem::new(
-            ProblemType::MisdirectedRequest,
+        let detail = if app.platform.is_android() {
+            "The request names a host this application does not serve. Review Allowed hosts \
+             in Network and DLNA on the Android device."
+        } else {
             "The request names a host this application does not serve. Add the name with \
-             --allowed-host or TORRPLAY_ALLOWED_HOSTS and restart the application.",
-        )
-        .into_response();
+             --allowed-host or TORRPLAY_ALLOWED_HOSTS and restart the application."
+        };
+        return Problem::new(ProblemType::MisdirectedRequest, detail).into_response();
     }
     let credentials = app.credentials();
     if requirement == Requirement::Host {
@@ -170,15 +177,10 @@ pub(crate) async fn guard<E: Engine>(
         Err(problem) => return problem.into_response(),
     };
     let Some(credential) = credential else {
-        return unauthenticated(None, "Send an access token as Authorization: Bearer.")
-            .into_response();
+        return missing_token().into_response();
     };
     let Some(checked) = credentials.check(&credential, app.now()) else {
-        return unauthenticated(
-            Some("invalid_token"),
-            "The token is unknown, expired, or revoked.",
-        )
-        .into_response();
+        return invalid_token().into_response();
     };
     if let Some((id, at)) = checked.touched {
         let app = Arc::clone(&app);
@@ -278,6 +280,41 @@ fn credential(
 /// The torrent ID of a playback operation's path.
 fn torrent_of(path: &str) -> Option<&str> {
     path.strip_prefix("/api/v1/torrents/")?.split('/').next()
+}
+
+// Credential handlers call this while holding the credential lane. A
+// request admitted before first setup, password removal or token revocation
+// must not inherit the permissions of the next credential state.
+pub(crate) fn recheck_api_caller<E: Engine>(
+    app: &App<E>,
+    caller: Option<axum::Extension<Caller>>,
+) -> Result<Option<AccessTokenId>, Problem> {
+    match caller {
+        None if !app.credentials().is_enabled() => Ok(None),
+        None => Err(missing_token()),
+        Some(axum::Extension(Caller(Grant::Token {
+            id,
+            scope: Scope::Api,
+        }))) if app
+            .credentials()
+            .token(id.as_str(), app.now())
+            .is_some_and(|token| token.scope == Scope::Api) =>
+        {
+            Ok(Some(id))
+        }
+        Some(_) => Err(invalid_token()),
+    }
+}
+
+fn missing_token() -> Problem {
+    unauthenticated(None, "Send an access token as Authorization: Bearer.")
+}
+
+fn invalid_token() -> Problem {
+    unauthenticated(
+        Some("invalid_token"),
+        "The token is unknown, expired, or revoked.",
+    )
 }
 
 /// An `authentication-required` with its challenge, which names `error`

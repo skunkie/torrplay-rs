@@ -18,6 +18,9 @@ import { addPath, homePath, libraryPath, settingsPath, titlePath } from "./lib/r
 import { session, signIn, signOut } from "./lib/session.svelte";
 import { fakeBackend, profile, system, torrent } from "./testing";
 
+const platform = vi.hoisted(() => ({ androidServer: false }));
+vi.mock("./lib/server-platform", () => platform);
+
 const shown = torrent(1);
 
 function backend(members: Partial<Backend> = {}): Backend {
@@ -68,6 +71,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  platform.androidServer = false;
   clearAddition();
   delete window.__TORRPLAY_PLAYER_CHOICE__;
   playerChoice.supported = false;
@@ -727,4 +731,31 @@ it("keeps language and theme available on sign-in and shows Settings after sign-
     "href",
     settingsPath(),
   );
+});
+
+it("opens an unavailable Android LAN Stremio route without issuing tokens", async () => {
+  platform.androidServer = true;
+  signIn({ secret: "tpa_secret", id: "tok_1" });
+  const api = backend();
+  navigate(settingsPath("stremio"));
+  render(App, { backend: api });
+  await screen.findByRole("heading", { name: en.notFound.title });
+  expect(api.playbackGrant).not.toHaveBeenCalled();
+  expect(api.createAccessToken).not.toHaveBeenCalled();
+  navigate(homePath);
+  await waitFor(() => expect(api.playbackGrant).toHaveBeenCalledOnce());
+});
+
+it("keeps signed-out visitors on the unavailable Android Stremio page", async () => {
+  platform.androidServer = true;
+  const api = backend({
+    getSystem: vi.fn().mockRejectedValue(new ApiError(401, undefined)),
+  });
+  navigate(settingsPath("stremio"));
+  render(App, { backend: api });
+  await screen.findByRole("heading", { name: en.notFound.title });
+  expect(api.getSystem).not.toHaveBeenCalled();
+  expect(api.listProfiles).not.toHaveBeenCalled();
+  navigate(homePath);
+  await waitFor(() => expect(api.getSystem).toHaveBeenCalledOnce());
 });

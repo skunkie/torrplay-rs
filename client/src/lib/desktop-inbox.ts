@@ -58,7 +58,7 @@ function openInbox(): void {
     add({ kind: "file", file: androidImport(item.handle) });
   } else if (item?.kind === "magnet") {
     const magnet = parseMagnet(item.uri);
-    if (magnet) add({ kind: "magnet", magnet });
+    add(magnet ? { kind: "magnet", magnet } : { kind: "invalidMagnet" });
   }
 }
 

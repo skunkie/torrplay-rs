@@ -2215,6 +2215,28 @@ it("keeps a torrent from grace and changes its configuration version", async () 
 });
 
 describe("settings", () => {
+  it("reports DLNA discovery as sharing is enabled, renamed, disabled and reset", async () => {
+    const { backend } = start();
+    async function check(enabled: boolean, name: string) {
+      const { data, etag } = await backend.getSettings();
+      expect(data).toMatchObject({ dlna_enabled: enabled, dlna_name: name });
+      expect((await backend.getSystem()).dlna).toEqual({
+        status: enabled ? "running" : "disabled",
+        reason: null,
+      });
+      return etag;
+    }
+    await backend.updateSettings({ dlna_enabled: true }, await check(false, "TorrPlay"));
+    await backend.updateSettings({ dlna_name: "Living room" }, await check(true, "TorrPlay"));
+    await backend.updateSettings({ dlna_enabled: false }, await check(true, "Living room"));
+    await backend.updateSettings({ dlna_enabled: true }, await check(false, "Living room"));
+    await backend.updateSettings(
+      { dlna_enabled: null, dlna_name: null },
+      await check(true, "Living room"),
+    );
+    await check(false, "TorrPlay");
+  });
+
   it("resets the temporary idle timeout to its default without expiring torrents early", async () => {
     const { backend, advance } = start();
     const initial = await backend.getSettings();

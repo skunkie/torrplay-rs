@@ -27,6 +27,12 @@ it.each([
   expect(formatBytes(bytes)).toBe(written);
 });
 
+it("never rounds a measured minimum upward", () => {
+  const measured = 12 * 1024 ** 2 + 65536;
+  expect(formatBytes(measured, "down")).toBe("12\u00A0MiB");
+  expect(formatBytes(measured)).toBe("12.1\u00A0MiB");
+});
+
 it("follows the page's language", () => {
   i18n.locale = "ru";
   expect(formatBytes(13.5 * 1024 ** 2)).toBe("13,5\u00A0МиБ");

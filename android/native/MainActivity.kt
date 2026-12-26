@@ -38,7 +38,6 @@ import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-private const val MAX_MAGNET_LENGTH = 8192
 private const val DUPLICATE_INTENT_MS = 2000L
 private const val IMPORT_LIFETIME_MS = 15 * 60 * 1000L
 private const val IMPORT_TIMEOUT_MS = 30000L
@@ -47,6 +46,7 @@ private const val RECONNECT_FALLBACK_MS = 5000L
 private const val MAX_BIND_ATTEMPTS = 100
 private const val RETRY_MS = 150L
 private const val PROMPT_TIMEOUT_MS = 35000L
+private const val LAN_CONFIRMATION_MS = 120000L
 private const val CONFIRMATION_MS = 5000L
 
 private const val ORIGIN = "https://tauri.localhost"
@@ -107,7 +107,6 @@ class MainActivity :
     private val foregroundPrompt = ActivityPrompt()
     private var attachment = 0L
     private var lateWriter: BackendService? = null
-    private var lateWindow = FinalSampleWindow()
     private var archivePicker = ArchivePicker<ArchiveTransfer>()
     private val picker =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -244,7 +243,10 @@ class MainActivity :
     private fun receive(intent: Intent) {
         if (intent.action != Intent.ACTION_VIEW) return
         val uri = intent.data ?: return
-        if (uri.scheme == "magnet" && uri.toString().length > MAX_MAGNET_LENGTH) return
+        if (uri.scheme == "magnet" && !fitsMagnetLimit(uri.toString())) {
+            Toast.makeText(this, R.string.invalid_magnet, Toast.LENGTH_LONG).show()
+            return
+        }
         if (uri.scheme != "magnet" && uri.scheme != "content") return
         if (uri == offered ||
             (
@@ -302,13 +304,13 @@ class MainActivity :
         try {
             io.execute {
                 val item =
-                    runCatching {
+                    readTorrentImport { staged ->
                         task.use(contentResolver, uri, "r") { file ->
                             file.createInputStream().use { input ->
-                                TorrentImport.stage(cacheDir, input) { task.cancelled }
+                                staged(TorrentImport.stage(cacheDir, input) { task.cancelled })
                             }
                         }
-                    }.getOrNull()
+                    }
                 main.post { finish(item) }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
@@ -391,6 +393,11 @@ class MainActivity :
     ) {
         attached = true
         lateWriter = null
+        backend.libraryRefresh.reload = {
+            val ready = attached && visible && service === backend && web != null
+            if (ready) web?.reload()
+            ready
+        }
         backend.ready = {
             if (attached && visible && service === backend) {
                 web?.evaluateJavascript("document.dispatchEvent(new Event('torrplay-android-ready'))", null)
@@ -431,7 +438,7 @@ class MainActivity :
         fun update() {
             if (!visible || service !== backend) return
             val foreground =
-                backend.foregroundId?.takeIf {
+                backend.lan.controller.nativeStopOwner(backend.lifecycle)?.takeIf {
                     showForegroundStop(fallback, settingsAvailable, attached, backend.networkAllowed())
                 }
             if (foreground == null) {
@@ -508,10 +515,10 @@ class MainActivity :
     private fun detach(immediate: Boolean) {
         dismissPrompts()
         val wasAttached = attached
+        service?.libraryRefresh?.reload = null
         service?.ready = null
         if (wasAttached && !immediate) {
             lateWriter = service
-            lateWindow.detach(service?.generation, SystemClock.elapsedRealtime())
             val epoch = attachment + 1
             main.postDelayed({ if (attachment == epoch) lateWriter = null }, LATE_WRITER_MS)
         }
@@ -591,9 +598,8 @@ class MainActivity :
     ): BackendService? {
         val generation = request.optString("generation")
         val final = request.optBoolean("final")
-        if (lateWindow.accept(generation, final, SystemClock.elapsedRealtime())) {
-            lateWriter?.let { return it }
-        }
+        val retiring = backend ?: lateWriter
+        if (retiring?.acceptsFinal(request) == true) return retiring
         if (backend == null || backend.generation != generation) return null
         return backend.takeIf { (final && request.optBoolean("journalOnly")) || !it.networkAllowed() }
     }
@@ -671,14 +677,34 @@ class MainActivity :
         fun start(tries: Int) {
             // Local controls must work while the service is blocked or replacing
             // the backend. A stale Stop can only address its original session.
-            if (action == "foreground" && request.optString("command") in listOf("status", "stop")) {
-                if (request.optString("command") == "stop") backend.disableForeground(request.optString("session"))
-                reply(
-                    JSONObject()
-                        .put("status", 200)
-                        .put("session", backend.foregroundSetting)
-                        .put("active", backend.foregroundId != null),
-                )
+            if (action == "foreground" && request.optString("command") in listOf("status", "stop", "lanStop")) {
+                fun receipt(saved: Boolean) {
+                    if (!saved) return status(503)
+                    reply(
+                        JSONObject()
+                            .put("status", 200)
+                            .put("lan", backend.lan.status())
+                            .put("session", backend.foregroundSetting)
+                            .put("active", backend.foregroundId != null),
+                    )
+                }
+                val session = request.optString("session")
+                when (request.optString("command")) {
+                    "lanStop" -> {
+                        if (!backend.lan.controller.canDisableLan(session, backend.foregroundSetting)) {
+                            return status(409)
+                        }
+                        backend.lan.controller.disable(foreground = false, ::receipt)
+                    }
+
+                    "stop" -> {
+                        backend.disableForeground(session, ::receipt)
+                    }
+
+                    else -> {
+                        receipt(true)
+                    }
+                }
                 return
             }
             if (request.revokesToken() && request.optJSONObject("headers")?.optString("x-torrplay-sign-out") == "1") {
@@ -794,13 +820,16 @@ class MainActivity :
         private fun foreground() {
             when (request.optString("command")) {
                 "resume" -> {
+                    if (request.has("lan")) return status(400)
                     settingsStatus(backend, true)
-                    backend.enableForeground(request, ::current, reply = reply)
+                    backend.foregroundRequests.enableForeground(request, ::current, reply = reply)
                 }
 
                 "start" -> {
                     if (afterPermission != null || pendingPlayer != null || foregroundPrompt.active) return status(409)
-                    val expires = SystemClock.elapsedRealtime() + PROMPT_TIMEOUT_MS
+                    val confirmation = confirmationMessage() ?: return status(409)
+                    val duration = if (request.has("lan")) LAN_CONFIRMATION_MS else PROMPT_TIMEOUT_MS
+                    val expires = SystemClock.elapsedRealtime() + duration
                     lateinit var dialog: AlertDialog
                     val timeout = Runnable { foregroundPrompt.clear() }
                     val accept =
@@ -812,8 +841,8 @@ class MainActivity :
                     dialog =
                         AlertDialog
                             .Builder(this@MainActivity)
-                            .setMessage(R.string.confirm_foreground)
-                            .setCancelable(false)
+                            .setMessage(confirmation)
+                            .setOnCancelListener { foregroundPrompt.clear() }
                             .setNegativeButton(android.R.string.cancel) { _, _ ->
                                 if (!accept()) return@setNegativeButton
                                 main.removeCallbacks(timeout)
@@ -827,13 +856,48 @@ class MainActivity :
                                     startAfterConfirmation()
                                 }
                             }.show()
-                    main.postDelayed(timeout, PROMPT_TIMEOUT_MS)
+                    main.postDelayed(timeout, duration)
                 }
 
                 else -> {
                     status(400)
                 }
             }
+        }
+
+        private fun confirmationMessage(): String? {
+            val foreground = getString(R.string.confirm_foreground)
+            val options = request.optJSONObject("lan") ?: return foreground
+            val selected = backend.lan.selected(options.optString("network")) ?: return null
+            val origin = "http://" + selected.host + ":" + options.optInt("port")
+            val protected = request.optJSONObject("headers")?.has("authorization") == true
+            val auth = getString(if (protected) R.string.lan_protected else R.string.lan_open)
+            val network = selected.transport
+            val enabled = backend.lan.discoveryEnabled()
+            request.put("confirmedDlna", enabled)
+            val discovery =
+                when {
+                    !enabled -> R.string.lan_dlna_disabled
+                    selected.supportsDlna -> R.string.lan_dlna_enabled
+                    else -> R.string.lan_dlna_unavailable
+                }
+            val prompt =
+                getString(R.string.confirm_lan, "$origin ($network)", auth, options.optString("hosts")) +
+                    "\n\n" + getString(discovery)
+            return if (backend.foregroundId == null) "$prompt\n\n$foreground" else prompt
+        }
+
+        private fun requestLan(proceed: () -> Unit) {
+            if (!request.has("lan") || backend.lan.permitted()) return proceed()
+            afterPermission = {
+                if (backend.lan.permitted()) {
+                    proceed()
+                } else {
+                    backend.report(R.string.lan_failed)
+                    foregroundPrompt.clear()
+                }
+            }
+            runCatching { notification.launch(LAN_PERMISSION) }.onFailure { foregroundPrompt.clear() }
         }
 
         // The system permission dialog and promotion have a fresh budget.
@@ -849,12 +913,14 @@ class MainActivity :
                     status(499)
                 }
             main.postDelayed(timeout, PROMPT_TIMEOUT_MS)
-            requestNotifications {
-                val valid = { current() && SystemClock.elapsedRealtime() < expires }
-                backend.enableForeground(request, valid, start) { result ->
-                    if (start.finish()) {
-                        main.removeCallbacks(timeout)
-                        reply(result)
+            requestLan {
+                requestNotifications {
+                    val valid = { current() && SystemClock.elapsedRealtime() < expires }
+                    backend.foregroundRequests.enableForeground(request, valid, start) { result ->
+                        if (start.finish()) {
+                            main.removeCallbacks(timeout)
+                            reply(result)
+                        }
                     }
                 }
             }

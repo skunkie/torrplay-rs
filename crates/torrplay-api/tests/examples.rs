@@ -40,6 +40,7 @@ fn through(schema: &str, example: &Value) -> Option<Result<Value, String>> {
         "Description" => round_trip::<Option<api::Description>>(example),
         "DesiredState" => round_trip::<api::DesiredState>(example),
         "CreationConflictProblem" => round_trip::<api::CreationConflictProblem>(example),
+        "DlnaDiscoveryReason" => round_trip::<api::DlnaDiscoveryReason>(example),
         "EntryPoint" => round_trip::<api::EntryPoint>(example),
         "Genre" => round_trip::<api::Genre>(example),
         "Genres" => round_trip::<api::Genres>(example),
@@ -240,4 +241,25 @@ fn settings_patches_and_backups_use_the_same_keys_as_settings() {
     assert!(writable.remove("overrides"));
     assert_eq!(keys(&schemas["SettingsPatch"]), writable);
     assert_eq!(keys(&schemas["Backup"]["properties"]["settings"]), writable);
+}
+
+#[test]
+fn discovery_reasons_are_nullable_and_reject_unknown_codes() {
+    for (status, reason) in [
+        ("disabled", None),
+        ("starting", None),
+        ("running", None),
+        ("unavailable", Some("lan_inactive")),
+        ("unavailable", Some("permission_required")),
+        ("unavailable", Some("no_eligible_ipv4")),
+        ("failed", Some("multicast_unavailable")),
+        ("failed", Some("discovery_failed")),
+    ] {
+        let value = serde_json::json!({"status": status, "reason": reason});
+        assert_eq!(round_trip::<api::SystemDlna>(&value).unwrap(), value);
+    }
+    for invalid in ["null", "unexpected"] {
+        let value = serde_json::json!({"status": "failed", "reason": invalid});
+        assert!(round_trip::<api::SystemDlna>(&value).is_err());
+    }
 }

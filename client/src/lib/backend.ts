@@ -13,7 +13,7 @@ import {
   unwrap,
 } from "./api/http";
 import type { components } from "./api/schema";
-import { CREDENTIAL_WRITE_TIMEOUT_MS } from "./api/timeouts";
+import { CHECKPOINT_TIMEOUT_MS, CREDENTIAL_WRITE_TIMEOUT_MS } from "./api/timeouts";
 
 export type Torrent = Schemas["Torrent"];
 export type TorrentPage = Schemas["TorrentPage"];
@@ -105,7 +105,7 @@ export interface Backend {
   /** A page of torrents matching the query. */
   listTorrents(query: TorrentQuery, page: PageRequest): Promise<Conditional<TorrentPage>>;
   /** A torrent, or `unchanged` when `etag` is still its ETag. */
-  getTorrent(torrentId: string, etag?: string): Promise<Conditional<Torrent>>;
+  getTorrent(torrentId: string, etag?: string, signal?: AbortSignal): Promise<Conditional<Torrent>>;
   /** Creates a torrent. A torrent the application has already is an
    * `ApiError`, which {@link duplicateOf} reads. */
   createTorrent(source: TorrentSource, keeping: TorrentKeeping): Promise<Torrent>;
@@ -136,6 +136,11 @@ export interface Backend {
   listFiles(torrentId: string): Promise<TorrentFile[]>;
   /** A profile's progress of a torrent's files, for files with progress. */
   listProgress(profileId: string, torrentId: string): Promise<Progress[]>;
+  progressSnapshot?(
+    profileId: string,
+    torrentId: string,
+    fileId: string,
+  ): Promise<Schemas["FileProgressSnapshot"]>;
   /** Saves where a profile is in a file and returns the progress saved,
    * whose position the server resets to 0 once the file is viewed. With
    * `keepalive`, the request outlives the page, as when it closes. */
@@ -144,7 +149,10 @@ export interface Backend {
     torrentId: string,
     fileId: string,
     update: ProgressUpdate,
-    options?: { keepalive?: boolean },
+    options?: {
+      keepalive?: boolean;
+      checkpoint?: Omit<Schemas["ProgressCheckpointRequest"], "progress">;
+    },
   ): Promise<Progress>;
   /** Starts a preload of a file for playback from `offset`, or of its head
    * and tail without one. */
@@ -156,6 +164,7 @@ export interface Backend {
   beginPlayback?(torrentId: string, fileId: string, offset?: number): PlaybackSession | undefined;
   /** Every profile, person and device, oldest first. */
   listProfiles(): Promise<Profile[]>;
+  getProfile?(profileId: string, signal?: AbortSignal): Promise<Profile>;
   /** Adds a person. */
   createProfile(name: string): Promise<Profile>;
   /** Renames a person; the device profile's name is fixed. */
@@ -171,7 +180,7 @@ export interface Backend {
   /** Stops listing an up next entry until its progress changes again. */
   dismissUpNext(profileId: string, entryId: string): Promise<void>;
   /** The running process: its build, platform, and resource use. */
-  getSystem(): Promise<System>;
+  getSystem(signal?: AbortSignal): Promise<System>;
   /** The whole application's torrents, readers, and transfers. */
   getStatistics(): Promise<Statistics>;
   /** The piece cache's capacity and use. */
@@ -180,7 +189,10 @@ export interface Backend {
   listLogRecords(query: LogQuery, page: PageRequest): Promise<LogRecordPage>;
   /** The application's settings and the ETag changing them needs.
    * Retry can bypass the browser's HTTP cache. */
-  getSettings(options?: { bypassCache?: boolean }): Promise<{ data: Settings; etag: string }>;
+  getSettings(options?: {
+    bypassCache?: boolean;
+    signal?: AbortSignal;
+  }): Promise<{ data: Settings; etag: string }>;
   /** Changes the settings, if `etag` is still their ETag. */
   updateSettings(patch: SettingsPatch, etag: string): Promise<void>;
   /** Signs in with the password, returning the new access token. */
@@ -368,9 +380,10 @@ export function httpBackend(
       );
     },
 
-    async getTorrent(torrentId, etag) {
+    async getTorrent(torrentId, etag, signal) {
       return conditional(
         await http.GET("/api/v1/torrents/{torrent_id}", {
+          ...(signal ? { signal } : {}),
           params: {
             path: { torrent_id: torrentId },
             ...(etag ? { header: { "If-None-Match": etag } } : {}),
@@ -519,12 +532,24 @@ export function httpBackend(
       );
     },
 
+    async progressSnapshot(profileId, torrentId, fileId) {
+      return unwrap(
+        await http.GET(
+          "/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}/snapshot",
+          {
+            signal: AbortSignal.timeout(CHECKPOINT_TIMEOUT_MS),
+            params: { path: { profile_id: profileId, torrent_id: torrentId, file_id: fileId } },
+          },
+        ),
+      );
+    },
     async setProgress(profileId, torrentId, fileId, update, options) {
       return unwrap(
         await http.PUT("/api/v1/profiles/{profile_id}/torrents/{torrent_id}/progress/{file_id}", {
           params: { path: { profile_id: profileId, torrent_id: torrentId, file_id: fileId } },
-          body: update,
+          body: options?.checkpoint ? { ...options.checkpoint, progress: update } : update,
           ...(options?.keepalive ? { keepalive: true } : {}),
+          ...(options?.checkpoint ? { signal: AbortSignal.timeout(CHECKPOINT_TIMEOUT_MS) } : {}),
         }),
       );
     },
@@ -564,6 +589,15 @@ export function httpBackend(
     async listProfiles() {
       return everyPage(async (cursor) =>
         unwrap(await http.GET("/api/v1/profiles", { params: { query: pageQuery(cursor) } })),
+      );
+    },
+
+    async getProfile(profileId, signal = AbortSignal.timeout(CHECKPOINT_TIMEOUT_MS)) {
+      return unwrap(
+        await http.GET("/api/v1/profiles/{profile_id}", {
+          params: { path: { profile_id: profileId } },
+          signal,
+        }),
       );
     },
 
@@ -633,8 +667,8 @@ export function httpBackend(
       );
     },
 
-    async getSystem() {
-      return unwrap(await http.GET("/api/v1/system"));
+    async getSystem(signal) {
+      return unwrap(await http.GET("/api/v1/system", signal ? { signal } : {}));
     },
 
     async getStatistics() {
@@ -661,8 +695,9 @@ export function httpBackend(
       );
     },
 
-    async getSettings({ bypassCache } = {}) {
+    async getSettings({ bypassCache, signal } = {}) {
       const read = await http.GET("/api/v1/settings", {
+        ...(signal ? { signal } : {}),
         cache: bypassCache ? "no-store" : "default",
       });
       return { data: unwrap(read), etag: etagOf(read.response) };
@@ -740,13 +775,16 @@ export function httpBackend(
     },
 
     async restoreBackup(archive) {
-      succeeded(
-        await http.PUT("/api/v1/backup", {
-          // Not the file's own type, which some systems name differently.
-          headers: { "Content-Type": "application/zip" },
-          ...rawBody(archive),
-        }),
-      );
+      const result = await http.PUT("/api/v1/backup", {
+        // A redirect could replay the replacement with the same ZIP.
+        redirect: "error",
+        headers: { "Content-Type": "application/zip" },
+        ...rawBody(archive),
+      });
+      succeeded(result);
+      // Only the server's commit receipt confirms the outcome. Treat other
+      // successes like a lost reply, not a refusal that invites a retry.
+      if (result.response.status !== 204) throw new Error("Missing restore confirmation");
     },
 
     async playbackGrant() {

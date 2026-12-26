@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 TorrPlay
 // SPDX-License-Identifier: MIT
 
-//! The raw API is never mounted on the Android listener. A media URL
+//! The raw API is never mounted on the private Android listener. A media URL
 //! identifies one previously authorized request, not a client-supplied URI.
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -122,11 +125,13 @@ struct BuiltIn {
 pub struct Gate {
     secret: HeaderValue,
     pub engine: Option<Arc<torrplay_engine::LibrqbitEngine>>,
-    app: Arc<std::sync::OnceLock<std::sync::Weak<torrplay::PrivateApp>>>,
+    pub(crate) lan: Arc<crate::lan::Listener>,
+    pub(crate) app: Arc<std::sync::OnceLock<std::sync::Weak<torrplay::PrivateApp>>>,
     transfers: Arc<tokio::sync::Mutex<Transfers>>,
     changed: Arc<tokio::sync::Notify>,
     built_in: Arc<Mutex<Option<BuiltIn>>>,
     demand: Arc<Demand>,
+    hidden_listener: Arc<AtomicBool>,
     foreground: Arc<Mutex<Option<(String, CancellationToken)>>>,
     pending_media: Arc<Mutex<HashSet<String>>>,
     grants: Arc<Mutex<HashMap<String, Grant>>>,
@@ -138,13 +143,57 @@ impl std::fmt::Debug for Gate {
     }
 }
 
+impl torrplay::MobileServices for Gate {
+    fn backup_headroom_mib(&self) -> Option<usize> {
+        self.lan
+            .services
+            .get()
+            .and_then(|services| services.backup_headroom_mib())
+    }
+    fn permitted(&self) -> bool {
+        self.lan
+            .services
+            .get()
+            .is_none_or(|service| service.permitted())
+    }
+    fn multicast(&self, acquire: bool) -> bool {
+        self.lan
+            .services
+            .get()
+            .is_some_and(|services| services.multicast(acquire))
+    }
+    fn revoke_media_grants(&self) {
+        self.clear();
+    }
+    fn reset_checkpoints(&self) {
+        if let Some(services) = self.lan.services.get() {
+            services.reset_checkpoints();
+        }
+    }
+    fn library_replaced(&self, remote: bool) {
+        if let Some(services) = self.lan.services.get() {
+            services.library_replaced(remote);
+        }
+    }
+}
+
 impl torrplay::PrivateApi for Gate {
+    fn platform(&self) -> torrplay::Platform {
+        torrplay::Platform::Android(Arc::new(self.clone()))
+    }
+
     fn bind_app(&self, app: std::sync::Weak<torrplay::PrivateApp>) {
+        let _ = self.lan.runtime.set(tokio::runtime::Handle::current());
         let _ = self.app.set(app);
     }
 
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(self.lan.shutdown())
+    }
+
     fn protect(&self, api: Router) -> Router {
-        let api = api.layer(axum::Extension(torrplay::MobileFileLists));
+        // Keep local administration available even if all public slots are occupied.
+        let api = self.with_mobile_policy(api, Arc::new(tokio::sync::Semaphore::new(4)));
         let gate = self.clone();
         Router::new().fallback(move |request: Request| {
             let gate = gate.clone();
@@ -202,7 +251,77 @@ impl Transfers {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_torrplay_android_BackendService_listenerPolicy(
+    _: jni::JNIEnv,
+    _: jni::objects::JObject,
+    hidden: jni::sys::jboolean,
+) -> jni::sys::jboolean {
+    let gate = crate::lan::GATE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref()?.upgrade());
+    gate.is_some_and(|g| g.listener_policy(hidden != 0)).into()
+}
+
 impl Gate {
+    // Only a hidden library depends on a live listener. Serialize this
+    // handoff with failure of that exact generation in the accept loop.
+    pub(crate) fn listener_policy(&self, hidden: bool) -> bool {
+        self.lan.while_active(|| {
+            self.hidden_listener.store(hidden, Ordering::Release);
+            true
+        })
+    }
+
+    // Called under the listener state lock before spawning the accept loop.
+    // A visible activity already owns the library and supplies revision zero.
+    pub(crate) fn admit_listener(&self, prepared_revision: u64) -> bool {
+        let hidden = prepared_revision != 0;
+        if hidden
+            && !self.demand.admit(None, || {
+                self.engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.admit_library(prepared_revision))
+            })
+        {
+            return false;
+        }
+        self.hidden_listener.store(hidden, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn listener_failed(&self) {
+        if self.hidden_listener.swap(false, Ordering::AcqRel) {
+            self.fence_network();
+        }
+        self.changed.notify_one();
+    }
+
+    pub(crate) fn mobile(&self, api: Router) -> Router {
+        let slots = self
+            .lan
+            .slots
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16)))
+            .clone();
+        self.with_mobile_policy(api, slots)
+    }
+
+    fn with_mobile_policy(&self, api: Router, slots: Arc<tokio::sync::Semaphore>) -> Router {
+        let password = self.clone();
+        let tokens = self.clone();
+        api.layer(axum::Extension(torrplay::MobileFileLists))
+            .layer(axum::Extension(torrplay::MediaRevocation {
+                password: Arc::new(move || password.clear()),
+                tokens: Arc::new(move || tokens.retain_authorized(|auth| tokens.authorized(auth))),
+            }))
+            .layer(axum::Extension(torrplay::MutationBudget {
+                slots,
+                tasks: self.lan.tasks.clone(),
+                changed: self.changed.clone(),
+            }))
+    }
+
     // This route is reachable only with the service secret. Never send
     // torrent IDs, credentials or titles to the notification.
     async fn transfer_request(&self, req: Request) -> Result<Response, StatusCode> {
@@ -235,6 +354,12 @@ impl Gate {
             let revision = header("x-torrplay-revision")
                 .and_then(|v| v.parse::<u64>().ok())
                 .ok_or(denied)?;
+            // Do not resume private or shared transfers while a retired
+            // listener still owns pins. Stop can supersede this request
+            // during the wait, so validate the revision afterwards.
+            tokio::time::timeout(Duration::from_secs(5), self.lan.await_retirement())
+                .await
+                .map_err(|_| unavailable)?;
             if revision <= state.revision || !engine.network_revision_current(revision) {
                 return Err(StatusCode::CONFLICT);
             }
@@ -370,6 +495,7 @@ impl Gate {
             return Err(StatusCode::CONFLICT);
         }
         if restore
+            && header("x-torrplay-stage-library").is_none()
             && !self
                 .demand
                 .admit(None, || engine.admit_library(state.revision))
@@ -379,6 +505,11 @@ impl Gate {
         Ok(StatusCode::NO_CONTENT.into_response())
     }
 
+    #[cfg(test)]
+    pub fn library_admitted(&self) -> bool {
+        self.demand.applied.borrow().is_none()
+    }
+
     pub fn new(secret: &str) -> anyhow::Result<Self> {
         anyhow::ensure!(secret.len() == 64, "invalid bridge credential");
         let mut secret = HeaderValue::from_str(secret)?;
@@ -386,11 +517,13 @@ impl Gate {
         Ok(Self {
             secret,
             engine: None,
+            lan: Default::default(),
             app: Default::default(),
             changed: Default::default(),
             transfers: Default::default(),
             built_in: Default::default(),
             demand: Default::default(),
+            hidden_listener: Default::default(),
             foreground: Default::default(),
             pending_media: Default::default(),
             grants: Default::default(),
@@ -731,23 +864,9 @@ impl Gate {
             return Box::pin(self.transfer_request(req)).await;
         }
         let Some(kind) = req.headers_mut().remove(ISSUE) else {
-            let mutation = !req.method().is_safe();
-            let revoking = req.method() == Method::DELETE
-                && req.uri().path().starts_with("/api/v1/access-tokens/");
             let caller = req.headers().get(AUTHORIZATION).cloned();
-            let invalidate = (req.method() == Method::DELETE
-                && req.uri().path() == "/api/v1/password")
-                || (req.method() == Method::PUT
-                    && matches!(req.uri().path(), "/api/v1/password" | "/api/v1/backup"));
             let response = api.oneshot(req).await.map_err(|_| denied)?;
-            if mutation {
-                self.changed.notify_one();
-            }
-            if invalidate && response.status().is_success() {
-                self.clear();
-            } else if revoking && response.status().is_success() {
-                self.retain_authorized(|auth| self.authorized(auth));
-            } else if response.status() == StatusCode::UNAUTHORIZED {
+            if response.status() == StatusCode::UNAUTHORIZED {
                 self.retain_authorized(|auth| auth != caller.as_ref());
             }
             return Ok(response);
@@ -1026,6 +1145,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outstanding_mutations_share_capacity_across_router_replacements() -> anyhow::Result<()>
+    {
+        let gate = Gate::new(&nonce()?)?;
+        let api = || {
+            Router::new().route(
+                "/api/v1/access-tokens",
+                torrplay_server::MutationBudget::protect(
+                    axum::routing::get(|| async { StatusCode::OK })
+                        .post(|| async { StatusCode::OK }),
+                ),
+            )
+        };
+        let private = gate.protect(api());
+        let blocked = gate.mobile(api());
+        let slots = gate.lan.slots.get().unwrap().clone();
+        let reservation = slots.try_acquire_many(16)?;
+        let replacement = gate.mobile(api());
+        for router in [&blocked, &replacement] {
+            assert_eq!(
+                send(router, request(Method::POST, "/api/v1/access-tokens"))
+                    .await
+                    .status(),
+                503
+            );
+            assert_eq!(
+                send(router, request(Method::GET, "/api/v1/access-tokens"))
+                    .await
+                    .status(),
+                200
+            );
+        }
+        assert_eq!(
+            send(
+                &private,
+                request(Method::POST, "/api/v1/access-tokens").header(SECRET, gate.secret.clone())
+            )
+            .await
+            .status(),
+            200
+        );
+        drop(reservation);
+        assert_eq!(
+            send(&replacement, request(Method::POST, "/api/v1/access-tokens"))
+                .await
+                .status(),
+            200
+        );
+        gate.lan.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admitted_password_change_clears_tickets_after_caller_disconnects() -> anyhow::Result<()>
+    {
+        let gate = Gate::new(&nonce()?)?;
+        let ticket = gate.prepare_media().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let api = gate.mobile(Router::new().route(
+            "/api/v1/password",
+            torrplay_server::MutationBudget::protect(axum::routing::delete({
+                let entered = entered.clone();
+                let resume = resume.clone();
+                move |req: Request| {
+                    let entered = entered.clone();
+                    let resume = resume.clone();
+                    async move {
+                        entered.notify_one();
+                        resume.notified().await;
+                        (req.extensions()
+                            .get::<torrplay::MediaRevocation>()
+                            .unwrap()
+                            .password)();
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            })),
+        ));
+        let call =
+            tokio::spawn(
+                async move { send(&api, request(Method::DELETE, "/api/v1/password")).await },
+            );
+        entered.notified().await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), gate.lan.shutdown()).await?;
+        assert!(!gate.pending_media.lock().unwrap().contains(&ticket));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_revokes_only_tickets_issued_before_commit() -> anyhow::Result<()> {
+        let gate = Gate::new(&nonce()?)?;
+        let old = gate.prepare_media().unwrap();
+        let grants = gate.clone();
+        let api = gate.protect(Router::new().route(
+            "/api/v1/backup",
+            axum::routing::put(move || async move {
+                torrplay::MobileServices::revoke_media_grants(&grants);
+                // A new watch can start after publication but before the bridge
+                // receives the restore response.
+                let fresh = grants.prepare_media().unwrap();
+                (StatusCode::OK, fresh)
+            }),
+        ));
+        let reply = send(
+            &api,
+            request(Method::PUT, "/api/v1/backup").header(SECRET, gate.secret.clone()),
+        )
+        .await;
+        assert_eq!(reply.status(), 200);
+        let ticket = axum::body::to_bytes(reply.into_body(), 256).await?;
+        let fresh = std::str::from_utf8(&ticket)?;
+        let pending = gate.pending_media.lock().unwrap();
+        assert!(!pending.contains(&old));
+        assert!(pending.contains(fresh));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn revocation_keeps_unrelated_media_grants() -> anyhow::Result<()> {
         let secret = nonce()?;
         let gate = Gate::new(&secret)?;
@@ -1067,6 +1307,19 @@ mod tests {
         assert_eq!(send(&app, read()).await.status(), 200);
         gate.retain_authorized(|a| a.is_none_or(|h| h != "Bearer A"));
         assert_eq!(send(&app, read()).await.status(), 403);
+        Ok(())
+    }
+
+    #[test]
+    fn only_hidden_listener_failure_fences_local_reads() -> anyhow::Result<()> {
+        let gate = Gate::new(&nonce()?)?;
+        assert!(gate.demand.admit(None, || true));
+        gate.listener_failed();
+        assert!(gate.demand.applied.borrow().is_none());
+        gate.hidden_listener.store(true, Ordering::Release);
+        gate.listener_failed();
+        assert_eq!(*gate.demand.applied.borrow(), Some(HashSet::new()));
+        assert!(!gate.listener_policy(true));
         Ok(())
     }
 
@@ -1369,6 +1622,12 @@ mod tests {
         let app = gate.protect(Router::new().fallback(move |req: Request| {
             let expected = expected.clone();
             async move {
+                if req.uri().path() == "/api/v1/password" {
+                    (req.extensions()
+                        .get::<torrplay::MediaRevocation>()
+                        .unwrap()
+                        .password)();
+                }
                 if req.method() == Method::DELETE {
                     return StatusCode::NO_CONTENT.into_response();
                 }

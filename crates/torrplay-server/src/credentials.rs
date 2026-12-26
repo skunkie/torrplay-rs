@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
 use torrplay_api as api;
 use torrplay_core::credentials::{
-    ACCESS_TOKEN_LIFETIME, ACCESS_TOKEN_LIMIT, AccessToken, Grant, PLAYBACK_TOKEN_LIFETIME,
+    ACCESS_TOKEN_LIFETIME, ACCESS_TOKEN_LIMIT, AccessToken, PLAYBACK_TOKEN_LIFETIME,
     PLAYBACK_TOKEN_LIFETIME_DEFAULT, PasswordHash, PlaybackGrant, Scope, SigningKey, new_secret,
     normalize_password, normalize_token_name,
 };
@@ -32,7 +32,7 @@ use torrplay_core::pagination::{
 };
 
 use crate::app::{App, store_failed};
-use crate::authentication::Caller;
+use crate::authentication::{Caller, recheck_api_caller};
 use crate::body::{JSON_MAX_BYTES, read_limited};
 use crate::headers::{MediaType, negotiate};
 use crate::problem::{InvalidValue, Problem, ProblemType};
@@ -216,6 +216,8 @@ pub(crate) async fn get_password<E: Engine>(
 
 pub(crate) async fn set_password<E: Engine>(
     State(app): State<Arc<App<E>>>,
+    caller: Option<Extension<Caller>>,
+    revoke_media: Option<Extension<crate::MediaRevocation>>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
@@ -253,7 +255,7 @@ pub(crate) async fn set_password<E: Engine>(
     app.require_running()?;
 
     let _lane = app.credential_lane().await;
-    let enabled = app.credentials().is_enabled();
+    let enabled = recheck_api_caller(&app, caller)?.is_some();
     match (enabled, current) {
         (true, None) => {
             return Err(Problem::invalid_body(vec![InvalidValue::pointer(
@@ -285,6 +287,9 @@ pub(crate) async fn set_password<E: Engine>(
     if revoke {
         app.credentials().remove_tokens();
     }
+    if let Some(axum::Extension(media)) = revoke_media {
+        (media.password)();
+    }
     if enabled {
         tracing::info!(revoked = revoke, "the password was changed");
         json(StatusCode::OK, &password(now))
@@ -301,10 +306,12 @@ pub(crate) async fn set_password<E: Engine>(
 
 pub(crate) async fn delete_password<E: Engine>(
     State(app): State<Arc<App<E>>>,
+    caller: Option<Extension<Caller>>,
+    revoke_media: Option<Extension<crate::MediaRevocation>>,
 ) -> Result<Response, Problem> {
     app.require_running()?;
     let _lane = app.credential_lane().await;
-    if !app.credentials().is_enabled() {
+    if recheck_api_caller(&app, caller)?.is_none() {
         return Err(no_password());
     }
     let key = SigningKey::new().map_err(|error| {
@@ -316,6 +323,9 @@ pub(crate) async fn delete_password<E: Engine>(
         .await
         .map_err(store_failed)?;
     app.credentials().remove_password(key);
+    if let Some(axum::Extension(media)) = revoke_media {
+        (media.password)();
+    }
     tracing::info!("the password was removed; authentication is off");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -397,15 +407,14 @@ pub(crate) async fn create_access_token<E: Engine>(
     required("name", members.contains_key("name"), &mut errors);
     checked(errors)?;
     let (given, name) = given.zip(name).ok_or_else(Problem::internal)?;
+    app.require_running()?;
+    let _lane = app.credential_lane().await;
     if !app.credentials().is_enabled() {
         return Err(Problem::new(
             ProblemType::LifecycleConflict,
             "No password is set, so requests need no token.",
         ));
     }
-    app.require_running()?;
-
-    let _lane = app.credential_lane().await;
     check_password(&app, given).await?;
     let now = app.now();
     if app.credentials().tokens(now).len() >= ACCESS_TOKEN_LIMIT {
@@ -478,10 +487,13 @@ pub(crate) async fn get_access_token<E: Engine>(
 
 pub(crate) async fn delete_access_token<E: Engine>(
     State(app): State<Arc<App<E>>>,
+    caller: Option<Extension<Caller>>,
+    revoke_media: Option<Extension<crate::MediaRevocation>>,
     Path(id): Path<String>,
 ) -> Result<Response, Problem> {
     app.require_running()?;
     let _lane = app.credential_lane().await;
+    recheck_api_caller(&app, caller)?;
     let token = app
         .credentials()
         .token(&id, app.now())
@@ -491,6 +503,9 @@ pub(crate) async fn delete_access_token<E: Engine>(
         .await
         .map_err(store_failed)?;
     app.credentials().remove_token(token.id.as_str());
+    if let Some(axum::Extension(media)) = revoke_media {
+        (media.tokens)();
+    }
     tracing::info!(access_token_id = %token.id, "an access token was revoked");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -520,12 +535,9 @@ pub(crate) async fn create_playback_token<E: Engine>(
     }
     checked(errors)?;
     // Without a password content URLs need no token, which is no failure.
-    if !app.credentials().is_enabled() {
+    let _lane = app.credential_lane().await;
+    let Some(issuer) = recheck_api_caller(&app, caller)? else {
         return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    // The guard admits only api access tokens here.
-    let Some(Extension(Caller(Grant::Token { id: issuer, .. }))) = caller else {
-        return Err(Problem::internal());
     };
     let torrent = match torrent {
         Some(id) => Some(
@@ -567,4 +579,89 @@ pub(crate) async fn create_playback_token<E: Engine>(
         .headers_mut()
         .insert(header::CACHE_CONTROL, NO_STORE);
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::ConnectInfo, http::Request};
+    use torrplay_core::fake::FakeEngine;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn queued_password_removal_rechecks_the_caller_after_setup_or_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = torrplay_store::Store::open(dir.path()).unwrap();
+        let app = Arc::new(App::new(Arc::new(FakeEngine::new()), store));
+        let address = "192.168.1.2:8642".parse::<std::net::SocketAddr>().unwrap();
+        let lan = crate::lan_router(
+            app.clone(),
+            crate::LanBinding {
+                address,
+                hosts: Default::default(),
+                owner: Default::default(),
+            },
+        );
+        let remove = || {
+            Request::delete(password_path())
+                .header("host", "localhost")
+                .extension(ConnectInfo(address))
+        };
+        let response = lan
+            .clone()
+            .oneshot(remove().body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let setup = app.credential_lane().await;
+        let mut pending = Box::pin(lan.oneshot(remove().body(Body::empty()).unwrap()));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let now = app.now();
+        let password = PasswordHash::new("invented test passphrase").unwrap();
+        app.store()
+            .set_password(&password, now, false)
+            .await
+            .unwrap();
+        app.credentials().set_password(password, now);
+        drop(setup);
+        let response = pending.await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+        assert!(app.credentials().is_enabled());
+
+        let id = AccessTokenId::from_random_bytes(random_torrent_id_bytes().unwrap());
+        let (secret, digest) = new_secret().unwrap();
+        app.credentials().insert_token(
+            AccessToken {
+                id: id.clone(),
+                scope: Scope::Api,
+                name: "test".into(),
+                created_at: now,
+                last_used_at: Some(now),
+                expires_at: None,
+                digest,
+            },
+            &[],
+        );
+        let revoking = app.credential_lane().await;
+        let request = remove()
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let mut pending = Box::pin(crate::private_router(app.clone()).oneshot(request));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(app.credentials().remove_token(id.as_str()));
+        drop(revoking);
+        let response = pending.await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            response.headers()[header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap()
+                .contains("invalid_token")
+        );
+        assert!(app.credentials().is_enabled());
+        app.close_store().await.unwrap();
+    }
 }

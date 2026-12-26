@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
 
   import PlayerChooser from "../components/PlayerChooser.svelte";
   import {
@@ -40,6 +40,7 @@ SPDX-License-Identifier: MIT
   import type { AndroidPlaybackSession } from "../lib/player/android-session";
   import { trackLabel } from "../lib/player/audio";
   import { AudioTracks } from "../lib/player/audio-tracks.svelte";
+  import type { BrowserCheckpoints } from "../lib/player/browser-checkpoints";
   import {
     confirmInstalledStop,
     explicitPlayback,
@@ -66,20 +67,24 @@ SPDX-License-Identifier: MIT
   import { subtitleFiles } from "../lib/player/subtitle-files";
   import { subtitleLabel, Subtitles } from "../lib/player/subtitles.svelte";
   import { profiles } from "../lib/profile.svelte";
-  import { addPath, titlePath, watchPath } from "../lib/routes";
+  import { addPath, demo, titlePath, watchPath } from "../lib/routes";
+  import { androidServer } from "../lib/server-platform";
   import { recheckPasswordRemoval, session } from "../lib/session.svelte";
   import WatchView from "./WatchView.svelte";
 
   interface Props {
     mobileSession: AndroidPlaybackSession;
+    browserSession: BrowserCheckpoints;
     torrentId: string;
     fileId: string;
     exitPlaybackFullscreen: (media: HTMLMediaElement | undefined) => Promise<void>;
   }
 
-  let { torrentId, fileId, exitPlaybackFullscreen, mobileSession }: Props = $props();
+  let { torrentId, fileId, exitPlaybackFullscreen, mobileSession, browserSession }: Props =
+    $props();
 
   const backend = useBackend();
+  const useBrowserCheckpoints = androidServer && !demo;
   const grants = playbackGrants(backend);
 
   let torrent = $state.raw<Torrent>();
@@ -100,6 +105,11 @@ SPDX-License-Identifier: MIT
   let mobileSave: ReturnType<AndroidPlaybackSession["writer"]> | undefined;
   let writer = $state<number | null>(null);
   let suspended = $state(false);
+  let browserWriter: Awaited<ReturnType<BrowserCheckpoints["open"]>> | undefined;
+  onDestroy(() => {
+    loadGeneration++;
+    browserWriter?.close();
+  });
   let saver: ProgressSaver | undefined;
 
   let preload = $state<PlaybackPreload>();
@@ -248,8 +258,7 @@ SPDX-License-Identifier: MIT
         await incoming.waiting;
         if (!active()) throw new Error();
         // A lost reply cannot tell us whether Android accepted the intent.
-        dispatched = true;
-        dispatched = await launchAndroidPlayer(path, token, controller.signal);
+        dispatched = (await launchAndroidPlayer(path, token, controller.signal)) !== false;
         if (!dispatched) throw new Error("No external player");
       } finally {
         if (dispatched) incoming.destroy();
@@ -416,7 +425,9 @@ SPDX-License-Identifier: MIT
           throw failure;
         }),
         backend.listFiles(torrentId),
-        profile && !desktop && !android ? backend.listProgress(profile, torrentId) : [],
+        profile && !desktop && !android && !useBrowserCheckpoints
+          ? backend.listProgress(profile, torrentId)
+          : [],
         grants.current(),
       ]);
       if (read.unchanged || !currentLoad()) return false;
@@ -427,6 +438,20 @@ SPDX-License-Identifier: MIT
         await recheckPasswordRemoval(backend);
         if (!currentLoad()) return false;
       }
+      const browser =
+        useBrowserCheckpoints && profile && hasFile
+          ? await browserSession.open(
+              backend,
+              profile,
+              torrentId,
+              fileId,
+              read.data.info_hashes[0]?.value ?? "",
+              () => {
+                if (currentLoad()) suspended = true;
+                else playerChoice.previousSaveFailed = true;
+              },
+            )
+          : undefined;
       const mobile =
         android && needsWriter && profile && hasFile
           ? await androidWatch(profile, torrentId, fileId, session.token)
@@ -435,7 +460,12 @@ SPDX-License-Identifier: MIT
         desktop && profile && hasFile
           ? await resumeBuiltIn(profile, torrentId, fileId, watchVisit)
           : undefined;
-      if (!currentLoad()) return false;
+      if (!currentLoad()) {
+        browser?.close();
+        return false;
+      }
+      browserWriter?.close();
+      browserWriter = browser;
       retryAndroidLoad = false;
       if (android && profile) resumePosition = undefined;
       mobileSave = undefined;
@@ -452,6 +482,7 @@ SPDX-License-Identifier: MIT
       writer = resume?.writer ?? null;
       // Late profile recovery cannot safely adopt a revision mid-watch.
       suspended =
+        (useBrowserCheckpoints && (!browser || browser.suspended)) ||
         (android && needsWriter && (profiles.failed || (!!profile && !mobile?.save))) ||
         resume?.writer === null ||
         (playerChoice.supported && !profile);
@@ -459,7 +490,10 @@ SPDX-License-Identifier: MIT
       files = listed;
       grant = current;
       progress =
-        mobile?.progress ?? resume?.progress ?? stored.find((entry) => entry.file_id === fileId);
+        browser?.progress ??
+        mobile?.progress ??
+        resume?.progress ??
+        stored.find((entry) => entry.file_id === fileId);
       viewed = progress?.viewed ?? false;
       if (!hasFile) error = t().player.fileNotFound;
       else if (startingBuiltIn) playbackRequested = true;
@@ -487,6 +521,10 @@ SPDX-License-Identifier: MIT
   function save(sample: Sample, keepalive: boolean): void {
     const id = profileId;
     if (!id || error) return;
+    if (useBrowserCheckpoints) {
+      browserWriter?.save(sample, keepalive);
+      return;
+    }
     if (android) {
       mobileSave?.(sample.position, sample.duration, keepalive);
       return;
@@ -714,7 +752,7 @@ SPDX-License-Identifier: MIT
 
   const subtitle = $derived(playbackSubtitle(torrent, file));
   const progressNotice = $derived(
-    (!playerChoice.supported && !android) || !file
+    (!playerChoice.supported && !android && !useBrowserCheckpoints) || !file
       ? undefined
       : suspended || playerChoice.suspendedWriter === writer || playerChoice.options?.saving_stopped
         ? t().playerChoice.progressStopped

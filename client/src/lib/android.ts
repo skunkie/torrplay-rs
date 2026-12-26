@@ -1,13 +1,33 @@
 // SPDX-FileCopyrightText: 2026 TorrPlay
 // SPDX-License-Identifier: MIT
 
-import { createSubscriber, SvelteSet } from "svelte/reactivity";
+import { createSubscriber } from "svelte/reactivity";
 
 import type { Schemas } from "./api/http";
 import { CREDENTIAL_WRITE_TIMEOUT_MS } from "./api/timeouts";
-import { readStored, removeStored, writeStored } from "./storage";
+import { AndroidPromotions } from "./player/android-promotions";
+import { readStored, writeStored } from "./storage";
+
+export interface AndroidLan {
+  reason?:
+    | "reset_required"
+    | "stop_required"
+    | "binding_changed"
+    | "permission_required"
+    | "listener_failed";
+  enabled: boolean;
+  network?: string;
+  savedHost?: string;
+  host?: string;
+  addresses?: { network: string; host: string }[];
+  origin?: string;
+  port: number;
+  hosts: string;
+}
 
 interface Reply {
+  journalClear?: boolean;
+  lan?: AndroidLan;
   active?: boolean;
   uncertain?: boolean;
   capacity?: string;
@@ -41,6 +61,9 @@ export const android = bridge !== undefined;
 const PROMPT_REPLY_TIMEOUT_MS = 55_000;
 // After opting in, Android can still ask for notification permission.
 const FOREGROUND_START_TIMEOUT_MS = PROMPT_REPLY_TIMEOUT_MS + 35_000;
+// The longer LAN disclosure has a two-minute reading window before
+// the same permission and service-start budget.
+const LAN_START_TIMEOUT_MS = PROMPT_REPLY_TIMEOUT_MS + 120_000;
 let serial = 0;
 const pending = new Map<number, (value: Reply) => void>();
 let generation: string | undefined;
@@ -83,6 +106,21 @@ if (bridge) {
   };
 }
 
+let rejectedCredential: ((authorization: string | undefined) => void) | undefined;
+
+// Native actions bypass the HTTP middleware. Only a rejection of the
+// credential still in use may sign the current user out.
+export function onAndroidUnauthorized(token: () => string | undefined, unauthorized: () => void) {
+  const reject = (authorization: string | undefined) => {
+    const current = token();
+    if (authorization === (current === undefined ? undefined : "Bearer " + current)) unauthorized();
+  };
+  rejectedCredential = reject;
+  return () => {
+    if (rejectedCredential === reject) rejectedCredential = undefined;
+  };
+}
+
 function send(
   message: { headers?: Record<string, string | undefined>; [key: string]: unknown },
   signal?: AbortSignal,
@@ -90,7 +128,18 @@ function send(
   progress?: (count: number) => void,
   posted?: () => void,
 ): Promise<Reply> {
-  if (generation) return post({ ...message, generation }, signal, timeout, progress, posted);
+  function dispatch(bound: string) {
+    const result = post({ ...message, generation: bound }, signal, timeout, progress, posted);
+    // Ordinary androidFetch requests already use createHttp, including its
+    // deliberate exception for signing out an old token.
+    if (!message.headers || (!message.action && !message.grant)) return result;
+    const authorization = message.headers.authorization;
+    return result.then((reply) => {
+      if (reply.status === 401) rejectedCredential?.(authorization);
+      return reply;
+    });
+  }
+  if (generation) return dispatch(generation);
   binding ??= bind().finally(() => {
     binding = undefined;
   });
@@ -102,7 +151,7 @@ function send(
       delete headers.authorization;
       message = { ...message, headers };
     }
-    return post({ ...message, generation }, signal, timeout, progress, posted);
+    return dispatch(generation);
   });
 }
 
@@ -253,12 +302,14 @@ export function endAndroidWatch(owner: string) {
 }
 
 export async function recoverAndroidProgress(token: string | undefined, path?: string) {
-  if (promotions.size) await retryPromotions();
+  if (promotions.pending) await promotions.retry();
+  const revision = promotions.revision;
   const result = await send({
     action: "recoverProgress",
     path,
     headers: token ? { authorization: "Bearer " + token } : {},
   }).catch(() => undefined);
+  if (result?.journalClear) promotions.journalClear(revision);
   return result?.status === 204;
 }
 
@@ -322,7 +373,7 @@ export async function importAvailable(file: File) {
   const reply = await post({ action: "importAvailable", handle }, undefined, 2000).catch(
     () => undefined,
   );
-  return reply?.status === 204;
+  return reply?.status === 204 ? true : reply?.status === 409 ? false : undefined;
 }
 
 export function discardImport(file: File) {
@@ -363,7 +414,9 @@ function scheduleImage(start: () => Promise<void>, signal: AbortSignal) {
       job();
     }
   };
+  const cancel = () => artworkQueue.delete(job);
   const job = () => {
+    signal.removeEventListener("abort", cancel);
     loadingImages++;
     void start()
       .catch(() => {})
@@ -372,28 +425,61 @@ function scheduleImage(start: () => Promise<void>, signal: AbortSignal) {
         pump();
       });
   };
-  signal.addEventListener("abort", () => artworkQueue.delete(job), { once: true });
+  signal.addEventListener("abort", cancel, { once: true });
   artworkQueue.add(job);
   pump();
 }
 
 // createSubscriber keeps one URL until the last component releases it.
 const images = new Map<string, () => string | undefined>();
+let capacityReleased: (() => void) | undefined;
+const waitForImageSlot = createSubscriber((update) => {
+  capacityReleased = update;
+  return () => {
+    capacityReleased = undefined;
+  };
+});
+
 export function androidImage(path: string, version: string, token: string | undefined) {
   const match = /^\/api\/v1\/(?:profiles\/([\w-]+)\/avatar|torrents\/([\w-]+)\/poster)$/.exec(path);
   if (!match) return undefined;
   const key = JSON.stringify([path, version, token]);
   let read = images.get(key);
   if (!read) {
-    if (images.size >= 96) return undefined;
+    if (images.size >= 96) {
+      // Previous rows can still hold slots until Svelte finishes teardown.
+      waitForImageSlot();
+      return undefined;
+    }
     let url: string | undefined;
     const subscribe = createSubscriber((update) => {
       const controller = new AbortController();
+      let waiting = false;
+      let reattached = false;
+      const stopListening = () => {
+        document.removeEventListener("torrplay-android-ready", retry);
+        document.removeEventListener("visibilitychange", retry);
+      };
+      const retry = () => {
+        if (document.hidden || controller.signal.aborted) return;
+        if (!waiting) {
+          reattached = true;
+          return;
+        }
+        stopListening();
+        scheduleImage(load, controller.signal);
+      };
       const load = async () => {
+        // A ready event may precede the reply from a detached WebView.
+        waiting = false;
+        const options = { signal: controller.signal };
+        document.addEventListener("torrplay-android-ready", retry, options);
+        document.addEventListener("visibilitychange", retry, options);
         let reply: Reply | undefined;
         for (const delay of [0, 150, 500, 1500]) {
           if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
           if (controller.signal.aborted) return;
+          reattached = false;
           reply = await send(
             {
               action: "image",
@@ -405,7 +491,15 @@ export function androidImage(path: string, version: string, token: string | unde
           ).catch(() => undefined);
           if (reply && reply.status !== 503) break;
         }
-        if (!reply) return;
+        if (controller.signal.aborted) return;
+        if (!reply || reply.status === 503) {
+          // A detached WebView may outlive the entire bounded retry burst.
+          // Only still-mounted subscribers get another burst on return.
+          waiting = true;
+          if (reattached) retry();
+          return;
+        }
+        stopListening();
         const type = reply.headers?.["content-type"];
         if (
           controller.signal.aborted ||
@@ -425,6 +519,7 @@ export function androidImage(path: string, version: string, token: string | unde
         controller.abort();
         if (url) URL.revokeObjectURL(url);
         images.delete(key);
+        capacityReleased?.();
       };
     });
     read = () => {
@@ -456,14 +551,14 @@ export async function androidWatch(
   file: string,
   token: string | undefined,
 ) {
-  if (promotions.size) void retryPromotions();
+  if (promotions.pending) void promotions.retry();
   const path = androidProgressPath(profile, torrent, file);
   const headers = token ? { authorization: "Bearer " + token } : {};
   const result = await send({
     action: "snapshot",
     path,
     headers,
-    pendingPromotions: pendingHashes(),
+    ...promotions.guard(),
   });
   if (result.status !== 200 || !result.body) throw new TypeError("Progress unavailable");
   const data = new TextDecoder().decode(Uint8Array.from(atob(result.body), (c) => c.charCodeAt(0)));
@@ -505,11 +600,12 @@ export function setAndroidPlayer(player: AndroidPlayer): boolean {
   return readStored(playerKey) === player;
 }
 
+/** Undefined means Android may have started the player before the reply was lost. */
 export async function launchAndroidPlayer(
   path: string,
   token: string | undefined,
   signal: AbortSignal,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   if (signal.aborted) return false;
   let posted = false;
   const request = crypto.randomUUID();
@@ -531,10 +627,10 @@ export async function launchAndroidPlayer(
       },
     );
     return response.status === 204;
-  } catch (error) {
+  } catch {
     if (!posted) return false;
     if (!signal.aborted) cancel();
-    throw error;
+    return undefined;
   } finally {
     signal.removeEventListener("abort", cancel);
   }
@@ -542,73 +638,21 @@ export async function launchAndroidPlayer(
 
 // The retention PATCH already committed. Retry only its observed identity,
 // even when a lost bridge reply causes the WebView to reload.
-const promotionKey = "torrplay.android.promotions";
-const promotions = new Map<string, string>();
-const promotionFailures = new SvelteSet<string>();
-const attempts = new Map<string, Promise<void>>();
-if (android) {
-  try {
-    const saved: unknown = JSON.parse(readStored(promotionKey) ?? "[]");
-    if (Array.isArray(saved))
-      for (const pair of saved) {
-        if (!Array.isArray(pair) || typeof pair[0] !== "string" || typeof pair[1] !== "string")
-          continue;
-        promotions.set(pair[0], pair[1]);
-        promotionFailures.add(pair[0]);
-      }
-  } catch {
-    removeStored(promotionKey);
-  }
-}
+const promotions = new AndroidPromotions(android, async (torrent, hash, uncertainPromotions) => {
+  const reply = await send(
+    { action: "promoted", torrent, hash, uncertainPromotions },
+    undefined,
+    3000,
+  ).catch(() => undefined);
+  return reply?.status === 204;
+});
 
 export function androidPromotionFailed() {
-  return promotionFailures.size > 0;
-}
-
-function storePromotions() {
-  if (promotions.size) writeStored(promotionKey, JSON.stringify([...promotions]));
-  else removeStored(promotionKey);
-}
-
-function notifyPromotion(torrent: string, hash: string) {
-  const pending = attempts.get(torrent);
-  if (pending) return pending;
-  const attempt = send({ action: "promoted", torrent, hash }, undefined, 3000)
-    .catch(() => undefined)
-    .then((reply) => {
-      attempts.delete(torrent);
-      if (reply?.status !== 204) {
-        // Rotate failures behind registrations still waiting for a turn.
-        promotions.delete(torrent);
-        promotions.set(torrent, hash);
-        storePromotions();
-        promotionFailures.add(torrent);
-        return;
-      }
-      promotions.delete(torrent);
-      promotionFailures.delete(torrent);
-      storePromotions();
-    });
-  attempts.set(torrent, attempt);
-  return attempt;
-}
-
-function pendingHashes() {
-  if (promotions.size)
-    return Object.fromEntries(Array.from(promotions.values(), (hash) => [hash, true]));
-}
-
-async function retryPromotions() {
-  // Bound each recovery attempt even when native storage stays unavailable.
-  await Promise.all(
-    [...promotions].slice(0, 8).map(([torrent, hash]) => notifyPromotion(torrent, hash)),
-  );
+  return promotions.failed;
 }
 
 export function androidPromoted(torrent: string, hash: string) {
-  promotions.set(torrent, hash);
-  storePromotions();
-  return notifyPromotion(torrent, hash);
+  return promotions.promoted(torrent, hash);
 }
 
 export async function androidBackup(
@@ -633,23 +677,30 @@ export async function androidBackup(
 }
 
 export async function androidForeground(
-  command: "start" | "status" | "stop" | "resume",
+  command: "start" | "status" | "stop" | "resume" | "lanStop",
   owner?: string,
   token?: string,
-) {
+  lan?: Pick<AndroidLan, "network" | "port" | "hosts">,
+): Promise<{
+  status: number;
+  owner?: string | undefined;
+  active?: boolean | undefined;
+  lan?: AndroidLan | undefined;
+}> {
   const authorize = command === "start" || command === "resume";
   const request = authorize ? send : post;
   const reply = await request(
     {
       action: "foreground",
       command,
-      session: command === "stop" ? owner : undefined,
+      session: command === "stop" || command === "lanStop" || lan ? owner : undefined,
+      lan,
       headers: authorize && token ? { authorization: "Bearer " + token } : {},
     },
     undefined,
-    command === "start" ? FOREGROUND_START_TIMEOUT_MS : undefined,
+    lan ? LAN_START_TIMEOUT_MS : command === "start" ? FOREGROUND_START_TIMEOUT_MS : undefined,
   );
-  return { status: reply.status, owner: reply.session, active: reply.active };
+  return { status: reply.status, owner: reply.session, active: reply.active, lan: reply.lan };
 }
 
 // Recheck authorization while visible. Only the native service knows
@@ -660,7 +711,7 @@ export function resumeAndroidForeground(token: string | undefined) {
   };
   resume();
   const visible = () => {
-    if (!document.hidden && promotions.size) void recoverAndroidProgress(token);
+    if (!document.hidden && promotions.pending) void recoverAndroidProgress(token);
     resume();
   };
   document.addEventListener("visibilitychange", visible);

@@ -8,6 +8,7 @@ SPDX-License-Identifier: MIT
   import InlineError from "../components/InlineError.svelte";
   import SettingsShell from "../components/SettingsShell.svelte";
   import { t } from "../lib/i18n/index.svelte";
+  import { androidServer } from "../lib/server-platform";
 
   interface Props {
     downloading: boolean;
@@ -83,4 +84,5 @@ SPDX-License-Identifier: MIT
   oncancel={() => (chosen = undefined)}
 >
   <p class="text-sm text-text-muted">{t().backup.confirmBody}</p>
+  {#if androidServer}<p class="text-sm text-text-muted">{t().backup.androidRestore}</p>{/if}
 </ConfirmDialog>

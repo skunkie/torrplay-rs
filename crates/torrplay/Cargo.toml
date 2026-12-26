@@ -26,6 +26,8 @@ heap-profiling = ["dep:torrplay-profiler"]
 # release build embeds it and fails without it, and a debug build reads it
 # at runtime.
 client = ["dep:rust-embed"]
+# Android debug packages ship without the developer's filesystem.
+embed-client-in-debug = ["client", "rust-embed/debug-embed"]
 
 # The service edition's Linux package, which ADR 13 decides: `torrplay` as a system
 # service, the files in packaging/linux, the manual pages in target/man, and the

@@ -15,6 +15,6 @@ fi
 checksum=3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796
 printf '%s  %s\n' "$checksum" "$json" | sha256sum --check --strict
 kotlinc -Werror -classpath "$json" \
-  android/native/{AndroidCheckpointFile,ArchiveSession,CheckpointCoordinator,Checkpoints,BridgeAdmission,LifecycleCoordinator,TorrentImport}.kt \
+  android/native/{AndroidCheckpointFile,ArchiveSession,CheckpointCoordinator,Checkpoints,BridgeAdmission,LanController,LifecycleCoordinator,TorrentImport}.kt \
   android/tests/LifecycleTest.kt -include-runtime -d target/android-lifecycle-tests.jar
 java -Xmx64m -cp "target/android-lifecycle-tests.jar:$json" org.torrplay.android.LifecycleTestKt

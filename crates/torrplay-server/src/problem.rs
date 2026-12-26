@@ -54,6 +54,8 @@ pub(crate) enum ProblemType {
     UnsupportedTorrent,
     PreconditionRequired,
     TooManyAttempts,
+    TorrentUploadBusy,
+    BackupCapacityExceeded,
     InternalError,
     EngineUnavailable,
     InsufficientStorage,
@@ -88,6 +90,8 @@ impl ProblemType {
             Self::UnsupportedTorrent => "unsupported-torrent",
             Self::PreconditionRequired => "precondition-required",
             Self::TooManyAttempts => "too-many-attempts",
+            Self::TorrentUploadBusy => "torrent-upload-busy",
+            Self::BackupCapacityExceeded => "backup-capacity-exceeded",
             Self::InternalError => "internal-error",
             Self::EngineUnavailable => "engine-unavailable",
             Self::InsufficientStorage => "insufficient-storage",
@@ -122,6 +126,8 @@ impl ProblemType {
             Self::UnsupportedTorrent => "Unsupported torrent",
             Self::PreconditionRequired => "Precondition required",
             Self::TooManyAttempts => "Too many attempts",
+            Self::TorrentUploadBusy => "Torrent upload busy",
+            Self::BackupCapacityExceeded => "Backup capacity exceeded",
             Self::InternalError => "Internal error",
             Self::EngineUnavailable => "Engine unavailable",
             Self::InsufficientStorage => "Insufficient storage",
@@ -154,8 +160,8 @@ impl ProblemType {
             Self::MisdirectedRequest => StatusCode::MISDIRECTED_REQUEST,
             Self::ValidationFailed | Self::UnsupportedTorrent => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
-            Self::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
-            Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::TooManyAttempts | Self::TorrentUploadBusy => StatusCode::TOO_MANY_REQUESTS,
+            Self::BackupCapacityExceeded | Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             Self::EngineUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::InsufficientStorage => StatusCode::INSUFFICIENT_STORAGE,
         }
@@ -489,7 +495,7 @@ impl From<EngineError> for Problem {
 mod tests {
     use super::*;
 
-    const ALL: [ProblemType; 29] = [
+    const ALL: [ProblemType; 31] = [
         ProblemType::MalformedRequest,
         ProblemType::AuthenticationRequired,
         ProblemType::InsufficientScope,
@@ -516,6 +522,8 @@ mod tests {
         ProblemType::UnsupportedTorrent,
         ProblemType::PreconditionRequired,
         ProblemType::TooManyAttempts,
+        ProblemType::TorrentUploadBusy,
+        ProblemType::BackupCapacityExceeded,
         ProblemType::InternalError,
         ProblemType::EngineUnavailable,
         ProblemType::InsufficientStorage,

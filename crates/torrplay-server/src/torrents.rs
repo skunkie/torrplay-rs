@@ -399,7 +399,7 @@ pub(crate) async fn create<E: Engine>(
     let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
     let media_type = MediaType::of_request(&headers);
-    let creation = match media_type.as_ref().map(|media| media.essence.as_str()) {
+    let (creation, upload) = match media_type.as_ref().map(|media| media.essence.as_str()) {
         Some(JSON) => {
             let bytes = read_limited(
                 &headers,
@@ -409,12 +409,12 @@ pub(crate) async fn create<E: Engine>(
                 app.body_timeout(),
             )
             .await?;
-            creation_from_json(&bytes)?
+            (creation_from_json(&bytes)?, None)
         }
         Some(FORM_DATA) => {
             let boundary = form_boundary(media_type.as_ref())?;
-            let bytes = read_form(&app, &headers, body).await?;
-            creation_from_form(&bytes, &boundary)?
+            let (bytes, upload) = read_form(&app, &headers, body).await?;
+            (creation_from_form(&bytes, &boundary)?, upload)
         }
         _ => {
             return Err(Problem::new(
@@ -445,8 +445,8 @@ pub(crate) async fn create<E: Engine>(
         tokio::time::timeout(LIFECYCLE_WAIT_MAX, app.add_lanes.lane(&hash).lock_owned())
             .await
             .map_err(|_| lifecycle_busy())?;
-    tokio::spawn(async move {
-        let (_gate, _hash) = (gate, hash_lane);
+    crate::request_task::spawn(async move {
+        let (_gate, _hash, _upload) = (gate, hash_lane, upload);
         register_torrent(&app, creation, hash, metadata, piece_length).await
     })
     .await
@@ -680,8 +680,6 @@ fn stored(record: &TorrentRecord, source: &Source) -> StoredTorrent {
     }
 }
 
-/// Maps an engine failure about a source, naming the request member that
-/// carried an invalid one.
 /// The boundary of a multipart form's media type.
 pub(crate) fn form_boundary(media_type: Option<&MediaType>) -> Result<String, Problem> {
     media_type
@@ -690,20 +688,28 @@ pub(crate) fn form_boundary(media_type: Option<&MediaType>) -> Result<String, Pr
         .ok_or_else(|| Problem::new(ProblemType::MalformedRequest, "The form has no boundary."))
 }
 
-/// Reads a multipart form that carries a torrent file, within its limits.
+/// Keep the upload slot with the caller through inspection and registration.
 pub(crate) async fn read_form<E: Engine>(
     app: &App<E>,
     headers: &HeaderMap,
     body: Body,
-) -> Result<Bytes, Problem> {
-    read_limited(
+) -> Result<(Bytes, Option<tokio::sync::OwnedMutexGuard<()>>), Problem> {
+    let upload = match app.admit_torrent_upload() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            crate::body::discard_form(headers, body, app.body_timeout()).await?;
+            return Err(busy);
+        }
+    };
+    let bytes = read_limited(
         headers,
         body,
         FORM_MAX_BYTES,
         METAINFO_MAX_BYTES as u64,
         app.body_timeout(),
     )
-    .await
+    .await?;
+    Ok((bytes, upload))
 }
 
 /// A torrent file part, refused when it exceeds the limit.
@@ -728,6 +734,8 @@ pub(crate) fn identify(reported: &ReportedMetadata, source: &Source) -> Result<M
     })
 }
 
+/// Maps an engine failure about a source, naming the request member that
+/// carried an invalid one.
 pub(crate) fn source_problem(error: EngineError, source: &Source) -> Problem {
     match error {
         EngineError::Rejected(SourceRejection::Invalid { detail }) => {
@@ -1109,7 +1117,7 @@ pub(crate) async fn update_configuration<E: Engine>(
     if app.pending_stage_rollback(&record.id).is_some() {
         return Err(lifecycle_busy());
     }
-    tokio::spawn(async move {
+    crate::request_task::spawn(async move {
         let (_gate, _torrent_lane) = (gate, torrent_lane);
         let temporary = record.configuration.retention() == Retention::Temporary;
         if !temporary && patch.retention == Some(Retention::Temporary) {
@@ -1654,6 +1662,102 @@ mod tests {
 
     fn bytes(value: Value) -> Bytes {
         Bytes::from(serde_json::to_vec(&value).unwrap())
+    }
+
+    #[tokio::test]
+    async fn android_listeners_share_one_upload_slot_through_registration() {
+        use axum::{extract::ConnectInfo, http::Request};
+        use torrplay_fixtures::catalog;
+        use tower::ServiceExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, contents) = Store::open(directory.path()).unwrap();
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::with_catalog()), store).with_platform(
+                crate::Platform::Android(Arc::new(crate::discovery::tests::Blocked)),
+            ),
+        );
+        app.restore(contents.torrents).await.unwrap();
+        let address = "192.168.1.2:8642".parse::<std::net::SocketAddr>().unwrap();
+        let local = crate::private_router(app.clone());
+        let lan = crate::lan_router(
+            app.clone(),
+            crate::LanBinding {
+                address,
+                hosts: Default::default(),
+                owner: Default::default(),
+            },
+        );
+        let post = |path: &str| {
+            Request::post(path)
+                .header(header::HOST, "localhost")
+                .extension(ConnectInfo(address))
+        };
+        let upload = |path: &str, body: Body| {
+            post(path)
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+                .body(body)
+                .unwrap()
+        };
+        let form = || {
+            let mut data =
+                b"--test\r\nContent-Disposition: form-data; name=\"metainfo\"\r\n\r\n".to_vec();
+            data.extend(catalog::single_small().metainfo().bytes);
+            data.extend_from_slice(b"\r\n--test--\r\n");
+            Body::from(data)
+        };
+        let preview = "/api/v1/torrent-previews";
+        let register = "/api/v1/torrents";
+        let pending =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        let mut stalled = Box::pin(local.clone().oneshot(upload(preview, pending)));
+        assert!(futures_util::poll!(&mut stalled).is_pending());
+        let refused = lan
+            .clone()
+            .oneshot(upload(register, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(refused.into_body(), 4096)
+            .await
+            .unwrap();
+        let problem: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            problem["type"]
+                .as_str()
+                .unwrap()
+                .ends_with("torrent-upload-busy")
+        );
+
+        let other = catalog::multi_boundary();
+        let magnet = post(register)
+            .header(header::CONTENT_TYPE, JSON)
+            .body(Body::from(bytes(json!({
+                "magnet_uri": other.magnet_uri(&other.metainfo().info_hash)
+            }))))
+            .unwrap();
+        assert_eq!(
+            lan.clone().oneshot(magnet).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        drop(stalled);
+
+        // The upload has been parsed and inspected. Registration still owns
+        // the metainfo while waiting for the library write lane.
+        let lane = app.write_lane().await;
+        let mut registering = Box::pin(lan.oneshot(upload(register, form())));
+        assert!(futures_util::poll!(&mut registering).is_pending());
+        let refused = local
+            .clone()
+            .oneshot(upload(preview, form()))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(lane);
+        assert_eq!(registering.await.unwrap().status(), StatusCode::CREATED);
+        let accepted = local.oneshot(upload(preview, form())).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        app.close_store().await.unwrap();
     }
 
     #[tokio::test]

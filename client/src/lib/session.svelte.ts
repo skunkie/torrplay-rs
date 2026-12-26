@@ -44,12 +44,6 @@ if (android && initial) {
   });
 }
 
-// A timed-out DELETE can still commit after a successful password read.
-// In an open library ordinary reads accept a stale token, but Android
-// refuses media grants with it. A canceled sign-in changes the attempt
-// generation without replacing the credential that needs checking.
-let uncertainRemoval: string | undefined;
-
 export async function readPassword(backend: Backend) {
   const id = untrack(() => session.tokenId);
   const password = await backend.getPassword();
@@ -58,8 +52,10 @@ export async function readPassword(backend: Backend) {
 }
 
 export async function recheckPasswordRemoval(backend: Backend) {
-  const id = uncertainRemoval;
-  if (!id || id !== session.tokenId) return;
+  // A LAN client can remove the password while the WebView stays open.
+  // Ordinary API reads ignore a stale token, but native grants reject it.
+  const id = session.tokenId;
+  if (!id) return;
   const password = await backend.getPassword();
   if (id !== session.tokenId) throw new Error("Session changed");
   if (!password) rejectCredential();
@@ -71,7 +67,6 @@ export async function removePassword(backend: Backend) {
     await backend.deletePassword();
   } catch (error) {
     if (!android || !id || id !== session.tokenId) throw error;
-    uncertainRemoval = id;
     const removed = await backend.getPassword().then(
       (password) => !password,
       () => false,
@@ -158,7 +153,6 @@ export const session = $state<{
 
 /** Keeps an access token, by its secret and ID, for this device. */
 export function signIn(token: Credential): void {
-  uncertainRemoval = undefined;
   generation++;
   session.signingOut = false;
   session.token = token.secret;
@@ -182,7 +176,6 @@ export function rejectCredential(): void {
 }
 
 function forgetCredential(): void {
-  uncertainRemoval = undefined;
   // Another tab can replace the shared login while this tab waits for a reply.
   const departing = session.token;
   const id = session.tokenId;

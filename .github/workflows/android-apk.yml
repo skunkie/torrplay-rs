@@ -57,14 +57,14 @@ jobs:
         run: |
           python3 scripts/build-notices.py --android android/target/notices/THIRD-PARTY-NOTICES.txt
           python3 scripts/install-tauri-cli.py
-      - name: Lint Android, assemble and verify the phone APK
+      - name: Lint Android, assemble and verify the Android APK
         run: |
           export JAVA_HOME="$JAVA_HOME_21_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           bash android/build-test.sh arm64
           cp android/gen/android/app/build/outputs/apk/arm64/debug/*.apk TorrPlay-arm64-debug.apk
           sha256sum TorrPlay-arm64-debug.apk >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload the compressed phone APK
+      - name: Upload the compressed Android APK
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

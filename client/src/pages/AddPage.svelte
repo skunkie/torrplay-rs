@@ -55,13 +55,12 @@ SPDX-License-Identifier: MIT
   /** Counts what is being added, so a response for an earlier one is ignored. */
   let generation = 0;
   let retryPreview = $state<number>();
+  let previewFailed = $state(false);
+  let retriedAfterStartup = false;
   let stopWaiting: (() => void) | undefined;
-  /** Only a temporary torrent created by this page may be deleted on exit. */
-  interface Creation {
-    id: string;
-    owned: boolean;
-  }
-  let temporary: Creation | undefined;
+  // A different client can save this registration at any time. Only
+  // server retention can safely clean up an abandoned preview.
+  let temporary: string | undefined;
   /** Whether Play waits for the files to open the first video. */
   let playWhenKnown: ((path: string) => void) | undefined;
 
@@ -116,7 +115,7 @@ SPDX-License-Identifier: MIT
     busy = true;
     try {
       let id: string;
-      let owned = true;
+      let duplicateFound = false;
       try {
         id = (await backend.createTorrent({ magnetUri: magnet.uri }, { retention: "temporary" }))
           .id;
@@ -124,15 +123,10 @@ SPDX-License-Identifier: MIT
         const duplicate = duplicateOf(failure);
         if (!duplicate) throw failure;
         id = duplicate;
-        owned = false;
+        duplicateFound = true;
       }
-      // Left already: whatever it created goes with it.
-      if (mine !== generation) {
-        if (owned) void discard(id);
-        return;
-      }
-      temporary = { id, owned };
-      if (!owned) {
+      if (mine !== generation) return;
+      if (duplicateFound) {
         const held = await backend.getTorrent(id);
         if (mine !== generation) return;
         if (!held.unchanged && held.data.retention !== "temporary") {
@@ -143,6 +137,7 @@ SPDX-License-Identifier: MIT
           return;
         }
       }
+      temporary = id;
       watchForFiles(id, mine);
     } catch (failure) {
       if (mine !== generation) return;
@@ -159,6 +154,8 @@ SPDX-License-Identifier: MIT
       error = message;
       waitError = undefined;
       waiting = false;
+      playWhenKnown = undefined;
+      temporary = undefined;
       stopWaiting?.();
       stopWaiting = undefined;
     };
@@ -197,23 +194,6 @@ SPDX-License-Identifier: MIT
     }, WAIT_MS);
   }
 
-  /** Deletes an unused temporary torrent. Retention handles it if deletion fails. */
-  async function discard(torrentId: string): Promise<void> {
-    await backend.deleteTorrent(torrentId).catch(() => undefined);
-  }
-
-  /** Deletes the temporary torrent this page created, if nothing took it. */
-  function abandon(): void {
-    if (temporary?.owned) void discard(temporary.id);
-    temporary = undefined;
-  }
-
-  /** Goes to a page that uses the temporary torrent, which then stays. */
-  function open(path: string): void {
-    temporary = undefined;
-    navigatePlayback(path);
-  }
-
   /** Reads what is being added, as far as it can be read before adding it. */
   async function read(source: NonNullable<typeof addition.source>, mine: number): Promise<void> {
     if (source.kind === "magnet") {
@@ -228,9 +208,32 @@ SPDX-License-Identifier: MIT
       if (hash) await findExisting(hash, mine);
     } catch (failure) {
       if (mine !== generation) return;
-      if (failure instanceof ApiError && failure.type === "engine-unavailable") {
+      if (
+        failure instanceof ApiError &&
+        failure.type === "engine-unavailable" &&
+        !retriedAfterStartup
+      ) {
+        retriedAfterStartup = true;
         pollFailure(failure);
         retryPreview = mine;
+        return;
+      }
+      if (
+        failure instanceof ApiError &&
+        (failure.status === 503 || failure.type === "torrent-upload-busy")
+      ) {
+        if (android && (await importAvailable(source.file)) === false) {
+          if (mine !== generation) return;
+          readError = t().add.reselectFile;
+          clearAddition();
+          return;
+        }
+        if (mine !== generation) return;
+        // Readiness can remain true while another request owns upload capacity.
+        // Keep the selected file, but require a tap before sending it again.
+        previewFailed = true;
+        error =
+          failure.type === "torrent-upload-busy" ? failureMessage(failure) : t().add.previewBusy;
         return;
       }
       readError = refused(failure) ? t().add.fileInvalid : failureMessage(failure);
@@ -239,13 +242,22 @@ SPDX-License-Identifier: MIT
   }
 
   $effect(() => {
+    if (addition.invalidMagnet) {
+      readError = t().add.magnetInvalid;
+      addition.invalidMagnet = false;
+    }
+  });
+
+  $effect(() => {
     const source = addition.source;
     const mine = ++generation;
     untrack(() => {
       retryPreview = undefined;
+      previewFailed = false;
+      retriedAfterStartup = false;
       stopWaiting?.();
       stopWaiting = undefined;
-      abandon();
+      temporary = undefined;
       playWhenKnown = undefined;
       preview = undefined;
       existing = undefined;
@@ -273,7 +285,6 @@ SPDX-License-Identifier: MIT
   onDestroy(() => {
     generation++;
     stopWaiting?.();
-    abandon();
     clearAddition();
   });
 
@@ -286,24 +297,21 @@ SPDX-License-Identifier: MIT
   /** Creates the torrent and returns its ID, or the ID of the one the
    * application has already, which adding to the library then keeps: it may
    * be temporary, from playing it earlier. */
-  async function createOrFind(source: TorrentSource, keeping: TorrentKeeping): Promise<Creation> {
+  async function createOrFind(source: TorrentSource, keeping: TorrentKeeping): Promise<string> {
     try {
-      return {
-        id: (await backend.createTorrent(source, keeping)).id,
-        owned: keeping.retention === "temporary",
-      };
+      return (await backend.createTorrent(source, keeping)).id;
     } catch (failure) {
       const duplicate = duplicateOf(failure);
       if (!duplicate) throw failure;
       if (keeping.retention === "persisted") {
         await backend.keepTorrent(duplicate, keeping.storageMode);
       }
-      return { id: duplicate, owned: false };
+      return duplicate;
     }
   }
 
   /** Runs {@link createOrFind} for what is being added, reporting a failure. */
-  async function create(keeping: TorrentKeeping): Promise<Creation | undefined> {
+  async function create(keeping: TorrentKeeping): Promise<string | undefined> {
     const source = sourceOf();
     if (!source) return undefined;
     const mine = generation;
@@ -314,7 +322,7 @@ SPDX-License-Identifier: MIT
       return mine === generation ? created : undefined;
     } catch (failure) {
       if (mine !== generation) return undefined;
-      if (android && "file" in source && !(await importAvailable(source.file))) {
+      if (android && "file" in source && (await importAvailable(source.file)) === false) {
         if (mine === generation) {
           readError = failureMessage(failure);
           clearAddition();
@@ -356,17 +364,15 @@ SPDX-License-Identifier: MIT
   }}
   onstorage={(mode) => (storage = mode)}
   onplay={async (fileId) => {
-    const play = playbackAction(open, () => {
-      if (temporary) temporary.owned = false;
-    });
+    const play = playbackAction(navigatePlayback);
     if (temporary) {
       if (fileId) {
-        play(watchPath(temporary.id, fileId));
+        play(watchPath(temporary, fileId));
         return;
       }
       const first = preview ? firstVideo(preview.files) : undefined;
       if (first) {
-        play(watchPath(temporary.id, first.id));
+        play(watchPath(temporary, first.id));
       } else {
         playWhenKnown = play;
         waiting = true;
@@ -374,16 +380,15 @@ SPDX-License-Identifier: MIT
       return;
     }
     const intent = playbackGeneration;
-    const created = await create({ retention: "temporary" });
-    if (!created) return;
-    const { id } = created;
+    const id = await create({ retention: "temporary" });
+    if (!id) return;
     if (fileId) {
       if (intent === playbackGeneration) play(watchPath(id, fileId));
       // A successful upload consumes the Android file handle. Reuse the torrent.
-      else temporary = created;
+      else temporary = id;
     } else {
       // Starting the magnet URI failed when it was pasted; this tried again.
-      temporary = created;
+      temporary = id;
       if (intent === playbackGeneration) {
         playWhenKnown = play;
         waiting = true;
@@ -395,15 +400,12 @@ SPDX-License-Identifier: MIT
     if (temporary) {
       const held = temporary;
       const mine = generation;
-      // A lost reply can hide a committed promotion. Keep the ID for retry,
-      // but leave cleanup to retention even if verification also fails.
-      held.owned = false;
       temporary = undefined;
       busy = true;
       error = undefined;
       try {
-        await backend.keepTorrent(held.id, storage);
-        if (mine === generation) navigate(titlePath(held.id));
+        await backend.keepTorrent(held, storage);
+        if (mine === generation) navigate(titlePath(held));
       } catch (failure) {
         if (mine === generation) {
           temporary = held;
@@ -415,7 +417,16 @@ SPDX-License-Identifier: MIT
       return;
     }
     const created = await create({ retention: "persisted", storageMode: storage });
-    if (created) navigate(titlePath(created.id));
+    if (created) navigate(titlePath(created));
   }}
+  onretry={previewFailed
+    ? () => {
+        const source = addition.source;
+        if (!previewFailed || source?.kind !== "file") return;
+        previewFailed = false;
+        error = undefined;
+        void read(source, generation);
+      }
+    : undefined}
   onreset={clearAddition}
 />

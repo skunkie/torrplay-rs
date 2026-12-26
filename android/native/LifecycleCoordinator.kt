@@ -43,6 +43,28 @@ internal class RequestWorkers {
     }
 }
 
+// Only a picker restore restarts the backend. A remote commit must refresh
+// this WebView even if the listener has stopped or the activity detached.
+internal class LibraryRefresh {
+    private var pending = false
+    var reload: (() -> Boolean)? = null
+        set(value) {
+            field = value
+            deliver()
+        }
+
+    fun committed(remote: Boolean) {
+        if (remote) {
+            pending = true
+            deliver()
+        }
+    }
+
+    private fun deliver() {
+        if (pending && reload?.invoke() == true) pending = false
+    }
+}
+
 // Main-thread decisions. Only the framework owners perform network fencing,
 // promotion, binding and stopSelf. Never enqueue those behind a worker.
 internal class LifecycleCoordinator {
@@ -89,7 +111,11 @@ internal class LifecycleCoordinator {
         private set
     var preference: String? = null
         private set
-    val setting get() = active ?: preference
+
+    // Stop may interrupt the first promotion before any preference exists.
+    // A failed durable clear must stay addressable without allowing resume.
+    private var retryStop: String? = null
+    val setting get() = active ?: preference ?: retryStop
     private var pending: Promotion? = null
     val promoting get() = pending != null
 
@@ -121,8 +147,22 @@ internal class LifecycleCoordinator {
                 .toString()
     }
 
-    fun disable(id: String?): Boolean {
-        if (id == null || setting != id) return false
+    fun disable(
+        id: String?,
+        saved: Boolean = true,
+    ): Boolean {
+        if (setting != id) return false
+        if (!saved) {
+            if (id == null) {
+                retryStop =
+                    java.util.UUID
+                        .randomUUID()
+                        .toString()
+            }
+            return false
+        }
+        if (id == null) return false
+        retryStop = null
         preference = null
         pending = null
         return true
@@ -151,6 +191,18 @@ internal class LifecycleCoordinator {
         active = id
     }
 
+    fun completePromotion(
+        id: String,
+        saved: Boolean,
+        rollback: (Boolean) -> Unit,
+    ): Boolean {
+        if (active != id) return false
+        // Detach may already have selected downloads for the provisional
+        // session. A failed promotion must stop that hidden backend.
+        if (saved) promoted() else rollback(!visible)
+        return saved
+    }
+
     fun promoted() {
         resumeBlocked = false
         if (preference == null) restorePreference()
@@ -169,20 +221,27 @@ internal class LifecycleCoordinator {
         active = null
     }
 
-    enum class Policy { WAIT, SUSPEND, LIBRARY, DOWNLOADS }
+    enum class Policy { WAIT, SUSPEND, LIBRARY, STAGE_LIBRARY, DOWNLOADS }
 
     fun policy(
         allowed: Boolean,
         busy: Boolean,
+        serving: Boolean = false,
+        resuming: Boolean = false,
     ): Policy =
         when {
             !allowed || busy -> Policy.WAIT
-            visible -> Policy.LIBRARY
+            visible || (serving && active != null) -> Policy.LIBRARY
+            resuming && active != null -> Policy.STAGE_LIBRARY
             active != null -> Policy.DOWNLOADS
             else -> Policy.SUSPEND
         }
 
     private var restoring = false
+
+    // A preference rename can span Home and reattachment. Visibility
+    // alone does not mean the library policy has been restored yet.
+    val waitingListenerOwner get() = active?.takeIf { !visible || restoring }
 
     fun fence(
         revision: Long,
@@ -307,18 +366,23 @@ internal class EndpointStats<T : Any> {
     fun read(owner: String?): T? = if (owner != null && owner == generation) value else null
 }
 
-// Limit detached access to the last writer's final sample during the
-// reattachment interval. Checkpoints verifies its opaque writer ID and path.
+// Main-thread admission only. Losing the endpoint and then leaving the
+// activity share one deadline. Checkpoints still verifies writer and path.
 internal class FinalSampleWindow {
     private var generation: String? = null
     private var until = 0L
 
-    fun detach(
+    fun retire(
         owner: String?,
         now: Long,
     ) {
+        if (owner == null || owner == generation) return
         generation = owner
         until = now + LATE_WRITER_MS
+    }
+
+    fun clear() {
+        generation = null
     }
 
     fun accept(
@@ -428,3 +492,79 @@ internal class ServiceAlerts(
 }
 
 internal const val LATE_WRITER_MS = 2000L
+
+// A network handle can be reused after reboot, and different networks
+// may assign the same IP address. Compare the entire approved binding.
+internal data class LanNetwork(
+    val epoch: String,
+    val handle: Long,
+    val device: String,
+    val address: String,
+    val prefix: Int,
+    val transport: String,
+) {
+    val identity = listOf(epoch, handle, device, address, prefix, transport).joinToString("/")
+
+    // Addresses come from LinkProperties, never from user input.
+    val supportsDlna get() = PRIVATE_IPV4.containsMatchIn(address)
+    val host get() = if (address.contains(':')) "[$address]" else address
+
+    fun permits(
+        approved: String?,
+        permission: Boolean,
+        port: Int,
+    ): Boolean = handle != 0L && permission && identity == approved && port in 1..MAX_PORT
+
+    private companion object {
+        val PRIVATE_IPV4 = Regex("""^(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.""")
+        const val MAX_PORT = 65535
+    }
+}
+
+// A retiring listener retains its original permission watch until the
+// discovery worker drops its callback. A newer ticket can overlap teardown.
+internal class LanGoodbyes {
+    private class Retiring(
+        val network: LanNetwork,
+        val permission: LanPermission,
+        val unwatch: () -> Unit,
+    )
+
+    private val retiring = mutableMapOf<Long, Retiring>()
+
+    @Synchronized fun begin(
+        network: LanNetwork,
+        permission: LanPermission,
+        unwatch: () -> Unit,
+    ) {
+        retiring[permission.ticket] = Retiring(network, permission, unwatch)
+    }
+
+    @Synchronized fun active() = retiring.isNotEmpty()
+
+    @Synchronized fun allows(
+        ticket: Long,
+        granted: Boolean,
+        addresses: List<LanNetwork>,
+    ): Boolean {
+        val old = retiring[ticket] ?: return false
+        if (granted && !old.permission.revoked && old.network in addresses) return true
+        finish(ticket)
+        return false
+    }
+
+    @Synchronized fun observe(
+        granted: Boolean,
+        addresses: List<LanNetwork>,
+    ) {
+        retiring.keys.toList().forEach { allows(it, granted, addresses) }
+    }
+
+    @Synchronized fun finish(ticket: Long) {
+        retiring.remove(ticket)?.unwatch?.invoke()
+    }
+
+    @Synchronized fun withdraw() {
+        retiring.keys.toList().forEach(::finish)
+    }
+}

@@ -293,7 +293,7 @@ The initial problem types, by name, each appended to the base above:
 | `not-found` | 404 | The target resource does not exist. |
 | `method-not-allowed` | 405 | The resource does not support the method. |
 | `not-acceptable` | 406 | No supported media type matches `Accept`. |
-| `request-timeout` | 408 | The request body did not arrive within the request body timeout, 30 seconds by default, or, for a backup's restore, stopped arriving for that long. |
+| `request-timeout` | 408 | The request body did not arrive within the request body timeout, 30 seconds by default, or, for a backup's restore, stopped arriving for that long. Android also limits backup upload staging to five minutes. |
 | `stale-progress-save` | 409 | Another change superseded this checkpoint. Stop saving for this watch. |
 | `lifecycle-conflict` | 409 | The resource's current state does not allow the request, such as reading files before metadata is available. |
 | `duplicate-torrent` | 409 | A torrent with the same info hash already exists; the `torrent` extension member holds its URI. |
@@ -311,6 +311,8 @@ The initial problem types, by name, each appended to the base above:
 | `unsupported-torrent` | 422 | A valid torrent's version or features are not supported, such as a v2-only torrent, pieces longer than cache capacity in memory storage, or files the download directory cannot hold in disk storage. |
 | `precondition-required` | 428 | A PATCH omits `If-Match`. |
 | `too-many-attempts` | 429 | Recent wrong passwords make the request wait; `Retry-After` gives how long. |
+| `torrent-upload-busy` | 429 | Another multipart torrent upload occupies the shared Android creation and preview slot. |
+| `backup-capacity-exceeded` | 500 | The backup exceeds Android storage, archive or inspection limits. An oversized ZIP upload returns `413` instead. |
 | `internal-error` | 500 | An unexpected failure. |
 | `engine-unavailable` | 503 | The torrent engine cannot serve the request right now; `Retry-After` is sent when a retry time is known. |
 | `insufficient-storage` | 507 | A filesystem has less free space than the request needs: the download directory's for a torrent in disk storage, or the data directory's for a backup's temporary file. |
@@ -379,6 +381,9 @@ status is not.
   A request body must arrive within the request body timeout, so a client
   that stops sending cannot hold a request open; a backup's restore, whose
   body may be far larger, must instead never stop arriving for that long.
-  Streamed responses are exempt from fixed deadlines.
+  Android also limits backup upload staging and backup download delivery
+  to five minutes each, even when bytes keep moving. An expired download
+  ends the stream. The upload deadline excludes validation and commit.
+  Media streams remain exempt from fixed deadlines.
 - Private tracker parameters and other credentials are redacted from logs,
   problems, and examples.

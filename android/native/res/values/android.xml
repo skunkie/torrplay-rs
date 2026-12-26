@@ -4,6 +4,7 @@
     <string name="metered">Use this metered network? TorrPlay downloads media and exchanges messages with peers. It does not upload pieces. TorrPlay will remember your choice for this connection.</string>
     <string name="open_item">Open this torrent in TorrPlay? Loading a magnet link can connect to peers.</string>
     <string name="reopen_import">Open the torrent file or magnet link again to continue.</string>
+    <string name="invalid_magnet">This magnet link could not be read.</string>
     <string name="invalid_item">Cannot read this torrent file.</string>
     <string name="bridge_error">Update Android System WebView to use TorrPlay.</string>
     <string name="startup_error">TorrPlay could not start. Try again?</string>
@@ -12,7 +13,7 @@
     <string name="save_failed">Could not save playback progress.</string>
     <string name="restored">Backup restored.</string>
     <string name="restore_uncertain">The restore may have completed. Check your library after TorrPlay restarts.</string>
-    <string name="replace">Replace the library, profiles and settings? Files for missing torrents and torrents restored to memory may be deleted. The backup contains no downloaded media.</string>
+    <string name="replace">Replace the library, profiles and settings? Files for missing torrents and torrents restored to memory may be deleted. The backup contains no downloaded media. Android turns off DLNA for the restored library.</string>
     <string name="private_zip">Keep this ZIP private. It may contain tracker passwords and access tokens.</string>
     <string name="partial_zip">A partial backup may remain. Delete it before trying again.</string>
     <string name="transfer_channel">Transfers</string>
@@ -27,4 +28,12 @@
     <string name="confirm_foreground">Keep TorrPlay running with a notification, even when idle? The service starts when you open the app. External players need this service. Disk downloads follow your settings. This uses battery and network data. Android may stop the service after six hours in the background.</string>
     <string name="stopping_transfers">Stopping transfers…</string>
     <string name="blocked_recovery">Turn off the foreground service and finish any backup or restore before removing the password.</string>
+    <string name="foreground_stop_failed">The foreground service stopped, but TorrPlay could not save the change. Try turning it off again.</string>
+    <string name="lan_failed">LAN access stopped. Check the network, permission and port in Settings.</string>
+    <string name="lan_protected">Password set.</string>
+    <string name="lan_open">No password set.</string>
+    <string name="lan_dlna_enabled">DLNA is enabled. TorrPlay will start discovery at this address.</string>
+    <string name="lan_dlna_unavailable">DLNA is enabled, but discovery requires a private IPv4 address. It will stay off at this address.</string>
+    <string name="lan_dlna_disabled">DLNA is off.</string>
+    <string name="confirm_lan">The web interface and API will be available at this address. Without a password, local clients can download backups with private tracker keys and viewing history or replace your library and delete downloaded files. Without a password, they can also read private tracker keys in the original torrent files and full tracker URLs in Settings. Set a password first and use TLS for backups. Anyone with settings access can enable DLNA. Even with a password set, private network clients can then browse and play files without signing in. They can see recently watched files and resume positions in the device profile. Playback updates that history. Block /dlna and all its subpaths at reverse proxies.\n\nAllow access at %1$s? %2$s Additional hosts (if any): %3$s\n\nUse only a trusted network. HTTP exposes passwords, tokens, requests and streams to interception and changes. A password does not encrypt traffic.\n\nWithout a password, any local client can change data, delete torrents or set the first password. Profiles do not isolate users. Recover with your screen lock or biometrics. Without them you may lose access and need to clear app data.\n\nAnyone who can reach this device can try to sign in, even over public IPv6 without port forwarding. Check inbound firewall rules now and after network changes.\n\nThe foreground service uses a notification and may consume metered data. Android may stop it after six hours in the background.</string>
 </resources>

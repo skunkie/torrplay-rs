@@ -51,7 +51,7 @@ use torrplay_store::{
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::app::{App, store_failed};
+use crate::app::{App, require_active_archive_owner};
 use crate::body::METAINFO_MAX_BYTES;
 use crate::content::disposition;
 use crate::headers::{MediaType, negotiate};
@@ -147,12 +147,35 @@ fn require_room<E: Engine>(app: &App<E>, needed: u64) -> Result<(), Problem> {
     }
 }
 
+fn unknown_storage() -> Problem {
+    Problem::new(
+        ProblemType::InsufficientStorage,
+        "Free space in the data directory could not be determined.",
+    )
+}
+
+fn storage_full() -> Problem {
+    Problem::new(
+        ProblemType::InsufficientStorage,
+        "The data directory ran out of space for the backup.",
+    )
+}
+
+pub(crate) fn store_failed(error: torrplay_store::StoreError) -> Problem {
+    match error {
+        torrplay_store::StoreError::BackupCapacity {
+            reason,
+            limit,
+            observed,
+        } => exceeded(reason, limit, observed),
+        other if other.is_storage_full() => storage_full(),
+        other => crate::app::store_failed(other),
+    }
+}
+
 fn io_failed(error: &io::Error) -> Problem {
     if error.kind() == io::ErrorKind::StorageFull {
-        Problem::new(
-            ProblemType::InsufficientStorage,
-            "The data directory ran out of space for the backup.",
-        )
+        storage_full()
     } else {
         tracing::error!(%error, "a backup's temporary file failed");
         Problem::internal()
@@ -222,43 +245,75 @@ pub(crate) async fn get<E: Engine>(
         // The length would take writing the archive, and an empty body of
         // unknown length claims none.
         let (parts, _) = headers(&name, None)?.into_parts();
-        let unknown = futures_util::stream::empty::<Result<bytes::Bytes, io::Error>>();
+        let unknown = futures_util::stream::empty::<Result<axum::body::Bytes, io::Error>>();
         return Ok(Response::from_parts(parts, Body::from_stream(unknown)));
     }
     let directory = app.data_directory();
-    let writing = app.backup_lane().await;
-    // The snapshot is a copy of the database, and the archive at most as
-    // large again.
-    let database_bytes = tokio::fs::metadata(app.store().path())
-        .await
-        .map_or(0, |metadata| metadata.len());
-    if cfg!(target_os = "android") {
-        check_library(
-            app.store().backup_usage().await.map_err(store_failed)?,
-            false,
-        )?;
-        require_room(&app, MOBILE_DB + 2 * MOBILE_ZIP)?;
+    let (policy, writing, local_export) = if let Some(service) = app.mobile_services() {
+        let (memory, writing) = mobile_archive_slot(&app, service.clone()).await?;
+        let free = app.data_free_bytes();
+        let limits = AndroidLimits::select(memory, free)?;
+        let usage = app.store().backup_usage().await.map_err(store_failed)?;
+        check_library(usage, LibraryStage::Current, limits).map_err(store_failed)?;
+        let local = torrplay_core::engine::TransferOwner::current().is_none();
+        (
+            ArchivePolicy::Android(limits),
+            writing,
+            free.filter(|_| local).map(|free| (free, usage)),
+        )
     } else {
+        let writing = app.backup_lane().await;
+        let database_bytes = tokio::fs::metadata(app.store().path())
+            .await
+            .map_or(0, |metadata| metadata.len());
         require_room(&app, database_bytes.saturating_mul(2))?;
-    }
-    let snapshot = TemporaryFile::new(&directory)?;
-    app.store()
-        .snapshot(&snapshot.path)
-        .await
-        .map_err(store_failed)?;
+        (ArchivePolicy::Standard, writing, None)
+    };
+    let (snapshot, writing) = take_snapshot(app.store(), writing).await?;
     let archive = TemporaryFile::new(&directory)?;
     let written = Written {
         application_version: env!("CARGO_PKG_VERSION"),
         created_at: now,
     };
-    let versions = cfg!(target_os = "android").then(|| app.restore_versions());
+    let versions = policy.mobile().then(|| app.restore_versions());
     let ((archive, length), _writing) = archive_work(writing, move || {
         let file = File::create_new(&archive.path).map_err(|error| io_failed(&error))?;
-        let length = write_archive(&snapshot.path, file, &written)?;
-        if let Some(versions) = versions {
-            let parsed = read_archive(&archive.path)?;
-            let restored = check_mobile_sources::<E>(parsed, inspection_budget(&request))?;
-            check_replacement(&snapshot.path, &archive.path, restored, versions)?;
+        let length = write_archive(&snapshot.path, file, &written, policy)?;
+        if let (Some(versions), ArchivePolicy::Android(limits)) = (versions, policy) {
+            limits.recheck_memory(&app)?;
+            let verify = |tier| {
+                let restored = read_mobile_archive::<E>(&archive.path, tier)?;
+                check_replacement(&snapshot.path, &archive.path, restored, versions, tier)
+            };
+            verify(limits)?;
+            if let Some((free, usage)) = local_export {
+                // The picker may save to the data volume. Check eligibility
+                // for a subsequent restore without changing this transfer's tier.
+                let projected = limits.after_save(free, length)?;
+                if projected != limits {
+                    let snapshot_usage = Snapshot::usage(&snapshot.path).map_err(store_failed)?;
+                    check_library(usage, LibraryStage::Current, projected)
+                        .and_then(|()| {
+                            check_library(snapshot_usage, LibraryStage::Snapshot, projected)
+                        })
+                        .map_err(store_failed)
+                        .and_then(|()| verify(projected))
+                        .map_err(|error| {
+                            if error.problem_type() == ProblemType::BackupCapacityExceeded {
+                                insufficient_storage(limits.storage() + length, free)
+                            } else {
+                                error
+                            }
+                        })?;
+                }
+                // After the snapshot is gone the staged ZIP stands in for the
+                // destination, including the filesystem's allocation rounding.
+                drop(snapshot);
+                let remaining = app.data_free_bytes().ok_or_else(unknown_storage)?;
+                if remaining < projected.storage() {
+                    return Err(insufficient_storage(projected.storage(), remaining));
+                }
+            }
         }
         Ok::<_, Problem>((archive, length))
     })
@@ -266,14 +321,81 @@ pub(crate) async fn get<E: Engine>(
     let file = tokio::fs::File::open(&archive.path)
         .await
         .map_err(|error| io_failed(&error))?;
-    // The stream owns the temporary file, which goes once it is sent or the
-    // client goes away.
     let stream = tokio_util::io::ReaderStream::new(file).map(move |chunk| {
         let _owned = &archive;
         chunk
     });
+    let body = if policy.mobile() {
+        mobile_download(stream, _writing)
+    } else {
+        Body::from_stream(stream)
+    };
     let (parts, _) = headers(&name, Some(length))?.into_parts();
-    Ok(Response::from_parts(parts, Body::from_stream(stream)))
+    Ok(Response::from_parts(parts, body))
+}
+
+// The shared slot covers staging or delivery, never a restore commit deadline.
+const MOBILE_TRANSFER_MAX: Duration = Duration::from_secs(5 * 60);
+
+fn mobile_download(
+    stream: impl futures_util::Stream<Item = io::Result<bytes::Bytes>> + Send + Unpin + 'static,
+    slot: tokio::sync::OwnedMutexGuard<()>,
+) -> Body {
+    // A backpressured connection can stop polling the body altogether.
+    // The timer must be able to drop both the file and permit independently.
+    let deadline = tokio::time::Instant::now() + MOBILE_TRANSFER_MAX;
+    let delivery = Arc::new(std::sync::Mutex::new(Some((stream, slot))));
+    let pending = Arc::downgrade(&delivery);
+    let reader = Arc::new(futures_util::task::AtomicWaker::new());
+    let wake = reader.clone();
+    let timer = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        tokio::time::sleep_until(deadline).await;
+        if let Some(delivery) = pending.upgrade() {
+            let expired = delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(expired);
+            wake.wake();
+        }
+    }));
+    let mut finished = false;
+    Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+        use std::task::Poll;
+        let _timer = &timer;
+        if finished {
+            return Poll::Ready(None);
+        }
+        reader.register(cx.waker());
+        let mut delivery = delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((stream, _)) = delivery.as_mut()
+            && tokio::time::Instant::now() < deadline
+        {
+            let result = stream.poll_next_unpin(cx);
+            if matches!(result, Poll::Ready(Some(Ok(_))) | Poll::Pending) {
+                return result;
+            }
+            finished = true;
+            delivery.take();
+            return result;
+        }
+        finished = true;
+        delivery.take();
+        Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())))
+    }))
+}
+
+async fn take_snapshot<G: Send + 'static>(
+    store: &Store,
+    permit: G,
+) -> Result<(TemporaryFile, G), Problem> {
+    let snapshot = TemporaryFile::new(&data_directory(store)?)?;
+    store
+        .snapshot_with_guard(snapshot.path.clone(), (snapshot, permit))
+        .await
+        .map_err(store_failed)
 }
 
 fn check_replacement(
@@ -281,10 +403,11 @@ fn check_replacement(
     archive: &Path,
     restored: Restored,
     versions: (u64, u64),
+    limits: AndroidLimits,
 ) -> Result<(), Problem> {
     let replacement = restored.replacement(archive, versions)?;
     let usage = Snapshot::replacement_usage(snapshot, replacement).map_err(store_failed)?;
-    replacement_limit(usage).map_err(capacity)
+    check_library(usage, LibraryStage::Replacement, limits).map_err(store_failed)
 }
 
 /// What a backup records about the application that wrote it.
@@ -302,80 +425,224 @@ fn over_bound(what: &str, bound: u64) -> Problem {
     )
 }
 
-// Provisional admission limits for the test APK. Bound the old and new
-// libraries separately, including validation before any replacement.
+// Base tier in ADR 20. The current and restored libraries each need to fit.
 const MOBILE_DB: u64 = 8 << 20;
 const MOBILE_ZIP: u64 = 12 << 20;
 const MOBILE_JSON: u64 = 256 << 10;
+const SCALES: [u64; 4] = [8, 4, 2, 1];
 
-// Only the Android service supplies this private header. Unknown or missing
-// tiers get the smallest allowance, even on an otherwise trusted request.
-fn inspection_budget(request: &HeaderMap) -> usize {
-    match request
-        .get("x-torrplay-inspection-mib")
-        .map(HeaderValue::as_bytes)
-    {
-        Some(b"128") => 128,
-        Some(b"64") => 64,
-        Some(b"32") => 32,
-        _ => 16,
+// Android queries the system memory service over Binder. Keep the slot
+// with the worker on disconnect and return raw headroom so restore can
+// drain a rejected upload before sending the capacity reason.
+async fn mobile_archive_slot<E: Engine>(
+    app: &App<E>,
+    service: Arc<dyn crate::MobileServices>,
+) -> Result<(Option<usize>, tokio::sync::OwnedMutexGuard<()>), Problem> {
+    require_active_archive_owner()?;
+    let permit = tokio::time::timeout(app.body_timeout(), app.backup_lane())
+        .await
+        .map_err(|_| {
+            Problem::engine_unavailable("Another archive transfer is in progress.", None)
+        })?;
+    require_active_archive_owner()?;
+    let slot = archive_work(permit, move || Ok(service.backup_headroom_mib())).await?;
+    require_active_archive_owner()?;
+    Ok(slot)
+}
+
+/// Hold the transfer lane through replacement and engine recovery.
+pub(crate) struct RestoreAdmission {
+    pub(crate) limits: AndroidLimits,
+    pub(crate) _permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Absolute picker ceiling. The server enforces the smaller admitted tier.
+pub const ANDROID_MAX_BACKUP_BYTES: u64 = MOBILE_ZIP * SCALES[0];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AndroidLimits {
+    scale: u64,
+}
+
+impl AndroidLimits {
+    pub(crate) const BASE: Self = Self { scale: 1 };
+
+    fn zip(self) -> u64 {
+        MOBILE_ZIP * self.scale
+    }
+    fn database(self) -> u64 {
+        MOBILE_DB * self.scale
+    }
+    fn json(self) -> u64 {
+        MOBILE_JSON * self.scale
+    }
+    fn metainfo(self) -> u64 {
+        512 * 1024 * self.scale
+    }
+    fn entries(self) -> u64 {
+        512 * self.scale
+    }
+    fn torrents(self) -> u64 {
+        256 * self.scale
+    }
+    fn inspection_mib(self) -> usize {
+        16 * self.scale as usize
+    }
+    fn headroom_mib(self) -> usize {
+        self.inspection_mib() * 4
+    }
+    fn storage(self) -> u64 {
+        self.database() + 2 * self.zip()
+    }
+
+    fn select(memory: Option<usize>, storage: Option<u64>) -> Result<Self, Problem> {
+        let memory = memory.unwrap_or_default();
+        if memory < Self::BASE.headroom_mib() {
+            return Err(capacity("memory"));
+        }
+        let free = storage.ok_or_else(unknown_storage)?;
+        for scale in SCALES {
+            let limits = Self { scale };
+            if memory >= limits.headroom_mib() && free >= limits.storage() {
+                return Ok(limits);
+            }
+        }
+        Err(insufficient_storage(Self::BASE.storage(), free))
+    }
+
+    fn after_save(self, free: u64, length: u64) -> Result<Self, Problem> {
+        let remaining = free.saturating_sub(length);
+        if remaining < Self::BASE.storage() {
+            return Err(insufficient_storage(Self::BASE.storage() + length, free));
+        }
+        Self::select(Some(self.headroom_mib()), Some(remaining))
+    }
+
+    fn recheck_memory<E: Engine>(self, app: &App<E>) -> Result<(), Problem> {
+        let available = app
+            .mobile_services()
+            .and_then(|s| s.backup_headroom_mib())
+            .unwrap_or_default();
+        if available < self.headroom_mib() {
+            return Err(capacity("memory"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replacement_check(self) -> torrplay_store::CheckReplacement {
+        Box::new(move |stage, usage| {
+            let stage = match stage {
+                torrplay_store::ReplacementStage::Current => LibraryStage::Current,
+                torrplay_store::ReplacementStage::Replacement => LibraryStage::Replacement,
+            };
+            check_library(usage, stage, self)
+        })
     }
 }
 
-// Private Android bridge signal. Only stable reason codes cross into the UI.
-pub(crate) fn capacity(reason: &'static str) -> Problem {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchivePolicy {
+    Standard,
+    Android(AndroidLimits),
+}
+
+impl ArchivePolicy {
+    fn mobile(self) -> bool {
+        matches!(self, Self::Android(_))
+    }
+}
+
+// Only the private Android bridge receives the reason and, where available,
+// the limit and the amount already observed (possibly a partial count).
+fn capacity(reason: &'static str) -> Problem {
+    capacity_problem(HeaderValue::from_static(reason))
+}
+
+fn capacity_header(reason: &'static str, limit: u64, observed: u64) -> HeaderValue {
+    HeaderValue::from_str(&format!("{reason}:{limit}:{observed}"))
+        .unwrap_or_else(|_| HeaderValue::from_static("unknown"))
+}
+
+fn exceeded(reason: &'static str, limit: u64, observed: u64) -> Problem {
+    capacity_problem(capacity_header(reason, limit, observed))
+}
+
+fn capacity_problem(reason: HeaderValue) -> Problem {
     Problem::new(
-        ProblemType::InternalError,
+        ProblemType::BackupCapacityExceeded,
         "The backup exceeds this device's capacity.",
     )
     .with_header(
         header::HeaderName::from_static("x-torrplay-capacity"),
-        HeaderValue::from_static(reason),
+        reason,
     )
 }
 
-pub(crate) fn replacement_fits(usage: BackupUsage) -> Result<(), torrplay_store::StoreError> {
-    replacement_limit(usage).map_err(torrplay_store::StoreError::BackupCapacity)
+#[derive(PartialEq, Eq)]
+enum LibraryStage {
+    Current,
+    Snapshot,
+    Replacement,
 }
 
-fn replacement_limit(usage: BackupUsage) -> Result<(), &'static str> {
-    library_limit(usage, true).map_err(|reason| match reason {
-        "database" => "replacementDatabase",
-        "rows" => "replacementRows",
-        other => other,
-    })
-}
-
-fn check_library(usage: BackupUsage, exporting: bool) -> Result<(), Problem> {
-    library_limit(usage, exporting).map_err(capacity)
-}
-
-fn library_limit(usage: BackupUsage, exporting: bool) -> Result<(), &'static str> {
-    if usage.live_bytes > MOBILE_DB as i64 {
-        return Err("database");
-    }
-    if usage.rows > 4096 {
-        return Err("rows");
-    }
-    if usage.torrents > 256 {
-        return Err("torrents");
-    }
-    if exporting && usage.blobs >= 512 {
-        return Err("entries");
-    }
-    if exporting && usage.largest_metainfo > 512 * 1024 {
-        return Err("metainfo");
+fn check_library(
+    usage: BackupUsage,
+    stage: LibraryStage,
+    limits: AndroidLimits,
+) -> Result<(), torrplay_store::StoreError> {
+    let replacement = stage == LibraryStage::Replacement;
+    let check = |reason, limit: u64, observed: i64| {
+        if observed > limit as i64 {
+            return Err(torrplay_store::StoreError::BackupCapacity {
+                reason,
+                limit,
+                observed: observed as u64,
+            });
+        }
+        Ok(())
+    };
+    check(
+        if replacement {
+            "replacementDatabase"
+        } else {
+            "database"
+        },
+        limits.database(),
+        usage.live_bytes,
+    )?;
+    check(
+        if replacement {
+            "replacementRows"
+        } else {
+            "rows"
+        },
+        4096 * limits.scale,
+        usage.rows,
+    )?;
+    check(
+        if replacement {
+            "torrents"
+        } else {
+            "currentTorrents"
+        },
+        limits.torrents(),
+        usage.torrents,
+    )?;
+    if stage != LibraryStage::Current {
+        // The archive also contains backup.json.
+        check("entries", limits.entries(), usage.blobs.saturating_add(1))?;
+        check("metainfo", limits.metainfo(), usage.largest_metainfo)?;
     }
     Ok(())
 }
 
 // Bound the directory before the ZIP reader builds its index. Mobile
 // exports need neither ZIP64 nor a self-extracting prefix.
-fn check_directory(file: &mut File) -> Result<(), Problem> {
+fn check_directory(file: &mut File, limits: AndroidLimits) -> Result<(), Problem> {
     use std::io::{Seek, SeekFrom};
     let len = file.metadata().map_err(|e| io_failed(&e))?.len();
-    if len > MOBILE_ZIP {
-        return Err(capacity("zip"));
+    if len > limits.zip() {
+        return Err(exceeded("zip", limits.zip(), len));
     }
     let mut tail = vec![0; len.min(65557) as usize];
     file.seek(SeekFrom::End(-(tail.len() as i64)))
@@ -390,11 +657,13 @@ fn check_directory(file: &mut File) -> Result<(), Problem> {
     }
     let short = |i| u16::from_le_bytes([end[i], end[i + 1]]);
     let long = |i| u32::from_le_bytes([end[i], end[i + 1], end[i + 2], end[i + 3]]) as u64;
-    if short(10) > 512 {
-        return Err(capacity("entries"));
+    if u64::from(short(10)) > limits.entries() {
+        return Err(exceeded("entries", limits.entries(), u64::from(short(10))));
+    }
+    if long(12) > limits.json() {
+        return Err(exceeded("directory", limits.json(), long(12)));
     }
     if short(8) != short(10)
-        || long(12) > 256 * 1024
         || long(16) + long(12) + end.len() as u64 != len
         || end.len() != 22 + usize::from(short(20))
         || (offset >= 20 && &tail[offset - 20..offset - 16] == b"PK\x06\x07")
@@ -426,9 +695,19 @@ impl<W: Write> Write for DocumentWriter<'_, W> {
 
 /// Writes the archive of the snapshot at `snapshot` to `file`, returning its
 /// length.
-fn write_archive(snapshot: &Path, file: File, written: &Written) -> Result<u64, Problem> {
-    if cfg!(target_os = "android") {
-        check_library(Snapshot::usage(snapshot).map_err(store_failed)?, true)?;
+fn write_archive(
+    snapshot: &Path,
+    file: File,
+    written: &Written,
+    policy: ArchivePolicy,
+) -> Result<u64, Problem> {
+    if let ArchivePolicy::Android(limits) = policy {
+        check_library(
+            Snapshot::usage(snapshot).map_err(store_failed)?,
+            LibraryStage::Snapshot,
+            limits,
+        )
+        .map_err(store_failed)?;
     }
     let (snapshot, contents) = Snapshot::for_export(snapshot).map_err(store_failed)?;
     let mut zip = ZipWriter::new(BufWriter::new(file));
@@ -445,8 +724,8 @@ fn write_archive(snapshot: &Path, file: File, written: &Written) -> Result<u64, 
         .compression_method(CompressionMethod::Stored)
         .large_file(false);
     zip.start_file(DOCUMENT, deflated).map_err(zip_failed)?;
-    let limit = if cfg!(target_os = "android") {
-        MOBILE_JSON
+    let limit = if let ArchivePolicy::Android(limits) = policy {
+        limits.json()
     } else {
         DOCUMENT_MAX_BYTES
     };
@@ -457,8 +736,8 @@ fn write_archive(snapshot: &Path, file: File, written: &Written) -> Result<u64, 
     };
     if let Err(error) = serde_json::to_writer(&mut sink, &document(&contents, written)) {
         if sink.total > limit {
-            return Err(if cfg!(target_os = "android") {
-                capacity("json")
+            return Err(if policy.mobile() {
+                exceeded("json", limit, sink.total)
             } else {
                 over_bound(DOCUMENT, limit)
             });
@@ -472,6 +751,11 @@ fn write_archive(snapshot: &Path, file: File, written: &Written) -> Result<u64, 
                    bytes: &[u8]|
      -> Result<(), Problem> {
         total += bytes.len() as u64;
+        if let ArchivePolicy::Android(limits) = policy
+            && total > limits.database()
+        {
+            return Err(exceeded("inflated", limits.database(), total));
+        }
         if total > BACKUP_MAX_BYTES {
             return Err(over_bound("entries", BACKUP_MAX_BYTES));
         }
@@ -758,45 +1042,88 @@ pub(crate) async fn set<E: Engine>(
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    if declared.is_some_and(|length| length > BACKUP_MAX_BYTES) {
-        return Err(too_large());
-    }
-    if let Some(length) = declared {
-        require_room(&app, length)?;
-    }
-    let upload = TemporaryFile::new(&app.data_directory())?;
-    let mobile = cfg!(target_os = "android");
-    let admission = if mobile {
-        check_library(
-            app.store().backup_usage().await.map_err(store_failed)?,
-            false,
-        )
-        .and_then(|()| require_room(&app, MOBILE_DB * 2 + MOBILE_ZIP))
+    let (admission, slot, mobile_zip) = if let Some(service) = app.mobile_services() {
+        let (memory, permit) = mobile_archive_slot(&app, service.clone()).await?;
+        let selected = AndroidLimits::select(memory, app.data_free_bytes());
+        // Reject declared oversize before staging. Other capacity refusals
+        // drain a bounded body so the sender can finish the request.
+        // No tier means a resource refusal up to the absolute picker ceiling.
+        // Keep the selected ceiling even when the current library fails admission.
+        let limit = selected
+            .as_ref()
+            .map_or(ANDROID_MAX_BACKUP_BYTES, |limits| limits.zip());
+        check_upload_size(declared.unwrap_or_default(), Some(limit))?;
+        let admission = match selected {
+            Ok(limits) => check_library(
+                app.store().backup_usage().await.map_err(store_failed)?,
+                LibraryStage::Current,
+                limits,
+            )
+            .map_err(store_failed)
+            .map(|()| ArchivePolicy::Android(limits)),
+            Err(error) => Err(error),
+        };
+        (admission, Some(permit), Some(limit))
     } else {
-        Ok(())
-    };
-    receive(body, &upload.path, app.body_timeout(), mobile, admission).await?;
-    let path = upload.path.clone();
-    let (restored, permit) = if mobile {
-        let permit = app.backup_lane().await;
-        app.require_engine()?;
-        let (restored, permit) = archive_work(permit, move || {
-            check_mobile_sources::<E>(read_archive(&path)?, inspection_budget(&request))
-        })
-        .await?;
-        (restored, Some(permit))
-    } else {
-        let parsed = blocking(move || read_archive(&path)).await??;
-        let mut inspections = Vec::with_capacity(parsed.torrents.len());
-        for source in sources(&parsed) {
-            inspections.push(match source {
-                Some(source) => Some(app.engine().inspect(&source).await),
-                None => None,
-            });
+        if let Some(length) = declared {
+            check_upload_size(length, None)?;
+            require_room(&app, length)?;
         }
-        (check_sources(parsed, inspections)?, None)
+        (Ok(ArchivePolicy::Standard), None, None)
+    };
+    let upload = TemporaryFile::new(&app.data_directory())?;
+    let staging = receive(
+        body,
+        &upload.path,
+        app.body_timeout(),
+        mobile_zip,
+        admission,
+    );
+    let policy = if mobile_zip.is_some() {
+        tokio::time::timeout(MOBILE_TRANSFER_MAX, staging)
+            .await
+            .map_err(|_| {
+                Problem::new(
+                    ProblemType::RequestTimeout,
+                    "The backup upload exceeded five minutes.",
+                )
+                .with_header(header::CONNECTION, HeaderValue::from_static("close"))
+            })??
+    } else {
+        staging.await?
     };
     let path = upload.path.clone();
+    let (mut restored, permit) =
+        if let (Some(permit), ArchivePolicy::Android(limits)) = (slot, policy) {
+            require_active_archive_owner()?;
+            app.require_engine()?;
+            let inspecting = app.clone();
+            let (restored, permit) = archive_work(permit, move || {
+                inspect_mobile_archive(&inspecting, &path, limits)
+            })
+            .await?;
+            (
+                restored,
+                Some(RestoreAdmission {
+                    limits,
+                    _permit: permit,
+                }),
+            )
+        } else {
+            let parsed = blocking(move || read_archive(&path, ArchivePolicy::Standard)).await??;
+            let mut inspections = Vec::with_capacity(parsed.torrents.len());
+            for source in sources(&parsed) {
+                inspections.push(match source {
+                    Some(source) => Some(app.engine().inspect(&source).await),
+                    None => None,
+                });
+            }
+            (check_sources(parsed, inspections)?, None)
+        };
+    let path = upload.path.clone();
+    if policy.mobile() && restored.explicit.dlna_enabled == Some(true) {
+        restored.explicit.dlna_enabled = Some(false);
+    }
     app.restore_backup(restored, images(path, Some(upload)), permit)
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -826,11 +1153,28 @@ fn images(path: PathBuf, upload: Option<TemporaryFile>) -> ImageReader {
     })
 }
 
-fn too_large() -> Problem {
-    Problem::new(
+fn check_upload_size(length: u64, mobile: Option<u64>) -> Result<(), Problem> {
+    let limit = mobile.unwrap_or(BACKUP_MAX_BYTES);
+    if length <= limit {
+        return Ok(());
+    }
+    let problem = Problem::new(
         ProblemType::ContentTooLarge,
-        format!("The request body exceeds {BACKUP_MAX_BYTES} bytes."),
-    )
+        format!("The request body exceeds {limit} bytes."),
+    );
+    Err(if mobile.is_some() {
+        problem
+            .with_header(
+                header::HeaderName::from_static("torrplay-backup-limit-bytes"),
+                HeaderValue::from(limit),
+            )
+            .with_header(
+                header::HeaderName::from_static("x-torrplay-capacity"),
+                capacity_header("zip", limit, length),
+            )
+    } else {
+        problem
+    })
 }
 
 /// Writes the body to `path` as it arrives, refusing one that grows past
@@ -839,15 +1183,23 @@ async fn receive(
     body: Body,
     path: &Path,
     timeout: Duration,
-    mobile: bool,
-    admission: Result<(), Problem>,
-) -> Result<(), Problem> {
+    mobile_zip: Option<u64>,
+    admission: Result<ArchivePolicy, Problem>,
+) -> Result<ArchivePolicy, Problem> {
     // Android reads the response only after closing its chunked request.
-    // Drain a rejected upload within the same size and time limits so a
-    // broken pipe cannot mask the server's capacity reason.
+    // Stop staging at the selected ceiling. Drain up to the absolute picker
+    // ceiling within the upload timeout so the client can read the refusal.
+    let mobile = mobile_zip.is_some();
+    let ceiling = mobile_zip.unwrap_or(BACKUP_MAX_BYTES);
+    let drain_limit = if mobile {
+        ANDROID_MAX_BACKUP_BYTES
+    } else {
+        ceiling
+    };
     let mut output = match admission {
-        Ok(()) => tokio::fs::File::create_new(path)
+        Ok(policy) => tokio::fs::File::create_new(path)
             .await
+            .map(|file| (file, policy))
             .map_err(|error| io_failed(&error)),
         Err(error) => Err(error),
     };
@@ -878,13 +1230,13 @@ async fn receive(
         };
         if let Ok(data) = frame.into_data() {
             received += data.len() as u64;
-            if received > BACKUP_MAX_BYTES {
-                return Err(too_large());
+            if received > drain_limit {
+                check_upload_size(received, mobile_zip)?;
             }
-            if mobile && received > MOBILE_ZIP {
-                return Err(capacity("zip"));
+            if received > ceiling {
+                continue;
             }
-            if let Ok(file) = &mut output
+            if let Ok((file, _)) = &mut output
                 && let Err(error) = file.write_all(&data).await
             {
                 if !mobile {
@@ -894,7 +1246,10 @@ async fn receive(
             }
         }
     }
-    finish_upload(output?).await
+    check_upload_size(received, mobile_zip)?;
+    let (file, policy) = output?;
+    finish_upload(file).await?;
+    Ok(policy)
 }
 
 async fn finish_upload(mut output: tokio::fs::File) -> Result<(), Problem> {
@@ -985,6 +1340,7 @@ fn entry(
     archive: &mut ZipArchive<File>,
     name: &str,
     bound: u64,
+    policy: ArchivePolicy,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut file = match archive.by_name(name) {
         Ok(file) => file,
@@ -998,18 +1354,13 @@ fn entry(
         return Err(format!("Its entry {name} inflates past {bound} bytes."));
     }
     let declared = file.size();
-    let bound = if cfg!(target_os = "android") {
-        declared
-    } else {
-        bound
-    };
+    let bound = if policy.mobile() { declared } else { bound };
     let mut bytes = Vec::new();
     file.by_ref()
         .take(bound + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Its entry {name} cannot be read: {error}."))?;
-    if bytes.len() as u64 > bound || (cfg!(target_os = "android") && bytes.len() as u64 != declared)
-    {
+    if bytes.len() as u64 > bound || (policy.mobile() && bytes.len() as u64 != declared) {
         return Err(format!("Its entry {name} inflates past {bound} bytes."));
     }
     Ok(Some(bytes))
@@ -1017,10 +1368,10 @@ fn entry(
 
 /// Reads and checks the archive at `path`: its entries, `backup.json`, and
 /// every rule a restore holds it to that needs no engine.
-fn read_archive(path: &Path) -> Result<Parsed, Problem> {
+fn read_archive(path: &Path, policy: ArchivePolicy) -> Result<Parsed, Problem> {
     let mut file = File::open(path).map_err(|error| io_failed(&error))?;
-    if cfg!(target_os = "android") {
-        check_directory(&mut file)?;
+    if let ArchivePolicy::Android(limits) = policy {
+        check_directory(&mut file, limits)?;
     }
     let mut archive =
         ZipArchive::new(file).map_err(|_| invalid_archive("The backup is not a zip archive."))?;
@@ -1034,18 +1385,18 @@ fn read_archive(path: &Path) -> Result<Parsed, Problem> {
             return Err(invalid_archive(format!("Its entry {name} is encrypted.")));
         }
         total = total.saturating_add(file.size());
-        if cfg!(target_os = "android") {
-            if total > MOBILE_DB {
-                return Err(capacity("inflated"));
+        if let ArchivePolicy::Android(limits) = policy {
+            if total > limits.database() {
+                return Err(exceeded("inflated", limits.database(), total));
             }
             if name.len() > 256 {
                 return Err(capacity("filename"));
             }
-            if name == DOCUMENT && file.size() > MOBILE_JSON {
-                return Err(capacity("json"));
+            if name == DOCUMENT && file.size() > limits.json() {
+                return Err(exceeded("json", limits.json(), file.size()));
             }
-            if name.starts_with("metainfo/") && file.size() > 512 * 1024 {
-                return Err(capacity("metainfo"));
+            if name.starts_with("metainfo/") && file.size() > limits.metainfo() {
+                return Err(exceeded("metainfo", limits.metainfo(), file.size()));
             }
         }
         if !file.is_dir() {
@@ -1061,23 +1412,16 @@ fn read_archive(path: &Path) -> Result<Parsed, Problem> {
             "Its entries inflate past {BACKUP_MAX_BYTES} bytes."
         )));
     }
-    let document = entry(&mut archive, DOCUMENT, DOCUMENT_MAX_BYTES)
+    let document = entry(&mut archive, DOCUMENT, DOCUMENT_MAX_BYTES, policy)
         .map_err(invalid_archive)?
         .ok_or_else(|| invalid_archive("The archive holds no backup.json."))?;
-    let (backup, mut errors) = if cfg!(target_os = "android") {
-        mobile_document(&document)?
+    let (backup, mut errors) = if let ArchivePolicy::Android(limits) = policy {
+        mobile_document(&document, limits)?
     } else {
         let value: Value = serde_json::from_slice(&document)
             .map_err(|error| invalid_archive(format!("Its backup.json is not JSON: {error}.")))?;
 
-        if let Some(version) = value.get("format_version").and_then(Value::as_i64)
-            && version > i64::from(FORMAT_VERSION)
-        {
-            return Err(Problem::invalid_body(vec![InvalidValue::pointer(
-                "/format_version",
-                format!("Is a later format than {FORMAT_VERSION}, which this release reads."),
-            )]));
-        }
+        check_version(value.get("format_version").and_then(Value::as_i64))?;
         let backup: api::Backup = api::Backup::deserialize(&value).map_err(|error| {
             invalid_archive(format!("Its backup.json is not a Backup: {error}."))
         })?;
@@ -1096,6 +1440,7 @@ fn read_archive(path: &Path) -> Result<Parsed, Problem> {
         ));
     }
     let mut parsed = Checker {
+        policy,
         errors,
         names: &names,
         archive: &mut archive,
@@ -1127,7 +1472,7 @@ fn read_archive(path: &Path) -> Result<Parsed, Problem> {
 
 // Count structural bytes without allocating a JSON tree. The parser still
 // validates strings and escapes after this admission check.
-fn within_structure_limit(bytes: &[u8]) -> bool {
+fn within_structure_limit(limits: AndroidLimits, bytes: &[u8]) -> bool {
     let mut string = false;
     let mut tokens = 0;
     let mut input = bytes.iter().copied();
@@ -1139,7 +1484,7 @@ fn within_structure_limit(bytes: &[u8]) -> bool {
             b'"' => string = !string,
             b',' | b'{' | b'[' if !string => {
                 tokens += 1;
-                if tokens > 16384 {
+                if tokens > 16384 * limits.scale {
                     return false;
                 }
             }
@@ -1149,9 +1494,22 @@ fn within_structure_limit(bytes: &[u8]) -> bool {
     true
 }
 
+fn check_version(version: Option<i64>) -> Result<(), Problem> {
+    if version.is_some_and(|v| v > i64::from(FORMAT_VERSION)) {
+        return Err(Problem::invalid_body(vec![InvalidValue::pointer(
+            "/format_version",
+            format!("Is a later format than {FORMAT_VERSION}, which this release reads."),
+        )]));
+    }
+    Ok(())
+}
+
 // Borrow the arrays from the bounded document. Check members one record
 // at a time so the typed archive never coexists with two full JSON trees.
-fn mobile_document(bytes: &[u8]) -> Result<(api::Backup, Vec<InvalidValue>), Problem> {
+fn mobile_document(
+    bytes: &[u8],
+    limits: AndroidLimits,
+) -> Result<(api::Backup, Vec<InvalidValue>), Problem> {
     use serde_json::value::RawValue;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1168,11 +1526,16 @@ fn mobile_document(bytes: &[u8]) -> Result<(api::Backup, Vec<InvalidValue>), Pro
     }
     fn record<T: serde::de::DeserializeOwned + serde::Serialize>(
         raw: &RawValue,
+        limits: AndroidLimits,
         mut at: String,
         errors: &mut Vec<InvalidValue>,
     ) -> Result<T, Problem> {
-        if raw.get().len() > 128 * 1024 {
-            return Err(capacity("record"));
+        if raw.get().len() > 128 * 1024 * limits.scale as usize {
+            return Err(exceeded(
+                "record",
+                128 * 1024 * limits.scale,
+                raw.get().len() as u64,
+            ));
         }
         let given: Value = serde_json::from_str(raw.get())
             .map_err(|_| invalid_archive("Invalid backup record."))?;
@@ -1183,16 +1546,52 @@ fn mobile_document(bytes: &[u8]) -> Result<(api::Backup, Vec<InvalidValue>), Pro
         Ok(typed)
     }
     // Bound the number of structural tokens before allocating vectors.
-    if !within_structure_limit(bytes) {
+    if !within_structure_limit(limits, bytes) {
         return Err(capacity("complexity"));
     }
-    let input: Input =
-        serde_json::from_slice(bytes).map_err(|_| invalid_archive("Invalid backup.json."))?;
-    if input.format_version > FORMAT_VERSION {
-        return Err(invalid_archive("Unsupported backup format."));
-    }
-    if input.torrents.len() > 256 {
-        return Err(capacity("torrents"));
+    let input: Input = match serde_json::from_slice(bytes) {
+        Ok(input) => input,
+        Err(_) => {
+            // Diagnose a rejected envelope without materializing its records.
+            let invalid = || invalid_archive("Invalid backup.json.");
+            let fields: std::collections::BTreeMap<String, &RawValue> =
+                serde_json::from_slice(bytes).map_err(|_| invalid())?;
+            check_version(
+                fields
+                    .get("format_version")
+                    .and_then(|v| serde_json::from_str(v.get()).ok()),
+            )?;
+            let mut errors = Vec::new();
+            for (key, value) in fields {
+                if !matches!(
+                    key.as_str(),
+                    "format_version"
+                        | "created_at"
+                        | "application_version"
+                        | "settings"
+                        | "profiles"
+                        | "torrents"
+                ) {
+                    errors.push(unknown_member(
+                        format!("/{}", escape_pointer(&key)),
+                        value.get() == "null",
+                    ));
+                }
+            }
+            return Err(if errors.is_empty() {
+                invalid()
+            } else {
+                Problem::invalid_body(errors)
+            });
+        }
+    };
+    check_version(Some(input.format_version.into()))?;
+    if input.torrents.len() > limits.torrents() as usize {
+        return Err(exceeded(
+            "torrents",
+            limits.torrents(),
+            input.torrents.len() as u64,
+        ));
     }
     if input.profiles.len() > PROFILE_LIMIT + 1 {
         return Err(capacity("profiles"));
@@ -1202,21 +1601,36 @@ fn mobile_document(bytes: &[u8]) -> Result<(api::Backup, Vec<InvalidValue>), Pro
         format_version: input.format_version,
         application_version: input.application_version,
         created_at: input.created_at,
-        settings: record(input.settings, "/settings".into(), &mut errors)?,
+        settings: record(input.settings, limits, "/settings".into(), &mut errors)?,
         profiles: input
             .profiles
             .into_iter()
             .enumerate()
-            .map(|(i, r)| record(r, format!("/profiles/{i}"), &mut errors))
+            .map(|(i, r)| record(r, limits, format!("/profiles/{i}"), &mut errors))
             .collect::<Result<_, _>>()?,
         torrents: input
             .torrents
             .into_iter()
             .enumerate()
-            .map(|(i, r)| record(r, format!("/torrents/{i}"), &mut errors))
+            .map(|(i, r)| record(r, limits, format!("/torrents/{i}"), &mut errors))
             .collect::<Result<_, _>>()?,
     };
     Ok((backup, errors))
+}
+
+fn escape_pointer(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
+}
+
+fn unknown_member(pointer: String, null: bool) -> InvalidValue {
+    InvalidValue::pointer(
+        pointer,
+        if null {
+            "Must not be null."
+        } else {
+            "Is not a member a backup has."
+        },
+    )
 }
 
 /// Adds a pointer for each member of `given` that the typed document left
@@ -1227,17 +1641,10 @@ fn unknown_members(given: &Value, typed: &Value, at: &mut String, errors: &mut V
             for (name, value) in given {
                 let length = at.len();
                 at.push('/');
-                at.push_str(&name.replace('~', "~0").replace('/', "~1"));
+                at.push_str(&escape_pointer(name));
                 match typed.get(name) {
                     Some(typed) => unknown_members(value, typed, at, errors),
-                    None => errors.push(InvalidValue::pointer(
-                        at.clone(),
-                        if value.is_null() {
-                            "Must not be null."
-                        } else {
-                            "Is not a member a backup has."
-                        },
-                    )),
+                    None => errors.push(unknown_member(at.clone(), value.is_null())),
                 }
                 at.truncate(length);
             }
@@ -1257,6 +1664,7 @@ fn unknown_members(given: &Value, typed: &Value, at: &mut String, errors: &mut V
 
 /// Checks a typed document against the rules that need no engine.
 struct Checker<'a> {
+    policy: ArchivePolicy,
     errors: Vec<InvalidValue>,
     names: &'a HashSet<String>,
     archive: &'a mut ZipArchive<File>,
@@ -1306,10 +1714,15 @@ impl Checker<'_> {
         let (mut people, mut devices) = (0, 0);
         for (index, profile) in backup.profiles.into_iter().enumerate() {
             let pointer = format!("/profiles/{index}");
+            // As with torrents, charge an avatar once even if its first
+            // declaration fails validation after reading the image.
+            if let Some(id) = ProfileId::from_stored(&profile.id)
+                && !profile_ids.insert(id)
+            {
+                self.fail(format!("{pointer}/id"), "Repeats an earlier profile's ID.");
+                continue;
+            }
             if let Some(found) = self.profile(&pointer, profile, &ids, &mut parsed) {
-                if !profile_ids.insert(found.id.clone()) {
-                    self.fail(format!("{pointer}/id"), "Repeats an earlier profile's ID.");
-                }
                 if !names.insert(found.name.clone()) {
                     self.fail(
                         format!("{pointer}/name"),
@@ -1428,7 +1841,7 @@ impl Checker<'_> {
             self.fail(pointer, format!("Names {name}, which the archive lacks."));
             return None;
         }
-        match entry(self.archive, name, bound) {
+        match entry(self.archive, name, bound, self.policy) {
             Ok(Some(bytes)) => Some(bytes),
             Ok(None) => {
                 self.fail(pointer, format!("Names {name}, which the archive lacks."));
@@ -1803,6 +2216,20 @@ fn sources(parsed: &Parsed) -> impl Iterator<Item = Option<Source>> + '_ {
         })
 }
 
+fn inspect_mobile_archive<E: Engine>(
+    app: &App<E>,
+    path: &Path,
+    limits: AndroidLimits,
+) -> Result<Restored, Problem> {
+    limits.recheck_memory(app)?;
+    read_mobile_archive::<E>(path, limits)
+}
+
+fn read_mobile_archive<E: Engine>(path: &Path, limits: AndroidLimits) -> Result<Restored, Problem> {
+    let parsed = read_archive(path, ArchivePolicy::Android(limits))?;
+    check_mobile_sources::<E>(parsed, limits.inspection_mib())
+}
+
 fn check_mobile_sources<E: Engine>(parsed: Parsed, budget_mib: usize) -> Result<Restored, Problem> {
     let mut remaining = budget_mib << 20;
     let mut inspections = Vec::with_capacity(parsed.torrents.len());
@@ -1997,14 +2424,13 @@ pub async fn create_backup(
     out: File,
     now: SystemTime,
 ) -> Result<BackupCounts, BackupError> {
-    let snapshot = TemporaryFile::new(&data_directory(store)?)?;
-    store.snapshot(&snapshot.path).await.map_err(store_failed)?;
+    let (snapshot, ()) = take_snapshot(store, ()).await?;
     let written = Written {
         application_version: env!("CARGO_PKG_VERSION"),
         created_at: now,
     };
     Ok(blocking(move || {
-        write_archive(&snapshot.path, out, &written)?;
+        write_archive(&snapshot.path, out, &written, ArchivePolicy::Standard)?;
         let (_, contents) = Snapshot::open(&snapshot.path).map_err(store_failed)?;
         Ok::<_, Problem>(BackupCounts {
             torrents: contents.torrents.len(),
@@ -2026,7 +2452,7 @@ pub async fn restore_backup(
     inspect: impl Fn(&Source) -> Result<Inspection, EngineError>,
 ) -> Result<BackupCounts, BackupError> {
     let path = archive.to_owned();
-    let parsed = blocking(move || read_archive(&path)).await??;
+    let parsed = blocking(move || read_archive(&path, ArchivePolicy::Standard)).await??;
     let inspections = sources(&parsed)
         .map(|source| source.as_ref().map(&inspect))
         .collect();
@@ -2062,6 +2488,495 @@ fn data_directory(store: &Store) -> Result<PathBuf, Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sqlite_space_failures_after_backup_admission_report_insufficient_storage() {
+        use rusqlite::ffi;
+        let problem =
+            |code| store_failed(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None).into());
+        assert_eq!(
+            problem(ffi::SQLITE_FULL).problem_type(),
+            ProblemType::InsufficientStorage
+        );
+        assert_eq!(
+            problem(ffi::SQLITE_CORRUPT).problem_type(),
+            ProblemType::InternalError
+        );
+    }
+
+    #[test]
+    fn duplicate_profiles_are_rejected_before_reading_their_avatar_again() {
+        let person = ProfileId::from_random_bytes([1; 16]);
+        let device = ProfileId::from_random_bytes([2; 16]);
+        let profile = |id: &ProfileId, kind, size: Option<i64>| api::BackupProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            kind,
+            created_at: time(SystemTime::UNIX_EPOCH),
+            avatar: size.map(|size_bytes| api::BackupProfileAvatar {
+                media_type: api::ImageMediaType::ImageGif,
+                size_bytes,
+                updated_at: time(SystemTime::UNIX_EPOCH),
+            }),
+            dismissals: vec![],
+            progress: vec![],
+            temporary_progress: vec![],
+            title_progress: vec![],
+        };
+        let backup = api::Backup {
+            application_version: "1".into(),
+            format_version: FORMAT_VERSION,
+            created_at: time(SystemTime::UNIX_EPOCH),
+            profiles: vec![
+                profile(&device, api::ProfileKind::Device, None),
+                profile(&person, api::ProfileKind::Person, Some(6)),
+                profile(&person, api::ProfileKind::Person, Some(7)),
+            ],
+            settings: settings(&Explicit::default()),
+            torrents: vec![],
+        };
+        let archive = tempfile::NamedTempFile::new().unwrap();
+        let mut zip = ZipWriter::new(archive.reopen().unwrap());
+        zip.start_file(DOCUMENT, SimpleFileOptions::default())
+            .unwrap();
+        serde_json::to_writer(&mut zip, &backup).unwrap();
+        zip.start_file(avatar_entry(&person), SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"GIF89a").unwrap();
+        zip.finish().unwrap();
+        let error = read_archive(archive.path(), ArchivePolicy::Android(AndroidLimits::BASE))
+            .err()
+            .unwrap();
+        assert_eq!(error.pointers(), ["/profiles/2/id"]);
+    }
+
+    #[test]
+    fn mobile_envelope_errors_name_the_offending_members() {
+        for (bytes, pointer) in [
+            (
+                r#"{"format_version":2147483648,"future":true}"#,
+                "/format_version",
+            ),
+            (r#"{"format_version":1,"extra/~":true}"#, "/extra~1~0"),
+        ] {
+            let error = mobile_document(bytes.as_bytes(), AndroidLimits::BASE).unwrap_err();
+            assert_eq!(error.pointers(), [pointer]);
+        }
+    }
+
+    #[derive(Default)]
+    struct Device {
+        tier: std::sync::atomic::AtomicUsize,
+    }
+    impl crate::MobileServices for Device {
+        fn backup_headroom_mib(&self) -> Option<usize> {
+            Some(self.tier.load(std::sync::atomic::Ordering::Relaxed) * 4)
+        }
+        fn multicast(&self, _: bool) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_delivery_releases_an_unpolled_download_even_after_progress() {
+        let lane = Arc::new(tokio::sync::Mutex::new(()));
+        let stream = futures_util::stream::repeat(bytes::Bytes::from_static(b"data")).map(Ok);
+        let mut body = mobile_download(stream, lane.clone().lock_owned().await);
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(body.frame().await.unwrap().is_ok());
+            assert!(lane.try_lock().is_err());
+        }
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let _new = tokio::time::timeout(Duration::from_secs(1), lane.lock())
+            .await
+            .unwrap();
+        assert!(body.frame().await.unwrap().is_err());
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_delivery_wakes_a_reader_waiting_for_a_chunk() {
+        let lane = Arc::new(tokio::sync::Mutex::new(()));
+        let mut body = mobile_download(
+            futures_util::stream::pending(),
+            lane.clone().lock_owned().await,
+        );
+        let frame =
+            tokio::time::timeout(MOBILE_TRANSFER_MAX + Duration::from_secs(1), body.frame())
+                .await
+                .unwrap();
+        assert!(frame.unwrap().is_err());
+        assert!(lane.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn slow_mobile_uploads_release_the_slot_before_validation_even_when_draining() {
+        use std::sync::atomic::Ordering;
+        use torrplay_core::fake::FakeEngine;
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let device = Arc::new(Device::default());
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::new()), store)
+                .with_platform(crate::Platform::Android(device.clone()))
+                .with_body_timeout(Duration::from_secs(30)),
+        );
+        app.restore(vec![]).await.unwrap();
+        app.set_data_free_bytes(Some(Arc::new(|| 1 << 30)));
+        let versions = app.restore_versions();
+        for tier in [16, 0] {
+            device.tier.store(tier, Ordering::Relaxed);
+            let chunks = futures_util::stream::iter(0..20).then(|_| async {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                Ok::<_, io::Error>(bytes::Bytes::from_static(b"x"))
+            });
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ZIP));
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
+            let response = set(State(app.clone()), headers, Body::from_stream(chunks))
+                .await
+                .into_response();
+            let elapsed = started.elapsed();
+            tokio::time::resume();
+            assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+            assert_eq!(response.headers()[header::CONNECTION], "close");
+            assert!(
+                elapsed >= MOBILE_TRANSFER_MAX
+                    && elapsed < MOBILE_TRANSFER_MAX + Duration::from_secs(20),
+                "{elapsed:?}"
+            );
+            assert_eq!(app.restore_versions(), versions);
+            assert!(delete_temporary_files(directory.path()).unwrap().is_empty());
+            let _available = tokio::time::timeout(Duration::from_secs(1), app.backup_lane())
+                .await
+                .unwrap();
+        }
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn canceled_export_keeps_its_slot_and_cleans_up_a_queued_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let paused = store.pause_next_write();
+        let mut write = std::pin::pin!(store.record_clean_shutdown());
+        assert!(futures_util::poll!(&mut write).is_pending());
+        let resume = paused.await.unwrap();
+        let slot = Arc::new(tokio::sync::Mutex::new(()));
+        {
+            let mut snapshot =
+                std::pin::pin!(take_snapshot(&store, slot.clone().lock_owned().await));
+            assert!(futures_util::poll!(&mut snapshot).is_pending());
+            // The caller leaves before the worker can create the file.
+        }
+        assert!(slot.try_lock().is_err());
+        resume.send(()).unwrap();
+        write.await.unwrap();
+        // The store processes this read after the snapshot command.
+        store.backup_usage().await.unwrap();
+        assert!(slot.try_lock().is_ok());
+        assert!(delete_temporary_files(directory.path()).unwrap().is_empty());
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mobile_memory_lookup_leaves_the_runtime_free_and_holds_the_slot_on_disconnect() {
+        use std::sync::Mutex;
+        use tokio::sync::oneshot;
+        use torrplay_core::fake::FakeEngine;
+
+        struct DeviceLookup {
+            entered: oneshot::Sender<std::thread::ThreadId>,
+            release: oneshot::Receiver<()>,
+        }
+        struct StalledDevice(Mutex<Option<DeviceLookup>>);
+
+        impl crate::MobileServices for StalledDevice {
+            fn backup_headroom_mib(&self) -> Option<usize> {
+                let lookup = self.0.lock().unwrap().take().unwrap();
+                lookup.entered.send(std::thread::current().id()).unwrap();
+                lookup.release.blocking_recv().unwrap();
+                Some(64)
+            }
+
+            fn multicast(&self, _: bool) -> bool {
+                false
+            }
+        }
+
+        for method in [Method::GET, Method::PUT] {
+            let directory = tempfile::tempdir().unwrap();
+            let (store, _) = Store::open(directory.path()).unwrap();
+            let (entered, started) = oneshot::channel();
+            let (resume, release) = oneshot::channel();
+            let lookup = DeviceLookup { entered, release };
+            let device = Arc::new(StalledDevice(Mutex::new(Some(lookup))));
+            let app = Arc::new(
+                App::new(Arc::new(FakeEngine::new()), store)
+                    .with_platform(crate::Platform::Android(device)),
+            );
+            app.restore(vec![]).await.unwrap();
+            let state = State(app.clone());
+            let handler = tokio::spawn(async move {
+                if method == Method::GET {
+                    get(state, method, HeaderMap::new()).await
+                } else {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ZIP));
+                    set(state, headers, Body::empty()).await
+                }
+            });
+            assert_ne!(started.await.unwrap(), std::thread::current().id());
+            handler.abort();
+            assert!(handler.await.unwrap_err().is_cancelled());
+            let mut retry = std::pin::pin!(app.backup_lane());
+            assert!(futures_util::poll!(&mut retry).is_pending());
+            resume.send(()).unwrap();
+            drop(
+                tokio::time::timeout(Duration::from_secs(2), retry)
+                    .await
+                    .unwrap(),
+            );
+            app.close_store().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_archive_waiter_releases_the_slot_without_reading_the_body() {
+        use torrplay_core::{engine::TransferOwner, fake::FakeEngine};
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::new()), store)
+                .with_platform(crate::Platform::Android(Arc::new(Device::default()))),
+        );
+        app.restore(vec![]).await.unwrap();
+        let slot = app.backup_lane().await;
+        let owner = TransferOwner::default();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ZIP));
+        let body = Body::from_stream(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<axum::body::Bytes, io::Error>>> {
+                panic!("retired upload polled the body")
+            },
+        ));
+        let mut attempt = std::pin::pin!(owner.scope(set(State(app.clone()), headers, body)));
+        assert!(futures_util::poll!(&mut attempt).is_pending());
+        owner.retire();
+        drop(slot);
+        assert_eq!(
+            attempt.await.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(
+            tokio::time::timeout(Duration::from_secs(1), app.backup_lane())
+                .await
+                .unwrap(),
+        );
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mobile_archive_rechecks_memory_after_staging_before_inspection() {
+        use std::sync::atomic::Ordering;
+        use torrplay_core::fake::FakeEngine;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let device = Arc::new(Device::default());
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::new()), store)
+                .with_platform(crate::Platform::Android(device.clone())),
+        );
+        app.restore(vec![]).await.unwrap();
+        let export = || get(State(app.clone()), Method::GET, HeaderMap::new());
+        let assert_refused = |response: Response| {
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(response.headers()["x-torrplay-capacity"], "memory");
+            assert!(delete_temporary_files(directory.path()).unwrap().is_empty());
+        };
+        // Memory pressure begins between admission and snapshot creation.
+        device.tier.store(128, Ordering::Relaxed);
+        let pressure = device.clone();
+        app.set_data_free_bytes(Some(Arc::new(move || {
+            pressure.tier.store(16, Ordering::Relaxed);
+            1 << 30
+        })));
+        assert_refused(export().await.into_response());
+
+        app.set_data_free_bytes(Some(Arc::new(|| 1 << 30)));
+        let response = export().await.unwrap();
+        let archive = axum::body::to_bytes(response.into_body(), MOBILE_ZIP as usize)
+            .await
+            .unwrap();
+        let versions = app.restore_versions();
+        for remaining in [16, 0] {
+            device.tier.store(128, Ordering::Relaxed);
+            let pressure = device.clone();
+            let bytes = archive.clone();
+            let body = Body::from_stream(futures_util::stream::once(async move {
+                pressure.tier.store(remaining, Ordering::Relaxed);
+                Ok::<_, io::Error>(bytes)
+            }));
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ZIP));
+            assert_refused(set(State(app.clone()), headers, body).await.into_response());
+            assert_eq!(app.restore_versions(), versions);
+        }
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mobile_archive_policy_is_shared_and_resets_discovery_on_remote_restore() {
+        use axum::{extract::ConnectInfo, http::Request};
+        use torrplay_core::fake::FakeEngine;
+        use tower::ServiceExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, mut contents) = Store::open(directory.path()).unwrap();
+        contents.settings.explicit.dlna_enabled = Some(true);
+        store.set_settings(contents.settings.clone()).await.unwrap();
+        let device = Arc::new(Device::default());
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::new()), store)
+                .with_platform(crate::Platform::Android(device.clone()))
+                .with_settings(contents.settings)
+                .with_body_timeout(Duration::from_millis(100)),
+        );
+        app.restore(vec![]).await.unwrap();
+        let address = "192.168.1.7:8642".parse::<std::net::SocketAddr>().unwrap();
+        let private = crate::private_router(app.clone());
+        let lan = crate::lan_router(
+            app.clone(),
+            crate::LanBinding {
+                address,
+                hosts: Default::default(),
+                owner: Default::default(),
+            },
+        );
+        let request = |method: Method| {
+            Request::builder()
+                .method(method)
+                .uri("/api/v1/backup")
+                .extension(ConnectInfo(address))
+                .header("host", address.to_string())
+                .header("content-type", ZIP)
+                .header("x-torrplay-inspection-mib", "128")
+        };
+        for (router, private_reason) in [(&lan, false), (&private, true)] {
+            for method in [Method::GET, Method::PUT] {
+                let denied = router
+                    .clone()
+                    .oneshot(request(method).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(denied.status(), 500);
+                assert_eq!(
+                    denied.headers().contains_key("x-torrplay-capacity"),
+                    private_reason
+                );
+                let body = axum::body::to_bytes(denied.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    problem["type"],
+                    "tag:skunkie.github.io,2026:torrplay/problems/backup-capacity-exceeded"
+                );
+                assert!(!problem.to_string().contains("memory"));
+            }
+        }
+        for (tier, free, size_mib, status, limit) in [
+            (0, 1 << 30, 96, 500, None),
+            (0, 1 << 30, 97, 413, Some("100663296")),
+            (16, 0, 13, 507, None),
+            (16, 0, 96, 507, None),
+            (16, 0, 97, 413, Some("100663296")),
+            (16, 1 << 30, 13, 413, Some("12582912")),
+        ] {
+            device
+                .tier
+                .store(tier, std::sync::atomic::Ordering::Relaxed);
+            app.set_data_free_bytes(Some(Arc::new(move || free)));
+            for declared in [true, false] {
+                let mut upload = request(Method::PUT);
+                if declared {
+                    upload = upload.header("content-length", size_mib << 20);
+                }
+                let chunk = bytes::Bytes::from(vec![0; 1 << 20]);
+                let chunks = futures_util::stream::iter(
+                    (0..size_mib).map(move |_| Ok::<_, io::Error>(chunk.clone())),
+                );
+                let response = lan
+                    .clone()
+                    .oneshot(upload.body(Body::from_stream(chunks)).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("torrplay-backup-limit-bytes")
+                        .map(HeaderValue::as_bytes),
+                    limit.map(str::as_bytes)
+                );
+                assert!(!response.headers().contains_key("x-torrplay-capacity"));
+            }
+        }
+        assert!(delete_temporary_files(directory.path()).unwrap().is_empty());
+        assert!(app.settings().explicit.effective().dlna_enabled);
+        let response = private
+            .oneshot(request(Method::GET).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let blocked = lan
+            .clone()
+            .oneshot(request(Method::PUT).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), 503);
+        let archive = axum::body::to_bytes(response.into_body(), MOBILE_ZIP as usize)
+            .await
+            .unwrap();
+        // Change just the envelope of a real device export. A rejected
+        // upload must leave the lane available for the original archive.
+        let mut export = ZipArchive::new(io::Cursor::new(&archive)).unwrap();
+        let original: Value = serde_json::from_reader(export.by_name(DOCUMENT).unwrap()).unwrap();
+        for (name, value) in [("format_version", 2), ("extra", 1)] {
+            let mut modified = original.clone();
+            modified[name] = value.into();
+            let mut zip = ZipWriter::new(io::Cursor::new(Vec::new()));
+            zip.start_file(DOCUMENT, SimpleFileOptions::default())
+                .unwrap();
+            serde_json::to_writer(&mut zip, &modified).unwrap();
+            let body = Body::from(zip.finish().unwrap().into_inner());
+            let rejected = lan
+                .clone()
+                .oneshot(request(Method::PUT).body(body).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), 422);
+            let body = axum::body::to_bytes(rejected.into_body(), 4096)
+                .await
+                .unwrap();
+            let problem: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(problem["errors"][0]["pointer"], format!("/{name}"));
+        }
+        drop(export);
+        let restored = lan
+            .oneshot(request(Method::PUT).body(Body::from(archive)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(restored.status(), 204);
+        app.settle_lifecycle().await;
+        assert!(!app.settings().explicit.effective().dlna_enabled);
+        app.close_store().await.unwrap();
+        let (store, contents) = Store::open(directory.path()).unwrap();
+        assert_eq!(contents.settings.explicit.dlna_enabled, Some(false));
+        store.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn disconnected_archive_keeps_admission_until_worker_exits() {
@@ -2113,15 +3028,42 @@ mod tests {
             dismissals: vec![],
         };
         let archive = directory.path().join("no-images");
-        assert!(check_replacement(&snapshot, &archive, library(15), (256, 2)).is_ok());
-        let error = check_replacement(&snapshot, &archive, library(16), (256, 2)).unwrap_err();
-        assert_eq!(
-            error.into_response().headers()["x-torrplay-capacity"],
-            "replacementDatabase"
+        assert!(
+            check_replacement(
+                &snapshot,
+                &archive,
+                library(15),
+                (256, 2),
+                AndroidLimits::BASE
+            )
+            .is_ok()
         );
+        let error = check_replacement(
+            &snapshot,
+            &archive,
+            library(16),
+            (256, 2),
+            AndroidLimits::BASE,
+        )
+        .unwrap_err();
+        assert!(
+            error.into_response().headers()["x-torrplay-capacity"]
+                .as_bytes()
+                .starts_with(b"replacementDatabase:8388608:")
+        );
+        let higher = AndroidLimits { scale: 2 };
+        check_replacement(&snapshot, &archive, library(16), (256, 2), higher).unwrap();
         let mut usage = Snapshot::usage(&snapshot).unwrap();
         usage.rows = 4097;
-        assert_eq!(replacement_limit(usage), Err("replacementRows"));
+        higher.replacement_check()(torrplay_store::ReplacementStage::Replacement, usage).unwrap();
+        assert!(matches!(
+            check_library(usage, LibraryStage::Replacement, AndroidLimits::BASE),
+            Err(torrplay_store::StoreError::BackupCapacity {
+                reason: "replacementRows",
+                limit: 4096,
+                observed: 4097
+            })
+        ));
         assert_eq!(Snapshot::usage(&snapshot).unwrap().live_bytes, before);
         assert!(Snapshot::open(&snapshot).unwrap().1.torrents.is_empty());
     }
@@ -2137,6 +3079,190 @@ mod tests {
         file.write_all(b"last chunk").await.unwrap();
         let response = finish_upload(file).await.unwrap_err().into_response();
         assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+    }
+
+    fn library_record(bytes: usize) -> StoredTorrent {
+        StoredTorrent {
+            id: TorrentId::from_random_bytes([1; 16]),
+            info_hash: InfoHashV1::from_bytes([1; 20]),
+            created_at: SystemTime::UNIX_EPOCH,
+            configuration: Configuration::new(DesiredState::Started),
+            storage_mode: StorageMode::Memory,
+            metainfo: Some(vec![0; bytes]),
+            magnet_uri: None,
+            poster: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn growth_while_uploading_cannot_bypass_the_current_library_limit() {
+        use torrplay_core::fake::FakeEngine;
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let device = Arc::new(Device::default());
+        device.tier.store(16, std::sync::atomic::Ordering::Relaxed);
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::new()), store)
+                .with_platform(crate::Platform::Android(device)),
+        );
+        app.set_data_free_bytes(Some(Arc::new(|| 1 << 30)));
+        app.restore(vec![]).await.unwrap();
+        let backup = get(State(app.clone()), Method::GET, HeaderMap::new())
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(backup.into_body(), MOBILE_ZIP as usize)
+            .await
+            .unwrap();
+        let writer = app.clone();
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            writer
+                .store()
+                .insert(library_record(8 << 20))
+                .await
+                .unwrap();
+            Ok::<_, io::Error>(bytes)
+        }));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ZIP));
+        let versions = app.restore_versions();
+        let response = set(State(app.clone()), headers, body).await.into_response();
+        assert_eq!(response.status(), 500);
+        assert!(
+            response.headers()["x-torrplay-capacity"]
+                .as_bytes()
+                .starts_with(b"database:8388608:")
+        );
+        assert_eq!(app.restore_versions(), versions);
+        assert_eq!(app.store().backup_usage().await.unwrap().torrents, 1);
+        app.require_engine().unwrap();
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn picker_export_reserves_a_saved_copy_and_lan_does_not() {
+        use torrplay_core::engine::TransferOwner;
+        use torrplay_engine::{EngineConfig, LibrqbitEngine, NetworkConfig};
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let device = Arc::new(Device::default());
+        device.tier.store(32, std::sync::atomic::Ordering::Relaxed);
+        let engine = LibrqbitEngine::new(EngineConfig::new(
+            directory.path().join("engine"),
+            NetworkConfig::isolated(vec![]),
+        ));
+        let app = Arc::new(
+            App::new(engine.clone(), store).with_platform(crate::Platform::Android(device)),
+        );
+        app.restore(vec![]).await.unwrap();
+        let export = || get(State(app.clone()), Method::GET, HeaderMap::new());
+        app.set_data_free_bytes(Some(Arc::new(|| 32 << 20)));
+        assert_eq!(export().await.into_response().status(), 507);
+        assert!(delete_temporary_files(directory.path()).unwrap().is_empty());
+        let owner = TransferOwner::default();
+        let remote = owner.scope(export()).await.unwrap();
+        assert_eq!(remote.status(), 200);
+        drop(remote);
+        app.set_data_free_bytes(Some(Arc::new(|| 64 << 20)));
+        // A tiny backup still fits the tier below the admission tier.
+        drop(export().await.unwrap());
+        for index in 0..257u32 {
+            let mut hash = [0; 20];
+            hash[..4].copy_from_slice(&index.to_le_bytes());
+            let mut record = library_record(0);
+            record.id = TorrentId::from_random_bytes(u128::from(index).to_le_bytes());
+            record.info_hash = InfoHashV1::from_bytes(hash);
+            record.metainfo = None;
+            record.magnet_uri = Some(format!("magnet:?xt=urn:btih:{}", record.info_hash));
+            app.store().insert(record).await.unwrap();
+        }
+        assert_eq!(export().await.into_response().status(), 507);
+        drop(owner.scope(export()).await.unwrap());
+        // Another writer can consume the reserve after admission. The
+        // staged ZIP is still present when the snapshot has been released.
+        let first = std::sync::atomic::AtomicBool::new(true);
+        app.set_data_free_bytes(Some(Arc::new(move || {
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                65 << 20
+            } else {
+                63 << 20
+            }
+        })));
+        assert_eq!(export().await.into_response().status(), 507);
+        assert!(delete_temporary_files(directory.path()).unwrap().is_empty());
+        app.set_data_free_bytes(Some(Arc::new(|| 65 << 20)));
+        drop(export().await.unwrap());
+        app.close_store().await.unwrap();
+        engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn current_library_refusal_preserves_upload_limit_for_both_framings() {
+        use torrplay_core::fake::FakeEngine;
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let device = Arc::new(Device::default());
+        device.tier.store(16, std::sync::atomic::Ordering::Relaxed);
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::new()), store)
+                .with_platform(crate::Platform::Android(device)),
+        );
+        app.set_data_free_bytes(Some(Arc::new(|| 1 << 30)));
+        app.restore(vec![]).await.unwrap();
+        app.store().insert(library_record(8 << 20)).await.unwrap();
+        for size in [1, 13, 97] {
+            for declared in [true, false] {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ZIP));
+                if declared {
+                    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size << 20));
+                }
+                let chunk = bytes::Bytes::from(vec![0; 1 << 20]);
+                let chunks = futures_util::stream::iter(
+                    (0..size).map(move |_| Ok::<_, io::Error>(chunk.clone())),
+                );
+                let response = set(State(app.clone()), headers, Body::from_stream(chunks))
+                    .await
+                    .into_response();
+                if size == 1 {
+                    assert_eq!(response.status(), 500);
+                    assert!(
+                        response.headers()["x-torrplay-capacity"]
+                            .as_bytes()
+                            .starts_with(b"database:")
+                    );
+                } else {
+                    assert_eq!(response.status(), 413);
+                    assert_eq!(
+                        response.headers()["torrplay-backup-limit-bytes"],
+                        "12582912"
+                    );
+                }
+            }
+        }
+        assert!(delete_temporary_files(directory.path()).unwrap().is_empty());
+        app.close_store().await.unwrap();
+    }
+
+    #[test]
+    fn current_torrent_count_is_distinct_from_incoming_torrents() {
+        let usage = BackupUsage {
+            live_bytes: 1,
+            torrents: 257,
+            rows: 1,
+            blobs: 0,
+            largest_metainfo: 0,
+        };
+        for (stage, reason) in [
+            (LibraryStage::Current, "currentTorrents:256:257"),
+            (LibraryStage::Snapshot, "currentTorrents:256:257"),
+            (LibraryStage::Replacement, "torrents:256:257"),
+        ] {
+            let error = check_library(usage, stage, AndroidLimits::BASE).unwrap_err();
+            assert_eq!(
+                store_failed(error).into_response().headers()["x-torrplay-capacity"],
+                reason
+            );
+        }
     }
 
     #[tokio::test]
@@ -2158,7 +3284,7 @@ mod tests {
                 Body::from_stream(stream),
                 &path,
                 Duration::from_secs(1),
-                true,
+                Some(MOBILE_ZIP),
                 Err(error),
             )
             .await
@@ -2176,33 +3302,186 @@ mod tests {
     fn mobile_complexity_ignores_punctuation_and_escaped_quotes_in_strings() {
         let text = r#",[{\\"#.repeat(1024);
         let json = serde_json::to_vec(&vec![text; 8]).unwrap();
-        assert!(within_structure_limit(&json));
+        assert!(within_structure_limit(AndroidLimits::BASE, &json));
         assert!(within_structure_limit(
+            AndroidLimits::BASE,
             &serde_json::to_vec(&vec![0; 16384]).unwrap()
         ));
         assert!(!within_structure_limit(
+            AndroidLimits::BASE,
             &serde_json::to_vec(&vec![0; 16385]).unwrap()
         ));
     }
 
     #[test]
+    fn higher_tier_allows_larger_entries_but_still_validates_the_document() {
+        for (name, size, reason) in [
+            (DOCUMENT, 262145, "json:262144:262145"),
+            ("metainfo/source.torrent", 524289, "metainfo:524288:524289"),
+            ("extra", 8388609, "inflated:8388608:8388609"),
+        ] {
+            let archive = tempfile::NamedTempFile::new().unwrap();
+            let mut zip = ZipWriter::new(archive.as_file());
+            zip.start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+            zip.write_all(&vec![0; size]).unwrap();
+            zip.finish().unwrap();
+            let refusal = |limits| {
+                read_archive(archive.path(), ArchivePolicy::Android(limits))
+                    .err()
+                    .unwrap()
+                    .into_response()
+            };
+            let base = refusal(AndroidLimits::BASE);
+            assert_eq!(base.headers()["x-torrplay-capacity"], reason);
+            assert_eq!(refusal(AndroidLimits { scale: 2 }).status(), 422);
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_cannot_upgrade_an_admitted_tier() {
+        use std::sync::atomic::Ordering;
+        use torrplay_core::fake::FakeEngine;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path()).unwrap();
+        let device = Arc::new(Device::default());
+        device.tier.store(16, Ordering::Relaxed);
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::new()), store)
+                .with_platform(crate::Platform::Android(device.clone())),
+        );
+        app.set_data_free_bytes(Some(Arc::new(|| 1 << 30)));
+        app.restore(vec![]).await.unwrap();
+        let mut zip = ZipWriter::new(io::Cursor::new(Vec::new()));
+        zip.start_file(DOCUMENT, SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&vec![0; MOBILE_JSON as usize + 1]).unwrap();
+        let bytes = bytes::Bytes::from(zip.finish().unwrap().into_inner());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ZIP));
+        let first = bytes.clone();
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            device.tier.store(128, Ordering::Relaxed);
+            Ok::<_, io::Error>(first)
+        }));
+        let response = set(State(app.clone()), headers.clone(), body)
+            .await
+            .into_response();
+        assert_eq!(
+            response.headers()["x-torrplay-capacity"],
+            "json:262144:262145"
+        );
+        let retry = set(State(app.clone()), headers, Body::from(bytes))
+            .await
+            .into_response();
+        assert_eq!(retry.status(), 422);
+        app.close_store().await.unwrap();
+    }
+
+    #[test]
+    fn android_admission_uses_the_lower_of_memory_and_storage() {
+        for scale in [1, 2, 4, 8] {
+            let ram = Some(64 * scale as usize);
+            let disk = Some((32 << 20) * scale);
+            let limits = AndroidLimits::select(ram, disk).unwrap();
+            assert_eq!(limits.scale, scale);
+            check_upload_size(MOBILE_ZIP * scale, Some(limits.zip())).unwrap();
+            let oversized = check_upload_size(limits.zip() + 1, Some(limits.zip()))
+                .unwrap_err()
+                .into_response();
+            assert_eq!(oversized.status(), 413);
+            assert_eq!(
+                oversized.headers()["torrplay-backup-limit-bytes"],
+                limits.zip().to_string()
+            );
+            for (memory, space) in [
+                (ram.map(|n| n - 1), Some(u64::MAX)),
+                (Some(usize::MAX), disk.map(|n| n - 1)),
+            ] {
+                assert_eq!(
+                    AndroidLimits::select(memory, space).ok().map(|l| l.scale),
+                    (scale > 1).then_some(scale / 2)
+                );
+            }
+        }
+        assert_eq!(
+            AndroidLimits::select(Some(usize::MAX), Some(u64::MAX))
+                .unwrap()
+                .zip(),
+            ANDROID_MAX_BACKUP_BYTES
+        );
+        let unknown = AndroidLimits::select(Some(512), None).unwrap_err();
+        assert!(unknown.detail().contains("could not be determined"));
+        assert!(
+            AndroidLimits::select(Some(512), Some(0))
+                .unwrap_err()
+                .detail()
+                .contains("has 0 free")
+        );
+        assert_eq!(
+            AndroidLimits::select(Some(512), None)
+                .unwrap_err()
+                .into_response()
+                .status(),
+            507
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_stops_writing_at_admission_limit_and_drains_to_eof() {
+        let directory = tempfile::tempdir().unwrap();
+        for scale in [1, 2] {
+            let path = directory.path().join(scale.to_string());
+            let chunk = bytes::Bytes::from(vec![0; 1 << 20]);
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let read = count.clone();
+            let stream = futures_util::stream::iter((0..14).map(move |_| {
+                read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok::<_, io::Error>(chunk.clone())
+            }));
+            let policy = ArchivePolicy::Android(AndroidLimits { scale });
+            let result = receive(
+                Body::from_stream(stream),
+                &path,
+                Duration::from_secs(5),
+                Some(MOBILE_ZIP * scale),
+                Ok(policy),
+            )
+            .await;
+            assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 14);
+            if scale == 1 {
+                let response = result.unwrap_err().into_response();
+                assert_eq!(response.status(), 413);
+                assert_eq!(
+                    response.headers()["torrplay-backup-limit-bytes"],
+                    "12582912"
+                );
+                assert!(path.metadata().unwrap().len() <= MOBILE_ZIP);
+            } else {
+                assert_eq!(result.unwrap(), policy);
+                assert_eq!(path.metadata().unwrap().len(), 14 << 20);
+            }
+        }
+    }
+
+    #[test]
     fn mobile_inspection_applies_only_supported_memory_tiers() {
         use torrplay_engine::LibrqbitEngine;
-        let mut headers = HeaderMap::new();
-        assert_eq!(inspection_budget(&headers), 16);
+        for invalid in [None, Some(0), Some(63)] {
+            assert!(AndroidLimits::select(invalid, Some(u64::MAX)).is_err());
+        }
         // Each synthetic malformed file still spends its byte allowance
         // before validation can report a bad source.
         let file = Source::Metainfo(vec![0; 512 * 1024]);
-        for (value, files) in [
-            ("16", 4),
-            ("32", 8),
-            ("64", 16),
-            ("128", 32),
-            ("256", 4),
-            ("invalid", 4),
-        ] {
-            headers.insert("x-torrplay-inspection-mib", HeaderValue::from_static(value));
-            let mut remaining = inspection_budget(&headers) << 20;
+        for (tier, files) in [(16, 4), (32, 8), (64, 16), (128, 32)] {
+            let limits = AndroidLimits::select(Some(tier * 4), Some(u64::MAX)).unwrap();
+            let budget = limits.inspection_mib();
+            assert_eq!(budget, tier);
+            let mut remaining = budget << 20;
             for _ in 0..files {
                 assert!(LibrqbitEngine::inspect_offline(&file, &mut remaining).is_ok());
             }
@@ -2217,11 +3496,18 @@ mod tests {
         directory[..4].copy_from_slice(b"PK\x05\x06");
         directory[8..12].copy_from_slice(&[1, 2, 1, 2]);
         file.write_all(&directory).unwrap();
-        let failure = check_directory(&mut file).unwrap_err().into_response();
-        assert_eq!(failure.headers()["x-torrplay-capacity"], "entries");
+        let failure = check_directory(&mut file, AndroidLimits::BASE)
+            .unwrap_err()
+            .into_response();
+        assert_eq!(failure.headers()["x-torrplay-capacity"], "entries:512:513");
         file.set_len(MOBILE_ZIP + 1).unwrap();
-        let failure = check_directory(&mut file).unwrap_err().into_response();
-        assert_eq!(failure.headers()["x-torrplay-capacity"], "zip");
+        let failure = check_directory(&mut file, AndroidLimits::BASE)
+            .unwrap_err()
+            .into_response();
+        assert_eq!(
+            failure.headers()["x-torrplay-capacity"],
+            "zip:12582912:12582913"
+        );
         let mut output = Vec::new();
         let mut sink = DocumentWriter {
             output: &mut output,
@@ -2274,3 +3560,6 @@ mod tests {
         assert_eq!(file_name(at), "torrplay-backup-20261030T201500Z.zip");
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod benchmark;
