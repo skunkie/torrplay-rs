@@ -6,6 +6,7 @@ import { tick, untrack } from "svelte";
 
 import { finishConfirmation, requestConfirmation } from "./confirmation.svelte";
 import { t } from "./i18n/index.svelte";
+import { mayLeaveWithoutPrompt } from "./navigation-guard";
 import { demo, homePath, isDemoPath, libraryPath, match, pagePath, returnPath } from "./routes";
 
 /** The page's location, which the history API changes without reloading:
@@ -235,6 +236,10 @@ export function replaceAndroidEpisode(target: string, intent: "play" | "countdow
   if (intent === "play") playbackVisit = location.visit;
 }
 
+export function clearPlaybackIntent() {
+  playbackVisit = undefined;
+}
+
 export function hasPlaybackIntent(visit: number): boolean {
   return playbackVisit === visit;
 }
@@ -302,33 +307,23 @@ export function here(): string {
 }
 
 /** Which destinations keep the current form's unsaved edits. */
-let guard: ((path: string) => boolean) | undefined;
+export { guardNavigation } from "./navigation-guard";
 
 /** Follows an unguarded action immediately to preserve the triggering click. */
 export function leaveFor(path: string, proceed: () => void, cancel?: () => void): void {
-  if (!guard || guard(path)) {
+  if (mayLeaveWithoutPrompt(path)) {
     proceed();
     return;
   }
   const visit = location.visit;
   void confirmLeaving().then((accepted) => {
-    if (location.visit !== visit) return;
-    if (accepted) proceed();
+    if (accepted && location.visit === visit) proceed();
     else cancel?.();
   });
 }
 
 function confirmLeaving(): Promise<boolean> {
   return requestConfirmation(t().common.leave, t().common.leaveWithoutSaving);
-}
-
-/** Protects unsaved edits when following links, moving through client history,
- * or opening a dropped file, until the returned function is called. */
-export function guardNavigation(staysInForm: (path: string) => boolean = () => false): () => void {
-  guard = staysInForm;
-  return () => {
-    if (guard === staysInForm) guard = undefined;
-  };
 }
 
 /** Follows the back and forward buttons, and turns clicks on links within
@@ -358,7 +353,7 @@ export function startNavigation(
     // Keep one question open. Back and Forward can keep moving the browser
     // while the form stays on screen, so use its position when the user answers.
     if (confirmingTraversal) return;
-    if (!guard || guard(window.location.pathname)) {
+    if (mayLeaveWithoutPrompt(window.location.pathname)) {
       followTraversal();
       return;
     }

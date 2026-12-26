@@ -3819,6 +3819,7 @@ dependencies = [
  "socket2",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "torrplay-core",
  "tracing",
 ]
@@ -3946,6 +3947,7 @@ dependencies = [
  "memchr",
  "memory-stats",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

@@ -8,7 +8,7 @@ use crate::dlna;
 use crate::id::ObjectId;
 use crate::search::{Criteria, SEARCH_CAPABILITIES, SORT_CAPABILITIES, SortCriteria};
 use crate::soap::{self, Action, Fault};
-use crate::tree::{Base, BrowseFlag, Browsed, Catalog, Page};
+use crate::tree::{Base, BrowseError, BrowseFlag, Browsed, Catalog, Page};
 
 /// ContentDirectory's service type.
 pub const CONTENT_DIRECTORY: &str = "urn:schemas-upnp-org:service:ContentDirectory:1";
@@ -64,10 +64,21 @@ const FEATURE_LIST: &str = r#"<?xml version="1.0" encoding="utf-8"?><Features xm
 pub struct Directory<'a> {
     /// The library as the media server presents it.
     pub catalog: Option<&'a Catalog>,
+    /// Maximum DIDL-Lite bytes per page.
+    pub max_bytes: Option<usize>,
     /// The current `SystemUpdateID`.
     pub update_id: u32,
     /// Where resources live.
     pub base: Base<'a>,
+}
+
+impl From<BrowseError> for Fault {
+    fn from(error: BrowseError) -> Self {
+        match error {
+            BrowseError::TooLarge => Self::CannotProcess,
+            BrowseError::NoSuchObject => Self::NoSuchObject,
+        }
+    }
 }
 
 /// Answers a ContentDirectory action with its response envelope.
@@ -78,6 +89,7 @@ pub fn content_directory(action: &Action, directory: &Directory<'_>) -> Result<S
     let update_id = directory.update_id.to_string();
     let page = || -> Result<Page, Fault> {
         Ok(Page {
+            max_bytes: directory.max_bytes,
             start: action.number("StartingIndex")? as usize,
             count: action.number("RequestedCount")? as usize,
         })
@@ -114,9 +126,7 @@ pub fn content_directory(action: &Action, directory: &Directory<'_>) -> Result<S
             let (page, sort) = (page()?, sort()?);
             let catalog = directory.catalog.ok_or(Fault::CannotProcess)?;
             let id = ObjectId::parse(id).ok_or(Fault::NoSuchObject)?;
-            let browsed = catalog
-                .browse(&id, flag, page, &sort, directory.base)
-                .map_err(|_| Fault::NoSuchObject)?;
+            let browsed = catalog.browse(&id, flag, page, &sort, directory.base)?;
             Ok(answer(browsed))
         }
         "Search" => {
@@ -126,9 +136,7 @@ pub fn content_directory(action: &Action, directory: &Directory<'_>) -> Result<S
             let (page, sort) = (page()?, sort()?);
             let catalog = directory.catalog.ok_or(Fault::CannotProcess)?;
             let id = ObjectId::parse(id).ok_or(Fault::NoSuchObject)?;
-            let found = catalog
-                .search(&id, &criteria, page, &sort, directory.base)
-                .map_err(|_| Fault::NoSuchObject)?;
+            let found = catalog.search(&id, &criteria, page, &sort, directory.base)?;
             Ok(answer(found))
         }
         "GetSearchCapabilities" => Ok(soap::response(
@@ -192,6 +200,7 @@ mod tests {
     fn directory(catalog: Option<&Catalog>) -> Directory<'_> {
         Directory {
             catalog,
+            max_bytes: None,
             update_id: 7,
             base: Base("http://10.0.0.2:8642"),
         }
@@ -211,6 +220,12 @@ mod tests {
                 ("RequestedCount", "0"),
                 ("SortCriteria", ""),
             ],
+        );
+        let mut limited = directory(Some(&catalog));
+        limited.max_bytes = Some(1);
+        assert_eq!(
+            content_directory(&browse, &limited),
+            Err(Fault::CannotProcess)
         );
         let response = content_directory(&browse, &directory(Some(&catalog))).unwrap();
         assert!(response.contains("<NumberReturned>7</NumberReturned><TotalMatches>7</TotalMatches><UpdateID>7</UpdateID>"), "{response}");

@@ -6,12 +6,14 @@
 //! object ID names, and browsing them as the contract's content tree
 //! section describes.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use crate::didl::{self, CONTAINER_CLASS, Object};
 use crate::id::{ObjectId, ROOT_PARENT, encode};
-use crate::search::{Criteria, SortCriteria};
+use crate::search::{Criteria, Properties, Property, SortCriteria};
+use BrowseError::NoSuchObject;
 
 /// How many torrents `recent` holds.
 pub const RECENT_LIMIT: usize = 20;
@@ -111,13 +113,19 @@ pub struct Browsed {
     pub total: usize,
 }
 
-/// The object ID names nothing.
+/// A ContentDirectory lookup or rendering failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("no such object")]
-pub struct NoSuchObject;
+pub enum BrowseError {
+    /// The requested ID does not exist.
+    #[error("no such object")]
+    NoSuchObject,
+    /// The entire requested page cannot fit in the response budget.
+    #[error("directory result too large")]
+    TooLarge,
+}
 
-/// Where resources live: the scheme and authority the request named, such
-/// as `http://192.168.1.10:8642`.
+/// Origin for resource URLs. Android uses the approved listener address.
+/// Other platforms use the request authority.
 #[derive(Clone, Copy, Debug)]
 pub struct Base<'a>(pub &'a str);
 
@@ -218,13 +226,87 @@ impl Catalog {
         page: Page,
         sort: &SortCriteria,
         base: Base<'_>,
-    ) -> Result<Browsed, NoSuchObject> {
-        let mut objects = match flag {
-            BrowseFlag::Metadata => vec![self.metadata(id, base)?],
-            BrowseFlag::DirectChildren => self.children(id, base)?,
+    ) -> Result<Browsed, BrowseError> {
+        if flag == BrowseFlag::Metadata {
+            return paged(
+                std::iter::once(self.metadata(id, base)?),
+                page,
+                std::convert::identity,
+            );
+        }
+        let parent = id.to_string();
+        let containers = |ids: Vec<ObjectId>| {
+            let mut objects = ids
+                .iter()
+                .map(|child| self.container(child, &parent, base))
+                .collect::<Result<Vec<_>, _>>()?;
+            sort.apply(&mut objects);
+            paged(objects.into_iter(), page, std::convert::identity)
         };
-        sort.apply(&mut objects);
-        Ok(paged(objects, page))
+        let mut candidates = match id {
+            ObjectId::Root => {
+                return containers(vec![
+                    ObjectId::All,
+                    ObjectId::Recent,
+                    ObjectId::RecentlyViewed,
+                    ObjectId::Movies,
+                    ObjectId::Series,
+                    ObjectId::Categories,
+                    ObjectId::Genres,
+                ]);
+            }
+            ObjectId::Categories | ObjectId::Genres => {
+                let category = *id == ObjectId::Categories;
+                let mut labels: Vec<_> = self
+                    .labels(if category { categories } else { genres })
+                    .into_iter()
+                    .collect();
+                // Label containers have a title but no date. Reuse the counts
+                // collected in one pass instead of scanning per label.
+                sort.apply_by(&mut labels, |(name, _), property| {
+                    (property == Property::Title).then(|| name.to_lowercase())
+                });
+                return paged(labels.into_iter(), page, |(name, count)| {
+                    let child = if category {
+                        ObjectId::Category(name.to_owned())
+                    } else {
+                        ObjectId::Genre(name.to_owned())
+                    };
+                    Object::container(&child, &parent, name.to_owned(), count)
+                });
+            }
+            ObjectId::File(..) => {
+                self.metadata(id, base)?;
+                return paged(std::iter::empty(), page, std::convert::identity);
+            }
+            ObjectId::Torrent(id) => {
+                let torrent = self.torrent(id).ok_or(NoSuchObject)?;
+                torrent
+                    .files
+                    .iter()
+                    .map(|file| Candidate::file(torrent, file))
+                    .collect::<Vec<_>>()
+            }
+            ObjectId::RecentlyViewed => self
+                .recently_viewed()
+                .into_iter()
+                .map(|(torrent, file)| Candidate {
+                    torrent,
+                    file: Some(file),
+                    parent: Some(&parent),
+                })
+                .collect(),
+            _ => self
+                .torrents_of(id)
+                .ok_or(NoSuchObject)?
+                .into_iter()
+                .map(|torrent| Candidate::container(torrent, &parent))
+                .collect(),
+        };
+        sort.apply(&mut candidates);
+        paged(candidates.into_iter(), page, |candidate| {
+            candidate.render(base)
+        })
     }
 
     /// Searches the torrent containers and files below container `id`, each
@@ -237,7 +319,7 @@ impl Catalog {
         page: Page,
         sort: &SortCriteria,
         base: Base<'_>,
-    ) -> Result<Browsed, NoSuchObject> {
+    ) -> Result<Browsed, BrowseError> {
         let (torrents, parent): (Vec<&Torrent>, String) = match id {
             ObjectId::Root => (self.torrents.iter().collect(), ObjectId::All.to_string()),
             ObjectId::Categories | ObjectId::Genres => {
@@ -254,20 +336,22 @@ impl Catalog {
                     ObjectId::All.to_string(),
                 )
             }
-            ObjectId::Torrent(_) | ObjectId::RecentlyViewed => (Vec::new(), String::new()),
+            ObjectId::Torrent(_) | ObjectId::RecentlyViewed => (Vec::new(), id.to_string()),
             ObjectId::File(..) => {
                 self.metadata(id, base)?;
-                return Ok(paged(Vec::new(), page));
+                return paged(std::iter::empty(), page, std::convert::identity);
             }
             _ => (self.torrents_of(id).ok_or(NoSuchObject)?, id.to_string()),
         };
         let mut candidates = Vec::new();
         if *id == ObjectId::RecentlyViewed {
-            candidates.extend(
-                self.recently_viewed()
-                    .into_iter()
-                    .map(|(torrent, file)| Object::item_in(torrent, file, &id.to_string(), base)),
-            );
+            candidates.extend(self.recently_viewed().into_iter().map(|(torrent, file)| {
+                Candidate {
+                    torrent,
+                    file: Some(file),
+                    parent: Some(&parent),
+                }
+            }));
         }
         if let ObjectId::Torrent(torrent) = id {
             let torrent = self.torrent(torrent).ok_or(NoSuchObject)?;
@@ -275,19 +359,19 @@ impl Catalog {
                 torrent
                     .files
                     .iter()
-                    .map(|file| Object::item(torrent, file, base)),
+                    .map(|file| Candidate::file(torrent, file)),
             );
         }
         for torrent in torrents {
-            candidates.push(Object::torrent(torrent, &parent, base));
+            candidates.push(Candidate::container(torrent, &parent));
             candidates.extend(
                 torrent
                     .files
                     .iter()
-                    .map(|file| Object::item(torrent, file, base)),
+                    .map(|file| Candidate::file(torrent, file)),
             );
         }
-        let mut ranked: Vec<(Option<torrplay_core::search::Rank>, Object)> = candidates
+        let mut ranked: Vec<(Option<torrplay_core::search::Rank>, Candidate)> = candidates
             .into_iter()
             .filter_map(|object| criteria.rank(&object).map(|rank| (rank, object)))
             .collect();
@@ -296,16 +380,18 @@ impl Catalog {
             // torrents first.
             ranked.sort_by_key(|(rank, _)| (rank.is_none(), *rank));
         }
-        let mut objects: Vec<Object> = ranked.into_iter().map(|(_, object)| object).collect();
+        let mut objects: Vec<_> = ranked.into_iter().map(|(_, object)| object).collect();
         sort.apply(&mut objects);
-        Ok(paged(objects, page))
+        paged(objects.into_iter(), page, |candidate| {
+            candidate.render(base)
+        })
     }
     fn container(
         &self,
         id: &ObjectId,
         parent: &str,
         base: Base<'_>,
-    ) -> Result<Object, NoSuchObject> {
+    ) -> Result<Object, BrowseError> {
         let (title, children) = match id {
             ObjectId::Root => ("TorrPlay".to_owned(), 7),
             ObjectId::All => ("All".to_owned(), self.torrents.len()),
@@ -330,21 +416,10 @@ impl Catalog {
             }
             ObjectId::File(..) => return Err(NoSuchObject),
         };
-        Ok(Object {
-            id: id.to_string(),
-            parent: parent.to_owned(),
-            title,
-            class: CONTAINER_CLASS,
-            date: None,
-            genres: Vec::new(),
-            album_art: None,
-            kind: didl::Kind::Container {
-                child_count: children,
-            },
-        })
+        Ok(Object::container(id, parent, title, children))
     }
 
-    fn metadata(&self, id: &ObjectId, base: Base<'_>) -> Result<Object, NoSuchObject> {
+    fn metadata(&self, id: &ObjectId, base: Base<'_>) -> Result<Object, BrowseError> {
         let parent = match id {
             ObjectId::Root => ROOT_PARENT.to_owned(),
             ObjectId::Category(_) => ObjectId::Categories.to_string(),
@@ -362,61 +437,6 @@ impl Catalog {
             _ => ObjectId::Root.to_string(),
         };
         self.container(id, &parent, base)
-    }
-
-    fn children(&self, id: &ObjectId, base: Base<'_>) -> Result<Vec<Object>, NoSuchObject> {
-        let parent = id.to_string();
-        let containers = |ids: Vec<ObjectId>| -> Result<Vec<Object>, NoSuchObject> {
-            ids.iter()
-                .map(|child| self.container(child, &parent, base))
-                .collect()
-        };
-        Ok(match id {
-            ObjectId::Root => containers(vec![
-                ObjectId::All,
-                ObjectId::Recent,
-                ObjectId::RecentlyViewed,
-                ObjectId::Movies,
-                ObjectId::Series,
-                ObjectId::Categories,
-                ObjectId::Genres,
-            ])?,
-            ObjectId::Categories => containers(
-                self.labels(categories)
-                    .into_keys()
-                    .map(|name| ObjectId::Category(name.to_owned()))
-                    .collect(),
-            )?,
-            ObjectId::Genres => containers(
-                self.labels(genres)
-                    .into_keys()
-                    .map(|name| ObjectId::Genre(name.to_owned()))
-                    .collect(),
-            )?,
-            ObjectId::Torrent(torrent) => {
-                let torrent = self.torrent(torrent).ok_or(NoSuchObject)?;
-                torrent
-                    .files
-                    .iter()
-                    .map(|file| Object::item(torrent, file, base))
-                    .collect()
-            }
-            ObjectId::RecentlyViewed => self
-                .recently_viewed()
-                .into_iter()
-                .map(|(torrent, file)| Object::item_in(torrent, file, &parent, base))
-                .collect(),
-            ObjectId::File(..) => {
-                self.metadata(id, base)?;
-                Vec::new()
-            }
-            _ => self
-                .torrents_of(id)
-                .ok_or(NoSuchObject)?
-                .into_iter()
-                .map(|torrent| Object::torrent(torrent, &parent, base))
-                .collect(),
-        })
     }
 }
 
@@ -436,27 +456,109 @@ pub struct Page {
     pub start: usize,
     /// The most objects, or `0` for every one.
     pub count: usize,
+    /// Maximum DIDL-Lite bytes before SOAP escaping, if constrained.
+    pub max_bytes: Option<usize>,
 }
 
-fn paged(objects: Vec<Object>, page: Page) -> Browsed {
+fn paged<T>(
+    objects: impl ExactSizeIterator<Item = T>,
+    page: Page,
+    materialize: impl FnMut(T) -> Object,
+) -> Result<Browsed, BrowseError> {
     let total = objects.len();
-    let objects: Vec<Object> = objects
-        .into_iter()
-        .skip(page.start)
-        .take(if page.count == 0 {
-            usize::MAX
-        } else {
-            page.count
-        })
-        .collect();
-    Browsed {
-        returned: objects.len(),
-        didl: didl::render(&objects),
+    let selected = objects.skip(page.start).take(if page.count == 0 {
+        usize::MAX
+    } else {
+        page.count
+    });
+    Ok(Browsed {
+        returned: selected.len(),
+        didl: didl::render(selected.map(materialize), page.max_bytes)
+            .ok_or(BrowseError::TooLarge)?,
         total,
+    })
+}
+
+/// A borrowed match. Only the selected page needs owned DIDL metadata.
+struct Candidate<'a> {
+    torrent: &'a Torrent,
+    file: Option<&'a File>,
+    // Files normally live under their torrent, except in Recently viewed.
+    parent: Option<&'a str>,
+}
+
+impl<'a> Candidate<'a> {
+    fn container(torrent: &'a Torrent, parent: &'a str) -> Self {
+        Self {
+            torrent,
+            file: None,
+            parent: Some(parent),
+        }
+    }
+    fn file(torrent: &'a Torrent, file: &'a File) -> Self {
+        Self {
+            torrent,
+            file: Some(file),
+            parent: None,
+        }
+    }
+    fn parent(&self) -> Cow<'_, str> {
+        self.parent
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(ObjectId::Torrent(self.torrent.id.clone()).to_string()))
+    }
+    fn render(self, base: Base<'_>) -> Object {
+        match self.file {
+            Some(file) => Object::item_in(self.torrent, file, &self.parent(), base),
+            None => Object::torrent(self.torrent, &self.parent(), base),
+        }
+    }
+}
+
+impl Properties for Candidate<'_> {
+    fn title(&self) -> &str {
+        self.file.map_or(&self.torrent.title, |file| &file.name)
+    }
+    fn values(&self, property: Property) -> Vec<Cow<'_, str>> {
+        match property {
+            Property::Title => vec![self.title().into()],
+            Property::Class => vec![self.file.map_or(CONTAINER_CLASS, File::class).into()],
+            Property::Date => vec![didl::date(self.torrent.created_at).into()],
+            Property::Genre => self
+                .torrent
+                .genres
+                .iter()
+                .map(|s| s.as_str().into())
+                .collect(),
+            Property::Id => vec![
+                match self.file {
+                    Some(file) => ObjectId::File(self.torrent.id.clone(), file.id.clone()),
+                    None => ObjectId::Torrent(self.torrent.id.clone()),
+                }
+                .to_string()
+                .into(),
+            ],
+            Property::ParentId => vec![self.parent()],
+        }
     }
 }
 
 impl Object {
+    fn container(id: &ObjectId, parent: &str, title: String, children: usize) -> Self {
+        Self {
+            id: id.to_string(),
+            parent: parent.to_owned(),
+            title,
+            class: CONTAINER_CLASS,
+            date: None,
+            genres: Vec::new(),
+            album_art: None,
+            kind: didl::Kind::Container {
+                child_count: children,
+            },
+        }
+    }
+
     fn torrent(torrent: &Torrent, parent: &str, base: Base<'_>) -> Self {
         Self {
             id: ObjectId::Torrent(torrent.id.clone()).to_string(),
@@ -546,7 +648,162 @@ mod tests {
         }
     }
 
-    fn browse(id: &str, flag: BrowseFlag) -> Result<Browsed, NoSuchObject> {
+    #[test]
+    fn page_budget_counts_only_the_sorted_result_and_never_truncates_it() {
+        let mut library = catalog();
+        let id = ObjectId::Torrent("trr_a".into());
+        library.torrents[0].genres = vec!["Drama & adventure".repeat(6); 16];
+        let sort = SortCriteria::parse("-dc:title").unwrap();
+        let criteria =
+            Criteria::parse(r#"@parentID = "t:trr_a" and upnp:genre contains "adventure""#)
+                .unwrap();
+        for search in [false, true] {
+            let read = |count, max_bytes| {
+                let page = Page {
+                    start: 0,
+                    count,
+                    max_bytes,
+                };
+                if search {
+                    library.search(&id, &criteria, page, &sort, BASE)
+                } else {
+                    library.browse(&id, BrowseFlag::DirectChildren, page, &sort, BASE)
+                }
+            };
+            let first = read(1, None).unwrap();
+            assert_eq!((first.total, first.returned), (2, 1));
+            assert!(first.didl.contains("theme.mp3"));
+            let bytes = first.didl.len();
+            assert_eq!(read(1, Some(bytes)), Ok(first));
+            assert_eq!(read(1, Some(bytes - 1)), Err(BrowseError::TooLarge));
+            assert_eq!(read(0, Some(bytes)), Err(BrowseError::TooLarge));
+            assert_eq!(read(0, None).unwrap().returned, 2);
+        }
+    }
+
+    #[test]
+    fn label_pages_preserve_counts_order_and_encoded_ids() {
+        let mut library = catalog();
+        for torrent in &mut library.torrents {
+            torrent.categories = vec!["Film/A".into(), "B".into()];
+            torrent.genres = torrent.categories.clone();
+        }
+        library.torrents[0].genres.push("z".into());
+        library.torrents[0].categories.push("z".into());
+        for id in [ObjectId::Genres, ObjectId::Categories] {
+            let read = |start| {
+                library
+                    .browse(
+                        &id,
+                        BrowseFlag::DirectChildren,
+                        Page {
+                            start,
+                            count: 1,
+                            ..Page::default()
+                        },
+                        &SortCriteria::parse("+dc:date,-dc:title").unwrap(),
+                        BASE,
+                    )
+                    .unwrap()
+            };
+            let first = read(0);
+            assert!(first.didl.contains("<dc:title>z</dc:title>"));
+            assert!(first.didl.contains(r#"childCount="1""#));
+            let result = read(1);
+            assert_eq!((result.total, result.returned), (3, 1));
+            assert!(result.didl.contains("Film%2FA"), "{}", result.didl);
+            assert!(result.didl.contains(r#"childCount="3""#));
+            assert!(!result.didl.contains("<dc:title>z</dc:title>"));
+        }
+    }
+
+    #[test]
+    fn only_requested_items_are_materialized() {
+        let library = catalog();
+        let torrent = &library.torrents[0];
+        let mut rendered = 0;
+        let items = 0..20_000;
+        let page = paged(
+            items,
+            Page {
+                start: 10_000,
+                count: 1,
+                ..Page::default()
+            },
+            |_| {
+                rendered += 1;
+                Candidate::file(torrent, &torrent.files[0]).render(BASE)
+            },
+        )
+        .unwrap();
+        assert_eq!((page.returned, page.total), (1, 20_000));
+        assert_eq!(rendered, 1);
+    }
+
+    fn large_page(
+        search: bool,
+        count: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<Browsed, BrowseError> {
+        let mut library = catalog();
+        library.torrents.truncate(1);
+        let torrent = &mut library.torrents[0];
+        torrent.genres = (0..16).map(|n| format!("{n:0128}")).collect();
+        torrent.files = (0..20_000)
+            .map(|n| {
+                file(
+                    &format!("fil_{n}"),
+                    &format!("Episode {n:05}.mp4"),
+                    "video/mp4",
+                )
+            })
+            .collect();
+        let id = ObjectId::Torrent(torrent.id.clone());
+        let page = Page {
+            start: 0,
+            count,
+            max_bytes,
+        };
+        let sort = SortCriteria::parse("-dc:title").unwrap();
+        if search {
+            library.search(
+                &id,
+                &Criteria::parse(r#"upnp:class derivedfrom "object.item""#).unwrap(),
+                page,
+                &sort,
+                BASE,
+            )
+        } else {
+            library.browse(&id, BrowseFlag::DirectChildren, page, &sort, BASE)
+        }
+    }
+
+    #[test]
+    #[ignore = "run in a separate process per DLNA workload to measure peak RSS"]
+    fn large_directory_benchmark() {
+        let search = std::env::var("DLNA_ACTION").as_deref() == Ok("search");
+        let count = std::env::var("DLNA_COUNT").map_or(1, |count| count.parse().unwrap());
+        let start = std::time::Instant::now();
+        if std::env::var_os("DLNA_ANDROID").is_some() && count == 0 {
+            assert_eq!(
+                large_page(search, count, Some(8 * 1024 * 1024)),
+                Err(BrowseError::TooLarge)
+            );
+            println!("elapsed_us={} refused", start.elapsed().as_micros());
+            return;
+        }
+        let result = large_page(search, count, None).unwrap();
+        println!(
+            "elapsed_us={} bytes={}",
+            start.elapsed().as_micros(),
+            result.didl.len()
+        );
+        assert_eq!(result.total, 20_000);
+        assert_eq!(result.returned, if count == 0 { 20_000 } else { count });
+        assert!(result.didl.contains("Episode 19999"));
+    }
+
+    fn browse(id: &str, flag: BrowseFlag) -> Result<Browsed, BrowseError> {
         catalog().browse(
             &ObjectId::parse(id).ok_or(NoSuchObject)?,
             flag,
@@ -719,7 +976,11 @@ mod tests {
             .browse(
                 &ObjectId::Root,
                 BrowseFlag::DirectChildren,
-                Page { start: 2, count: 3 },
+                Page {
+                    start: 2,
+                    count: 3,
+                    ..Page::default()
+                },
                 &SortCriteria::default(),
                 BASE,
             )
@@ -733,7 +994,7 @@ mod tests {
                 BrowseFlag::DirectChildren,
                 Page {
                     start: 10,
-                    count: 0,
+                    ..Page::default()
                 },
                 &SortCriteria::default(),
                 BASE,
@@ -742,7 +1003,7 @@ mod tests {
         assert_eq!((past.returned, past.total), (0, 7));
     }
 
-    fn search(id: &str, criteria: &str, sort: &str) -> Result<Browsed, NoSuchObject> {
+    fn search(id: &str, criteria: &str, sort: &str) -> Result<Browsed, BrowseError> {
         catalog().search(
             &ObjectId::parse(id).ok_or(NoSuchObject)?,
             &Criteria::parse(criteria).unwrap(),

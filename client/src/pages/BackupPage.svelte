@@ -10,8 +10,9 @@ SPDX-License-Identifier: MIT
   import { errorsOf } from "../lib/backend";
   import { useBackend } from "../lib/context";
   import { formatBytes } from "../lib/format";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { failureMessage, i18n, t } from "../lib/i18n/index.svelte";
   import { resetProfiles } from "../lib/profile.svelte";
+  import { androidServer } from "../lib/server-platform";
   import { session } from "../lib/session.svelte";
   import BackupView from "./BackupView.svelte";
 
@@ -40,6 +41,9 @@ SPDX-License-Identifier: MIT
   /** Why a backup failed: the client's words for what it knows of, with the
    * member at fault when the server names one. */
   function refusal(error: unknown): string {
+    if (error instanceof ApiError && error.type === "backup-capacity-exceeded") {
+      return t().backup.serverCapacity;
+    }
     if (error instanceof ApiError && error.type === "insufficient-storage") {
       return t().backup.noSpace;
     }
@@ -49,6 +53,55 @@ SPDX-License-Identifier: MIT
     const [first] = errorsOf(error);
     return first ? `${t().backup.notBackup} ${first.detail}` : t().backup.notBackup;
   }
+  function capacityMessage(reason?: string): string {
+    const words = t().backup;
+    const [code, maximum, measured] = reason?.split(":") ?? [];
+    if (!code || !Object.hasOwn(words.limits, code)) return words.capacity;
+    const message = words.limits[code as keyof typeof words.limits];
+    const limit = Number(maximum);
+    const observed = Number(measured);
+    if (!Number.isSafeInteger(limit) || limit <= 0) return message;
+    const counts = ["entries", "currentTorrents", "torrents", "rows", "replacementRows"].includes(
+      code,
+    );
+    const number = new Intl.NumberFormat(i18n.locale);
+    const format = (value: number) => (counts ? number.format(value) : formatBytes(value, "down"));
+    const actual =
+      Number.isSafeInteger(observed) && observed > limit && format(observed) !== format(limit)
+        ? words.measured.replace("{0}", format(observed))
+        : "";
+    return [message, words.maximum.replace("{0}", format(limit)), actual].filter(Boolean).join(" ");
+  }
+  const problemPrefix = "tag:skunkie.github.io,2026:torrplay/problems/";
+  const restoreRefusals = new Map([
+    [problemPrefix + "internal-error", 500],
+    [problemPrefix + "backup-capacity-exceeded", 500],
+    [problemPrefix + "engine-unavailable", 503],
+    [problemPrefix + "insufficient-storage", 507],
+  ]);
+
+  // A proxy may replace the response after the write committed. Only the
+  // documented server failures confirm that the replacement failed.
+  function restoreFailure(error: unknown, archive: File): string {
+    if (!(error instanceof ApiError)) return t().backup.unconfirmed;
+    if (error.status >= 500) {
+      const problem = error.problem;
+      if (problem?.status !== error.status || restoreRefusals.get(problem.type) !== error.status) {
+        return t().backup.unconfirmed;
+      }
+    }
+    if (
+      androidServer &&
+      error.backupLimitBytes !== undefined &&
+      archive.size > error.backupLimitBytes &&
+      error.status === 413 &&
+      error.type === "content-too-large"
+    ) {
+      return capacityMessage("zip:" + error.backupLimitBytes + ":" + archive.size);
+    }
+    return refusal(error);
+  }
+
   let transferred = $state(0);
   let result = $state<string>();
   async function transfer(restore: boolean) {
@@ -75,16 +128,14 @@ SPDX-License-Identifier: MIT
           resetProfiles();
           result = words.restored;
           break;
+        case 401: // The bridge routes rejected credentials to sign-in.
         case 499:
           break;
         case 409:
           result = conflict === "foreground" ? words.foreground : words.busy;
           break;
         case 413:
-          result =
-            capacity && Object.hasOwn(words.limits, capacity)
-              ? words.limits[capacity as keyof typeof words.limits]
-              : words.capacity;
+          result = capacityMessage(capacity);
           break;
         case 507:
           result = words.transferNoSpace;
@@ -161,7 +212,7 @@ SPDX-License-Identifier: MIT
         // The current profile may be gone, and the rest may have changed.
         resetProfiles();
       } catch (error) {
-        restoreError = refusal(error);
+        restoreError = restoreFailure(error, archive);
       } finally {
         restoring = false;
       }

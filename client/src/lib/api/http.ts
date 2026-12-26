@@ -18,11 +18,14 @@ export class ApiError extends Error {
   readonly status: number;
   readonly problem: Problem | undefined;
 
-  constructor(status: number, problem: Problem | undefined) {
+  readonly backupLimitBytes: number | undefined;
+
+  constructor(status: number, problem: Problem | undefined, backupLimitBytes?: number) {
     super(problem?.detail ?? `The request failed with status ${status}.`);
     this.name = "ApiError";
     this.status = status;
     this.problem = problem;
+    this.backupLimitBytes = backupLimitBytes;
   }
 
   /** The problem type's name, such as `not-found`. */
@@ -91,7 +94,14 @@ export function unwrap<T>(result: { data?: T; error?: unknown; response: Respons
 
 /** Throws an `ApiError` unless a response that carries no data succeeded. */
 export function succeeded(result: { error?: unknown; response: Response }): void {
-  if (!result.response.ok) throw new ApiError(result.response.status, problem(result.error));
+  if (!result.response.ok) {
+    const limit = Number(result.response.headers.get("TorrPlay-Backup-Limit-Bytes"));
+    throw new ApiError(
+      result.response.status,
+      problem(result.error),
+      Number.isSafeInteger(limit) && limit > 0 ? limit : undefined,
+    );
+  }
 }
 
 /** A conditional read's result: `unchanged` for `304`, the data and its

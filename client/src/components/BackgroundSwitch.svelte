@@ -4,6 +4,8 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
+  import type { Snippet } from "svelte";
+
   import InlineError from "./InlineError.svelte";
   import SettingSwitch from "./SettingSwitch.svelte";
 
@@ -11,13 +13,14 @@ SPDX-License-Identifier: MIT
     id: string;
     label: string;
     hint: string;
+    hintAction?: Snippet;
     error: string | undefined;
     on: boolean;
     disabled?: boolean;
     onclick: () => void;
   }
 
-  let { id, label, hint, error, on, disabled = false, onclick }: Props = $props();
+  let { id, label, hint, hintAction, error, on, disabled = false, onclick }: Props = $props();
 </script>
 
 <div
@@ -33,7 +36,12 @@ SPDX-License-Identifier: MIT
     {onclick}
   />
   <div class="col-span-2 flex flex-col gap-0.5">
-    <p id="{id}-hint" class="text-meta text-text-muted">{hint}</p>
+    <div class="flex items-center gap-2">
+      <p id="{id}-hint" class="min-w-0 text-meta wrap-anywhere text-text-muted select-text">
+        {hint}
+      </p>
+      {@render hintAction?.()}
+    </div>
     {#if error}<InlineError id="{id}-error" message={error} />{/if}
   </div>
 </div>

@@ -97,10 +97,13 @@ You can revoke that link later in the same settings section.
 
 ![Stremio address selector above the add-on link and Copy button.](stremio.webp){#help-shot-stremio}
 
-For a compatible TV, enable sharing in **Settings → Network and DLNA**.
-Open the TV's media browser and select TorrPlay by its network name.
-DLNA shares your library with devices on the local network without a
-password.
+In **Settings → Network and DLNA**, turn on **Share with TVs over DLNA**,
+confirm with **Enable DLNA**, then select **Save**. Open the TV's media
+browser and select TorrPlay by its network name.
+
+Anyone on the local network can browse and play media without a password,
+see recently viewed files and resume positions, and update the shared device
+history by playing files.
 
 ## Playback and connection problems {#common-problems}
 
@@ -113,7 +116,9 @@ password.
 - If the video is silent, check player volume and try another track under
   **Audio**, if available.
 - If a TV cannot find TorrPlay, check that the server is running, that DLNA
-  is enabled, and that both devices are on the same local network.
+  is enabled, and that both devices are on the same local network. Check
+  discovery status in **Network and DLNA**. If discovery failed, resolve
+  the reported problem and select **Try again** when available.
 - To save your library, profiles, progress, and settings, use **Settings →
   Backup**. The archive excludes downloaded media and the password.
   Keep the archive private. Tracker URLs can contain passwords or access tokens.

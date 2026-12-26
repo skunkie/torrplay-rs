@@ -145,3 +145,8 @@ SPDX-License-Identifier = "MIT"
 path = "packaging/macos/dmg-background*.png"
 SPDX-FileCopyrightText = "2026 TorrPlay"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "android/native/res/drawable-*/torrplay_banner.png"
+SPDX-FileCopyrightText = "2026 TorrPlay"
+SPDX-License-Identifier = "MIT"

@@ -273,6 +273,19 @@ impl Playback {
             .collect()
     }
 
+    pub(crate) fn release_owner(&self, owner: &torrplay_core::engine::TransferOwner) {
+        let released = {
+            let mut state = self.lock();
+            let (released, kept): (Vec<_>, _) = std::mem::take(&mut state.idle.entries)
+                .into_iter()
+                .partition(|idle| idle.item.owner.as_ref() == Some(owner));
+            state.idle.entries = kept.into();
+            released
+        };
+        drop(released);
+        self.idle_changed.notify_one();
+    }
+
     /// Releases every idle reader, as shutdown does.
     pub fn release_idle_readers(&self) {
         let released = self.lock().idle.drain();
@@ -400,10 +413,17 @@ impl Playback {
             reader.file_index(),
             reader.position(),
         );
-        let released = self
-            .lock()
-            .idle
-            .park(Instant::now(), scheduler, file_index, offset, reader);
+        let released = {
+            let mut state = self.lock();
+            // Restore cancels streams before draining this pool. Check under
+            // the same lock so a late return cannot refill it after the drain.
+            if reader.is_canceled() || reader.owner.as_ref().is_some_and(|owner| owner.retired()) {
+                return;
+            }
+            state
+                .idle
+                .park(Instant::now(), scheduler, file_index, offset, reader)
+        };
         drop(released);
         self.idle_changed.notify_one();
     }
@@ -416,7 +436,13 @@ impl Playback {
         file_index: usize,
         offset: u64,
     ) -> Option<Reader> {
-        let reader = self.lock().idle.take(scheduler, file_index, offset);
+        let owner = torrplay_core::engine::TransferOwner::current();
+        let reader = self
+            .lock()
+            .idle
+            .take_matching(scheduler, file_index, offset, |reader| {
+                reader.owner == owner
+            });
         if reader.is_some() {
             self.idle_changed.notify_one();
         }
@@ -606,12 +632,25 @@ impl<T> IdlePool<T> {
 
     /// Takes the idle reader of `file_index` in `scheduler` nearest to `offset`,
     /// the most recent among equally near ones.
+    #[cfg(test)]
     pub(crate) fn take(&mut self, scheduler: u64, file_index: usize, offset: u64) -> Option<T> {
+        self.take_matching(scheduler, file_index, offset, |_| true)
+    }
+
+    fn take_matching(
+        &mut self,
+        scheduler: u64,
+        file_index: usize,
+        offset: u64,
+        accept: impl Fn(&T) -> bool,
+    ) -> Option<T> {
         let (index, _) = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, idle)| idle.scheduler == scheduler && idle.file_index == file_index)
+            .filter(|(_, idle)| {
+                idle.scheduler == scheduler && idle.file_index == file_index && accept(&idle.item)
+            })
             .min_by_key(|(index, idle)| (idle.offset.abs_diff(offset), usize::MAX - index))?;
         self.entries.remove(index).map(|idle| idle.item)
     }
@@ -668,6 +707,22 @@ mod tests {
 
     fn later(start: Instant, millis: u64) -> Instant {
         start + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn overlapping_owners_do_not_share_idle_readers() {
+        let mut readers = pool(4, 6);
+        readers.park(Instant::now(), 1, 0, 100, "private");
+        readers.park(Instant::now(), 1, 0, 100, "dlna");
+        assert_eq!(
+            readers.take_matching(1, 0, 100, |name| *name == "api"),
+            None
+        );
+        assert_eq!(
+            readers.take_matching(1, 0, 100, |name| *name == "private"),
+            Some("private")
+        );
+        assert_eq!(readers.take(1, 0, 100), Some("dlna"));
     }
 
     /// RDR-03: the oldest idle reader in the exceeded scope goes first.

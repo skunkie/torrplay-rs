@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 TorrPlay
 // SPDX-License-Identifier: MIT
 
+use crate::lan::GATE;
 use jni::{
     JNIEnv,
     objects::{JObject, JString, JValue},
@@ -14,7 +15,14 @@ use tauri::Manager;
 use tokio_util::sync::CancellationToken;
 
 static SERVICE_ALIVE: AtomicBool = AtomicBool::new(false);
-static GATE: Mutex<Option<std::sync::Weak<crate::gate::Gate>>> = Mutex::new(None);
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_torrplay_android_BackendService_maxArchiveBytes(
+    _: JNIEnv,
+    _: JObject,
+) -> jni::sys::jlong {
+    torrplay::ANDROID_MAX_BACKUP_BYTES as jni::sys::jlong
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_torrplay_android_BackendService_foregroundSession(
@@ -163,7 +171,7 @@ pub extern "system" fn Java_org_torrplay_android_BackendService_serveNative(
                         .engine
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("missing engine"))?;
-                    crate::dns::install(&env, &service, engine)?;
+                    crate::dns::install(&env, &service, engine, &gate.lan)?;
                     *GATE
                         .lock()
                         .map_err(|_| anyhow::anyhow!("gate unavailable"))? =
@@ -251,6 +259,7 @@ pub extern "system" fn Java_org_torrplay_android_BackendService_fenceNetwork(
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_torrplay_android_BackendService_stopNative(_: JNIEnv, _: JObject) {
     if let Some(gate) = GATE.lock().ok().and_then(|gate| gate.as_ref()?.upgrade()) {
+        gate.lan.stop();
         gate.fence_network();
         gate.clear();
     }

@@ -5,6 +5,7 @@ import { render } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, assert, expect, it, vi } from "vitest";
 
+import TemporaryTorrentRows from "../components/TemporaryTorrentRows.svelte";
 import { torrent } from "../testing";
 import LibraryView from "./LibraryView.svelte";
 
@@ -12,7 +13,7 @@ vi.mock("../lib/android", () => ({ android: true }));
 
 afterEach(() => vi.unstubAllGlobals());
 
-function library() {
+function observers() {
   type Entry = Pick<IntersectionObserverEntry, "isIntersecting" | "time">;
   const callbacks: ((entries: Entry[]) => void)[] = [];
   vi.stubGlobal(
@@ -25,6 +26,11 @@ function library() {
       disconnect = vi.fn();
     },
   );
+  return callbacks;
+}
+
+function library() {
+  const callbacks = observers();
   const items = [torrent(1)];
   const view = render(LibraryView, {
     torrents: items,
@@ -73,4 +79,19 @@ it("ignores a disconnected observer when a title returns to the grid", async () 
   old([{ time: 2, isIntersecting: false }]);
   await tick();
   expect(container.querySelector("img")).toHaveAttribute("src", "blob:poster");
+});
+
+it("releases temporary posters outside the Android viewport", async () => {
+  const callbacks = observers();
+  const poster = vi.fn(() => "blob:poster");
+  const { container } = render(TemporaryTorrentRows, { torrents: [torrent(1)], poster });
+  expect(poster).not.toHaveBeenCalled();
+  const [notify] = callbacks;
+  assert(notify);
+  notify([{ time: 1, isIntersecting: true }]);
+  await tick();
+  expect(container.querySelector("img")).toHaveAttribute("src", "blob:poster");
+  notify([{ time: 2, isIntersecting: false }]);
+  await tick();
+  expect(container.querySelector("img")).toBeNull();
 });

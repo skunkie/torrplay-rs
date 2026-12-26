@@ -64,7 +64,16 @@ impl Device {
     }
 
     /// The device description document, naming the device `friendly_name`.
-    pub fn description(&self, friendly_name: &str) -> String {
+    pub fn description(
+        &self,
+        friendly_name: &str,
+        binding: Option<std::net::SocketAddr>,
+    ) -> String {
+        // A permitted Host alias must not redirect control points away from
+        // the interface used by discovery.
+        let base = binding
+            .map(|address| format!("<URLBase>http://{address}/</URLBase>"))
+            .unwrap_or_default();
         let service = |service_type: &str, path: &str, id: &str| {
             format!(
                 "<service><serviceType>{service_type}</serviceType><serviceId>urn:upnp-org:serviceId:{id}</serviceId><SCPDURL>/dlna/{path}.xml</SCPDURL><controlURL>/dlna/{path}/control</controlURL><eventSubURL>/dlna/{path}/events</eventSubURL></service>"
@@ -82,7 +91,7 @@ impl Device {
             })
             .collect();
         format!(
-            r#"<?xml version="1.0" encoding="utf-8"?><root xmlns="urn:schemas-upnp-org:device-1-0" xmlns:dlna="urn:schemas-dlna-org:device-1-0"><specVersion><major>1</major><minor>0</minor></specVersion><device><deviceType>{DEVICE_TYPE}</deviceType><friendlyName>{}</friendlyName><manufacturer>TorrPlay</manufacturer><manufacturerURL>https://github.com/skunkie/torrplay-rs</manufacturerURL><modelDescription>TorrPlay media server</modelDescription><modelName>TorrPlay</modelName><modelNumber>{}</modelNumber><UDN>{}</UDN><dlna:X_DLNADOC>DMS-1.50</dlna:X_DLNADOC><iconList>{icons}</iconList><serviceList>{}{}</serviceList></device></root>"#,
+            r#"<?xml version="1.0" encoding="utf-8"?><root xmlns="urn:schemas-upnp-org:device-1-0" xmlns:dlna="urn:schemas-dlna-org:device-1-0"><specVersion><major>1</major><minor>0</minor></specVersion>{base}<device><deviceType>{DEVICE_TYPE}</deviceType><friendlyName>{}</friendlyName><manufacturer>TorrPlay</manufacturer><manufacturerURL>https://github.com/skunkie/torrplay-rs</manufacturerURL><modelDescription>TorrPlay media server</modelDescription><modelName>TorrPlay</modelName><modelNumber>{}</modelNumber><UDN>{}</UDN><dlna:X_DLNADOC>DMS-1.50</dlna:X_DLNADOC><iconList>{icons}</iconList><serviceList>{}{}</serviceList></device></root>"#,
             escape(friendly_name),
             escape(&self.version),
             escape(&self.udn()),
@@ -277,7 +286,10 @@ mod tests {
             uuid: "4b1c0b2a-6f5e-4d3c-8b2a-1f0e9d8c7b6a".into(),
             version: "0.1.0".into(),
         };
-        let description = device.description("TorrPlay & friends");
+        let description = device.description("TorrPlay & friends", None);
+        assert!(!description.contains("<URLBase>"));
+        let bound = device.description("TorrPlay", Some("192.168.1.2:8642".parse().unwrap()));
+        assert!(bound.contains("<URLBase>http://192.168.1.2:8642/</URLBase>"));
         for expected in [
             "<friendlyName>TorrPlay &amp; friends</friendlyName>",
             "<UDN>uuid:4b1c0b2a-6f5e-4d3c-8b2a-1f0e9d8c7b6a</UDN>",

@@ -48,8 +48,9 @@ pub(crate) async fn create<E: Engine>(
         .with_header(header::ACCEPT, HeaderValue::from_static(FORM_DATA)));
     }
     let boundary = form_boundary(media_type.as_ref())?;
-    let bytes = read_form(&app, &headers, body).await?;
+    let (bytes, _upload) = read_form(&app, &headers, body).await?;
     let source = Source::Metainfo(form_metainfo(&bytes, &boundary)?.to_vec());
+    drop(bytes);
 
     app.require_engine()?;
     let inspection = app

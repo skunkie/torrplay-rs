@@ -103,9 +103,11 @@ impl Worker {
                         Ok(())
                     }));
                 }
-                Command::SetSettings(settings, reply) => {
-                    let _ = reply
-                        .send(self.write(|connection| schema::set_settings(connection, &settings)));
+                Command::SetSettings(settings, approved, reply) => {
+                    let _ = reply.send(self.write(|connection| {
+                        schema::set_settings(connection, &settings)?;
+                        approved().then_some(()).ok_or(StoreError::SettingsCanceled)
+                    }));
                 }
                 Command::SetMetainfo(id, bytes, reply) => {
                     let _ = reply.send(self.write(|connection| {
@@ -324,13 +326,22 @@ impl Worker {
                     let _ = reply.send(self.read(BackupUsage::read));
                 }
                 Command::Snapshot(path, reply) => {
-                    let _ = reply.send(self.snapshot(&path));
+                    reply(self.snapshot(&path));
                 }
                 Command::Replace(replacement, check, reply) => {
                     let _ = reply.send(self.write(|connection| {
+                        if let Some(check) = &check {
+                            check(
+                                crate::ReplacementStage::Current,
+                                backup::BackupUsage::read(connection)?,
+                            )?;
+                        }
                         backup::replace(connection, *replacement)?;
                         if let Some(check) = check {
-                            check(backup::BackupUsage::read(connection)?)?;
+                            check(
+                                crate::ReplacementStage::Replacement,
+                                backup::BackupUsage::read(connection)?,
+                            )?;
                         }
                         Ok(())
                     }));

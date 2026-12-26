@@ -487,7 +487,8 @@ mod scenario {
 
     pub use super::backup::{
         backups_hold_the_records, backups_restore_elsewhere, invalid_backups_change_nothing,
-        restore_bounds, restore_preparation_gates_writes, restored_settings_apply_at_once,
+        mobile_archive_contention_and_discovery_conflict, restore_bounds,
+        restore_preparation_gates_writes, restored_settings_apply_at_once,
         restores_keep_credentials_and_change_etags, restores_need_the_engine_and_a_write,
         restores_replace_what_the_backup_lacks,
     };
@@ -1072,6 +1073,35 @@ mod scenario {
         let kept = server.get(&format!("{temporary_path}/metainfo")).await;
         assert_eq!(kept.status, StatusCode::OK);
         assert_eq!(kept.body, temporary.metainfo().bytes);
+        server.stop().await;
+    }
+
+    pub async fn concurrent_mobile_uploads_receive_a_retryable_response() {
+        use tower::ServiceExt;
+        let server = TestServer::start_mobile(Duration::from_secs(30)).await;
+        let pending = axum::body::Body::from_stream(futures_util::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >());
+        let request = http::Request::post("/api/v1/torrent-previews")
+            .header("host", "localhost")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(pending)
+            .unwrap();
+        let mut held =
+            Box::pin(torrplay_server::private_router(server.app.clone()).oneshot(request));
+        assert!(futures_util::poll!(&mut held).is_pending());
+        for path in ["/api/v1/torrent-previews", "/api/v1/torrents"] {
+            let response = server.upload_before_reading(path, 8 * 1024 * 1024).await;
+            assert_problem(
+                &response,
+                StatusCode::TOO_MANY_REQUESTS,
+                "torrent-upload-busy",
+            );
+        }
+        drop(held);
         server.stop().await;
     }
 
@@ -4496,6 +4526,149 @@ mod scenario {
         let served = server.get(&poster).await;
         assert_eq!(served.body, PNG);
         assert_eq!(served.header(header::ETAG), Some(image_tag));
+        server.stop().await;
+    }
+
+    pub async fn disconnected_settings_write_finishes_engine_updates() {
+        use tower::ServiceExt;
+
+        let server = TestServer::start().await;
+        let path = "/api/v1/settings";
+        let current = server.get(path).await;
+        let tracker = "https://tracker.example/announce";
+        let patch = json!({"dht_enabled": false, "cache_capacity_bytes": 536870912,
+            "additional_trackers": [tracker]});
+        let request = merge_patch(path, current.header(header::ETAG).unwrap(), &patch)
+            .map(axum::body::Body::from);
+        let (entered, resume) = server.engine.hold_next_dht_change();
+        {
+            let router = torrplay_server::router(server.app.clone());
+            let mut handler = Box::pin(router.oneshot(local_api_request(request)));
+            tokio::select! {
+                _ = &mut handler => panic!("settings finished before DHT shutdown"),
+                result = tokio::time::timeout(Duration::from_secs(5), entered) => result.unwrap().unwrap(),
+            }
+        }
+        resume
+            .send(())
+            .expect("the service still owns DHT shutdown");
+        // A no-op write waits behind the accepted change without reapplying it.
+        let saved = server.send(merge_patch(path, "*", &patch)).await;
+        assert_eq!(saved.status, StatusCode::OK);
+        assert_eq!(saved.json()["cache_capacity_bytes"], 536870912);
+        assert!(!server.engine.dht_enabled());
+        assert_eq!(server.engine.settings().cache_capacity_bytes, 536870912);
+        assert_eq!(server.engine.additional_trackers(), [tracker]);
+        server.stop().await;
+    }
+
+    pub async fn cache_shrink_stages_only_capacity_until_the_write_succeeds() {
+        use torrplay_core::engine::{DhtState, Engine};
+        let server = TestServer::start_mobile(Duration::from_secs(30)).await;
+        let path = "/api/v1/settings";
+        let first = server.get(path).await;
+        let tag = first.header(header::ETAG).unwrap();
+        let previous = server.engine.settings();
+        let capacity = previous.cache_capacity_bytes / 2;
+        let change = json!({"cache_capacity_bytes": capacity, "dht_enabled": true,
+            "idle_reader_timeout_seconds": 0, "background_downloads_enabled": false});
+        server.engine.replace_dht(DhtState::Deferred).await.unwrap();
+        for failure in ["bind", "store", "none"] {
+            if failure == "bind" {
+                server.engine.fail_next_dht_bind();
+            }
+            server.app.store().fail_writes(failure == "store");
+            let (entered, resume) = server.engine.hold_next_dht_change();
+            let write = server.send(merge_patch(path, tag, &change));
+            tokio::pin!(write);
+            tokio::select! {
+                _ = &mut write => panic!("settings returned before DHT binding"),
+                result = tokio::time::timeout(Duration::from_secs(5), entered) => result.unwrap().unwrap(),
+            }
+            let staged = server.engine.settings();
+            resume.send(()).unwrap();
+            let response = write.await;
+            assert_eq!(
+                staged,
+                torrplay_core::settings::Settings {
+                    cache_capacity_bytes: capacity,
+                    ..previous
+                }
+            );
+            if failure == "none" {
+                assert_eq!(response.status, StatusCode::OK);
+                let current = server.engine.settings();
+                assert_eq!(current.cache_capacity_bytes, capacity);
+                assert!(current.idle_reader_timeout.is_zero());
+                assert!(!current.background_downloads_enabled);
+                assert!(server.engine.dht_enabled());
+            } else {
+                assert_problem(
+                    &response,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal-error",
+                );
+                assert_eq!(server.get(path).await.header(header::ETAG), Some(tag));
+                assert_eq!(server.engine.settings(), previous);
+                assert!(!server.engine.dht_enabled());
+            }
+        }
+        server.stop().await;
+    }
+
+    pub async fn android_retries_requested_dht_after_a_bind_failure() {
+        use torrplay_core::engine::Engine;
+        let server = TestServer::start_mobile(Duration::from_secs(30)).await;
+        let path = "/api/v1/settings";
+        let tag = |response: &Exchange| response.header(header::ETAG).unwrap().to_owned();
+        let first = tag(&server.get(path).await);
+        let enable = json!({"dht_enabled": true});
+        use torrplay_core::engine::DhtState;
+        server.engine.replace_dht(DhtState::Deferred).await.unwrap();
+        server.engine.set_longest_piece(16 << 20);
+        let small = json!({"dht_enabled": true, "cache_capacity_bytes": 8 << 20});
+        let refused = server.send(merge_patch(path, &first, &small)).await;
+        assert_problem(
+            &refused,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation-failed",
+        );
+        assert!(!server.engine.dht_enabled());
+        server.app.store().fail_writes(true);
+        for requested in [true, false] {
+            let mixed = json!({"dht_enabled": requested, "log_level": "warn"});
+            let failed = server.send(merge_patch(path, &first, &mixed)).await;
+            assert_problem(&failed, StatusCode::INTERNAL_SERVER_ERROR, "internal-error");
+            assert!(!server.engine.dht_enabled());
+            assert_eq!(
+                server.engine.replace_dht(DhtState::Deferred).await.unwrap(),
+                DhtState::Deferred
+            );
+        }
+        server.app.store().fail_writes(false);
+        server.engine.fail_next_dht_bind();
+        let failed = server.send(merge_patch(path, &first, &enable)).await;
+        assert_problem(&failed, StatusCode::INTERNAL_SERVER_ERROR, "internal-error");
+        assert_eq!(tag(&server.get(path).await), first);
+        assert!(!server.engine.dht_enabled());
+        let stored = server.send(merge_patch(path, &first, &enable)).await;
+        assert_eq!(stored.status, StatusCode::OK);
+        assert!(server.engine.dht_enabled());
+        server.engine.set_dht(false).await.unwrap();
+        let repeated = server.send(merge_patch(path, &tag(&stored), &enable)).await;
+        assert_eq!(repeated.status, StatusCode::OK);
+        assert_eq!(tag(&repeated), tag(&stored));
+        assert!(server.engine.dht_enabled());
+        server.engine.fail_next_dht_bind();
+        server.app.store().fail_writes(true);
+        let disable = json!({"dht_enabled": false});
+        let failed = server
+            .send(merge_patch(path, &tag(&stored), &disable))
+            .await;
+        assert_problem(&failed, StatusCode::INTERNAL_SERVER_ERROR, "internal-error");
+        server.app.store().fail_writes(false);
+        assert!(server.engine.dht_enabled());
+        assert_eq!(tag(&server.get(path).await), tag(&stored));
         server.stop().await;
     }
 
@@ -10895,6 +11068,7 @@ scenarios!(
     backups_hold_the_records,
     backups_restore_elsewhere,
     restore_preparation_gates_writes,
+    mobile_archive_contention_and_discovery_conflict,
     restores_replace_what_the_backup_lacks,
     restores_keep_credentials_and_change_etags,
     invalid_backups_change_nothing,
@@ -10907,6 +11081,9 @@ scenarios!(
     rejected_temporary_upload_keeps_the_grace_torrent,
     failed_grace_promotion_blocks_disk_until_restart,
     temporary_artwork,
+    disconnected_settings_write_finishes_engine_updates,
+    cache_shrink_stages_only_capacity_until_the_write_succeeds,
+    android_retries_requested_dht_after_a_bind_failure,
     named_dht_and_log_settings,
     api_reference,
     api_catalog,
@@ -10915,6 +11092,7 @@ scenarios!(
     duplicates,
     metainfo,
     torrent_previews,
+    concurrent_mobile_uploads_receive_a_retryable_response,
     rejected_sources,
     invalid_creation_bodies,
     torrent_pages,

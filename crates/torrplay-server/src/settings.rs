@@ -173,96 +173,307 @@ pub(crate) async fn update<E: Engine>(
     )
     .await?;
     let patch = parse_patch(parse_json(&bytes)?)?;
-    let _gate = app.mutation(generation)?;
+    let gate = app.mutation(generation)?;
     app.require_engine()?;
 
-    let _lane = app.write_lane().await;
-    let current = app.settings();
-    let overrides = *app.overrides();
-    if !if_match
-        .is_ok_and(|tags| tags.matches_strongly(settings_etag(&current, &overrides).opaque()))
-    {
-        return Err(Problem::new(
-            ProblemType::PreconditionFailed,
-            "The settings changed since the ETag was issued.",
-        ));
-    }
-    let mut explicit = current.explicit.clone();
-    for change in patch {
-        match change {
-            Change::Number(name, value) => {
-                if let Some(slot) = explicit.slot(name) {
-                    *slot = value;
+    // Never queue behind a retiring discovery worker with the library
+    // write lane held. Re-read settings and validate If-Match only after
+    // both resources are available, since other writes can pass us.
+    let touches_discovery = app.platform.is_android()
+        && patch.iter().any(|change| {
+            matches!(
+                change,
+                Change::Switch(settings::DLNA_ENABLED, _) | Change::Name(_)
+            )
+        });
+    // The lifecycle read guard excludes restore, which otherwise takes
+    // the write lane before closing discovery. Keep our place in the FIFO
+    // session queue until the edit has committed or failed validation.
+    let enabling = patch
+        .iter()
+        .any(|change| matches!(change, Change::Switch(settings::DLNA_ENABLED, Some(true))));
+    let overlap = (enabling && touches_discovery).then(|| app.discovery.pending());
+    // A disable can commit while activation owns the session. The committed
+    // preference wakes the announcer. Join teardown after releasing the lane.
+    let withdraw = touches_discovery
+        && patch.iter().any(|change| {
+            matches!(
+                change,
+                Change::Switch(settings::DLNA_ENABLED, Some(false) | None)
+            )
+        });
+    let retry_dht = app.platform.is_android()
+        && patch
+            .iter()
+            .any(|change| matches!(change, Change::Switch(settings::DHT_ENABLED, Some(true))));
+    let proposal = move |app: &App<E>| {
+        // Shutdown can begin while waiting for either the lane or multicast.
+        app.require_running()?;
+        let current = app.settings();
+        let overrides = *app.overrides();
+        if !if_match
+            .as_ref()
+            .is_ok_and(|tags| tags.matches_strongly(settings_etag(&current, &overrides).opaque()))
+        {
+            return Err(Problem::new(
+                ProblemType::PreconditionFailed,
+                "The settings changed since the ETag was issued.",
+            ));
+        }
+        let mut explicit = current.explicit.clone();
+        for change in patch.iter().cloned() {
+            match change {
+                Change::Number(name, value) => {
+                    if let Some(slot) = explicit.slot(name) {
+                        *slot = value;
+                    }
                 }
+                Change::Switch(name, value) => match name {
+                    settings::DLNA_ENABLED => {
+                        explicit.dlna_enabled = value;
+                    }
+                    settings::DHT_ENABLED => explicit.dht_enabled = value,
+                    _ => explicit.background_downloads_enabled = value,
+                },
+                Change::Name(value) => explicit.dlna_name = value,
+                Change::AdditionalTrackers(value) => explicit.additional_trackers = value,
+                Change::LogLevel(value) => explicit.log_level = value,
             }
-            Change::Switch(name, value) => match name {
-                settings::DLNA_ENABLED => explicit.dlna_enabled = value,
-                settings::DHT_ENABLED => explicit.dht_enabled = value,
-                _ => explicit.background_downloads_enabled = value,
-            },
-            Change::Name(value) => explicit.dlna_name = value,
-            Change::AdditionalTrackers(value) => explicit.additional_trackers = value,
-            Change::LogLevel(value) => explicit.log_level = value,
+        }
+        let effective = explicit.validate().map_err(|invalid| {
+            Problem::invalid_body(
+                invalid
+                    .into_iter()
+                    .map(|invalid| InvalidValue::pointer(pointer(invalid.name), invalid.detail))
+                    .collect(),
+            )
+        })?;
+        Ok((current, explicit, effective))
+    };
+
+    // Android discovery changes already run as service-owned mutations and
+    // must queue for their session before acquiring the write lane. Ordinary
+    // settings writes need only the lane, including through DHT teardown.
+    if !touches_discovery {
+        return app
+            .complete_write(move |app, lane| async move {
+                let _guards = (gate, lane);
+                let (current, explicit, effective) = proposal(&app)?;
+                let stored = commit(
+                    &app, None, current, explicit, &effective, enabling, retry_dht,
+                )
+                .await?;
+                updated(&stored, app.overrides())
+            })
+            .await;
+    }
+    let mut discovery = if withdraw {
+        let mut status = app.discovery_sender().subscribe();
+        tokio::select! {
+            biased;
+            session = app.discovery.session.lock() => Some(session),
+            _ = status.wait_for(|state| *state == crate::Discovery::Starting) => None,
+        }
+    } else {
+        Some(app.discovery.session.lock().await)
+    };
+    let mut lane = app.write_lane().await;
+    // Activation publishes under the write lane. If it won, join the
+    // normal queue instead of bypassing a running worker or a later retry.
+    if withdraw
+        && discovery.is_none()
+        && *app.discovery_sender().borrow() != crate::Discovery::Starting
+    {
+        drop(lane);
+        discovery = Some(app.discovery.session.lock().await);
+        lane = app.write_lane().await;
+    }
+    // A worker can exit while this edit queues for the write lane. Reap
+    // before reading the ETag. The session lock excludes replacement, so
+    // there is at most one worker to drain and one requeue.
+    if let Some(session) = discovery.as_mut()
+        && session.finished()
+    {
+        drop(lane);
+        session.close(&app, crate::Discovery::Failed).await;
+        lane = app.write_lane().await;
+    }
+    let mut proposed = proposal(&app)?;
+    let mut attempt = None;
+    if enabling && let Some(session) = &discovery {
+        // A platform call can stall. Let unrelated writes pass, then
+        // recheck If-Match and rebase wildcard patches on the latest state.
+        drop(lane);
+        let prepared = session.prepare(&app, overlap).await;
+        lane = app.write_lane().await;
+        proposed = match proposal(&app).and_then(|proposal| {
+            session.verify()?;
+            Ok(proposal)
+        }) {
+            Ok(proposal) => proposal,
+            Err(error) => {
+                drop(lane);
+                if let Ok(Some(attempt)) = prepared {
+                    attempt.discard().await;
+                }
+                return Err(error);
+            }
+        };
+        attempt = prepared?;
+    }
+    let (current, explicit, effective) = proposed;
+    let overrides = *app.overrides();
+    let renamed = explicit.dlna_name() != current.explicit.dlna_name();
+    if !(enabling || withdraw || (renamed && effective.dlna_enabled)) {
+        discovery = None;
+    }
+    let result = commit(
+        &app,
+        discovery.as_deref(),
+        current,
+        explicit,
+        &effective,
+        enabling,
+        retry_dht,
+    )
+    .await;
+    drop(lane);
+    let stored = match result {
+        Ok(stored) => stored,
+        Err(error) => {
+            if let Some(attempt) = attempt {
+                attempt.discard().await;
+            }
+            return Err(error);
+        }
+    };
+    // Publication is complete. Keep DLNA transitions ordered without
+    // blocking unrelated library writes on network I/O or reader teardown.
+    if withdraw && discovery.is_none() {
+        discovery = Some(app.discovery.session.lock().await);
+    }
+    if let Some(mut session) = discovery {
+        if let Some(attempt) = attempt {
+            session.activate(&app, attempt).await;
+        } else if withdraw {
+            if !app.settings().explicit.effective().dlna_enabled {
+                session.close(&app, crate::Discovery::Disabled).await;
+            }
+        } else if renamed {
+            session.renamed();
         }
     }
-    let effective = explicit.validate().map_err(|invalid| {
-        Problem::invalid_body(
-            invalid
-                .into_iter()
-                .map(|invalid| InvalidValue::pointer(pointer(invalid.name), invalid.detail))
-                .collect(),
-        )
-    })?;
+    updated(&stored, &overrides)
+}
+
+fn updated(stored: &Stored, overrides: &Overrides) -> Result<Response, Problem> {
+    with_etag(
+        json(StatusCode::OK, &representation(stored, overrides))?,
+        &settings_etag(stored, overrides),
+    )
+    .map(no_store)
+}
+
+async fn commit<E: Engine>(
+    app: &App<E>,
+    discovery: Option<&crate::discovery::Session>,
+    current: Stored,
+    explicit: Explicit,
+    effective: &settings::Settings,
+    enabling: bool,
+    retry_dht: bool,
+) -> Result<Stored, Problem> {
+    let overrides = *app.overrides();
+    let previous = current.explicit.effective();
+    let dht = effective.overridden(&overrides).dht_enabled;
+    let dht_before = previous.overridden(&overrides).dht_enabled;
+    let retry = retry_dht && dht && dht_before;
     let stored = if explicit == current.explicit {
-        // Setting the current values again keeps the entity tag.
+        // A retry commits on acceptance, without a store write or a new ETag.
+        if enabling && let Some(session) = discovery {
+            session.verify()?;
+        }
+        if retry {
+            app.apply_dht().await.map_err(|error| {
+                tracing::error!(%error, "could not retry the DHT binding");
+                Problem::internal()
+            })?;
+        }
         current
     } else {
         let stored = Stored {
             explicit,
             version: current.version + 1,
         };
-        let previous = current.explicit.effective();
         // Only a smaller cache capacity and starting the DHT can fail, so
         // they are applied before the change is stored, and anything else
         // after.
         let shrinks = effective.cache_capacity_bytes < previous.cache_capacity_bytes;
         if shrinks {
-            apply(&app, &effective)?;
+            // Tightening idle limits would drop readers that rollback cannot
+            // recreate. Only the resize itself needs to precede persistence.
+            let staged = settings::Settings {
+                cache_capacity_bytes: effective.cache_capacity_bytes,
+                ..previous
+            };
+            apply(app, &staged)?;
         }
-        let dht = effective.overridden(&overrides).dht_enabled;
-        let dht_before = previous.overridden(&overrides).dht_enabled;
-        if dht != dht_before
-            && let Err(error) = app.engine().set_dht(dht).await
-        {
-            tracing::error!(%error, "the DHT could not be turned {}", on_off(dht));
+        let prior_dht = if retry || (dht && !dht_before) {
+            match app.engine().replace_dht(dht.into()).await {
+                Ok(prior) => Some(prior),
+                Err(error) => {
+                    tracing::error!(%error, "the DHT could not be turned on");
+                    if shrinks && let Err(error) = app.engine().apply_settings(&previous) {
+                        tracing::error!(%error, "the previous settings could not be applied again");
+                    }
+                    return Err(Problem::internal());
+                }
+            }
+        } else {
+            None
+        };
+        // Serialize a native confirmation with the store and its in-memory
+        // publication. The write lane serializes settings writers.
+        let preference =
+            if app.platform.is_android() && previous.dlna_enabled != effective.dlna_enabled {
+                Some(app.discovery.preference_commit.lock().await)
+            } else {
+                None
+            };
+        let commit = if enabling && let Some(session) = discovery {
+            session.commit_enable(app.store(), stored.clone()).await
+        } else {
+            app.store()
+                .set_settings(stored.clone())
+                .await
+                .map_err(store_failed)
+        };
+        if let Err(error) = commit {
             if shrinks && let Err(error) = app.engine().apply_settings(&previous) {
                 tracing::error!(%error, "the previous settings could not be applied again");
             }
-            return Err(Problem::internal());
-        }
-        if let Err(error) = app.store().set_settings(stored.clone()).await {
-            if shrinks && let Err(error) = app.engine().apply_settings(&previous) {
-                tracing::error!(%error, "the previous settings could not be applied again");
-            }
-            if dht != dht_before
-                && let Err(error) = app.engine().set_dht(dht_before).await
+            if let Some(prior) = prior_dht
+                && let Err(error) = app.engine().replace_dht(prior).await
             {
-                tracing::error!(%error, "the DHT could not be turned {} again", on_off(dht_before));
+                tracing::error!(%error, "could not restore the previous DHT state");
             }
-            return Err(store_failed(error));
+            return Err(error);
         }
         app.set_settings(stored.clone());
-        app.apply_additional_trackers();
-        if !shrinks {
-            apply(&app, &effective)?;
+        drop(preference);
+        // Keep the working socket through persistence. Rebinding it on a
+        // failed write could itself fail. Closing needs no new resources.
+        if dht_before
+            && !dht
+            && let Err(error) = app.engine().set_dht(false).await
+        {
+            tracing::error!(%error, "could not stop DHT during engine shutdown");
         }
+        app.apply_additional_trackers();
+        apply(app, effective)?;
         stored
     };
-    with_etag(
-        json(StatusCode::OK, &representation(&stored, &overrides))?,
-        &settings_etag(&stored, &overrides),
-    )
-    .map(no_store)
+    Ok(stored)
 }
 
 // Saved tracker URLs can contain credentials in their paths or queries.
@@ -271,10 +482,6 @@ fn no_store(mut response: Response) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, NO_STORE);
     response
-}
-
-fn on_off(on: bool) -> &'static str {
-    if on { "on" } else { "off" }
 }
 
 /// Gives the engine `settings`, which it refuses only for a cache capacity
@@ -301,6 +508,7 @@ fn apply<E: Engine>(app: &App<E>, settings: &settings::Settings) -> Result<(), P
 
 /// One member of a settings patch: its new value, or `None` to return it to
 /// its default.
+#[derive(Clone)]
 enum Change {
     /// A numeric setting, by name.
     Number(&'static str, Option<u64>),

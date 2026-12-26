@@ -81,6 +81,7 @@ pub struct Snapshot {
 }
 
 /// Size of live SQLite pages and the rows expanded by backup generation.
+#[derive(Clone, Copy)]
 pub struct BackupUsage {
     pub live_bytes: i64,
     pub torrents: i64,
@@ -295,16 +296,27 @@ mod tests {
         let result = store
             .replace_checked(
                 replacement,
-                Some(|usage| {
+                Some(Box::new(|stage, usage| {
+                    if stage == crate::ReplacementStage::Current {
+                        return Ok(());
+                    }
                     assert!(usage.live_bytes > 0);
-                    Err(StoreError::BackupCapacity("database"))
-                }),
+                    Err(StoreError::BackupCapacity {
+                        reason: "database",
+                        limit: 1,
+                        observed: 2,
+                    })
+                })),
             )
             .await;
         store.close().await?;
         assert!(matches!(
             result,
-            Err(StoreError::BackupCapacity("database"))
+            Err(StoreError::BackupCapacity {
+                reason: "database",
+                limit: 1,
+                observed: 2
+            })
         ));
         let (store, reopened) = crate::Store::open(directory.path())?;
         store.close().await?;

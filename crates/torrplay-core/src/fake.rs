@@ -23,8 +23,8 @@ use tokio::io::{AsyncRead, ReadBuf};
 use torrplay_fixtures::{FixtureSpec, Layout, catalog, generator};
 
 use crate::engine::{
-    ByteRange, CacheStatistics, Engine, EngineError, EngineStatistics, Inspection, Source,
-    SourceRejection, TorrentStatistics, TorrentStatus,
+    ByteRange, CacheStatistics, DhtState, Engine, EngineError, EngineStatistics, Inspection,
+    Source, SourceRejection, TorrentStatistics, TorrentStatus,
 };
 use crate::id::{InfoHashV1, PreloadId, TorrentId};
 use crate::lifecycle::{DesiredState, Failure, Readiness, StorageMode};
@@ -60,6 +60,7 @@ struct State {
     fault: Option<String>,
     fail_removal: bool,
     fail_next_start: bool,
+    fail_next_dht: bool,
     fail_next_cleanup: bool,
     reject_next_activation: bool,
     /// The settings last applied.
@@ -67,7 +68,7 @@ struct State {
     additional_trackers: Vec<String>,
     trackers_at_remove_all: Option<Vec<String>>,
     /// Whether the DHT is on, as last set.
-    dht_enabled: bool,
+    dht: DhtState,
     /// The piece length a smaller cache capacity is refused below.
     longest_piece_bytes: u64,
     memory_admissions: HashMap<u32, usize>,
@@ -77,6 +78,10 @@ struct State {
     transition_failure: Option<String>,
     /// Holds transitions until notified, while set.
     transition_gate: Option<Arc<tokio::sync::Notify>>,
+    next_dht_change: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     next_release: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -86,6 +91,10 @@ struct State {
         tokio::sync::oneshot::Receiver<()>,
     )>,
     next_add: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    next_teardown: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
@@ -160,17 +169,20 @@ impl FakeEngine {
                 fault: None,
                 fail_removal: false,
                 fail_next_start: false,
+                fail_next_dht: false,
                 fail_next_cleanup: false,
                 reject_next_activation: false,
                 settings: Settings::DEFAULT,
-                dht_enabled: true,
+                dht: DhtState::Enabled,
                 longest_piece_bytes: 0,
                 memory_admissions: HashMap::new(),
                 disk_free_bytes: u64::MAX,
                 transition_failure: None,
                 transition_gate: None,
                 next_add: None,
+                next_teardown: None,
                 next_index: None,
+                next_dht_change: None,
                 next_release: None,
                 transition_entered: Arc::default(),
                 cache_statistics: CacheStatistics::default(),
@@ -345,7 +357,12 @@ impl FakeEngine {
 
     /// Whether the DHT is on, as last set.
     pub fn dht_enabled(&self) -> bool {
-        self.lock().dht_enabled
+        self.lock().dht == DhtState::Enabled
+    }
+
+    /// Simulate a failed socket bind the next time DHT is enabled.
+    pub fn fail_next_dht_bind(&self) {
+        self.lock().fail_next_dht = true;
     }
 
     /// The settings last applied, or the defaults.
@@ -383,6 +400,19 @@ impl FakeEngine {
     /// Fail one memory release after detaching the handle, before cleanup.
     pub fn fail_next_memory_cleanup(&self) {
         self.lock().fail_next_cleanup = true;
+    }
+
+    /// Pause the next DHT change until the caller releases it.
+    pub fn hold_next_dht_change(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        self.lock().next_dht_change = Some((entered, gate));
+        (wait, release)
     }
 
     /// Pause the next memory release until the caller releases it.
@@ -426,6 +456,19 @@ impl FakeEngine {
         let (entered, wait) = tokio::sync::oneshot::channel();
         let (release, gate) = tokio::sync::oneshot::channel();
         self.lock().next_add = Some((entered, gate));
+        (wait, release)
+    }
+
+    /// Pause the next bulk removal until the caller releases it.
+    pub fn hold_next_teardown(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        self.lock().next_teardown = Some((entered, gate));
         (wait, release)
     }
 
@@ -710,9 +753,20 @@ impl Engine for FakeEngine {
         Ok(())
     }
 
-    async fn set_dht(&self, enabled: bool) -> Result<(), EngineError> {
-        self.lock().dht_enabled = enabled;
-        Ok(())
+    async fn replace_dht(&self, next: DhtState) -> Result<DhtState, EngineError> {
+        let gate = self.lock().next_dht_change.take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        let mut state = self.lock();
+        if next == DhtState::Enabled
+            && state.dht != next
+            && std::mem::take(&mut state.fail_next_dht)
+        {
+            return Err(EngineError::NotStarted);
+        }
+        Ok(std::mem::replace(&mut state.dht, next))
     }
 
     async fn inspect(&self, source: &Source) -> Result<Inspection, EngineError> {
@@ -1005,6 +1059,11 @@ impl Engine for FakeEngine {
     }
 
     async fn remove_all(&self, keep: &HashSet<TorrentId>) -> Result<(), EngineError> {
+        let gate = self.lock().next_teardown.take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         let mut state = self.ready()?;
         state.trackers_at_remove_all = Some(state.additional_trackers.clone());
         state.torrents.clear();

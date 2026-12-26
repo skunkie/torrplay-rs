@@ -16,6 +16,23 @@ ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
 class LauncherTest(unittest.TestCase):
+    def test_phone_and_tv_share_an_optional_touchscreen_launcher(self):
+        manifest = ElementTree.parse(ROOT / "native/AndroidManifest.xml")
+        features = {f.get(ANDROID + "name"): f.get(ANDROID + "required")
+                    for f in manifest.findall("uses-feature")}
+        for feature in ("android.hardware.touchscreen", "android.software.leanback"):
+            self.assertEqual(features[feature], "false")
+        app = manifest.find("application")
+        self.assertEqual(app.get(ANDROID + "banner"), "@drawable/torrplay_banner")
+        banner = (RES / "drawable-xhdpi/torrplay_banner.png").read_bytes()
+        self.assertEqual(int.from_bytes(banner[16:20], "big"), 320)
+        self.assertEqual(int.from_bytes(banner[20:24], "big"), 180)
+        launchers = {category.get(ANDROID + "name") for intent in app.findall("activity/intent-filter")
+                     if intent.find("action").get(ANDROID + "name") == "android.intent.action.MAIN"
+                     for category in intent.findall("category")}
+        self.assertEqual(launchers, {"android.intent.category.LAUNCHER",
+                                     "android.intent.category.LEANBACK_LAUNCHER"})
+
     def test_launcher_inherits_the_same_product_name_in_every_locale(self):
         app = ElementTree.parse(ROOT / "native/AndroidManifest.xml").find("application")
         label = app.attrib[ANDROID + "label"]

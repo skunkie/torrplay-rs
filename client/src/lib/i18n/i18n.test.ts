@@ -65,7 +65,7 @@ it("has every message in Russian, in Russian typography", () => {
       ? text.replaceAll(/\bZIP(?:64)?\b|\.torrent\b|\bbackup\.json\b/g, "")
       : text;
     const words = message.replaceAll(
-      /TorrPlay(?:er)?|\bAndroid\b|\bplayer\.json\b|magnet|\bID\b|IMDb|tt0000000|DLNA|DHT|\bHTTPS?\b|\bUDP\b|--no-dht|--log-level|--log-filter|--listen|127\.0\.0\.1|Stremio|MCP|localhost|\b(?:error|warn|info|debug|trace)\b/gi,
+      /TorrPlay(?:er)?|\bAndroid\b|\bplayer\.json\b|Wi-Fi|Ethernet|IPv4|magnet|\bID\b|IMDb|tt0000000|DLNA|DHT|\bHTTPS?\b|\bUDP\b|--no-dht|--log-level|--log-filter|--listen|127\.0\.0\.1|Stremio|MCP|localhost|\b(?:error|warn|info|debug|trace)\b/gi,
       "",
     );
     expect(words, at).not.toMatch(/[A-Za-z]/);

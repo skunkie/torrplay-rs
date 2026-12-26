@@ -199,9 +199,22 @@ English message.
 | Metered network | Сеть с лимитом трафика | Android network consent. |
 | Screen lock | Блокировка экрана | Android device authentication. |
 | Peer / seed | Пир / сид | Standard BitTorrent usage |
+| DLNA discovery | Обнаружение по DLNA | Announcing the media server to TVs. |
+| Web interface | Веб-интерфейс | Browser access to the server. |
+| Multicast | Многоадресная передача | Network traffic for discovery. |
 | DHT, DLNA | DHT, DLNA | Stay in Latin letters, as does a command-line option such as `--no-dht` or `--log-level` |
 | Background download | Фоновая загрузка | |
 | Background operation | Работа в фоне | Android settings for the foreground service and idle downloads. |
+| Allow access from other devices | Разрешить доступ с других устройств | Android LAN setting. |
+| External access | Внешний доступ | Android network settings group. |
+| Reset access | Сбросить доступ | Clear the saved LAN configuration after a storage error. |
+| Private IPv4 address | Частный адрес IPv4 | DLNA prerequisite on Android. |
+| Allowed hosts | Разрешённые хосты | Additional names for the LAN listener. |
+| Listen address | Адрес для подключения | Address clients use on the approved network. |
+| Android server | Сервер на Android | The device serving the web interface and API. |
+| Saved address | Сохранённый адрес | Previous Android listener shown for local review. |
+| Copy address | Скопировать адрес | The active server address, without credentials. |
+| Playback and cache | Воспроизведение и кеш | Settings section with the Android foreground service switch. |
 | Download to disk when idle | Загружать на диск во время простоя | Saved Android setting, separate from the current session. |
 | Keep foreground service on | Оставлять службу TorrPlay включённой | Android foreground service with a notification. |
 | Addon (Stremio) | Аддон | `Stremio` stays in Latin letters, as do `MCP`, `localhost`, and a local address |
@@ -241,9 +254,14 @@ the application starts, restores, or stops, the banner says
 | Metrics | Метрики | |
 | Backup | Резервная копия | The file itself may be `архив` |
 | Torrent inspection | Проверка торрентов | Memory needed to validate torrent metadata. |
+| Absolute ZIP limit | Максимальный размер ZIP-архива | The app-wide ceiling. A transfer can have a lower limit. |
+| Storage reserve | Запас свободного места | Space needed for backup or restore, including temporary files. |
 | ZIP directory | Каталог ZIP-архива | Index of files inside an archive. |
 | Uncompressed size | Размер после распаковки | Total across all archive entries. |
+| Current library | Текущая библиотека | Records already on this device before restore. |
+| Free up storage | Освободить место на устройстве | Distinguish storage from available RAM. |
 | Restored library | Восстановленная библиотека | Projected size after backup replacement. |
+| Backup limit | Лимит для резервной копии | Use «не менее» for a partial measurement when reading stopped at the limit. |
 | Restore capacity | Лимит памяти для восстановления | Explain when a backup exceeds the device budget. |
 | Partial backup | Неполная резервная копия | A canceled export may leave a file. |
 | Document provider | Приложение для работы с файлами | Android file access errors. |

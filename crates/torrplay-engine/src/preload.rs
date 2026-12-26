@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use torrplay_core::engine::{ByteRange, EngineError};
+use torrplay_core::engine::{ByteRange, EngineError, TransferOwner};
 use torrplay_core::id::{PreloadId, TorrentId};
 use torrplay_core::lifecycle::Failure;
 use torrplay_core::metadata::FileIndex;
@@ -129,6 +129,7 @@ pub(crate) fn coverage(
 
 /// One preload and what it needs to change state.
 struct Entry {
+    owner: Option<TransferOwner>,
     status: PreloadStatus,
     torrent: TorrentId,
     scheduler: Weak<TorrentScheduler>,
@@ -149,16 +150,21 @@ struct Entry {
 }
 
 impl Entry {
+    fn retired(&self) -> bool {
+        self.owner.as_ref().is_some_and(TransferOwner::retired)
+    }
+
     fn is_active(&self) -> bool {
         !self.status.state.is_ended()
     }
 
     /// Whether it requests and, in memory storage, pins its pieces.
     fn is_scheduled(&self) -> bool {
-        matches!(
-            self.status.state,
-            PreloadState::Downloading | PreloadState::Ready
-        )
+        !self.retired()
+            && matches!(
+                self.status.state,
+                PreloadState::Downloading | PreloadState::Ready
+            )
     }
 
     /// Whether a newer preload may reclaim its pins at `now`: it pins some,
@@ -229,6 +235,11 @@ impl Entry {
     }
 
     fn end(&mut self, state: PreloadState, failure: Option<&str>, now: Instant) {
+        // Retirement precedes the connection drain. Leave active entries
+        // for release_owner rather than retaining them as terminal records.
+        if self.retired() {
+            return;
+        }
         self.record_demand_end(now);
         self.observation_revision += 1;
         self.status.state = state;
@@ -247,15 +258,19 @@ pub(crate) struct Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.owner
-            .lock()
-            .pending
-            .retain(|(id, _, _)| id != &self.id);
+        self.owner.lock().pending.retain(|slot| slot.id != self.id);
     }
 }
 
+struct Pending {
+    id: PreloadId,
+    torrent: TorrentId,
+    file: FileIndex,
+    owner: Option<TransferOwner>,
+}
+
 struct State {
-    pending: Vec<(PreloadId, TorrentId, FileIndex)>,
+    pending: Vec<Pending>,
     entries: Vec<Entry>,
     piece_wait_timeout: Duration,
 }
@@ -276,7 +291,7 @@ impl State {
             .iter()
             .filter(|e| e.is_active())
             .map(|e| (&e.torrent, e.status.file));
-        let pending = self.pending.iter().map(|(_, t, f)| (t, *f));
+        let pending = self.pending.iter().map(|slot| (&slot.torrent, slot.file));
         let (of_file, total) = active
             .chain(pending)
             .fold((0, 0), |(of_file, total), (t, f)| {
@@ -297,8 +312,17 @@ impl Preloads {
         id: &PreloadId,
     ) -> Result<Reservation, EngineError> {
         let mut state = self.lock();
+        let owner = TransferOwner::current();
+        if owner.as_ref().is_some_and(TransferOwner::retired) {
+            return Err(EngineError::Unavailable { retry_after: None });
+        }
         state.check_limit(torrent, file)?;
-        state.pending.push((id.clone(), torrent.clone(), file));
+        state.pending.push(Pending {
+            id: id.clone(),
+            torrent: torrent.clone(),
+            file,
+            owner,
+        });
         Ok(Reservation {
             owner: self.clone(),
             id: id.clone(),
@@ -359,6 +383,9 @@ impl Preloads {
                 .entries
                 .iter_mut()
                 .find(|entry| entry.status.id == *id)?;
+            if entry.retired() {
+                return None;
+            }
             if entry.observation_revision != revision {
                 continue;
             }
@@ -429,7 +456,7 @@ impl Preloads {
             // Consume the provisional slot under the same lock as insertion.
             state
                 .pending
-                .retain(|(key, t, f)| key != &id || t != torrent || *f != file);
+                .retain(|slot| slot.id != id || slot.torrent != *torrent || slot.file != file);
             state.check_limit(torrent, file)?;
             let now = Instant::now();
             let created_at = SystemTime::now();
@@ -451,7 +478,12 @@ impl Preloads {
                 ended_at: None,
                 failure: None,
             };
+            let owner = TransferOwner::current();
+            if owner.as_ref().is_some_and(TransferOwner::retired) {
+                return Err(EngineError::Unavailable { retry_after: None });
+            }
             state.entries.push(Entry {
+                owner,
                 status,
                 torrent: torrent.clone(),
                 scheduler: Arc::downgrade(scheduler),
@@ -535,6 +567,35 @@ impl Preloads {
         }
         self.reschedule(None);
         Ok(())
+    }
+
+    pub(crate) fn release_owner(&self, owner: &TransferOwner) {
+        {
+            let mut state = self.lock();
+            state
+                .pending
+                .retain(|slot| slot.owner.as_ref() != Some(owner));
+            let now = Instant::now();
+            state.entries.retain(|entry| {
+                if entry.owner.as_ref() == Some(owner) && entry.is_active() {
+                    entry.record_demand_end(now);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.admit(&mut state, now);
+        }
+        self.reschedule(None);
+    }
+
+    pub(crate) fn clear_library(&self) {
+        {
+            let mut state = self.lock();
+            state.pending.clear();
+            state.entries.clear();
+        }
+        self.reschedule(None);
     }
 
     /// Removes a deleted torrent's preloads.
@@ -672,7 +733,7 @@ impl Preloads {
             .lock()
             .entries
             .iter()
-            .filter(|entry| entry.is_active())
+            .filter(|entry| entry.is_active() && !entry.retired())
             .map(|entry| entry.status.id.clone())
             .collect();
         let mut changed = HashSet::new();
@@ -884,25 +945,35 @@ fn admit_within(
         .sum();
     let queued: Vec<usize> = (0..entries.len())
         .rev()
-        .filter(|&index| entries[index].status.state == PreloadState::Queued)
+        .filter(|&index| {
+            entries[index].status.state == PreloadState::Queued && !entries[index].retired()
+        })
         .collect();
     for (turn, index) in queued.into_iter().enumerate() {
         let pin = entries[index].pin_bytes;
         let fits = |pinned: u64| pinned == 0 || pinned + pin <= share;
-        if !fits(pinned) {
-            let reclaimed = (turn == 0)
+        let reclaimed = if fits(pinned) {
+            Vec::new()
+        } else {
+            let Some(reclaimed) = (turn == 0)
                 .then(|| reclaimable(entries, index, pinned, now, fits))
-                .flatten();
-            let Some(reclaimed) = reclaimed else {
+                .flatten()
+            else {
                 break;
             };
-            for older in reclaimed {
-                let entry = &mut entries[older];
-                pinned -= entry.pin_bytes;
-                entry.end(PreloadState::Failed, Some(RECLAIMED), now);
-                if let Some(scheduler) = entry.scheduler.upgrade() {
-                    changed.insert(Arc::as_ptr(&scheduler));
-                }
+            reclaimed
+        };
+        // Selection can race the listener fence. Commit admission and any
+        // reclamation together only while the requester is still live.
+        if entries[index].retired() {
+            continue;
+        }
+        for older in reclaimed {
+            let entry = &mut entries[older];
+            pinned -= entry.pin_bytes;
+            entry.end(PreloadState::Failed, Some(RECLAIMED), now);
+            if let Some(scheduler) = entry.scheduler.upgrade() {
+                changed.insert(Arc::as_ptr(&scheduler));
             }
         }
         let entry = &mut entries[index];
@@ -952,14 +1023,18 @@ fn overlap(start: u64, end: u64, range: &ByteRange) -> u64 {
 /// pieces and torrent change without notice, and otherwise at the end of
 /// the next retention.
 fn next_due(state: &State, now: Instant) -> Option<Instant> {
-    let timers = state.entries.iter().map(|entry| match entry.ended {
-        Some(ended) => ended + preload::ENDED_LIFETIME,
-        None => entry.expires,
-    });
+    let timers = state
+        .entries
+        .iter()
+        .filter(|entry| !entry.retired() || !entry.is_active())
+        .map(|entry| match entry.ended {
+            Some(ended) => ended + preload::ENDED_LIFETIME,
+            None => entry.expires,
+        });
     let soon = state
         .entries
         .iter()
-        .any(Entry::is_active)
+        .any(|entry| entry.is_active() && !entry.retired())
         .then_some(now + PROGRESS_INTERVAL);
     timers.chain(soon).min()
 }
@@ -1093,6 +1168,7 @@ mod tests {
         let now = Instant::now();
         let at = SystemTime::now();
         Entry {
+            owner: None,
             status: PreloadStatus {
                 id: PreloadId::from_random_bytes([n; 16]),
                 file: FileIndex(file),
@@ -1166,6 +1242,97 @@ mod tests {
 
         admit_within(&mut entries, 2, now + preload::READY_PROTECTION);
         assert_eq!(states(&entries), [Failed, Downloading]);
+    }
+
+    #[tokio::test]
+    async fn retirement_releases_pending_slots_before_activation_finishes() {
+        let playback = Playback::new(crate::playback::PlaybackConfig::new(8 * PIECE));
+        let preloads = Preloads::new(&playback, Duration::from_secs(30));
+        let owner = TransferOwner::default();
+        let torrent = TorrentId::from_random_bytes([1; 16]);
+        let reserve = |n| {
+            preloads.reserve(
+                &torrent,
+                FileIndex(0),
+                &PreloadId::from_random_bytes([n; 16]),
+            )
+        };
+        let private = reserve(0).unwrap();
+        let held = owner
+            .scope(async {
+                (1..preload::PER_FILE_LIMIT)
+                    .map(|n| reserve(n as u8).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .await;
+        assert!(matches!(reserve(50), Err(EngineError::TooManyPreloads)));
+        owner.retire();
+        preloads.release_owner(&owner);
+        assert!(matches!(
+            owner.scope(async { reserve(51) }).await,
+            Err(EngineError::Unavailable { .. })
+        ));
+        let replacement = (1..preload::PER_FILE_LIMIT)
+            .map(|n| reserve(60 + n as u8).unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(reserve(80), Err(EngineError::TooManyPreloads)));
+        preloads.clear_library();
+        assert!(reserve(80).is_ok());
+        drop((private, held, replacement));
+    }
+
+    #[test]
+    fn retirement_prevents_queued_demand_from_reclaiming_private_pins() {
+        let owner = TransferOwner::default();
+        let now = Instant::now();
+        let mut entries = [pinning(1, Ready, 2), pinning(2, Queued, 2)];
+        entries[0].first_ready = Some(now);
+        entries[1].owner = Some(owner.clone());
+        admit_within(&mut entries, 2, now);
+        assert_eq!(states(&entries), [Ready, Queued]);
+        owner.retire();
+        admit_within(&mut entries, 2, now + preload::READY_PROTECTION);
+        assert_eq!(states(&entries), [Ready, Queued]);
+    }
+
+    #[test]
+    fn retirement_during_observation_cancels_instead_of_retaining_failure() {
+        let playback = Playback::new(crate::playback::PlaybackConfig::new(8 * PIECE));
+        let preloads = Preloads::new(&playback, Duration::from_secs(30));
+        let owner = TransferOwner::default();
+        let mut remote = pinning(1, Downloading, PIECE);
+        remote.owner = Some(owner.clone());
+        let id = remote.status.id.clone();
+        let torrent = remote.torrent.clone();
+        preloads.lock().entries.push(remote);
+        preloads.observe_entry(
+            &id,
+            |_, _, _, _| {
+                owner.retire();
+                Observation::Closed
+            },
+            |entry, observation, _| entry.apply_observation(observation, Instant::now()),
+        );
+        preloads.tick(Instant::now());
+        preloads.publish_schedule(None, |pinned, _| assert_eq!(pinned, 0));
+        preloads.release_owner(&owner);
+        assert!(preloads.of_file(&torrent, FileIndex(0)).is_empty());
+    }
+
+    #[test]
+    fn listener_retirement_preserves_private_and_terminal_preloads() {
+        let playback = Playback::new(crate::playback::PlaybackConfig::new(8 * PIECE));
+        let preloads = Preloads::new(&playback, Duration::from_secs(30));
+        let owner = TransferOwner::default();
+        for (index, state) in [Ready, Queued, Downloading, Failed].into_iter().enumerate() {
+            let mut item = entry(1, 0, index as u8, state);
+            item.owner = Some(owner.clone());
+            preloads.lock().entries.push(item);
+        }
+        preloads.lock().entries.push(entry(1, 0, 5, Ready));
+        owner.retire();
+        preloads.release_owner(&owner);
+        assert_eq!(states(&preloads.lock().entries), [Failed, Ready]);
     }
 
     #[test]

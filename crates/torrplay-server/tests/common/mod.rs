@@ -31,6 +31,7 @@ use torrplay_store::{Store, StoredTorrent};
 /// What a test server takes besides its defaults.
 #[derive(Default)]
 struct Options {
+    platform: torrplay_server::Platform,
     seek_indexes: Option<SeekIndexes>,
     client_files: Option<ClientFiles>,
     fixed_clock: Option<SystemTime>,
@@ -117,6 +118,31 @@ impl TestServer {
     /// Starts a server whose request bodies must arrive within `timeout`.
     pub async fn start_with_body_timeout(timeout: Duration) -> Self {
         Self::start_with(Some(timeout), None).await
+    }
+
+    pub async fn start_mobile(timeout: Duration) -> Self {
+        struct Device;
+        impl torrplay_server::MobileServices for Device {
+            fn backup_headroom_mib(&self) -> Option<usize> {
+                Some(64)
+            }
+            fn multicast(&self, _: bool) -> bool {
+                false
+            }
+        }
+        Self::start_over(
+            Arc::new(TempDir::new().expect("a data directory")),
+            FakeEngine::with_catalog(),
+            Some(timeout),
+            true,
+            AllowedHosts::default(),
+            Overrides::default(),
+            Options {
+                platform: torrplay_server::Platform::Android(Arc::new(Device)),
+                ..Options::default()
+            },
+        )
+        .await
     }
 
     /// Starts a server whose clock stays at the current instant.
@@ -319,6 +345,7 @@ impl TestServer {
             Ok(bytes)
         });
         let mut app = App::with_registry(Arc::clone(&engine), registry, store)
+            .with_platform(options.platform)
             .with_overrides(overrides)
             .with_settings(contents.settings)
             .with_viewing(
@@ -526,6 +553,51 @@ impl TestServer {
                 response.status()
             );
         }
+        let (parts, body) = response.into_parts();
+        Exchange {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+        }
+    }
+
+    /// Like the Android picker, read the reply only after writing the last
+    /// byte. An early connection close must fail the test.
+    pub async fn upload_before_reading(&self, path: &str, size: usize) -> Exchange {
+        let media = format!("multipart/form-data; boundary={BOUNDARY}");
+        let prefix = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"metainfo\"; filename=\"upload.torrent\"\r\n\r\n"
+        );
+        let suffix = format!("\r\n--{BOUNDARY}--\r\n");
+        let length = prefix.len() + size + suffix.len();
+        let headers = format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: {media}\r\nContent-Length: {length}\r\n\r\n",
+            self.addr
+        );
+        let response = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = TcpStream::connect(self.addr).await.unwrap();
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(prefix.as_bytes()).await.unwrap();
+            let chunk = vec![0u8; 64 * 1024];
+            for offset in (0..size).step_by(chunk.len()) {
+                stream
+                    .write_all(&chunk[..chunk.len().min(size - offset)])
+                    .await
+                    .unwrap();
+            }
+            stream.write_all(suffix.as_bytes()).await.unwrap();
+            read_response(&mut stream).await
+        })
+        .await
+        .expect("a bounded upload and reply");
+        let request = Request::post(path)
+            .header(header::CONTENT_TYPE, media)
+            .body(Vec::<u8>::new())
+            .unwrap();
+        torrplay_contract::contract()
+            .unwrap()
+            .check_response(&request, &response)
+            .unwrap();
         let (parts, body) = response.into_parts();
         Exchange {
             status: parts.status,

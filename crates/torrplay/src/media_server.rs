@@ -9,12 +9,13 @@
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, watch};
 use torrplay_dlna::network::{AddressError, advertised_address};
 use torrplay_dlna::ssdp::{Announcer, Config};
-use torrplay_server::MediaServerSetting;
+use torrplay_server::{Discovery, MediaServerSetting};
 
 /// How often subscribers' events are checked, which also bounds the rate
 /// of `SystemUpdateID` events.
@@ -32,6 +33,7 @@ const ANNOUNCE_GRACE: Duration = Duration::from_secs(10);
 /// it keeps failing.
 pub(crate) async fn supervise<F, Fut>(
     mut setting: watch::Receiver<MediaServerSetting>,
+    status: watch::Sender<Discovery>,
     uuid: String,
     listen: SocketAddr,
     mut stop: oneshot::Receiver<()>,
@@ -41,7 +43,8 @@ pub(crate) async fn supervise<F, Fut>(
     Fut: Future<Output = ()>,
 {
     // The announcer, the name it announced, and the address it advertises.
-    let mut running: Option<(Announcer, String, Ipv4Addr)> = None;
+    let mut running = None;
+    let mut delivery = None;
     let mut failures = AnnounceFailures::default();
     let mut interval = tokio::time::interval(EVENT_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -54,43 +57,128 @@ pub(crate) async fn supervise<F, Fut>(
         } else {
             None
         };
-        let renamed = running
-            .as_ref()
-            .is_some_and(|(_, name, _)| *name != wanted.name);
-        let moved = running.as_ref().is_some_and(|(_, _, advertised)| {
-            address
-                .as_ref()
-                .is_some_and(|address| has_moved(*advertised, address))
-        });
-        if (!wanted.enabled || renamed || moved)
-            && let Some((announcer, _, _)) = running.take()
-        {
-            // Saying goodbye first makes televisions read the description,
-            // and so the new name, when it is announced again.
-            stopped(announcer.stop().await);
-        }
+        reconcile(
+            &mut running,
+            &mut failures,
+            &status,
+            &wanted,
+            address,
+            |ip| {
+                let location = format!("http://{ip}:{}/dlna/description.xml", listen.port());
+                Config::new(uuid.clone(), location, ip)
+            },
+        )
+        .await;
         if !wanted.enabled {
-            failures = AnnounceFailures::default();
+            delivery = None;
         }
-        if let Some(address) = address
-            && running.is_none()
+        if !wait_for_refresh(
+            &mut running,
+            &status,
+            &mut setting,
+            &mut stop,
+            &mut interval,
+            &mut delivery,
+            &events,
+        )
+        .await
         {
-            running = start(&uuid, listen, address, &mut failures)
-                .await
-                .map(|(announcer, address)| (announcer, wanted.name.clone(), address));
-        }
-        tokio::select! {
-            changed = setting.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-            }
-            _ = interval.tick(), if wanted.enabled => events().await,
-            _ = &mut stop => break,
+            break;
         }
     }
+    drop(delivery);
     if let Some((announcer, _, _)) = running {
         stopped(announcer.stop().await);
+    }
+}
+
+type Running = (Announcer, String, Ipv4Addr);
+
+/// Keep at most one GENA batch in flight. It belongs to the HTTP service
+/// and may outlive an SSDP worker, but never disable or shutdown.
+async fn wait_for_refresh<Fut: Future<Output = ()>>(
+    running: &mut Option<Running>,
+    status: &watch::Sender<Discovery>,
+    setting: &mut watch::Receiver<MediaServerSetting>,
+    stop: &mut oneshot::Receiver<()>,
+    interval: &mut tokio::time::Interval,
+    delivery: &mut Option<Pin<Box<Fut>>>,
+    events: &impl Fn() -> Fut,
+) -> bool {
+    let enabled = setting.borrow().enabled;
+    loop {
+        let ended = running.as_ref().map(|(worker, _, _)| worker.lifetime());
+        tokio::select! {
+            biased;
+            _ = &mut *stop => return false,
+            _ = async { if let Some(token) = ended { token.cancelled().await } }, if running.is_some() => {
+                status.send_replace(Discovery::Failed);
+                if let Some((worker, _, _)) = running.take() {
+                    stopped(worker.stop().await);
+                }
+                // Wait for the next scheduled check instead of spinning on failure.
+            }
+            changed = setting.changed() => return changed.is_ok(),
+            _ = async { if let Some(batch) = delivery.as_mut() { batch.await } }, if delivery.is_some() => {
+                *delivery = None;
+            }
+            _ = interval.tick(), if enabled => {
+                if delivery.is_none() {
+                    *delivery = Some(Box::pin(events()));
+                }
+                return true;
+            }
+        }
+    }
+}
+
+/// Apply one settings and address snapshot. Leave a running worker alone
+/// during temporary lookup failures.
+async fn reconcile(
+    running: &mut Option<Running>,
+    failures: &mut AnnounceFailures,
+    status: &watch::Sender<Discovery>,
+    wanted: &MediaServerSetting,
+    address: Option<Result<Ipv4Addr, AddressError>>,
+    config: impl FnOnce(Ipv4Addr) -> Config,
+) {
+    let moved = running.as_ref().is_some_and(|(_, _, advertised)| {
+        address
+            .as_ref()
+            .is_some_and(|address| has_moved(*advertised, address))
+    });
+    if (!wanted.enabled || moved)
+        && let Some((announcer, _, _)) = running.take()
+    {
+        stopped(announcer.stop().await);
+    } else if let Some((worker, name, _)) = running.as_mut()
+        && *name != wanted.name
+    {
+        worker.renamed();
+        name.clone_from(&wanted.name);
+    }
+    if !wanted.enabled {
+        *failures = AnnounceFailures::default();
+    }
+    if let Some(address) = address
+        && running.is_none()
+    {
+        let eligible = address.is_ok();
+        if eligible {
+            status.send_replace(Discovery::Starting);
+        }
+        *running = start(address, failures, config)
+            .await
+            .map(|(announcer, address)| (announcer, wanted.name.clone(), address));
+        status.send_replace(if running.is_some() {
+            Discovery::Running
+        } else if eligible {
+            Discovery::Failed
+        } else {
+            Discovery::NoAddress
+        });
+    } else if !wanted.enabled {
+        status.send_replace(Discovery::Disabled);
     }
 }
 
@@ -127,10 +215,9 @@ impl AnnounceFailures {
 }
 
 async fn start(
-    uuid: &str,
-    listen: SocketAddr,
     address: Result<Ipv4Addr, AddressError>,
     failures: &mut AnnounceFailures,
+    config: impl FnOnce(Ipv4Addr) -> Config,
 ) -> Option<(Announcer, Ipv4Addr)> {
     let address = match address {
         Ok(address) => address,
@@ -143,8 +230,9 @@ async fn start(
             return None;
         }
     };
-    let location = format!("http://{address}:{}/dlna/description.xml", listen.port());
-    match Announcer::start(Config::new(uuid.to_owned(), location.clone(), address)).await {
+    let config = config(address);
+    let location = config.location.clone();
+    match Announcer::start(config).await {
         Ok(announcer) => {
             tracing::info!(%location, "the DLNA media server is announced");
             *failures = AnnounceFailures::default();
@@ -197,14 +285,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lookup_recovery_keeps_the_worker_until_the_address_changes() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = |ip| {
+            let mut config = Config::new("test".into(), "location".into(), ip);
+            config.interface = None;
+            config.bind = "127.0.0.1:0".parse().unwrap();
+            config.announce_to = peer.local_addr().unwrap();
+            config
+        };
+        let mut running = None;
+        let mut failures = AnnounceFailures::default();
+        let status = watch::Sender::new(Discovery::Disabled);
+        let mut wanted = MediaServerSetting {
+            enabled: true,
+            name: "TorrPlay".into(),
+        };
+        let first = Ipv4Addr::new(192, 168, 1, 10);
+        let next = Ipv4Addr::new(192, 168, 1, 11);
+        reconcile(
+            &mut running,
+            &mut failures,
+            &status,
+            &wanted,
+            Some(Err(AddressError::NoIpv4)),
+            config,
+        )
+        .await;
+        assert_eq!(*status.borrow(), Discovery::NoAddress);
+        reconcile(
+            &mut running,
+            &mut failures,
+            &status,
+            &wanted,
+            Some(Ok(first)),
+            config,
+        )
+        .await;
+        let worker = running.as_ref().unwrap().0.lifetime();
+        assert_eq!(*status.borrow(), Discovery::Running);
+        for read in [Err(AddressError::NoIpv4), Ok(first)] {
+            wanted.name.push('!');
+            reconcile(
+                &mut running,
+                &mut failures,
+                &status,
+                &wanted,
+                Some(read),
+                config,
+            )
+            .await;
+            assert_eq!(*status.borrow(), Discovery::Running);
+            assert!(!worker.is_cancelled());
+            assert_eq!(running.as_ref().unwrap().1, wanted.name);
+        }
+        reconcile(
+            &mut running,
+            &mut failures,
+            &status,
+            &wanted,
+            Some(Ok(next)),
+            config,
+        )
+        .await;
+        assert!(worker.is_cancelled());
+        assert_eq!(running.as_ref().unwrap().2, next);
+        assert_eq!(*status.borrow(), Discovery::Running);
+        wanted.enabled = false;
+        reconcile(&mut running, &mut failures, &status, &wanted, None, config).await;
+        assert!(running.is_none());
+        assert_eq!(*status.borrow(), Discovery::Disabled);
+    }
+
+    #[tokio::test]
+    async fn worker_exit_and_stop_interrupt_a_stalled_notification_wait() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ip = Ipv4Addr::LOCALHOST;
+        let mut config = Config::new("test".into(), "location".into(), ip);
+        config.interface = None;
+        config.bind = "127.0.0.1:0".parse().unwrap();
+        config.announce_to = peer.local_addr().unwrap();
+        let network = tokio_util::sync::CancellationToken::new();
+        let worker = Announcer::prepare(config, None)
+            .unwrap()
+            .activate(network.clone())
+            .await
+            .unwrap();
+        let mut running = Some((worker, "TV".to_owned(), ip));
+        let (_setting, mut watched) = watch::channel(MediaServerSetting {
+            enabled: true,
+            name: "TV".into(),
+        });
+        let (status, mut observed) = watch::channel(Discovery::Running);
+        let (stop, mut stopped) = oneshot::channel();
+        let (entered, started) = oneshot::channel();
+        let (hold, stalled) = oneshot::channel::<()>();
+        let mut delivery = Some(Box::pin(async move {
+            entered.send(()).unwrap();
+            let _ = stalled.await;
+        }));
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        let watch = wait_for_refresh(
+            &mut running,
+            &status,
+            &mut watched,
+            &mut stopped,
+            &mut interval,
+            &mut delivery,
+            &|| panic!("overlapping delivery"),
+        );
+        let check = async {
+            started.await.unwrap();
+            network.cancel();
+            observed
+                .wait_for(|value| *value == Discovery::Failed)
+                .await
+                .unwrap();
+            assert!(!hold.is_closed());
+            stop.send(()).unwrap();
+        };
+        let (refresh, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(watch, check) })
+                .await
+                .unwrap();
+        assert!(!refresh);
+        assert!(running.is_none());
+        drop(delivery);
+        assert!(hold.is_closed());
+    }
+
+    #[tokio::test]
     async fn toggling_on_loopback_announces_nothing_and_stops_promptly() {
         let (setting, watched) = watch::channel(MediaServerSetting {
             enabled: false,
             name: "TorrPlay".into(),
         });
         let (stop, stopped) = oneshot::channel();
+        let (status, mut observed) = watch::channel(Discovery::Disabled);
         let task = tokio::spawn(supervise(
             watched,
+            status,
             "4b1c0b2a-6f5e-4d3c-8b2a-1f0e9d8c7b6a".into(),
             "127.0.0.1:8642".parse().unwrap(),
             stopped,
@@ -222,7 +443,18 @@ mod tests {
                     name: name.into(),
                 })
                 .unwrap();
-            tokio::task::yield_now().await;
+            let expected = if enabled {
+                Discovery::NoAddress
+            } else {
+                Discovery::Disabled
+            };
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                observed.wait_for(|value| *value == expected),
+            )
+            .await
+            .expect("the supervisor reports the loopback status")
+            .expect("the supervisor remains alive");
         }
         stop.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), task)

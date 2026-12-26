@@ -150,6 +150,13 @@ private fun transferPolicy() {
         owner.detach()
         owner.invalidate()
         check(!owner.accepts(true, 20))
+        val hidden = if (foreground) LifecycleCoordinator.Policy.LIBRARY else LifecycleCoordinator.Policy.SUSPEND
+        check(owner.policy(true, false, serving = true) == hidden)
+        val staged = if (foreground) LifecycleCoordinator.Policy.STAGE_LIBRARY else LifecycleCoordinator.Policy.SUSPEND
+        check(owner.policy(true, false, resuming = true) == staged)
+        check(owner.policy(false, false, resuming = true) == LifecycleCoordinator.Policy.WAIT)
+        check(owner.policy(false, false, serving = true) == LifecycleCoordinator.Policy.WAIT)
+        check(owner.policy(true, true, serving = true) == LifecycleCoordinator.Policy.WAIT)
         check(
             owner.policy(true, false) ==
                 if (foreground) {
@@ -163,13 +170,39 @@ private fun transferPolicy() {
 
 private fun finalSampleDuringDetach() {
     val window = FinalSampleWindow()
-    window.detach("first", 1000)
+    window.retire("first", 1000)
     check(window.accept("first", true, 1001))
     check(!window.accept("other", true, 1001))
     check(!window.accept("first", false, 1001))
+    window.retire(null, 2100)
+    window.retire("first", 2200)
+    check(window.accept("first", true, 2999))
     check(!window.accept("first", true, 3000))
-    window.detach("next", 3000)
+    window.retire("next", 3000)
     check(!window.accept("first", true, 3001))
+    window.clear()
+    check(!window.accept("next", true, 3002))
+}
+
+private fun failedProviderCloseReleasesImport() {
+    val directory = Files.createTempDirectory("provider-close").toFile()
+    try {
+        val provider =
+            object : ByteArrayInputStream(byteArrayOf(1)) {
+                override fun close(): Unit = throw java.io.IOException("Provider close failed")
+            }
+        lateinit var item: TorrentImport
+        val result =
+            readTorrentImport { staged ->
+                provider.use { input ->
+                    item = TorrentImport.stage(directory, input) { false }
+                    staged(item)
+                }
+            }
+        check(result == null && !item.available(item.id))
+    } finally {
+        check(directory.delete())
+    }
 }
 
 private fun failedUnlink(
@@ -185,6 +218,12 @@ private fun failedUnlink(
 }
 
 private fun nativeImports() {
+    check(fitsMagnetLimit("x".repeat(8192)))
+    check(!fitsMagnetLimit("x".repeat(8193)))
+    val link = "magnet:?xt=urn:btih:" + "a".repeat(40) + "&dn="
+    val boundary = link + "x".repeat(8191 - link.length) + "🎬"
+    check(fitsMagnetLimit(boundary))
+    check(!fitsMagnetLimit(boundary + "x"))
     val directory = Files.createTempDirectory("imports").toFile()
     try {
         val bytes = byteArrayOf(0, -1, 9, 10, 13, 92)
@@ -316,9 +355,36 @@ private fun overlappingServicesShareJournal() {
     }
 }
 
+private fun rejectedPeriodicSamples(
+    journal: Checkpoints,
+    file: CheckpointFile,
+    message: JSONObject,
+) {
+    for (sample in listOf(20.0, 30.0, 40.0)) {
+        val before = file.read()
+        message.put("position", sample)
+        check(runCatching { journal.record(message) }.exceptionOrNull() is IllegalStateException)
+        check(runCatching { journal.defer(message) }.exceptionOrNull() is IllegalStateException)
+        check(before.contentEquals(file.read()))
+    }
+}
+
+private fun trailingPosition(
+    eof: Boolean,
+    replay: Boolean,
+    seekToStart: Boolean,
+) = when {
+    eof && !replay -> emptyList()
+    seekToStart -> listOf(0.0)
+    else -> listOf(45.0)
+}
+
 private fun replayJournalAfterTimeout(
     sameProcess: Boolean,
     deferDuringPut: Boolean = false,
+    seekToStart: Boolean = false,
+    eof: Boolean = false,
+    replay: Boolean = false,
 ) {
     val file =
         object : CheckpointFile {
@@ -350,7 +416,7 @@ private fun replayJournalAfterTimeout(
                             check(update.getString("expected_revision") == "r$revision")
                             val sample = update.getJSONObject("progress")
                             check(sample.getBoolean("viewed") == viewed)
-                            if (sample.getDouble("position_seconds") == 90.198) viewed = true
+                            if (sample.getDouble("position_seconds") >= 90.198) viewed = true
                             revision++
                             JSONObject().put("revision", "r$revision").put("viewed", viewed)
                         }
@@ -376,7 +442,16 @@ private fun replayJournalAfterTimeout(
     if (deferDuringPut) {
         api.onPut = {
             api.onPut = null
-            journal.defer(JSONObject(message.toString()).put("final", true).put("position", 90.198))
+            val window = FinalSampleWindow()
+            window.retire(api.generation, 1000)
+            window.retire(null, 1250)
+            val final = JSONObject(message.toString()).put("final", true).put("position", 90.198)
+            check(window.accept(final.getString("generation"), final.getBoolean("final"), 1500))
+            val stale = JSONObject(final.toString()).put("writer", "obsolete")
+            check(runCatching { journal.defer(stale) }.exceptionOrNull() is StaleWriter)
+            journal.defer(final)
+            window.clear()
+            check(!window.accept(api.generation, true, 1600))
         }
         check(journal.save(api, message) == SaveOutcome.JOURNALED)
         check(attempts.size == 1 && journal.pending() == listOf(path))
@@ -386,17 +461,13 @@ private fun replayJournalAfterTimeout(
         return
     }
     check(journal.save(api, message) == SaveOutcome.JOURNALED)
-    for (sample in listOf(20.0, 30.0, 40.0)) {
-        val before = file.read()
-        message.put("position", sample)
-        check(runCatching { journal.record(message) }.exceptionOrNull() is IllegalStateException)
-        check(runCatching { journal.defer(message) }.exceptionOrNull() is IllegalStateException)
-        check(before.contentEquals(file.read()))
-    }
+    rejectedPeriodicSamples(journal, file, message)
     journal.recover(api, message, path)
     check(attempts.size == 2)
-    journal.record(message.put("final", true).put("position", 90.198))
-    journal.record(message.put("position", 45.0))
+    val completion = if (eof) 100.22 else 90.198
+    journal.record(message.put("final", true).put("position", completion))
+    if (!eof || replay) journal.record(message.put("position", 45.0))
+    if (seekToStart) journal.record(message.put("replay", replay).put("position", 0.0))
     check(journal.save(api, message) == SaveOutcome.JOURNALED)
     check(attempts.size == 2)
     val reopened = if (sameProcess) journal else Checkpoints(file)
@@ -415,9 +486,9 @@ private fun replayJournalAfterTimeout(
     )
     check(
         attempts.drop(2).map { it.getJSONObject("progress").getDouble("position_seconds") } ==
-            listOf(10.0, 90.198, 45.0),
+            listOf(10.0, completion) + trailingPosition(eof, replay, seekToStart),
     )
-    check(attempts.last().getJSONObject("progress").getBoolean("viewed"))
+    if (!eof || replay) check(attempts.last().getJSONObject("progress").getBoolean("viewed"))
 }
 
 private fun blockedMediaRelease() {
@@ -574,7 +645,7 @@ private fun blockedProviderAndSignOut() {
         }
     val attempt =
         runCatching {
-            session.upload(provider, 128, { 128 }, { true }, {}) {
+            session.upload(Long.MAX_VALUE, provider, { true }, {}) {
                 opened = true
                 OutputStream.nullOutputStream()
             }
@@ -584,7 +655,7 @@ private fun blockedProviderAndSignOut() {
     val uploading = ArchiveSession("Bearer mine")
     val interrupted =
         runCatching {
-            uploading.upload(ByteArrayInputStream(byteArrayOf(1)), 128, { 128 }, { true }, {
+            uploading.upload(1024L, ByteArrayInputStream(byteArrayOf(1)), { true }, {
                 check(uploading.cancel("Bearer mine"))
             }) { OutputStream.nullOutputStream() }
         }
@@ -594,7 +665,6 @@ private fun blockedProviderAndSignOut() {
 private fun restoreCommitBoundary() {
     fun transfer(
         bytes: Int,
-        available: Int,
         loseReply: Boolean = false,
     ): String {
         val session = ArchiveSession("")
@@ -612,10 +682,11 @@ private fun restoreCommitBoundary() {
                     return minOf(left, length).also { left -= it }
                 }
             }
+        var written = 0
         var closed = false
         val result =
             runCatching {
-                session.upload(provider, 128, { available }, { true }, {}) {
+                session.upload(ARCHIVE_CHUNK_BYTES.toLong(), provider, { true }, {}) {
                     object : OutputStream() {
                         override fun write(value: Int) = error("Expected a bounded write")
 
@@ -623,7 +694,9 @@ private fun restoreCommitBoundary() {
                             buffer: ByteArray,
                             offset: Int,
                             length: Int,
-                        ) = Unit
+                        ) {
+                            written += length
+                        }
 
                         override fun close() {
                             closed = true
@@ -632,6 +705,7 @@ private fun restoreCommitBoundary() {
                     }
                 }
             }
+        check(written == minOf(bytes, ARCHIVE_CHUNK_BYTES))
         check(session.submitted == closed)
         return when (val error = result.exceptionOrNull()) {
             is Capacity -> {
@@ -654,10 +728,9 @@ private fun restoreCommitBoundary() {
             }
         }
     }
-    check(transfer(12 * 1024 * 1024 + 1, 128) == "zip")
-    check(transfer(1024, 64) == "memory")
-    check(transfer(1024, 128) == "sent")
-    check(transfer(1024, 128, true) == "uncertain")
+    check(transfer(ARCHIVE_CHUNK_BYTES + 1) == "pickerZip:$ARCHIVE_CHUNK_BYTES:${ARCHIVE_CHUNK_BYTES + 1}")
+    check(transfer(ARCHIVE_CHUNK_BYTES) == "sent")
+    check(transfer(ARCHIVE_CHUNK_BYTES, true) == "uncertain")
 }
 
 private fun replacementUnderLoad() {
@@ -760,7 +833,10 @@ private fun promoteDuringPlayback() {
     val file =
         object : CheckpointFile {
             var bytes =
-                JSONObject().put(path, JSONObject().put("temporary", true).put("hash", "test")).toString().toByteArray()
+                JSONObject()
+                    .put(path, JSONObject("""{"temporary":true,"hash":"test","body":{"checkpoint_id":"pending"}}"""))
+                    .toString()
+                    .toByteArray()
 
             override fun read() = bytes
 
@@ -803,6 +879,25 @@ private fun externalPlaybackAfterSlowPreload() {
     }
 }
 
+private fun lateFinalAfterPromotion(
+    api: CheckpointApi,
+    message: JSONObject,
+) {
+    for (target in listOf("t", "new")) {
+        val owner = Checkpoints(MemoryCheckpointFile())
+        val final = JSONObject(message.toString()).put("position", 25).put("duration", 100).put("final", true)
+        final.put("writer", owner.snapshot(api, final).getString("writer"))
+        owner.promoted(target, "hash")
+        if (target == "t") {
+            owner.record(final)
+            check(owner.pending() == listOf(final.getString("path")))
+        } else {
+            check(runCatching { owner.record(final) }.exceptionOrNull() is StaleWriter)
+            check(owner.pending().isEmpty())
+        }
+    }
+}
+
 private fun recoveredPromotion(openWatch: Boolean) {
     val path = "/api/v1/profiles/p/torrents/t/progress/f"
     val other = path.replace("/p/", "/q/")
@@ -819,6 +914,7 @@ private fun recoveredPromotion(openWatch: Boolean) {
         object : CheckpointApi {
             override val generation = "restart"
             var removed = false
+            var temporary = false
             var writes = 0
 
             override fun checkpointRequest(call: JSONObject): JSONObject {
@@ -830,9 +926,19 @@ private fun recoveredPromotion(openWatch: Boolean) {
                 val missing = removed && target == "/api/v1/torrents/t"
                 val body =
                     when {
-                        missing -> JSONObject("""{"type":"/not-found"}""")
-                        target.endsWith("/snapshot") -> JSONObject().put("temporary", removed).put("revision", "r1")
-                        else -> JSONObject("""{"info_hashes":[{"value":"hash"}]}""")
+                        missing -> {
+                            JSONObject("""{"type":"/not-found"}""")
+                        }
+
+                        target.endsWith("/snapshot") -> {
+                            JSONObject()
+                                .put("temporary", removed || temporary)
+                                .put("revision", "r1")
+                        }
+
+                        else -> {
+                            JSONObject("""{"info_hashes":[{"value":"hash"}]}""")
+                        }
                     }
                 return JSONObject()
                     .put("status", if (missing) 404 else 200)
@@ -840,7 +946,35 @@ private fun recoveredPromotion(openWatch: Boolean) {
             }
         }
     val message = JSONObject().put("generation", api.generation).put("headers", JSONObject()).put("path", path)
+    for (invalid in listOf(
+        entry.getJSONObject("body"),
+        JSONObject(entry.toString()).apply { remove("temporary") },
+        JSONObject(entry.toString()).apply { remove("hash") },
+        JSONObject(entry.toString()).apply { remove("body") },
+    )) {
+        val incomplete = MemoryCheckpointFile()
+        incomplete.write(JSONObject().put(path, invalid).toString().toByteArray())
+        val pending = Checkpoints(incomplete)
+        pending.recover(api, message, path)
+        check(!pending.snapshot(api, message).has("writer"))
+        check(api.writes == 0 && pending.pending() == listOf(path))
+    }
+    api.temporary = true
+    lateFinalAfterPromotion(api, message)
+    api.temporary = false
     val journal = Checkpoints(file)
+    // A WebView that lost its queue cannot transfer a pending checkpoint
+    // to a later registration with the same hash.
+    val later =
+        JSONObject(message.toString()).put("path", path.replace("/t/", "/new/")).put("uncertainPromotions", true)
+    check(!journal.journalClear())
+    check(!journal.snapshot(api, later).has("writer"))
+    check(runCatching { journal.promoted("new", "hash", uncertain = true) }.isFailure)
+    check(journal.pending().toSet() == setOf(path, other))
+    api.removed = true
+    check(!Checkpoints(file).snapshot(api, later).has("writer"))
+    check(api.writes == 0)
+    api.removed = false
     // A different persisted torrent with the same hash proves nothing.
     journal.snapshot(api, JSONObject(message.toString()).put("path", path.replace("/t/", "/new/")))
     check(JSONObject(String(checkNotNull(file.read()))).getJSONObject(path).getBoolean("temporary"))
@@ -853,7 +987,7 @@ private fun recoveredPromotion(openWatch: Boolean) {
     api.removed = true
     val reopened = Checkpoints(file)
     for (key in listOf(path, other)) reopened.recover(api, message, key)
-    check(reopened.pending().isEmpty())
+    check(reopened.journalClear())
     val added = message.put("path", path.replace("/t/", "/again/"))
     check(reopened.snapshot(api, added).has("writer"))
     check(api.writes == 2)
@@ -888,6 +1022,10 @@ private fun snapshotUnderPressure() {
             .put("path", "/api/v1/profiles/$profile/torrents/t/progress/f")
     val direct = java.util.concurrent.Executor { it.run() }
     readOnlySnapshot(checkpoints, api, ::message)
+    api.interrupt = checkpoints::resetLibrary
+    val stale = checkpoints.snapshot(api, message("prior"))
+    check(stale.getInt("status") == 409 && !stale.has("writer"))
+    api.interrupt = null
     // The journal is held while a later built-in request takes the
     // network lane. A's eventual completion must not displace B's writer.
     var held: Runnable? = null
@@ -953,6 +1091,23 @@ private fun snapshotUnderPressure() {
     }
 }
 
+private fun stopDuringInitialPromotion() {
+    val lifecycle = LifecycleCoordinator()
+    lifecycle.attach()
+    lifecycle.promotingSession("first")
+    lifecycle.interrupt()
+    lifecycle.endSession()
+    lifecycle.disable(lifecycle.setting, false)
+    val retry = checkNotNull(lifecycle.setting)
+    check(retry != "first" && lifecycle.active == null && lifecycle.preference == null)
+    lifecycle.detach()
+    lifecycle.attach()
+    check(lifecycle.begin("", resume = true) == null)
+    check(!lifecycle.disable("first"))
+    lifecycle.disable(lifecycle.setting, true)
+    check(lifecycle.setting == null)
+}
+
 private fun signOutBeforeDetach() {
     val lifecycle = LifecycleCoordinator()
     lifecycle.attach()
@@ -963,14 +1118,32 @@ private fun signOutBeforeDetach() {
 }
 
 private fun restoreRefusals() {
-    for (status in listOf(413, 507, 204, 500, null)) {
+    for (status in listOf(408, 413, 507, 204, 500, null)) {
         val session = ArchiveSession("")
-        session.upload(ByteArrayInputStream(byteArrayOf(1)), 16, { 16 }, { true }, {}) {
+        session.upload(1024L, ByteArrayInputStream(byteArrayOf(1)), { true }, {}) {
             OutputStream.nullOutputStream()
         }
         if (status != null) session.response(status)
-        check(session.submitted == (status != 413 && status != 507))
+        check(session.submitted == (status in listOf(204, 500, null)))
+        val result = archiveResult(status ?: 408, session.submitted, null)
+        check(result.optBoolean("uncertain") == (status == 500 || status == null))
     }
+}
+
+private fun attachmentPromptOwnership() {
+    val prompts = AttachmentPrompts()
+    var dismissed = 0
+    val retry = prompts.startup.begin { dismissed++ }
+    val confirm = prompts.password.begin { dismissed++ }
+    prompts.clear()
+    check(dismissed == 2)
+    val current = prompts.password.begin { dismissed++ }
+    val recovered = prompts.startup.begin { dismissed++ }
+    prompts.startup.clear()
+    check(!retry() && !confirm() && !recovered())
+    check(current() && !current() && dismissed == 3)
+    val cancel = prompts.startup.begin { dismissed++ }
+    check(cancel() && !cancel())
 }
 
 private fun promptAfterHome() {
@@ -983,10 +1156,21 @@ private fun promptAfterHome() {
     check(!metered.stillNeeded("other") && closed == 2)
     val fresh = metered.begin("other") { closed++ }
     check(!old("cell") && !replaced("cell") && fresh("other"))
+    check(!retryForegroundStop(true, "owner", null))
+    check(!retryForegroundStop(false, "owner", null))
+    check(!retryForegroundStop(false, "owner", "replacement"))
+    check(retryForegroundStop(false, "owner", "owner"))
+    val stop = metered.begin("cell") { closed++ }
+    check(stop("cell") && !stop("cell")) // Stop consumes the prompt without consenting.
     val changed = metered.begin("cell") { closed++ }
     check(!changed(null))
     val prompt = ActivityPrompt()
     var dismissed = 0
+    val afterBack = prompt.begin { dismissed++ }
+    prompt.clear()
+    prompt.clear() // A timeout racing Back must not reply twice.
+    check(!afterBack() && dismissed == 1)
+    dismissed = 0
     val beforeHome = prompt.begin { dismissed++ }
     check(prompt.active)
     prompt.clear()
@@ -1098,6 +1282,20 @@ private fun archiveConflictsAndTimeouts() {
 }
 
 private fun archiveAdmission() {
+    // Advance elapsed time without running a Handler callback. A blocked
+    // provider and a confirmed commit need different results on reattach.
+    for (committed in listOf(false, true)) {
+        var elapsed = 0L
+        val session = ArchiveSession("", ArchiveDeadline { elapsed })
+        session.upload(1024L, ByteArrayInputStream(byteArrayOf(1)), { true }, {}) { OutputStream.nullOutputStream() }
+        check(session.expiredStatus == null)
+        if (committed) session.response(204)
+        session.cancel()
+        elapsed += 15 * 60_000L
+        val status = checkNotNull(session.expiredStatus)
+        check(status == if (committed) 204 else 499)
+        check(archiveResult(status, session.submitted, null).optBoolean("uncertain") == !committed)
+    }
     var now = 0L
     val deadline = ArchiveDeadline { now }
     now += 2 * 60_000
@@ -1113,7 +1311,7 @@ private fun archiveAdmission() {
         var prepared = false
         val result =
             runCatching {
-                session.upload(ByteArrayInputStream(byteArrayOf(1)), 16, { 16 }, { online }, {}, prepare = {
+                session.upload(1024L, ByteArrayInputStream(byteArrayOf(1)), { online }, {}, prepare = {
                     prepared = true
                     when (scenario) {
                         "policy" -> error("superseded revision")
@@ -1163,7 +1361,7 @@ private fun hiddenInterruptionSurvivesCleanupAndRecreation() {
     val prefs = mutableMapOf<String, String?>()
 
     fun alerts() = ServiceAlerts({ prefs[it] }, { key, value -> prefs[key] = value })
-    for (reason in listOf("timeout", "network", "transfer_failed")) {
+    for (reason in listOf("timeout", "network", "transfer_failed", "foreground_stop_failed")) {
         alerts().remember(reason, true)
         alerts().remember("late cleanup", false)
         check(alerts().take() == reason)
@@ -1353,10 +1551,16 @@ private fun localizedTransfers() {
     check(transferSize(1024, locale, units) == "1\u00a0КиБ")
     check(transferSize(1310720, locale, units) == "1,3\u00a0МиБ")
     check(transferSize(1536, Locale.US, arrayOf("B", "KiB")) == "1.5\u00a0KiB")
+    check(lanConfirmation("Access", "  ", { error("empty hosts") }, "DLNA", "Start") == "Access\n\nDLNA\n\nStart")
+    check(
+        lanConfirmation("Access", " tv.local ", { "Hosts: $it" }, "DLNA", "Running") ==
+            "Access\n\nHosts: tv.local\n\nDLNA\n\nRunning",
+    )
 }
 
 fun main() {
     localizedTransfers()
+    lanLifecycle()
     importSurvivesLockedWebViewPolls()
     pickerReturnRestartsBoundService()
     failedInitialPolicyOffersRetryAfterStop()
@@ -1376,16 +1580,21 @@ fun main() {
     detachedPasswordRecovery()
     archiveConflictsAndTimeouts()
     archiveAdmission()
+    attachmentPromptOwnership()
     promptAfterHome()
     foregroundPromptExpiry()
     foregroundPermissionAfterConfirmation()
     snapshotUnderPressure()
+    stopDuringInitialPromotion()
     signOutBeforeDetach()
     restoreRefusals()
     libraryAdmissionAfterHome()
     promoteDuringPlayback()
     replayJournalAfterTimeout(true, deferDuringPut = true)
     replayJournalAfterTimeout(false)
+    replayJournalAfterTimeout(false, seekToStart = true)
+    replayJournalAfterTimeout(false, seekToStart = true, eof = true)
+    replayJournalAfterTimeout(false, seekToStart = true, eof = true, replay = true)
     replayJournalAfterTimeout(true)
     blockedMediaRelease()
     checkpointRecovery()
@@ -1397,7 +1606,9 @@ fun main() {
     promotionAndAttachment()
     staleStopDuringNetworkReplacement()
     transferPolicy()
+    transferRequests()
     finalSampleDuringDetach()
+    failedProviderCloseReleasesImport()
     nativeImports()
 }
 

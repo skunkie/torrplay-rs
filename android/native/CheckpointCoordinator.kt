@@ -39,6 +39,10 @@ internal class WatchAttempts {
         if (latest === attempt) latest = null
     }
 
+    @Synchronized fun reset() {
+        latest = null
+    }
+
     @Synchronized fun detach(generation: String) {
         latest?.let { if (it.generation == generation) latest = null }
     }

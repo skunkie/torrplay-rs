@@ -14,6 +14,7 @@ SPDX-License-Identifier: MIT
   import { firstVideo } from "../lib/episodes";
   import { formatBytes } from "../lib/format";
   import { t } from "../lib/i18n/index.svelte";
+  import { guardNavigation } from "../lib/navigation-guard";
   import { titlePath, watchPath } from "../lib/routes";
 
   interface Props {
@@ -43,6 +44,7 @@ SPDX-License-Identifier: MIT
     onadd: () => void;
     /** Goes back to choosing what to add. */
     onreset: () => void;
+    onretry: (() => void) | undefined;
   }
 
   let {
@@ -62,12 +64,19 @@ SPDX-License-Identifier: MIT
     onplay,
     onadd,
     onreset,
+    onretry,
   }: Props = $props();
 
   let picker = $state<HTMLInputElement>();
   let choosingFile = $state(false);
   let heading = $state<HTMLElement>();
   let magnetText = $state("");
+
+  $effect(() => {
+    // Keep a partial magnet across Android service rebinds without prompting
+    // when the user explicitly navigates or replaces the draft.
+    if (!source && magnetText) return guardNavigation(() => true);
+  });
 
   const name = $derived(
     existing
@@ -195,7 +204,7 @@ SPDX-License-Identifier: MIT
       {#if known}
         <Dotted parts={[label, ...facts].flat()} />
       {:else}
-        <span role="status">{t().add.reading}</span>
+        {#if !onretry}<span role="status">{t().add.reading}</span>{/if}
       {/if}
     </p>
     <h1
@@ -258,11 +267,16 @@ SPDX-License-Identifier: MIT
 
   <div class="flex flex-col gap-3 px-4 pt-6 pb-24 md:px-10 md:pb-6">
     {#if error}
-      <RetryAlert message={error} onretry={onreset} action={t().add.tryAnother} />
+      {#if onretry}
+        <RetryAlert message={error} {onretry} />
+        <button type="button" class="btn self-start" onclick={onreset}>{t().add.tryAnother}</button>
+      {:else}
+        <RetryAlert message={error} onretry={onreset} action={t().add.tryAnother} />
+      {/if}
     {/if}
     {#if waiting}
       <p role="status" class="text-text-muted">{t().add.waitingForFiles}</p>
-    {:else if source.kind === "magnet" && !existing && !preview}
+    {:else if source.kind === "magnet" && !existing && !preview && !error}
       <div class="flex flex-col gap-1 rounded-2xl bg-tile px-5 py-4">
         <p class="font-semibold">{t().add.peersTitle}</p>
         <p class="text-meta text-text-muted">{t().add.peersHint}</p>

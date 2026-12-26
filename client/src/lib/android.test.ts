@@ -3,57 +3,34 @@
 
 import { afterEach, expect, it, vi } from "vitest";
 
-const origin = "https://tauri.localhost";
-
-async function connect(address = origin, bind = true) {
-  const bridge: NonNullable<Window["TorrPlayAndroid"]> = {
-    postMessage: vi.fn(),
-    onmessage: null,
-  };
-  vi.stubGlobal("window", {
-    location: { origin: address, pathname: "/" },
-    TorrPlayAndroid: bridge,
-  });
-  const adapter = await import("./android");
-  const messages = () =>
-    vi
-      .mocked(bridge.postMessage)
-      .mock.calls.map(([text]) => JSON.parse(text) as Record<string, unknown>);
-  const reply = (data: object) =>
-    bridge.onmessage?.(new MessageEvent("message", { data: JSON.stringify(data) }));
-  if (adapter.android && bind) {
-    const pending = adapter.androidFetch(origin + "/readyz");
-    reply({ id: 1, status: 200, generation: "backend-a" });
-    await vi.waitFor(() => expect(messages()).toHaveLength(2));
-    reply({ id: 2, status: 204 });
-    await pending;
-    vi.mocked(bridge.postMessage).mockClear();
-  }
-  return {
-    bridge,
-    adapter,
-    messages,
-    reply: (data: {
-      id: number;
-      status: number;
-      generation?: string;
-      url?: string;
-      body?: string;
-      writer?: string;
-      transferred?: number;
-      uncertain?: boolean;
-      capacity?: string;
-      conflict?: "foreground";
-      session?: string;
-      active?: boolean;
-      headers?: Record<string, string>;
-    }) => reply({ ...data, id: data.id + (bind ? 2 : 0) }),
-  };
-}
+import { connect, origin } from "./android-test-bridge";
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.resetModules();
+});
+
+it("rejects only the current bridge credential and leaves HTTP responses to middleware", async () => {
+  vi.resetModules();
+  const { adapter, reply } = await connect();
+  let token = "first";
+  const reject = vi.fn();
+  const stop = adapter.onAndroidUnauthorized(() => token, reject);
+  const previous = adapter.androidBackup(false, token);
+  token = "next";
+  reply({ id: 1, status: 401 });
+  await previous;
+  const http = adapter.androidFetch(origin + "/api/v1/settings", {
+    headers: { authorization: "Bearer next" },
+  });
+  reply({ id: 2, status: 401 });
+  await http;
+  expect(reject).not.toHaveBeenCalled();
+  const current = adapter.androidBackup(true, token);
+  reply({ id: 3, status: 401 });
+  await current;
+  expect(reject).toHaveBeenCalledOnce();
+  stop();
 });
 
 it("ends only the departing Android credential's playback on authorization loss, even before binding", async () => {
@@ -166,7 +143,7 @@ it("binds mutations and cancellation to the original backend", async () => {
     headers: { authorization: "Bearer key" },
   });
   controller.abort();
-  await expect(launch).rejects.toThrow();
+  await expect(launch).resolves.toBeUndefined();
   expect(messages()[1]).toEqual({
     generation: "backend-a",
     action: "cancelExternal",
@@ -308,6 +285,26 @@ it("authorizes foreground mode and scopes Stop to the observed session", async (
   await expect(stopped).resolves.toEqual({ status: 200, owner: "replacement" });
 });
 
+it("binds LAN setup to the visible generation and lets the owner stop it without credentials", async () => {
+  const { adapter, messages, reply } = await connect();
+  const lan = { network: "approved", hosts: "tv.example", port: 8642 };
+  const start = adapter.androidForeground("start", "one", "secret", lan);
+  expect(messages()[0]).toMatchObject({
+    action: "foreground",
+    command: "start",
+    generation: "backend-a",
+    session: "one",
+    headers: { authorization: "Bearer secret" },
+    lan,
+  });
+  reply({ id: 1, status: 200, session: "one" });
+  const stop = adapter.androidForeground("lanStop", (await start).owner);
+  expect(messages()[1]).toMatchObject({ command: "lanStop", session: "one", headers: {} });
+  expect(messages()[1]).not.toHaveProperty("lan");
+  reply({ id: 2, status: 200, session: "one", active: true });
+  await expect(stop).resolves.toMatchObject({ owner: "one", active: true });
+});
+
 it("asks the service to restore only a saved preference after authorization", async () => {
   const { adapter, messages, reply } = await connect();
   const pending = adapter.androidForeground("resume", undefined, "credential");
@@ -445,13 +442,16 @@ it("refuses unstaged Android files before the HTTP adapter can serialize them", 
   expect(messages()).toHaveLength(0);
 });
 
-it.each([204, 409])("checks whether an import survived a failed create (%s)", async (status) => {
-  const { adapter, messages, reply } = await connect();
-  const available = adapter.importAvailable(adapter.androidImport("private"));
-  expect(messages()[0]).toMatchObject({ action: "importAvailable", handle: "private" });
-  reply({ id: 1, status });
-  await expect(available).resolves.toBe(status === 204);
-});
+it.each([204, 409, 503])(
+  "checks whether an import survived a failed create (%s)",
+  async (status) => {
+    const { adapter, messages, reply } = await connect();
+    const available = adapter.importAvailable(adapter.androidImport("private"));
+    expect(messages()[0]).toMatchObject({ action: "importAvailable", handle: "private" });
+    reply({ id: 1, status });
+    await expect(available).resolves.toBe(status === 503 ? undefined : status === 204);
+  },
+);
 
 it("waits for native cancellation before reporting a restore timeout", async () => {
   const { adapter, reply } = await connect();
@@ -485,6 +485,23 @@ it("retries only the observed promotion after a journal failure and reload", asy
   await expect(recovery).resolves.toBe(true);
   expect(adapter.androidPromotionFailed()).toBe(false);
   expect(localStorage.getItem("torrplay.android.promotions")).toBeNull();
+});
+
+it("preserves the replay signal on the final Android checkpoint", async () => {
+  vi.resetModules();
+  const { adapter, messages, reply } = await connect();
+  const read = adapter.androidWatch("p", "t", "f", undefined);
+  reply({ id: 1, status: 200, body: btoa("{}"), writer: "w" });
+  const watch = await read;
+  const final = watch.save?.(0, 100, true, false, true);
+  expect(messages()[1]).toMatchObject({
+    action: "checkpoint",
+    position: 0,
+    final: true,
+    replay: true,
+  });
+  reply({ id: 2, status: 204 });
+  await expect(final).resolves.toBe(true);
 });
 
 it("requests a journal-only final after an ambiguous checkpoint failure", async () => {
@@ -544,6 +561,22 @@ it("retries later promotions even if the first batch keeps failing", async () =>
   }
 });
 
+it("leaves dispatch uncertain when Android does not reply", async () => {
+  const { adapter, messages } = await connect();
+  vi.useFakeTimers();
+  try {
+    const result = adapter.launchAndroidPlayer("/file", undefined, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(40000);
+    await expect(result).resolves.toBeUndefined();
+    expect(messages()[1]).toMatchObject({
+      action: "cancelExternal",
+      request: messages()[0]?.request,
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("reports an unsent launch when the Android bridge throws synchronously", async () => {
   const { adapter, bridge, messages } = await connect();
   vi.mocked(bridge.postMessage).mockImplementationOnce(() => {
@@ -575,7 +608,7 @@ it("delivers owner cleanup even when the launch occupies the last reply slot", a
   adapter.endAndroidWatch("watch");
   adapter.releaseMedia(origin + "/android-media/token");
   adapter.endAndroidSession("key");
-  await expect(launching).rejects.toThrow();
+  await expect(launching).resolves.toBeUndefined();
   expect(messages().slice(32)).toEqual([
     { action: "cancelExternal", request: messages()[31]?.request, generation: "backend-a" },
     { action: "endWatch", owner: "watch", generation: "backend-a" },
@@ -686,4 +719,95 @@ it("preserves uncertainty after the service submits a restore", async () => {
   const pending = adapter.androidBackup(true, undefined);
   reply({ id: 1, status: 502, uncertain: true });
   await expect(pending).resolves.toMatchObject({ status: 502, uncertain: true });
+});
+
+it("keeps unsaved edits across a backend restart without replaying a stale mutation", async () => {
+  const { adapter, reply, messages } = await connect();
+  const { guardNavigation } = await import("./navigation-guard");
+  const release = guardNavigation();
+  try {
+    const pending = adapter.androidFetch(origin + "/api/v1/settings", { method: "PATCH" });
+    const late = adapter.androidFetch(origin + "/readyz");
+    reply({ id: 1, status: 410 });
+    expect((await pending).status).toBe(410);
+    expect(messages()).toHaveLength(2);
+    const fresh = adapter.androidFetch(origin + "/readyz");
+    expect(messages()[2]?.action).toBe("bind");
+    reply({ id: 3, status: 200, generation: "backend-b" });
+    await vi.waitFor(() => expect(messages()[3]?.generation).toBe("backend-b"));
+    release();
+    reply({ id: 2, status: 410 });
+    await late;
+    expect(window.location.reload).not.toHaveBeenCalled();
+    reply({ id: 4, status: 204 });
+    expect((await fresh).status).toBe(204);
+    const next = adapter.androidFetch(origin + "/readyz");
+    reply({ id: 5, status: 410 });
+    await next;
+    expect(window.location.reload).toHaveBeenCalledOnce();
+  } finally {
+    release();
+  }
+});
+
+it("keeps an unfinished magnet when the document picker sees a stale service generation", async () => {
+  const { adapter, reply, messages } = await connect();
+  const bridgeWindow = window;
+  vi.unstubAllGlobals();
+  const { mount, unmount, tick } = await import("svelte");
+  const { default: AddView } = await import("../pages/AddView.svelte");
+  const { hasUnsavedEdits } = await import("./navigation-guard");
+  const failed = vi.fn();
+  const target = document.createElement("div");
+  document.body.append(target);
+  const view = mount(AddView, {
+    target,
+    props: {
+      source: undefined,
+      preview: undefined,
+      existing: undefined,
+      storage: "memory",
+      busy: false,
+      waiting: false,
+      readError: undefined,
+      error: undefined,
+      pickNativeFile: adapter.pickAndroidTorrent,
+      onfile: vi.fn(),
+      onfileerror: failed,
+      onmagnet: vi.fn(),
+      onstorage: vi.fn(),
+      onplay: vi.fn(),
+      onadd: vi.fn(),
+      onreset: vi.fn(),
+      onretry: undefined,
+    },
+  });
+  try {
+    const input = target.querySelector<HTMLInputElement>('input[type="text"]');
+    const button = target.querySelector("button");
+    if (!input || !button) throw new Error("Expected the magnet field and file picker");
+    input.value = "magnet:?xt=urn:";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    button.click();
+    expect(messages()[0]).toMatchObject({ action: "pickTorrent", generation: "backend-a" });
+    // Only the bridge uses the reload spy. Keep the real DOM for the draft.
+    vi.stubGlobal("window", bridgeWindow);
+    try {
+      reply({ id: 1, status: 410 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
+    expect(bridgeWindow.location.reload).not.toHaveBeenCalled();
+    expect(messages()).toHaveLength(1);
+    expect(input.value).toBe("magnet:?xt=urn:");
+    input.value = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    expect(hasUnsavedEdits()).toBe(false);
+  } finally {
+    await unmount(view);
+    target.remove();
+  }
 });

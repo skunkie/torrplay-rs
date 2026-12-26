@@ -11,6 +11,23 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.util.UUID
 
+private const val MAX_MAGNET_LENGTH = 8192
+
+internal fun fitsMagnetLimit(uri: String) = uri.codePointCount(0, uri.length) <= MAX_MAGNET_LENGTH
+
+// The provider can still fail when closing its stream or descriptor after
+// staging. Transfer ownership only after both close operations succeed.
+internal fun readTorrentImport(read: ((TorrentImport) -> Unit) -> Unit): TorrentImport? {
+    var staged: TorrentImport? = null
+    return runCatching {
+        read { staged = it }
+        staged
+    }.getOrElse {
+        staged?.close()
+        null
+    }
+}
+
 // A newer incoming intent supersedes a selection even across activity recreation.
 internal class ImportDelivery(
     var generation: Long = 0L,

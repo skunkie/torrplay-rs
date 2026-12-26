@@ -25,3 +25,21 @@ internal fun transferSize(
     format.roundingMode = RoundingMode.HALF_UP
     return format.format(amount) + "\u00a0" + units[unit]
 }
+
+internal fun lanConfirmation(
+    disclosure: String,
+    hosts: String,
+    formatHosts: (String) -> String,
+    discovery: String,
+    service: String,
+): String =
+    listOfNotNull(
+        disclosure,
+        hosts
+            .trim()
+            .takeIf {
+                it.isNotBlank()
+            }?.let(formatHosts),
+        discovery,
+        service,
+    ).joinToString("\n\n")

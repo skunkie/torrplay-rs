@@ -246,8 +246,9 @@ the tokens.
   a title page: a hero with the actions, and the torrent's files as rows. A
   magnet URI starts as a temporary torrent at once, since its files come only
   from peers, and its rows appear when they arrive; Play meanwhile waits for them
-  and opens the first video, and Add to library keeps that torrent. Going back
-  or leaving without either deletes it, unless it was there already. If the
+  and opens the first video, and Add to library keeps that torrent. When the
+  user leaves Add, server retention cleans up unused temporary torrents.
+  Another client may have saved the same torrent in the meantime. If the
   preview finds the torrent in the library, the hero opens its title.
   For duplicate torrent file uploads, the demo reuses the existing torrent
   when you choose Play or Add to library. Add to library chooses the

@@ -54,6 +54,80 @@ struct Resolver {
     service: GlobalRef,
 }
 
+impl torrplay::MobileServices for Resolver {
+    fn backup_headroom_mib(&self) -> Option<usize> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let headroom = env
+            .call_method(
+                self.service.as_obj(),
+                "backupHeadroomMiBForServer",
+                "()I",
+                &[],
+            )
+            .and_then(|value| value.i());
+        if headroom.is_err() {
+            let _ = env.exception_clear();
+        }
+        headroom.ok()?.try_into().ok()
+    }
+
+    fn permitted(&self) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return false;
+        };
+        let result = env
+            .call_method(self.service.as_obj(), "lanPermitted", "()Z", &[])
+            .and_then(|value| value.z());
+        if result.is_err() {
+            let _ = env.exception_clear();
+        }
+        result.unwrap_or(false)
+    }
+
+    fn multicast(&self, acquire: bool) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return false;
+        };
+        let result = env
+            .call_method(
+                self.service.as_obj(),
+                "multicast",
+                "(Z)Z",
+                &[JValue::Bool(acquire.into())],
+            )
+            .and_then(|value| value.z());
+        if result.is_err() {
+            let _ = env.exception_clear();
+        }
+        result.unwrap_or(false)
+    }
+
+    fn reset_checkpoints(&self) {
+        if let Ok(mut env) = self.vm.attach_current_thread()
+            && env
+                .call_method(self.service.as_obj(), "resetCheckpoints", "()V", &[])
+                .is_err()
+        {
+            let _ = env.exception_clear();
+        }
+    }
+
+    fn library_replaced(&self, remote: bool) {
+        if let Ok(mut env) = self.vm.attach_current_thread()
+            && env
+                .call_method(
+                    self.service.as_obj(),
+                    "libraryReplaced",
+                    "(Z)V",
+                    &[JValue::Bool(remote.into())],
+                )
+                .is_err()
+        {
+            let _ = env.exception_clear();
+        }
+    }
+}
+
 struct Query {
     resolver: Arc<Resolver>,
     pending: Pending,
@@ -106,11 +180,13 @@ pub fn install(
     env: &JNIEnv<'_>,
     service: &JObject<'_>,
     engine: &torrplay_engine::LibrqbitEngine,
+    listener: &crate::lan::Listener,
 ) -> anyhow::Result<()> {
     let resolver = Arc::new(Resolver {
         vm: env.get_java_vm()?,
         service: env.new_global_ref(service)?,
     });
+    let _ = listener.services.set(resolver.clone());
     let installed = engine.set_network_resolver(move |host| {
         let resolver = resolver.clone();
         async move {
