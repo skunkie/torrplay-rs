@@ -16,6 +16,8 @@
     <string name="restore_uncertain">The restore may have completed. Check your library after TorrPlay restarts.</string>
     <string name="replace">Replace the library, profiles and settings? Files for missing torrents and torrents restored to memory may be deleted. The backup contains no downloaded media. Android turns off DLNA for the restored library.</string>
     <string name="private_zip">Keep this ZIP private. It may contain tracker passwords and access tokens.</string>
+    <string name="transfer_background">Transfer interrupted. Try again and keep TorrPlay open.</string>
+    <string name="transfer_interrupted">Transfer interrupted. Check your network connection and try again.</string>
     <string name="partial_zip">A partial backup may remain. Delete it before trying again.</string>
     <string name="transfer_channel">Transfers</string>
     <string name="foreground_service">TorrPlay service is running</string>

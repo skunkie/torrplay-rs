@@ -10,10 +10,19 @@ import App from "../App.svelte";
 import { ApiError } from "../lib/api/http";
 import type { Backend, Torrent, TorrentFile } from "../lib/backend";
 import { en } from "../lib/i18n/en";
+import { i18n } from "../lib/i18n/index.svelte";
 import { location, navigate } from "../lib/navigation.svelte";
 import { resetProfiles } from "../lib/profile.svelte";
 import { titlePath, watchPath } from "../lib/routes";
-import { fakeBackend, file, profile, progress, statistics, torrent } from "../testing";
+import {
+  configuration,
+  fakeBackend,
+  file,
+  profile,
+  progress,
+  statistics,
+  torrent,
+} from "../testing";
 
 const ana = profile(1, "Ana");
 
@@ -358,6 +367,7 @@ describe("the Download panel", () => {
     const fake = backend(() => shown, []);
     fake.updateConfiguration = vi.fn(async () => {
       shown = torrent(1, { observed_state: "paused" });
+      return { data: configuration({ desired_state: "paused" }), etag: '"updated"' };
     });
     navigate(titlePath(shown.id));
     render(App, { backend: fake });
@@ -377,7 +387,7 @@ describe("the Download panel", () => {
     const shown = torrent(1, {
       observed_state: "failed",
       failure: { detail: "The disk is full." },
-    } as never);
+    });
     const fake = backend(() => shown, []);
     navigate(titlePath(shown.id));
     render(App, { backend: fake });
@@ -398,7 +408,8 @@ describe("the Download panel", () => {
     let shown = torrent(1);
     const fake = backend(() => shown, []);
     fake.updateConfiguration = vi.fn(async () => {
-      shown = torrent(1, { storage_transition: { target_storage_mode: "disk" } } as never);
+      shown = torrent(1, { storage_transition: { target_storage_mode: "disk" } });
+      return { data: configuration({ storage_mode: "disk" }), etag: '"updated"' };
     });
     navigate(titlePath(shown.id));
     render(App, { backend: fake });
@@ -422,7 +433,8 @@ describe("the Download panel", () => {
       shown = torrent(1, {
         storage_mode: "disk",
         storage_transition: { target_storage_mode: "memory" },
-      } as never);
+      });
+      return { data: configuration({ storage_mode: "memory" }), etag: '"updated"' };
     });
     navigate(titlePath(shown.id));
     render(App, { backend: fake });
@@ -492,6 +504,14 @@ describe("the Download panel", () => {
     await fireEvent.click(await screen.findByRole("button", { name: "Keep on disk" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Not enough free space.");
+    try {
+      i18n.locale = "ru";
+      expect(
+        await screen.findByText("Недостаточно свободного места на диске."),
+      ).toBeInTheDocument();
+    } finally {
+      i18n.locale = "en-US";
+    }
   });
 
   it("links to the edit page", async () => {

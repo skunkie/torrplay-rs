@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { fireEvent, render, screen, within } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import App from "../App.svelte";
@@ -368,4 +369,24 @@ it("does not start polling over when the profiles are read again", async () => {
   await new Promise((resolve) => setTimeout(resolve, 20));
 
   expect(fake.listUpNext).toHaveBeenCalledTimes(reads);
+});
+
+it("ignores a dismissal failure after a profile switch", async () => {
+  localStorage.setItem("torrplay.profile", ana.id);
+  const fake = backend([ana, ben], (id) => [upNext(torrent(id === ana.id ? 5 : 6), 0.5)]);
+  let reject!: () => void;
+  const pending = new Promise<void>((_, fail) => {
+    reject = () => fail(new TypeError());
+  });
+  fake.dismissUpNext = vi.fn(() => pending);
+  render(App, { backend: fake });
+  await fireEvent.click(
+    await screen.findByRole("button", { name: "Remove “Title 5” from up next" }),
+  );
+  await chooseOption(screen.getByRole("combobox", { name: "Profile", hidden: true }), "Ben");
+  await screen.findByText("Title 6");
+  reject();
+  await pending.catch(() => undefined);
+  await tick();
+  expect(screen.queryByRole("alert")).toBeNull();
 });

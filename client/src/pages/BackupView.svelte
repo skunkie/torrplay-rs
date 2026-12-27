@@ -8,6 +8,7 @@ SPDX-License-Identifier: MIT
   import InlineError from "../components/InlineError.svelte";
   import SettingsShell from "../components/SettingsShell.svelte";
   import { t } from "../lib/i18n/index.svelte";
+  import { demo } from "../lib/routes";
   import { androidServer } from "../lib/server-platform";
 
   interface Props {
@@ -48,7 +49,7 @@ SPDX-License-Identifier: MIT
 
   <section class="flex flex-col items-start gap-3 rounded-2xl bg-tile p-4">
     <h2 class="text-lg font-bold">{t().backup.restoreTitle}</h2>
-    <p class="text-sm text-text-muted">{t().backup.restoreBody}</p>
+    <p class="text-sm text-text-muted">{demo ? t().backup.demoRestore : t().backup.restoreBody}</p>
     <label class="btn btn-secondary outline-offset-2 outline-focus has-focus-visible:outline-3">
       {restoring ? t().backup.restoring : t().backup.chooseFile}
       <input
@@ -66,7 +67,9 @@ SPDX-License-Identifier: MIT
       <InlineError message={restoreError} />
     {/if}
     {#if restored}
-      <p role="status" class="text-meta text-text-muted">{t().backup.restored}</p>
+      <p role="status" class="text-meta text-text-muted">
+        {demo ? t().backup.demoChecked : t().backup.restored}
+      </p>
     {/if}
   </section>
 </SettingsShell>
@@ -83,6 +86,8 @@ SPDX-License-Identifier: MIT
   }}
   oncancel={() => (chosen = undefined)}
 >
-  <p class="text-sm text-text-muted">{t().backup.confirmBody}</p>
-  {#if androidServer}<p class="text-sm text-text-muted">{t().backup.androidRestore}</p>{/if}
+  <p class="text-sm text-text-muted">{demo ? t().backup.demoRestore : t().backup.confirmBody}</p>
+  {#if androidServer && !demo}<p class="text-sm text-text-muted">
+      {t().backup.androidRestore}
+    </p>{/if}
 </ConfirmDialog>

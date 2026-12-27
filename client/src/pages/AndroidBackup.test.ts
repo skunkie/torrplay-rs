@@ -7,6 +7,7 @@ import { expect, it, vi } from "vitest";
 import type * as Android from "../lib/android";
 import { androidBackup } from "../lib/android";
 import { backendContext } from "../lib/context";
+import { i18n } from "../lib/i18n/index.svelte";
 import { fakeBackend } from "../testing";
 import BackupPage from "./BackupPage.svelte";
 
@@ -33,8 +34,10 @@ it.each(["Download a backup", "Restore from a backup"])(
 );
 
 it.each([
+  [503, "TorrPlay is busy. Try again in a moment."],
   [409, "TorrPlay is busy. Try again in a moment."],
   [507, "Check that the device has enough free space for the backup."],
+  [408, "The transfer timed out. Try again."],
   [424, "A partial backup may remain. Delete it before trying again."],
   [502, "The transfer failed. Check access to the file and try again."],
 ] as const)("distinguishes Android backup status %i", async (status, message) => {
@@ -48,7 +51,24 @@ it.each([
   expect(await screen.findByText(message)).toBeVisible();
 });
 
-it.each([502, 499, 507])(
+it.each([
+  [503, "TorrPlay is busy. Try again in a moment."],
+  [408, "The transfer timed out. Try again."],
+] as const)(
+  "shows a confirmed restore refusal (%i) without a restart warning",
+  async (status, message) => {
+    vi.mocked(androidBackup).mockResolvedValueOnce({
+      status,
+      capacity: undefined,
+      conflict: undefined,
+    });
+    render(BackupPage, { context: backendContext(fakeBackend()) });
+    await fireEvent.click(screen.getByRole("button", { name: "Restore from a backup" }));
+    expect(await screen.findByText(message)).toBeVisible();
+  },
+);
+
+it.each([502, 499, 408, 507, 503])(
   "checks the library instead of retrying an uncertain restore (%i)",
   async (status) => {
     vi.mocked(androidBackup).mockResolvedValueOnce({
@@ -88,4 +108,56 @@ it.each([
   render(BackupPage, { context: backendContext(fakeBackend()) });
   await fireEvent.click(screen.getByRole("button", { name: "Restore from a backup" }));
   expect(await screen.findByText(message)).toBeVisible();
+});
+
+it("retranslates the completed native response and byte limit without reopening the picker", async () => {
+  vi.mocked(androidBackup)
+    .mockClear()
+    .mockResolvedValueOnce({ status: 413, capacity: "zip:25165824:26214400", conflict: undefined });
+  render(BackupPage, { context: backendContext(fakeBackend()) });
+  await fireEvent.click(screen.getByRole("button", { name: "Restore from a backup" }));
+  await screen.findByText(/24\sMiB/);
+  try {
+    i18n.locale = "ru";
+    await screen.findByText(/24\sМиБ/);
+    expect(androidBackup).toHaveBeenCalledOnce();
+  } finally {
+    i18n.locale = "en-US";
+  }
+});
+
+it.each([false, true])(
+  "explains network loss and preserves an uncertain restore (%s)",
+  async (uncertain) => {
+    vi.mocked(androidBackup).mockResolvedValueOnce({
+      status: 503,
+      capacity: undefined,
+      conflict: undefined,
+      interruption: "network",
+      uncertain,
+    });
+    render(BackupPage, { context: backendContext(fakeBackend()) });
+    await fireEvent.click(screen.getByRole("button", { name: "Restore from a backup" }));
+    expect(
+      await screen.findByText(uncertain ? /restore may have completed/ : /Transfer interrupted/),
+    ).toBeVisible();
+  },
+);
+
+it("explains a background interruption without blaming the network", async () => {
+  vi.mocked(androidBackup).mockResolvedValueOnce({
+    status: 503,
+    capacity: undefined,
+    conflict: undefined,
+    interruption: "background",
+  });
+  render(BackupPage, { context: backendContext(fakeBackend()) });
+  await fireEvent.click(screen.getByRole("button", { name: "Download a backup" }));
+  expect(await screen.findByText(/keep TorrPlay open/)).toBeVisible();
+  try {
+    i18n.locale = "ru";
+    await screen.findByText(/не сворачивайте TorrPlay/);
+  } finally {
+    i18n.locale = "en-US";
+  }
 });

@@ -24,8 +24,8 @@ SPDX-License-Identifier: MIT
     onAndroidUnauthorized,
     pickAndroidTorrent,
     pollInbox,
-    recoverAndroidProgress,
     resumeAndroidForeground,
+    setAndroidLanguage,
   } from "./lib/android";
   import { createHttp } from "./lib/api/http";
   import { startArrowNavigation } from "./lib/arrows";
@@ -162,8 +162,11 @@ SPDX-License-Identifier: MIT
   );
   $effect(() => {
     if (android && profiles.people !== undefined) {
-      recoverAndroidProgress(session.token);
-      return resumeAndroidForeground(session.token);
+      const token = session.token;
+      return resumeAndroidForeground(
+        token,
+        () => profiles.people !== undefined && !session.signingOut && session.token === token,
+      );
     }
   });
   $effect(() => {
@@ -470,7 +473,8 @@ SPDX-License-Identifier: MIT
   $effect(() => {
     // Screen readers pronounce the page in the language it names.
     document.documentElement.lang = i18n.locale;
-    window.__TORRPLAY_SET_LANGUAGE__?.(i18n.locale);
+    if (android) setAndroidLanguage(i18n.locale);
+    else window.__TORRPLAY_SET_LANGUAGE__?.(i18n.locale);
   });
 
   /** The running build, which the page's last line names. */

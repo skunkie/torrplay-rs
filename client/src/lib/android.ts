@@ -8,6 +8,7 @@ import { CREDENTIAL_WRITE_TIMEOUT_MS } from "./api/timeouts";
 import { hasUnsavedEdits } from "./navigation-guard";
 import { AndroidPromotions } from "./player/android-promotions";
 import { readStored, writeStored } from "./storage";
+import { UserCancelled } from "./user-cancelled";
 
 export interface AndroidLan {
   reason?:
@@ -31,6 +32,7 @@ interface Reply {
   lan?: AndroidLan;
   active?: boolean;
   uncertain?: boolean;
+  interruption?: "network" | "background";
   capacity?: string;
   conflict?: "foreground";
   generation?: string;
@@ -57,6 +59,12 @@ declare global {
 const bridge =
   window.location.origin === "https://tauri.localhost" ? window.TorrPlayAndroid : undefined;
 export const android = bridge !== undefined;
+
+// Dialogs can appear before network consent or an engine session exists.
+export function setAndroidLanguage(locale: "en-US" | "ru") {
+  bridge?.postMessage(JSON.stringify({ action: "language", locale }));
+}
+
 // The bridge can wait 15 seconds for library access before Android opens
 // the 35-second prompt. Leave five seconds for reply delivery.
 const PROMPT_REPLY_TIMEOUT_MS = 55_000;
@@ -138,6 +146,23 @@ export function onAndroidUnauthorized(token: () => string | undefined, unauthori
   };
 }
 
+// A visible profile owns these callbacks. A replacement binding may finish
+// after the original editor, profile or credential has gone away.
+let attachment: { stale: (previous: string) => void; bound: () => void } | undefined;
+
+function ensureBinding() {
+  binding ??= bind()
+    .then((reply) => {
+      generation = reply.generation;
+      attachment?.bound();
+      return reply;
+    })
+    .finally(() => {
+      binding = undefined;
+    });
+  return binding;
+}
+
 function send(
   message: { headers?: Record<string, string | undefined>; [key: string]: unknown },
   signal?: AbortSignal,
@@ -157,18 +182,14 @@ function send(
     });
   }
   if (generation) return dispatch(generation);
-  binding ??= bind().finally(() => {
-    binding = undefined;
-  });
-  return binding.then((reply) => {
-    generation = reply.generation;
+  return ensureBinding().then((reply) => {
     // Calls queued on the same bind already captured the old credential.
     if (reply.removed && message.headers?.authorization === reply.removed) {
       const headers = { ...message.headers };
       delete headers.authorization;
       message = { ...message, headers };
     }
-    return dispatch(generation);
+    return dispatch(reply.generation);
   });
 }
 
@@ -221,8 +242,10 @@ function post(
         // A normal service restart can leave a live editor in the WebView.
         // Rebind only future calls. Never replay the stale operation. A
         // remote library replacement explicitly reloads the WebView in native code.
+        const previous = generation;
         invalidateBackend();
         if (!hasUnsavedEdits()) window.location.reload();
+        else attachment?.stale(previous);
       }
       if (reply) resolve(reply);
       else reject(signal?.reason ?? new TypeError("Android request failed"));
@@ -258,7 +281,9 @@ export const androidFetch: typeof fetch = async (input, init) => {
       request.signal,
       PROMPT_REPLY_TIMEOUT_MS,
     );
-    if (!approved.session) return new Response(null, { status: 403 });
+    if (approved.status === 499) throw new UserCancelled();
+    if (approved.status !== 200 || !approved.session)
+      return new Response(null, { status: approved.status >= 400 ? approved.status : 403 });
     confirmation = approved.session;
   }
   const reply = await send(
@@ -330,8 +355,13 @@ export function endAndroidWatch(owner: string) {
   release({ action: "endWatch", owner });
 }
 
-export async function recoverAndroidProgress(token: string | undefined, path?: string) {
+export async function recoverAndroidProgress(
+  token: string | undefined,
+  path?: string,
+  claim?: () => boolean,
+) {
   if (promotions.pending) await promotions.retry();
+  if (claim && !claim()) return false;
   const revision = promotions.revision;
   const result = await send({
     action: "recoverProgress",
@@ -581,16 +611,26 @@ export async function androidWatch(
   torrent: string,
   file: string,
   token: string | undefined,
+  signal?: AbortSignal,
 ) {
   if (promotions.pending) void promotions.retry();
   const path = androidProgressPath(profile, torrent, file);
   const headers = token ? { authorization: "Bearer " + token } : {};
-  const result = await send({
-    action: "snapshot",
-    path,
-    headers,
-    ...promotions.guard(),
-  });
+  const request = crypto.randomUUID();
+  const cancel = () => release({ action: "cancelSnapshot", request });
+  signal?.addEventListener("abort", cancel, { once: true });
+  let result: Reply;
+  try {
+    result = await send(
+      { action: "snapshot", request, path, headers, ...promotions.guard() },
+      signal,
+    );
+  } catch (error) {
+    if (!signal?.aborted) cancel();
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+  }
   if (result.status !== 200 || !result.body) throw new TypeError("Progress unavailable");
   const data = new TextDecoder().decode(Uint8Array.from(atob(result.body), (c) => c.charCodeAt(0)));
   const snapshot = JSON.parse(data) as Schemas["FileProgressSnapshot"];
@@ -711,6 +751,7 @@ export async function androidBackup(
     capacity: reply.capacity,
     conflict: reply.conflict,
     ...(reply.uncertain && { uncertain: true }),
+    ...(reply.interruption && { interruption: reply.interruption }),
   };
 }
 
@@ -743,23 +784,58 @@ export async function androidForeground(
 
 // Recheck authorization while visible. Only the native service knows
 // whether the user enabled the preference on this device.
-export function resumeAndroidForeground(token: string | undefined) {
-  const resume = () => {
-    if (!document.hidden) void androidForeground("resume", undefined, token).catch(() => {});
+export function resumeAndroidForeground(
+  token: string | undefined,
+  authorized: () => boolean = () => true,
+) {
+  let previous: string | undefined;
+  let needsRecovery = true;
+  const current = () => attachment === owner && !document.hidden && authorized();
+
+  function refresh() {
+    if (!current()) return;
+    if (!generation) {
+      // Share a single bounded attempt with ordinary requests. A failed
+      // bind waits for a later ready/visibility event or a successful bind.
+      void ensureBinding().catch(() => {});
+      return;
+    }
+    const bound = generation;
+    const unchanged = bound === previous;
+    previous = undefined;
+    if (unchanged) return;
+    if (needsRecovery || promotions.pending) {
+      // Promotion can finish while hidden. Only consume the pending
+      // recovery when the current attachment can actually dispatch it.
+      needsRecovery = true;
+      void recoverAndroidProgress(token, undefined, () => {
+        if (!needsRecovery || !current() || generation !== bound) return false;
+        needsRecovery = false;
+        return true;
+      });
+    }
+    void androidForeground("resume", undefined, token).catch(() => {});
+  }
+
+  const owner = {
+    stale(old: string) {
+      previous = old;
+      needsRecovery = true;
+      refresh();
+    },
+    bound: refresh,
   };
-  resume();
-  const visible = () => {
-    if (!document.hidden && promotions.pending) void recoverAndroidProgress(token);
-    resume();
-  };
-  document.addEventListener("visibilitychange", visible);
+  attachment = owner;
   const ready = () => {
-    if (!document.hidden) recoverAndroidProgress(token);
-    resume();
+    needsRecovery = true;
+    refresh();
   };
+  refresh();
+  document.addEventListener("visibilitychange", refresh);
   document.addEventListener("torrplay-android-ready", ready);
   return () => {
-    document.removeEventListener("visibilitychange", visible);
+    if (attachment === owner) attachment = undefined;
+    document.removeEventListener("visibilitychange", refresh);
     document.removeEventListener("torrplay-android-ready", ready);
   };
 }

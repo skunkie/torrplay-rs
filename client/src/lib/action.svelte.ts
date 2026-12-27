@@ -3,12 +3,16 @@
 // SPDX-License-Identifier: MIT
 
 import { failureMessage } from "./i18n/index.svelte";
+import { UserCancelled } from "./user-cancelled";
 
 /** A page's changes, one at a time: whether one is running, and why the last one
  * failed and at which `Place` of the page that shows. */
 export class Actions<Place = undefined> {
   busy = $state(false);
-  failure = $state<{ place: Place; message: string }>();
+  #refusal = $state.raw<{ place: Place; error: unknown }>();
+  failure = $derived(
+    this.#refusal && { place: this.#refusal.place, message: failureMessage(this.#refusal.error) },
+  );
 
   #after: () => Promise<unknown>;
 
@@ -20,13 +24,13 @@ export class Actions<Place = undefined> {
   /** Runs `action` and then what shows it. Returns whether it worked. */
   async run(place: Place, action: () => Promise<unknown>): Promise<boolean> {
     this.busy = true;
-    this.failure = undefined;
+    this.#refusal = undefined;
     try {
       await action();
       await this.#after();
       return true;
     } catch (error) {
-      this.failure = { place, message: failureMessage(error) };
+      if (!(error instanceof UserCancelled)) this.#refusal = { place, error };
       return false;
     } finally {
       this.busy = false;

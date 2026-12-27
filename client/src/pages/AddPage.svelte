@@ -21,7 +21,7 @@ SPDX-License-Identifier: MIT
   import { fileOf } from "../lib/desktop-inbox";
   import { engine, pollFailure } from "../lib/engine.svelte";
   import { firstVideo } from "../lib/episodes";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { deferredFailure, failureMessage, t, torrentFailure } from "../lib/i18n/index.svelte";
   import { type Magnet, parseMagnet } from "../lib/magnet";
   import { navigate, navigatePlayback } from "../lib/navigation.svelte";
   import { playbackAction } from "../lib/player/choice.svelte";
@@ -48,11 +48,11 @@ SPDX-License-Identifier: MIT
   let storage = $state<StorageMode>("memory");
   let busy = $state(false);
   let waiting = $state(false);
-  let readError = $state<string>();
-  let error = $state<string>();
+  let readError = $state<() => string>();
+  let error = $state<() => string>();
   /** Why the last read of a torrent waiting for its files failed, which the next
    * read replaces. */
-  let waitError = $state<string>();
+  let waitError = $state<() => string>();
   /** Counts what is being added, so a response for an earlier one is ignored. */
   let generation = 0;
   let retryPreview = $state<number>();
@@ -142,7 +142,7 @@ SPDX-License-Identifier: MIT
       watchForFiles(id, mine);
     } catch (failure) {
       if (mine !== generation) return;
-      error = refused(failure) ? t().add.magnetInvalid : failureMessage(failure);
+      error = () => (refused(failure) ? t().add.magnetInvalid : failureMessage(failure));
     } finally {
       if (mine === generation) busy = false;
     }
@@ -151,7 +151,7 @@ SPDX-License-Identifier: MIT
   /** Reads `torrentId` until its metadata arrives, then shows its files, and
    * opens the first video if Play is waiting for it. */
   function watchForFiles(torrentId: string, mine: number): void {
-    const fail = (message: string) => {
+    const fail = (message: () => string) => {
       error = message;
       waitError = undefined;
       waiting = false;
@@ -166,7 +166,8 @@ SPDX-License-Identifier: MIT
         if (mine !== generation || read.unchanged) return;
         waitError = undefined;
         if (read.data.observed_state === "failed") {
-          fail(read.data.failure?.detail ?? t().states.failed);
+          const { failure, storage_failure } = read.data;
+          fail(() => torrentFailure({ failure, storage_failure }) ?? t().torrentFailure);
           return;
         }
         if (read.data.observed_state === "retrieving_metadata") return;
@@ -181,13 +182,13 @@ SPDX-License-Identifier: MIT
         playWhenKnown = undefined;
         const file = firstVideo(contents.files);
         if (file) play(watchPath(torrentId, file.id));
-        else fail(t().common.noVideos);
+        else fail(() => t().common.noVideos);
       } catch (failure) {
         if (mine !== generation) return;
         // Only a torrent gone ends the wait, which can take minutes: anything else
         // may pass, and the next read tries again.
         if (failure instanceof ApiError && failure.type === "not-found") {
-          fail(failureMessage(failure));
+          fail(deferredFailure(failure));
         } else {
           waitError = pollFailure(failure);
         }
@@ -225,7 +226,7 @@ SPDX-License-Identifier: MIT
       ) {
         if (android && (await importAvailable(source.file)) === false) {
           if (mine !== generation) return;
-          readError = t().add.reselectFile;
+          readError = () => t().add.reselectFile;
           clearAddition();
           return;
         }
@@ -233,18 +234,18 @@ SPDX-License-Identifier: MIT
         // Readiness can remain true while another request owns upload capacity.
         // Keep the selected file, but require a tap before sending it again.
         previewFailed = true;
-        error =
+        error = () =>
           failure.type === "torrent-upload-busy" ? failureMessage(failure) : t().add.previewBusy;
         return;
       }
-      readError = refused(failure) ? t().add.fileInvalid : failureMessage(failure);
+      readError = () => (refused(failure) ? t().add.fileInvalid : failureMessage(failure));
       clearAddition();
     }
   }
 
   $effect(() => {
     if (addition.invalidMagnet) {
-      readError = t().add.magnetInvalid;
+      readError = () => t().add.magnetInvalid;
       addition.invalidMagnet = false;
     }
   });
@@ -325,17 +326,18 @@ SPDX-License-Identifier: MIT
       if (mine !== generation) return undefined;
       if (android && "file" in source && (await importAvailable(source.file)) === false) {
         if (mine === generation) {
-          readError = failureMessage(failure);
+          readError = deferredFailure(failure);
           clearAddition();
         }
         return undefined;
       }
       if (mine !== generation) return undefined;
-      error = refused(failure)
-        ? "magnetUri" in source
-          ? t().add.magnetInvalid
-          : t().add.fileInvalid
-        : failureMessage(failure);
+      error = () =>
+        refused(failure)
+          ? "magnetUri" in source
+            ? t().add.magnetInvalid
+            : t().add.fileInvalid
+          : failureMessage(failure);
       return undefined;
     } finally {
       if (mine === generation) busy = false;
@@ -352,15 +354,15 @@ SPDX-License-Identifier: MIT
   {storage}
   busy={busy || engine.status !== "ready"}
   {waiting}
-  {readError}
-  error={error ?? waitError}
+  readError={readError?.()}
+  error={error?.() ?? waitError?.()}
   {pickNativeFile}
   onfile={(file) => add({ kind: "file", file })}
-  onfileerror={() => (readError = t().add.fileInvalid)}
+  onfileerror={() => (readError = () => t().add.fileInvalid)}
   onmagnet={(text, submitted) => {
     const magnet = parseMagnet(text);
     if (magnet) add({ kind: "magnet", magnet });
-    else if (submitted) readError = t().add.magnetInvalid;
+    else if (submitted) readError = () => t().add.magnetInvalid;
     else readError = undefined;
   }}
   onstorage={(mode) => (storage = mode)}
@@ -410,7 +412,7 @@ SPDX-License-Identifier: MIT
       } catch (failure) {
         if (mine === generation) {
           temporary = held;
-          error = failureMessage(failure);
+          error = deferredFailure(failure);
         }
       } finally {
         if (mine === generation) busy = false;

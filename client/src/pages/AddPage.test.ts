@@ -10,6 +10,7 @@ import App from "../App.svelte";
 import { clearAddition } from "../lib/addition.svelte";
 import { ApiError } from "../lib/api/http";
 import type { Backend, TorrentPreview } from "../lib/backend";
+import { i18n } from "../lib/i18n/index.svelte";
 import { location, navigate } from "../lib/navigation.svelte";
 import { resetProfiles } from "../lib/profile.svelte";
 import { titlePath, watchPath } from "../lib/routes";
@@ -88,7 +89,7 @@ function duplicate(id: string): ApiError {
     title: "Duplicate torrent",
     status: 409,
     torrent: `/api/v1/torrents/${id}`,
-  } as never);
+  });
 }
 
 beforeEach(() => {
@@ -710,4 +711,23 @@ it("links to the add page from the header, but not on the add page", async () =>
   navigate("/add");
   await screen.findByLabelText("Magnet link");
   expect(screen.queryByRole("link", { name: "Add" })).not.toBeInTheDocument();
+});
+
+it("translates a visible unsupported-torrent error when switching languages", async () => {
+  const refused = new ApiError(422, {
+    type: "tag:skunkie.github.io,2026:torrplay/problems/unsupported-torrent",
+    status: 422,
+    title: "Refused",
+    detail: "Server diagnostic.",
+  });
+  open(backend({ previewTorrent: vi.fn(async () => Promise.reject(refused)) }));
+  await chooseFile();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Server diagnostic.");
+  try {
+    i18n.locale = "ru";
+    expect(await screen.findByText("TorrPlay не поддерживает этот торрент.")).toBeInTheDocument();
+    expect(screen.queryByText("Server diagnostic.")).toBeNull();
+  } finally {
+    i18n.locale = "en-US";
+  }
 });

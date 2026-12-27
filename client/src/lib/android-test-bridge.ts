@@ -42,6 +42,7 @@ export async function connect(address = origin, bind = true) {
       writer?: string;
       transferred?: number;
       uncertain?: boolean;
+      interruption?: "network" | "background";
       capacity?: string;
       conflict?: "foreground";
       session?: string;

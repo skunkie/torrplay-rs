@@ -439,6 +439,9 @@ An archive request cannot promote the service or extend its timeout.
 - On Stop, network loss or timeout, close admission and cancel unfinished
   transfers. Track any restore that can still commit through completion
   before reusing the store. A lost response leaves the caller uncertain.
+  The browser also treats unrecognized errors from a proxy as uncertain,
+  including 4xx replies. Only a documented TorrPlay problem with matching
+  status and type confirms refusal.
   Never retry a restore automatically or treat an early `/readyz` success
   as proof of its outcome.
 

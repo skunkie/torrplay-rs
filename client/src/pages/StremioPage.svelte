@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT
   import { Actions } from "../lib/action.svelte";
   import type { AccessToken, Password } from "../lib/backend";
   import { useBackend } from "../lib/context";
-  import { failureMessage } from "../lib/i18n/index.svelte";
+  import { deferredFailure } from "../lib/i18n/index.svelte";
   import { linkAddresses, type LinkAddresses, linkCreation, linkTokens } from "../lib/stremio";
   import StremioView from "./StremioView.svelte";
 
@@ -18,7 +18,7 @@ SPDX-License-Identifier: MIT
     tokens: AccessToken[];
     addresses: LinkAddresses;
   }>();
-  let loadError = $state<string>();
+  let loadError = $state<() => string>();
   const actions = new Actions(load);
   let secret = $state<string>();
 
@@ -30,7 +30,7 @@ SPDX-License-Identifier: MIT
       const tokens = password ? linkTokens(await backend.listAccessTokens()) : [];
       read = { password, tokens, addresses: linkAddresses(window.location.origin, urls) };
     } catch (error) {
-      loadError = failureMessage(error);
+      loadError = deferredFailure(error);
     }
   }
 
@@ -46,7 +46,7 @@ SPDX-License-Identifier: MIT
   addresses={read?.addresses.addresses ?? []}
   note={read?.addresses.note}
   {secret}
-  {loadError}
+  loadError={loadError?.()}
   failure={actions.failure?.message}
   busy={actions.busy}
   onretry={load}

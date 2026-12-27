@@ -6,6 +6,8 @@ import { expect, it, vi } from "vitest";
 
 import { ApiError, createHttp } from "./api/http";
 import { dispositionName, httpBackend } from "./backend";
+import { FormErrors } from "./form-errors.svelte";
+import { deferredFailure, i18n } from "./i18n/index.svelte";
 
 /** A backend whose requests all answer `response`. */
 function answering(
@@ -105,7 +107,7 @@ it("rereads configuration and keeps the torrent after metadata makes its ETag st
     promotedTorrent(),
     new Response(null, { status: 412 }),
     configuration('"with-metadata"'),
-    Response.json({ retention: "persisted" }),
+    Response.json({ retention: "persisted" }, { headers: { ETag: '"updated"' } }),
   ];
   const notify = vi.fn(async () => {});
   const { backend, fetch } = replying(replies, notify);
@@ -333,4 +335,83 @@ it("reports a refused backup download as a problem", async () => {
   );
 
   await expect(backend.getBackup()).rejects.toMatchObject({ type: "insufficient-storage" });
+});
+
+it.each([
+  { type: null },
+  { type: "" },
+  { title: 4 },
+  { status: "502" },
+  { status: 422 },
+  { detail: {} },
+  { instance: 42 },
+  { request_id: [] },
+  { torrent: 42 },
+  { errors: {} },
+  { errors: [null] },
+  { errors: [{ detail: 4 }] },
+  { errors: [{ pointer: 12, detail: "Wrong." }] },
+  { errors: [{ parameter: false, detail: "Wrong." }] },
+])("uses localized HTTP fallbacks for malformed proxy problems %j", async (invalid) => {
+  const { backend } = answering(() =>
+    Response.json(
+      {
+        type: "tag:skunkie.github.io,2026:torrplay/problems/validation-failed",
+        status: 502,
+        title: "Invalid",
+        detail: "Proxy detail.",
+        ...invalid,
+      },
+      { status: 502 },
+    ),
+  );
+  const previous = i18n.locale;
+  try {
+    for (const request of [
+      () => backend.getSystem(),
+      () => backend.deleteAccessToken("atk_example"),
+    ]) {
+      const refusal = await request().catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(ApiError);
+      const message = deferredFailure(refusal);
+      const form = new FormErrors(() => ({ title: { label: "Title" } }));
+      form.report(refusal);
+      i18n.locale = "en-US";
+      expect(message()).toBe("The request failed with status 502.");
+      expect(form.general).toBe(message());
+      i18n.locale = "ru";
+      expect(message()).toBe("Запрос не выполнен, код ответа 502.");
+      expect(form.general).toBe(message());
+      expect(form.fields).toEqual({});
+    }
+  } finally {
+    i18n.locale = previous;
+  }
+});
+
+it("preserves valid structured field errors from the server", async () => {
+  const errors = [
+    { pointer: "/title", detail: "Check title." },
+    { parameter: "limit", detail: "Check limit." },
+  ];
+  const { backend } = answering(() =>
+    Response.json(
+      { type: "x/validation-failed", status: 422, title: "Invalid", errors },
+      { status: 422 },
+    ),
+  );
+  await expect(backend.getSystem()).rejects.toMatchObject({
+    type: "validation-failed",
+    problem: { errors },
+  });
+});
+
+it("returns the configuration and ETag from the same successful patch", async () => {
+  const data = { title: "Updated" };
+  const { backend, fetch } = answering(() => Response.json(data, { headers: { ETag: '"saved"' } }));
+  await expect(backend.updateConfiguration("trr_a", data, '"old"')).resolves.toEqual({
+    data,
+    etag: '"saved"',
+  });
+  expect(fetch).toHaveBeenCalledOnce();
 });

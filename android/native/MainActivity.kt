@@ -5,6 +5,7 @@ package org.torrplay.android
 
 import android.app.AlertDialog
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.res.Configuration
@@ -22,6 +23,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.DocumentsContract
+import android.view.ContextThemeWrapper
 import android.view.View
 import android.view.WindowInsets
 import android.webkit.WebView
@@ -34,9 +36,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
-import java.util.concurrent.SynchronousQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
+import java.lang.ref.WeakReference
 
 private const val DUPLICATE_INTENT_MS = 2000L
 private const val IMPORT_LIFETIME_MS = 15 * 60 * 1000L
@@ -59,12 +59,12 @@ class MainActivity :
     ServiceConnection {
     private val networks by lazy { requireNotNull(getSystemService(ConnectivityManager::class.java)) }
     private val main = Handler(Looper.getMainLooper())
-    private val io = ThreadPoolExecutor(0, 2, 30, TimeUnit.SECONDS, SynchronousQueue())
     private var incoming = newInbox(ImportDelivery())
     private val delivery get() = incoming.delivery
     private val imports get() = incoming.files
     private var inboxSaved = false
-    private var reading: DocumentIO? = null
+    private val reading = ImportRead<DocumentIO>(main::removeCallbacksAndMessages, DocumentIO::cancel)
+    private var dialogContext: Context = this
 
     private fun newInbox(delivery: ImportDelivery): PendingImport {
         val handler = main
@@ -79,7 +79,7 @@ class MainActivity :
     private var openDialog: AlertDialog? = null
     private var confirmation: String? = null
     private var confirmUntil = 0L
-    private var pendingPlayer: String? = null
+    private val pendingPlayer = PendingPlayer()
     private var afterPermission: (() -> Unit)? = null
     private val notification =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -112,24 +112,23 @@ class MainActivity :
     private var archivePicker = ArchivePicker<ArchiveTransfer>()
     private val picker =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            val task = archivePicker.detach()
-            val export = archivePicker.consume()
+            val epoch = attachment
             val uri = if (result.resultCode == RESULT_OK) result.data?.data else null
-            // ActivityResult can deliver from super.onStart(), before attach.
-            main.post {
-                val backend = service
-                if (task != null && backend != null) {
-                    backend.selected(task, uri)
-                } else if (export && uri?.scheme == "content") {
-                    discardCanceledExport(uri)
-                }
-            }
+            main.post(
+                archivePicker.delivery(
+                    current = { attached && visible && !isFinishing && epoch == attachment && service === it.service },
+                    selected = { task, current ->
+                        if (!current) task.cancel(reason = ArchiveStop.BACKGROUND)
+                        task.service.selected(task, uri, result.resultCode == RESULT_CANCELED)
+                    },
+                    discard = { if (uri?.scheme == "content") discardCanceledExport(uri) },
+                ),
+            )
         }
     private val torrentPicker =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val uri = result.data?.data
             if (delivery.consume() && result.resultCode == RESULT_OK && uri?.scheme == "content") {
-                reading?.cancel()
                 readTorrent(uri, ++delivery.generation)
             }
         }
@@ -165,12 +164,13 @@ class MainActivity :
 
     private fun discardCanceledExport(uri: Uri) {
         val app = applicationContext
+        val handler = main
         discardExport(
-            io,
-            { task, delay -> main.postDelayed(task, delay) },
+            documentWorkers.cleanup,
+            { task, delay -> handler.postDelayed(task, delay) },
             { DocumentsContract.deleteDocument(app.contentResolver, uri) },
         ) {
-            main.post { Toast.makeText(app, R.string.partial_zip, Toast.LENGTH_LONG).show() }
+            handler.post { ServiceMessages(app).report(ServiceNotice.PARTIAL_ZIP) }
         }
     }
 
@@ -179,7 +179,7 @@ class MainActivity :
         archivePicker.export?.let { outState.putBoolean("archiveExport", it) }
         inboxSaved = true
         outState.putString("importKey", incoming.key)
-        outState.putBoolean("awaitingImport", delivery.inbox != null || reading != null)
+        outState.putBoolean("awaitingImport", delivery.inbox != null || reading.pending)
         delivery.ticket?.let {
             outState.putLong("torrentTicket", it)
             outState.putLong("torrentGeneration", delivery.generation)
@@ -220,7 +220,7 @@ class MainActivity :
         frame.requestApplyInsets()
         if (savedInstanceState == null) receive(intent)
         if (restored == null && savedInstanceState?.getBoolean("awaitingImport") == true) {
-            Toast.makeText(this, R.string.reopen_import, Toast.LENGTH_LONG).show()
+            Toast.makeText(dialogContext, R.string.reopen_import, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -246,14 +246,14 @@ class MainActivity :
         if (intent.action != Intent.ACTION_VIEW) return
         val uri = intent.data ?: return
         if (uri.scheme == "magnet" && !fitsMagnetLimit(uri.toString())) {
-            Toast.makeText(this, R.string.invalid_magnet, Toast.LENGTH_LONG).show()
+            Toast.makeText(dialogContext, R.string.invalid_magnet, Toast.LENGTH_LONG).show()
             return
         }
         if (uri.scheme != "magnet" && uri.scheme != "content") return
         if (uri == offered ||
             (
                 uri == lastAccepted &&
-                    (reading != null || SystemClock.elapsedRealtime() - acceptedAt < DUPLICATE_INTENT_MS)
+                    (reading.pending || SystemClock.elapsedRealtime() - acceptedAt < DUPLICATE_INTENT_MS)
             )
         ) {
             return
@@ -262,7 +262,7 @@ class MainActivity :
         offered = uri
         openDialog =
             AlertDialog
-                .Builder(this)
+                .Builder(dialogContext)
                 .setMessage(R.string.open_item)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setOnDismissListener { if (offered == uri) offered = null }
@@ -270,8 +270,7 @@ class MainActivity :
                     val ticket = ++delivery.generation
                     lastAccepted = uri
                     acceptedAt = SystemClock.elapsedRealtime()
-                    reading?.cancel()
-                    reading = null
+                    reading.clear()
                     if (uri.scheme == "magnet") {
                         incoming.offer(JSONObject().put("kind", "magnet").put("uri", uri.toString()))
                     } else {
@@ -286,37 +285,44 @@ class MainActivity :
     ) {
         incoming.beginRead()
         val task = DocumentIO()
-        reading = task
+        reading.start(task)
 
-        fun finish(item: TorrentImport?) {
-            if (reading !== task || delivery.generation != ticket) {
-                item?.close()
-                return
-            }
-            reading = null
-            if (item == null) {
-                task.cancel()
-                lastAccepted = null
-                Toast.makeText(this, R.string.invalid_item, Toast.LENGTH_LONG).show()
-            } else {
-                incoming.offer(JSONObject().put("kind", "androidFile").put("handle", item.id), item)
-            }
-        }
-        main.postDelayed({ finish(null) }, IMPORT_TIMEOUT_MS)
+        main.postDelayed({ finishImport(task, ticket, null) }, task, IMPORT_TIMEOUT_MS)
+        val owner = WeakReference(this)
+        val app = applicationContext
+        val handler = main
         try {
-            io.execute {
+            documentWorkers.imports.execute {
                 val item =
                     readTorrentImport { staged ->
-                        task.use(contentResolver, uri, "r") { file ->
+                        task.use(app.contentResolver, uri, "r") { file ->
                             file.createInputStream().use { input ->
-                                staged(TorrentImport.stage(cacheDir, input) { task.cancelled })
+                                staged(TorrentImport.stage(app.cacheDir, input) { task.cancelled })
                             }
                         }
                     }
-                main.post { finish(item) }
+                handler.post { owner.get()?.finishImport(task, ticket, item) ?: item?.close() }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            finish(null)
+            finishImport(task, ticket, null)
+        }
+    }
+
+    private fun finishImport(
+        task: DocumentIO,
+        ticket: Long,
+        item: TorrentImport?,
+    ) {
+        if (!reading.finish(task) || delivery.generation != ticket) {
+            item?.close()
+            return
+        }
+        if (item == null) {
+            task.cancel()
+            lastAccepted = null
+            Toast.makeText(dialogContext, R.string.invalid_item, Toast.LENGTH_LONG).show()
+        } else {
+            incoming.offer(JSONObject().put("kind", "androidFile").put("handle", item.id), item)
         }
     }
 
@@ -324,6 +330,7 @@ class MainActivity :
         super.onStart()
         updateSystemBars()
         visible = true
+        ServiceMessages(applicationContext).start()
         networks.registerDefaultNetworkCallback(changes)
         connect(entering = true)
     }
@@ -363,7 +370,7 @@ class MainActivity :
             }
             dialog =
                 AlertDialog
-                    .Builder(this)
+                    .Builder(dialogContext)
                     .apply {
                         if (owner != null) {
                             setNeutralButton(R.string.disable_foreground) { _, _ ->
@@ -392,6 +399,7 @@ class MainActivity :
         if (!visible || !bound) return
         val backend = (binder as BackendService.LocalBinder).service
         service = backend
+        backend.refreshLanguage()
         // The native controls must remain reachable without a working
         // WebView, sign-in, notification permission or fresh consent.
         observeSessions(backend)
@@ -431,7 +439,7 @@ class MainActivity :
         }
         dialog =
             AlertDialog
-                .Builder(this)
+                .Builder(dialogContext)
                 .setMessage(R.string.startup_error)
                 .setOnCancelListener { cancel() }
                 .setNegativeButton(android.R.string.cancel) { _, _ -> cancel() }
@@ -507,7 +515,7 @@ class MainActivity :
                 stop: () -> Unit,
             ) {
                 bar.addView(
-                    Button(this).apply {
+                    Button(dialogContext).apply {
                         setText(label)
                         setOnClickListener { stop() }
                     },
@@ -573,9 +581,12 @@ class MainActivity :
         prompt?.cancel()
         prompt = null
         confirmation = null
-        pendingPlayer = null
+        pendingPlayer.clear()
         afterPermission = null
-        archivePicker.detach()?.let { service?.selected(it, null) }
+        archivePicker.detach()?.let {
+            it.cancel(reason = ArchiveStop.BACKGROUND)
+            it.service.selected(it, null, false)
+        }
         val backend = service
         if (wasAttached || immediate || (backend?.foregroundId == null)) {
             backend?.detach(immediate)
@@ -587,6 +598,7 @@ class MainActivity :
 
     override fun onStop() {
         visible = false
+        ServiceMessages(applicationContext).stop()
         libraryView.detach()
         networks.unregisterNetworkCallback(changes)
         if (archivePicker.owner == null) {
@@ -601,12 +613,9 @@ class MainActivity :
     override fun onDestroy() {
         prompt?.cancel()
         if (bound) detach(false)
-        val pendingRead = reading
-        reading = null
-        pendingRead?.cancel()
+        reading.clear()
         openDialog?.dismiss()
         incoming.detach(inboxSaved && !isFinishing)
-        io.shutdownNow()
         web = null
         super.onDestroy()
     }
@@ -614,7 +623,7 @@ class MainActivity :
     private fun requestNotifications(proceed: () -> Unit) {
         fun continueWithNotice() {
             if (getSystemService(android.app.NotificationManager::class.java)?.areNotificationsEnabled() != true) {
-                Toast.makeText(this, R.string.notices_off, Toast.LENGTH_LONG).show()
+                Toast.makeText(dialogContext, R.string.notices_off, Toast.LENGTH_LONG).show()
             }
             proceed()
         }
@@ -646,6 +655,18 @@ class MainActivity :
         return backend.takeIf { (final && request.optBoolean("journalOnly")) || !it.networkAllowed() }
     }
 
+    private fun setDialogLanguage(tag: String): Int {
+        val language = dialogLocale(tag) ?: return 400
+        serviceAlerts().language = language
+        service?.refreshLanguage()
+        dialogContext =
+            ContextThemeWrapper(this, applicationInfo.theme).apply {
+                applyOverrideConfiguration(Configuration().apply { setLocale(language) })
+            }
+        if (stopBar != null) service?.let(::observeSessions)
+        return 204
+    }
+
     private fun dispatch(
         source: WebView,
         request: JSONObject,
@@ -664,37 +685,50 @@ class MainActivity :
         val backend = service.takeIf { visible && attached }
         val action = request.optString("action")
         val expected = backend?.generation
-        if (action == "bind") {
-            if (backend != null && expected != null &&
-                !backend.lifecycle.waitsForLibrary(action, false)
-            ) {
-                backend.clearWatch()
-                reply(JSONObject().put("generation", expected).put("status", 200))
-            } else if (tries < MAX_BIND_ATTEMPTS) {
-                source.postDelayed({ dispatch(source, request, reply, tries + 1, deadline) }, RETRY_MS)
-            } else {
-                status(503)
+        when (action) {
+            "cancelSnapshot" -> {
+                service?.watchAttempts?.cancel(request.optString("generation"), request.optString("request"))
+                status(204)
             }
-            return
-        }
-        if (action == "canRecoverPassword") {
-            return reply(JSONObject().put("status", 200).put("active", canAuthenticate()))
-        }
-        if (action == "importAvailable") {
-            return status(if (imports.current?.available(request.optString("handle")) == true) 204 else 409)
-        }
-        if (action == "discardImport") {
-            imports.discard(request.optString("handle"))
-            return status(204)
-        }
-        if (action == "checkpoint") {
-            val writer = deferredWriter(request, backend)
-            if (writer != null) return writer.deferCheckpoint(request, reply)
-        }
-        if (backend == null) {
-            status(503)
-        } else {
-            BridgeCall(source, request, reply, backend, deadline).start(tries)
+
+            "language" -> {
+                status(setDialogLanguage(request.optString("locale")))
+            }
+
+            "bind" -> {
+                if (backend != null && expected != null &&
+                    !backend.lifecycle.waitsForLibrary(action, false)
+                ) {
+                    backend.clearWatch()
+                    reply(JSONObject().put("generation", expected).put("status", 200))
+                } else if (tries < MAX_BIND_ATTEMPTS) {
+                    source.postDelayed({ dispatch(source, request, reply, tries + 1, deadline) }, RETRY_MS)
+                } else {
+                    status(503)
+                }
+            }
+
+            "canRecoverPassword" -> {
+                reply(JSONObject().put("status", 200).put("active", canAuthenticate()))
+            }
+
+            "importAvailable" -> {
+                status(if (imports.current?.available(request.optString("handle")) == true) 204 else 409)
+            }
+
+            "discardImport" -> {
+                imports.discard(request.optString("handle"))
+                status(204)
+            }
+
+            else -> {
+                val writer = if (action == "checkpoint") deferredWriter(request, backend) else null
+                when {
+                    writer != null -> writer.deferCheckpoint(request, reply)
+                    backend == null -> status(503)
+                    else -> BridgeCall(source, request, reply, backend, deadline).start(tries)
+                }
+            }
         }
     }
 
@@ -707,6 +741,7 @@ class MainActivity :
         private val deadline: ArchiveDeadline?,
     ) {
         private val action = request.optString("action")
+        private var snapshot: WatchAttempts.Attempt? = null
         private val epoch = attachment
         private val generation = request.optString("generation")
 
@@ -749,16 +784,16 @@ class MainActivity :
                 }
                 return
             }
-            if (request.revokesToken() && request.optJSONObject("headers")?.optString("x-torrplay-sign-out") == "1") {
-                pendingPlayer = null
-                backend.signingOut(request.getJSONObject("headers").optString("authorization"))
-            }
-            if (action == "signOut") {
+            val revoking =
+                request.revokesToken() && request.optJSONObject("headers")?.optString("x-torrplay-sign-out") == "1"
+            if (action == "signOut" || revoking) {
                 val credential = request.optJSONObject("headers")?.optString("authorization").orEmpty()
-                pendingPlayer = null
+                pendingPlayer.signedOut(credential)
                 backend.signingOut(credential)
-                showFallback.run()
-                return status(204)
+                if (action == "signOut") {
+                    showFallback.run()
+                    return status(204)
+                }
             }
             admit(tries)
         }
@@ -767,6 +802,9 @@ class MainActivity :
             val expected = backend.generation ?: return status(503)
             if (expected != request.optString("generation")) return status(410)
             if (!backend.lifecycle.allowsRequest(action, current(), request.localRelease())) return status(503)
+            if (action == "snapshot" && snapshot == null) {
+                snapshot = backend.watchAttempts?.begin(expected, request.optString("request"))
+            }
             // Keep the existing attachment and generation across a bounded wait.
             // Never replay a queued mutation after another trip through Home.
             when (backend.lifecycle.libraryAdmission(action, request.localRelease(), request.optString("grant"))) {
@@ -781,7 +819,7 @@ class MainActivity :
                 LifecycleCoordinator.Admission.WAIT -> {
                     if (tries >= MAX_BIND_ATTEMPTS) return status(503)
                     source.postDelayed({
-                        if (current()) dispatch(source, request, reply, tries + 1, deadline) else status(503)
+                        if (current()) admit(tries + 1) else status(503)
                     }, RETRY_MS)
                 }
             }
@@ -791,7 +829,7 @@ class MainActivity :
             // Releasing a local reservation needs no peer access.
             if (action == "cancelExternal") {
                 val ticket = request.optString("request")
-                if (pendingPlayer == ticket) pendingPlayer = null
+                pendingPlayer.cancel(ticket)
                 return status(204)
             }
             when (action) {
@@ -811,10 +849,10 @@ class MainActivity :
 
                 "external" -> {
                     val ticket = request.getString("request")
-                    pendingPlayer = ticket
-                    val valid = { current() && pendingPlayer == ticket }
+                    pendingPlayer.begin(ticket, request.optJSONObject("headers")?.optString("authorization").orEmpty())
+                    val valid = { current() && pendingPlayer.current(ticket) }
                     backend.launchExternal(request, valid, { startActivity(it) }) { ok ->
-                        if (pendingPlayer == ticket) pendingPlayer = null
+                        pendingPlayer.cancel(ticket)
                         status(if (ok) 204 else 503)
                     }
                 }
@@ -861,7 +899,7 @@ class MainActivity :
                 }
 
                 "start" -> {
-                    if (afterPermission != null || pendingPlayer != null || foregroundPrompt.active) return status(409)
+                    if (afterPermission != null || pendingPlayer.active || foregroundPrompt.active) return status(409)
                     val confirmation = confirmationMessage() ?: return status(409)
                     val duration = if (request.has("lan")) LAN_CONFIRMATION_MS else PROMPT_TIMEOUT_MS
                     val expires = SystemClock.elapsedRealtime() + duration
@@ -875,7 +913,7 @@ class MainActivity :
                         }
                     dialog =
                         AlertDialog
-                            .Builder(this@MainActivity)
+                            .Builder(dialogContext)
                             .setMessage(confirmation)
                             .setOnCancelListener { foregroundPrompt.clear() }
                             .setNegativeButton(android.R.string.cancel) { _, _ ->
@@ -885,7 +923,7 @@ class MainActivity :
                             }.setPositiveButton(android.R.string.ok) { _, _ ->
                                 if (!accept()) return@setPositiveButton
                                 main.removeCallbacks(timeout)
-                                if (!current() || afterPermission != null || pendingPlayer != null) {
+                                if (!current() || afterPermission != null || pendingPlayer.active) {
                                     status(409)
                                 } else {
                                     startAfterConfirmation()
@@ -901,12 +939,12 @@ class MainActivity :
         }
 
         private fun confirmationMessage(): String? {
-            val foreground = getString(R.string.confirm_foreground)
+            val foreground = dialogContext.getString(R.string.confirm_foreground)
             val options = request.optJSONObject("lan") ?: return foreground
             val selected = backend.lan.selected(options.optString("network")) ?: return null
             val origin = "http://" + selected.host + ":" + options.optInt("port")
             val protected = request.optJSONObject("headers")?.has("authorization") == true
-            val auth = getString(if (protected) R.string.lan_protected else R.string.lan_open)
+            val auth = dialogContext.getString(if (protected) R.string.lan_protected else R.string.lan_open)
             val network = selected.transport
             val enabled = backend.lan.discoveryEnabled()
             request.put("confirmedDlna", enabled)
@@ -917,11 +955,11 @@ class MainActivity :
                     else -> R.string.lan_dlna_unavailable
                 }
             return lanConfirmation(
-                getString(R.string.confirm_lan, "$origin ($network)", auth),
+                dialogContext.getString(R.string.confirm_lan, "$origin ($network)", auth),
                 options.optString("hosts"),
-                { getString(R.string.lan_hosts, it) },
-                getString(discovery),
-                if (backend.foregroundId == null) foreground else getString(R.string.lan_service),
+                { dialogContext.getString(R.string.lan_hosts, it) },
+                dialogContext.getString(discovery),
+                if (backend.foregroundId == null) foreground else dialogContext.getString(R.string.lan_service),
             )
         }
 
@@ -931,7 +969,7 @@ class MainActivity :
                 if (backend.lan.permitted()) {
                     proceed()
                 } else {
-                    backend.report(R.string.lan_failed)
+                    backend.report(ServiceNotice.LAN_FAILED)
                     foregroundPrompt.clear()
                 }
             }
@@ -966,11 +1004,11 @@ class MainActivity :
 
         private fun backup() {
             if (backend.foregroundId != null) {
-                Toast.makeText(this@MainActivity, R.string.blocked_archive, Toast.LENGTH_LONG).show()
+                Toast.makeText(dialogContext, R.string.blocked_archive, Toast.LENGTH_LONG).show()
                 return reply(archiveConflict(foreground = true))
             }
             val budget = requireNotNull(deadline)
-            if (budget.expired) return status(499)
+            if (budget.expired) return status(408)
             if (archivePrompt.active || archivePicker.export != null) return status(409)
             val restoring = request.optBoolean("restore")
             lateinit var dialog: AlertDialog
@@ -979,17 +1017,20 @@ class MainActivity :
                 archivePrompt.begin {
                     main.removeCallbacks(timeout)
                     dialog.dismiss()
-                    status(499)
+                    val reason = if (visible) ArchiveStop.BACKEND else ArchiveStop.BACKGROUND
+                    val result = budget.dismissal(reason)
+                    if (result.has("interruption")) backend.report(ServiceNotice.TRANSFER_BACKGROUND)
+                    reply(result)
                 }
 
             fun cancelArchive() {
                 if (!accept()) return
                 main.removeCallbacks(timeout)
-                status(499)
+                reply(budget.dismissal(ArchiveStop.CANCELED))
             }
             dialog =
                 AlertDialog
-                    .Builder(this@MainActivity)
+                    .Builder(dialogContext)
                     .setMessage(if (restoring) R.string.replace else R.string.private_zip)
                     .setOnCancelListener { cancelArchive() }
                     .setNegativeButton(android.R.string.cancel) { _, _ -> cancelArchive() }
@@ -997,7 +1038,7 @@ class MainActivity :
                         if (!accept()) return@setPositiveButton
                         main.removeCallbacks(timeout)
                         if (budget.expired) {
-                            status(499)
+                            status(408)
                         } else if (!current()) {
                             status(410)
                         } else {
@@ -1028,7 +1069,7 @@ class MainActivity :
             val accept = owner.begin(::current) { dialog.dismiss() }
             dialog =
                 AlertDialog
-                    .Builder(this@MainActivity)
+                    .Builder(dialogContext)
                     .setMessage(R.string.reset_password)
                     .setOnCancelListener { accept() }
                     .setNegativeButton(android.R.string.cancel) { _, _ -> accept() }
@@ -1055,11 +1096,11 @@ class MainActivity :
             fun decline() {
                 if (!accept()) return
                 main.removeCallbacks(timeout)
-                status(403)
+                status(499)
             }
             val dialog =
                 AlertDialog
-                    .Builder(this@MainActivity)
+                    .Builder(dialogContext)
                     .setMessage(R.string.screen_lock)
                     .setOnCancelListener { decline() }
                     .setNegativeButton(android.R.string.cancel) { _, _ -> decline() }
@@ -1095,7 +1136,7 @@ class MainActivity :
                     return status(403)
                 }
             }
-            backend.dispatch(request, reply, imports.current)
+            backend.dispatch(request, reply, imports.current, snapshot)
         }
     }
 
@@ -1110,7 +1151,7 @@ class MainActivity :
     ) {
         if (prompt != null) return
         if (backend.recoveryBlocked()) {
-            Toast.makeText(this, R.string.blocked_recovery, Toast.LENGTH_LONG).show()
+            Toast.makeText(dialogContext, R.string.blocked_recovery, Toast.LENGTH_LONG).show()
             showFallback.run()
             return
         }
@@ -1120,7 +1161,7 @@ class MainActivity :
             check(canAuthenticate())
             BiometricPrompt
                 .Builder(this)
-                .setTitle(getString(R.string.reset_password))
+                .setTitle(dialogContext.getString(R.string.reset_password))
                 .setAllowedAuthenticators(AUTH)
                 .build()
                 .authenticate(
@@ -1138,7 +1179,7 @@ class MainActivity :
                             if (prompt !== signal) return
                             prompt = null
                             if (!current() || backend.recoveryBlocked()) {
-                                Toast.makeText(this@MainActivity, R.string.blocked_recovery, Toast.LENGTH_LONG).show()
+                                Toast.makeText(dialogContext, R.string.blocked_recovery, Toast.LENGTH_LONG).show()
                                 return
                             }
                             backend.recover { ok ->
@@ -1150,7 +1191,7 @@ class MainActivity :
                                 } else {
                                     Toast
                                         .makeText(
-                                            this@MainActivity,
+                                            dialogContext,
                                             R.string.password_removal_failed,
                                             Toast.LENGTH_LONG,
                                         ).show()
@@ -1161,7 +1202,7 @@ class MainActivity :
                 )
         } catch (_: RuntimeException) {
             prompt = null
-            Toast.makeText(this, R.string.authentication_failed, Toast.LENGTH_LONG).show()
+            Toast.makeText(dialogContext, R.string.authentication_failed, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1171,7 +1212,7 @@ class MainActivity :
         if (attached && visible) libraryView.attach(webView::reload)
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             AlertDialog
-                .Builder(this)
+                .Builder(dialogContext)
                 .setMessage(R.string.bridge_error)
                 .setCancelable(false)
                 .setPositiveButton(android.R.string.ok) { _, _ -> finish() }

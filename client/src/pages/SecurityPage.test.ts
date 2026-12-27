@@ -9,8 +9,10 @@ import { ApiError } from "../lib/api/http";
 import type { AccessToken, Backend, CreatedAccessToken, Password } from "../lib/backend";
 import { backendContext } from "../lib/context";
 import { en } from "../lib/i18n/en";
+import { i18n } from "../lib/i18n/index.svelte";
 import { loadProfiles, profiles, resetProfiles } from "../lib/profile.svelte";
 import { session, signIn, signOut } from "../lib/session.svelte";
+import { UserCancelled } from "../lib/user-cancelled";
 import { chooseOption, fakeBackend, profile } from "../testing";
 import SecurityPage from "./SecurityPage.svelte";
 
@@ -37,7 +39,7 @@ function token(id: string, name: string, members: Partial<AccessToken> = {}): Ac
 const created: CreatedAccessToken = { ...token("atk_new", "Web browser"), secret: "tpa_new" };
 
 function show(backend: Backend) {
-  render(SecurityPage, { context: backendContext(backend) });
+  return render(SecurityPage, { context: backendContext(backend) });
 }
 
 function withPassword(members: Partial<Backend> = {}): Backend {
@@ -67,6 +69,49 @@ beforeEach(() => {
   localStorage.clear();
 });
 
+it("withdraws pending password confirmation when leaving Security", async () => {
+  let confirm!: () => void;
+  const confirmation = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  const write = vi.fn();
+  const login = vi.fn();
+  const setPassword = vi.fn<Backend["setPassword"]>(async (_, signal) => {
+    await confirmation;
+    signal?.throwIfAborted();
+    write();
+  });
+  const page = show(
+    fakeBackend({ getPassword: async () => undefined, setPassword, signIn: login }),
+  );
+  await fill("New password", NEW_PASSWORD);
+  await fill("Repeat the new password", NEW_PASSWORD);
+  await fireEvent.click(screen.getByRole("button", { name: "Set password" }));
+  await waitFor(() => expect(setPassword).toHaveBeenCalledOnce());
+  await page.unmount();
+  confirm();
+  await expect(setPassword.mock.results[0]?.value).rejects.toMatchObject({ name: "AbortError" });
+  expect(write).not.toHaveBeenCalled();
+  expect(login).not.toHaveBeenCalled();
+});
+
+it("keeps a declined password draft available for retry without a server error", async () => {
+  const setPassword = vi
+    .fn()
+    .mockRejectedValueOnce(new UserCancelled())
+    .mockResolvedValue(undefined);
+  show(fakeBackend({ getPassword: async () => undefined, setPassword }));
+  await fill("New password", NEW_PASSWORD);
+  await fill("Repeat the new password", NEW_PASSWORD);
+  const submit = screen.getByRole("button", { name: "Set password" });
+  await fireEvent.click(submit);
+  await waitFor(() => expect(submit).toBeEnabled());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByLabelText("New password")).toHaveValue(NEW_PASSWORD);
+  await fireEvent.click(submit);
+  expect(setPassword).toHaveBeenCalledTimes(2);
+});
+
 it("sets the first password and signs this device in with it", async () => {
   const getPassword = vi
     .fn<Backend["getPassword"]>()
@@ -89,7 +134,10 @@ it("sets the first password and signs this device in with it", async () => {
   await fireEvent.click(screen.getByRole("button", { name: "Set password" }));
 
   await screen.findByText(/signing in is required/);
-  expect(setPassword).toHaveBeenCalledWith({ password: NEW_PASSWORD, revoke_access_tokens: false });
+  expect(setPassword).toHaveBeenCalledWith(
+    { password: NEW_PASSWORD, revoke_access_tokens: false },
+    expect.any(AbortSignal),
+  );
   expect(backend.signIn).toHaveBeenCalledWith(NEW_PASSWORD, "Web browser");
   expect(session.token).toBe("tpa_new");
   expect(screen.getByText("This device")).toBeTruthy();
@@ -106,6 +154,13 @@ it.each([
   await fireEvent.click(screen.getByRole("button", { name: "Set password" }));
 
   expect((await screen.findByRole("alert")).textContent).toBe(message);
+  try {
+    i18n.locale = "ru";
+    await screen.findByText(first === second ? /В пароле должно быть/ : /Пароли не совпадают/);
+    expect(screen.queryByText(message)).toBeNull();
+  } finally {
+    i18n.locale = "en-US";
+  }
   expect(setPassword).not.toHaveBeenCalled();
 });
 
@@ -133,11 +188,14 @@ it("changes the password with the current one and keeps the session", async () =
   await fireEvent.click(screen.getByRole("button", { name: "Change password" }));
 
   await waitFor(() => expect(screen.queryByLabelText("New password")).toBeNull());
-  expect(backend.setPassword).toHaveBeenCalledWith({
-    password: NEW_PASSWORD,
-    current_password: "the old passphrase",
-    revoke_access_tokens: false,
-  });
+  expect(backend.setPassword).toHaveBeenCalledWith(
+    {
+      password: NEW_PASSWORD,
+      current_password: "the old passphrase",
+      revoke_access_tokens: false,
+    },
+    expect.any(AbortSignal),
+  );
   expect(backend.signIn).not.toHaveBeenCalled();
   expect(session.token).toBe("tpa_old");
 });
@@ -156,6 +214,7 @@ it("signs in again after a change that revokes every token", async () => {
   await waitFor(() => expect(session.token).toBe("tpa_new"));
   expect(backend.setPassword).toHaveBeenCalledWith(
     expect.objectContaining({ revoke_access_tokens: true }),
+    expect.any(AbortSignal),
   );
 });
 
@@ -418,4 +477,40 @@ it("offers trying again when the page cannot be read", async () => {
 
   await fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
   expect(await screen.findByText("Laptop")).toBeTruthy();
+});
+
+it("translates a token limit refusal without resubmitting the token form", async () => {
+  const createAccessToken = vi
+    .fn<Backend["createAccessToken"]>()
+    .mockRejectedValue(refused(409, "too-many-access-tokens", "Revoke a token first."));
+  show(withPassword({ createAccessToken }));
+  await fireEvent.click(await screen.findByRole("button", { name: "New token" }));
+  await fill("Name", "Living room");
+  await fill("Password", "the passphrase");
+  await fireEvent.click(screen.getByRole("button", { name: "Create" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Revoke a token first.");
+  try {
+    i18n.locale = "ru";
+    await screen.findByText("Достигнут лимит токенов доступа. Сначала отзовите один из них.");
+    expect(screen.queryByText("Revoke a token first.")).toBeNull();
+    expect(createAccessToken).toHaveBeenCalledOnce();
+  } finally {
+    i18n.locale = "en-US";
+  }
+});
+
+it("retranslates the load error without retrying the request", async () => {
+  const getPassword = vi.fn(async () => {
+    throw new ApiError(503, undefined);
+  });
+  show(fakeBackend({ getPassword }));
+  await screen.findByText("The request failed with status 503.");
+  try {
+    i18n.locale = "ru";
+    await screen.findByText("Запрос не выполнен, код ответа 503.");
+    expect(getPassword).toHaveBeenCalledOnce();
+  } finally {
+    i18n.locale = "en-US";
+  }
 });

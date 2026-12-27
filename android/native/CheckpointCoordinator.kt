@@ -29,11 +29,26 @@ internal class CheckpointCoordinator<T : Any>(
 internal class WatchAttempts {
     class Attempt(
         val generation: String,
-    )
+        val request: String,
+    ) {
+        // Immutable encoded progress shared with the timed read-only lane.
+        @Volatile var confirmedBody: String? = null
+    }
 
     private var latest: Attempt? = null
 
-    @Synchronized fun begin(generation: String) = Attempt(generation).also { latest = it }
+    @Synchronized fun begin(
+        generation: String,
+        request: String = "",
+    ) = Attempt(generation, request).also { latest = it }
+
+    @Synchronized fun cancel(
+        generation: String,
+        request: String,
+    ) {
+        val attempt = latest ?: return
+        if (request.isNotEmpty() && attempt.generation == generation && attempt.request == request) latest = null
+    }
 
     @Synchronized fun cancel(attempt: Attempt) {
         if (latest === attempt) latest = null

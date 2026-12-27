@@ -22,8 +22,8 @@ internal class DocumentIO {
     fun cancel() {
         if (cancelled) return
         cancelled = true
-        Thread { runCatching { signal.cancel() } }.start()
-        opened?.let { file -> Thread { runCatching { file.close() } }.start() }
+        documentWorkers.signals.tryCancel(signal::cancel)
+        opened?.let { file -> documentWorkers.descriptors.tryCancel(file::close) }
     }
 
     fun <T> use(

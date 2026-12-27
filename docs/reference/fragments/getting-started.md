@@ -86,11 +86,17 @@ the torrent is paused.
 
 ## Watch on another device {#other-devices}
 
+If your server runs on Android, connect it to Wi-Fi or Ethernet. In the
+Android app, open **Settings → Network and DLNA**, turn on **Allow access
+from other devices** and confirm the address. Keep the foreground service
+on. For DLNA, choose a private IPv4 address.
+
 To open TorrPlay in a browser on another device, use the server's network
 address and port. An address such as `127.0.0.1` only works on the server
 computer.
 
-In **Settings → Stremio**, choose an address other devices can reach, if
+Android servers do not support Stremio, even in a browser.
+On other servers, in **Settings → Stremio**, choose an address other devices can reach, if
 offered. Copy the add-on link and paste it into Stremio's add-ons page.
 If TorrPlay has a password, create a link and copy it when it appears.
 You can revoke that link later in the same settings section.
@@ -118,9 +124,10 @@ history by playing files.
 - If a TV cannot find TorrPlay, check that the server is running, that DLNA
   is enabled, and that both devices are on the same local network. Check
   discovery status in **Network and DLNA**. If discovery failed, resolve
-  the reported problem and select **Try again** when available.
+  the reported problem. On desktop, TorrPlay retries automatically.
+  For a server running on Android, select **Try again**.
 - To save your library, profiles, progress, and settings, use **Settings →
   Backup**. The archive excludes downloaded media and the password.
   Keep the archive private. Tracker URLs can contain passwords or access tokens.
-  Restoring replaces the library. TorrPlay deletes downloaded files for
+  Restoring replaces the library. TorrPlay may delete downloaded files for
   torrents the restored library does not keep in disk storage.

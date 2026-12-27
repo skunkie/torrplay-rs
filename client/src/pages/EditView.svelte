@@ -28,7 +28,7 @@ SPDX-License-Identifier: MIT
   interface Props {
     /** What the form starts from. */
     configuration: TorrentConfiguration;
-    /** What the server holds now, which the form differs from if unsaved. */
+    /** The last configuration this editor read or saved. */
     stored: TorrentConfiguration;
     /** Whether the last save stored all but the poster. */
     partlySaved: boolean;
@@ -46,6 +46,7 @@ SPDX-License-Identifier: MIT
     /** Whether the torrent changed elsewhere since it was read. */
     stale: boolean;
     onreload: () => void;
+    onedit: (key: keyof EditValues | "poster") => void;
     onsave: (values: EditValues, poster: PosterChange) => void;
   }
 
@@ -63,6 +64,7 @@ SPDX-License-Identifier: MIT
     fieldErrors,
     stale,
     onreload,
+    onedit,
     onsave,
   }: Props = $props();
 
@@ -83,10 +85,17 @@ SPDX-License-Identifier: MIT
   // svelte-ignore state_referenced_locally
   let genres = $state([...configuration.genres]);
 
+  let categoryText = $state("");
+  let genreText = $state("");
+  let categoryField: ReturnType<typeof ValuesField>;
+  let genreField: ReturnType<typeof ValuesField>;
+
   let posterChange = $state.raw<PosterChange>({ kind: "keep" });
-  let posterError = $state<string>();
-  let yearError = $state<string>();
-  let imdbError = $state<string>();
+  let posterTooLarge = $state(false);
+  let yearInvalid = $state(false);
+  const yearError = $derived(yearInvalid ? t().edit.yearInvalid : undefined);
+  let imdbInvalid = $state(false);
+  const imdbError = $derived(imdbInvalid ? t().edit.imdbInvalid : undefined);
   let picker = $state<HTMLInputElement>();
 
   /** A picked image's preview, released when it is replaced. */
@@ -113,34 +122,37 @@ SPDX-License-Identifier: MIT
 
   /** Whether the form holds anything saving would change. */
   const dirty = $derived(
-    !busy &&
-      (title !== (stored.title ?? "") ||
-        kind !== stored.kind ||
-        year !== (stored.year === null ? "" : String(stored.year)) ||
-        imdbId !== (stored.imdb_id ?? "") ||
-        description !== (stored.description ?? "") ||
-        categories.join("\n") !== stored.categories.join("\n") ||
-        genres.join("\n") !== stored.genres.join("\n") ||
-        posterChange.kind !== "keep"),
+    categoryText.trim() !== "" ||
+      genreText.trim() !== "" ||
+      title !== (stored.title ?? "") ||
+      kind !== stored.kind ||
+      year !== (stored.year === null ? "" : String(stored.year)) ||
+      imdbId !== (stored.imdb_id ?? "") ||
+      description !== (stored.description ?? "") ||
+      categories.join("\n") !== stored.categories.join("\n") ||
+      genres.join("\n") !== stored.genres.join("\n") ||
+      posterChange.kind !== "keep",
   );
 
   $effect(() => {
-    if (!dirty) return;
+    // The backend may restart before the save receipt reaches this form.
+    if (!dirty && !busy) return;
     return guardNavigation();
   });
 
   function submit(event: SubmitEvent): void {
     event.preventDefault();
+    if (busy) return;
+    categoryField.commit();
+    genreField.commit();
     const typedYear = year.trim();
     const parsedYear = Number(typedYear);
-    yearError =
+    yearInvalid =
       typedYear !== "" &&
-      !(Number.isInteger(parsedYear) && parsedYear >= YEAR_MIN && parsedYear <= YEAR_MAX)
-        ? t().edit.yearInvalid
-        : undefined;
+      !(Number.isInteger(parsedYear) && parsedYear >= YEAR_MIN && parsedYear <= YEAR_MAX);
     const typedImdb = imdbId.trim();
-    imdbError = typedImdb !== "" && !IMDB_ID.test(typedImdb) ? t().edit.imdbInvalid : undefined;
-    if (yearError || imdbError) return;
+    imdbInvalid = typedImdb !== "" && !IMDB_ID.test(typedImdb);
+    if (yearInvalid || imdbInvalid) return;
     onsave(
       {
         title: title.trim() || null,
@@ -185,7 +197,7 @@ SPDX-License-Identifier: MIT
     <p role="status" class="text-sm text-text-muted">{t().edit.savedExceptPoster}</p>
   {/if}
 
-  <div class="flex flex-col gap-8 md:flex-row">
+  <fieldset disabled={busy} class="flex min-w-0 flex-col gap-8 md:flex-row">
     <div data-arrows-column class="flex shrink-0 flex-col gap-2.5 md:w-60">
       <div class="flex w-40 flex-col gap-2 md:w-full">
         <Poster url={shown} title={title.trim() || name} kind={kind ?? automaticKind} />
@@ -199,12 +211,13 @@ SPDX-License-Identifier: MIT
         onchange={(event) => {
           const file = event.currentTarget.files?.[0];
           event.currentTarget.value = "";
-          if (!file) return;
+          if (!file || busy) return;
+          onedit("poster");
           if (file.size > IMAGE_MAX_BYTES) {
-            posterError = t().edit.posterTooLarge;
+            posterTooLarge = true;
             return;
           }
-          posterError = undefined;
+          posterTooLarge = false;
           posterChange = { kind: "set", file };
         }}
       />
@@ -215,12 +228,19 @@ SPDX-License-Identifier: MIT
         <button
           type="button"
           class="btn bg-transparent font-semibold text-text-muted"
-          onclick={() => (posterChange = hasPoster ? { kind: "remove" } : { kind: "keep" })}
+          onclick={() => {
+            onedit("poster");
+            posterTooLarge = false;
+            posterChange = hasPoster ? { kind: "remove" } : { kind: "keep" };
+          }}
         >
           {t().edit.removePoster}
         </button>
       {/if}
-      {@render problem(posterError ?? fieldErrors["poster"], "poster-error")}
+      {@render problem(
+        posterTooLarge ? t().edit.posterTooLarge : fieldErrors["poster"],
+        "poster-error",
+      )}
     </div>
 
     <div class="flex min-w-0 grow flex-col gap-3.5">
@@ -229,6 +249,9 @@ SPDX-License-Identifier: MIT
         <input
           type="text"
           bind:value={title}
+          oninput={() => {
+            onedit("title");
+          }}
           placeholder={name}
           class="field font-normal"
           aria-invalid={Boolean(fieldErrors["title"])}
@@ -251,7 +274,10 @@ SPDX-License-Identifier: MIT
               type="button"
               aria-pressed={kind === option.value}
               class="segment shrink-0 max-sm:h-auto max-sm:min-h-9 max-sm:px-2 max-sm:wrap-anywhere"
-              onclick={() => (kind = option.value)}
+              onclick={() => {
+                if (kind !== option.value) onedit("kind");
+                kind = option.value;
+              }}
             >
               {option.label}
             </button>
@@ -267,6 +293,10 @@ SPDX-License-Identifier: MIT
             type="text"
             inputmode="numeric"
             bind:value={year}
+            oninput={() => {
+              yearInvalid = false;
+              onedit("year");
+            }}
             class="field font-normal"
             aria-invalid={Boolean(yearError ?? fieldErrors["year"])}
           />
@@ -276,6 +306,10 @@ SPDX-License-Identifier: MIT
           <input
             type="text"
             bind:value={imdbId}
+            oninput={() => {
+              imdbInvalid = false;
+              onedit("imdb_id");
+            }}
             spellcheck="false"
             placeholder="tt0000000"
             class="field font-normal"
@@ -291,15 +325,40 @@ SPDX-License-Identifier: MIT
         <textarea
           rows="4"
           bind:value={description}
+          oninput={() => {
+            onedit("description");
+          }}
           class="field h-auto py-3 font-normal"
           aria-invalid={Boolean(fieldErrors["description"])}></textarea>
         {@render problem(fieldErrors["description"], "description-error")}
       </label>
 
-      <ValuesField label={t().edit.categories} bind:values={categories} />
+      <ValuesField
+        bind:this={categoryField}
+        bind:typed={categoryText}
+        label={t().edit.categories}
+        bind:values={
+          () => categories,
+          (next) => {
+            categories = next;
+            onedit("categories");
+          }
+        }
+      />
       {@render problem(fieldErrors["categories"], "categories-error")}
-      <ValuesField label={t().edit.genres} bind:values={genres} />
+      <ValuesField
+        bind:this={genreField}
+        bind:typed={genreText}
+        label={t().edit.genres}
+        bind:values={
+          () => genres,
+          (next) => {
+            genres = next;
+            onedit("genres");
+          }
+        }
+      />
       {@render problem(fieldErrors["genres"], "genres-error")}
     </div>
-  </div>
+  </fieldset>
 </form>

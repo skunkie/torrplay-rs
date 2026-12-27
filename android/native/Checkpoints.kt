@@ -10,6 +10,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
+private val SERVER_ERRORS = 500..599
 private const val MAX_ENTRIES = 64
 private const val MAX_JOURNAL_BYTES = 128 * 1024
 private const val MIN_DURATION_SECONDS = 0.0005
@@ -59,6 +60,7 @@ internal class Checkpoints(
         val id = UUID.randomUUID().toString()
         val receipt = WriterReceipt()
         var suspended = false
+        var ended = false
     }
 
     private fun load() = file.read()?.let { JSONObject(String(it, Charsets.UTF_8)) } ?: JSONObject()
@@ -285,9 +287,9 @@ internal class Checkpoints(
         workers: WatchExecutors,
         schedule: (() -> Unit) -> Unit,
         current: () -> Boolean,
+        attempt: WatchAttempts.Attempt = attempts.begin(server.generation),
         reply: (JSONObject) -> Unit,
     ) {
-        val attempt = attempts.begin(server.generation)
         val claimed = AtomicBoolean()
         val failed = JSONObject().put("status", 503)
 
@@ -296,17 +298,17 @@ internal class Checkpoints(
             attempts.cancel(attempt)
             try {
                 workers.reads.execute {
-                    reply(
+                    val response =
                         runCatching {
                             check(current())
                             val path = message.getString("path")
                             require(route.matches(path))
                             request(server, message, "$path/snapshot")
-                        }.getOrDefault(failed),
-                    )
+                        }.getOrDefault(failed)
+                    reply(readOnlyResponse(attempt, response, current))
                 }
             } catch (_: RejectedExecutionException) {
-                reply(failed)
+                reply(readOnlyResponse(attempt, failed, current))
             }
         }
         schedule(::fallback)
@@ -336,6 +338,30 @@ internal class Checkpoints(
         }
     }
 
+    private fun readOnlyResponse(
+        attempt: WatchAttempts.Attempt,
+        response: JSONObject,
+        current: () -> Boolean,
+    ): JSONObject {
+        val body = attempt.confirmedBody ?: return response
+        return if (response.optInt("status") in SERVER_ERRORS && current()) {
+            JSONObject().put("status", 200).put("body", body)
+        } else {
+            response
+        }
+    }
+
+    private fun confirmedSnapshot(
+        reply: JSONObject,
+        receipt: JSONObject,
+    ): String {
+        val snapshot =
+            decode(reply)
+                .put("revision", receipt.getString("revision"))
+                .put("progress", receipt)
+        return Base64.getEncoder().encodeToString(snapshot.toString().toByteArray())
+    }
+
     fun snapshot(
         server: CheckpointApi,
         message: JSONObject,
@@ -360,11 +386,20 @@ internal class Checkpoints(
                     return@runCatching false
                 }
                 if (rebind(path, hash, temporary)) {
-                    if (flush(server, message) != SaveOutcome.CONFIRMED) return@runCatching false
-                    reply = request(server, message, "$path/snapshot")
+                    // A predecessor may commit before the final PUT fails.
+                    // Keep its receipt for read-only playback even when offline.
+                    val outcome =
+                        flush(server, message) {
+                            attempt.confirmedBody = confirmedSnapshot(reply, it)
+                        }
+                    if (outcome != SaveOutcome.CONFIRMED) return@runCatching false
+                    val refreshed = request(server, message, "$path/snapshot")
+                    if (refreshed.getInt("status") in SERVER_ERRORS) return@runCatching false
+                    reply = refreshed
                 }
                 true
             }.getOrDefault(false)
+        if (!enabled) attempt.confirmedBody?.let { reply.put("body", it) }
         val watch =
             if (enabled && reply.getInt("status") == 200) {
                 val snapshot = decode(reply)
@@ -474,6 +509,11 @@ internal class Checkpoints(
         val duration = message.getDouble("duration")
         val position = message.getDouble("position")
         require(duration in MIN_DURATION_SECONDS..MAX_DURATION_SECONDS && position in 0.0..duration)
+        // An acknowledged completion has no journal entry left, but a
+        // closing reset still belongs to the same playback.
+        if (watch.ended && position == 0.0 && message.optBoolean("final") && !message.optBoolean("replay")) {
+            return watch.receipt
+        }
         val sample = JSONObject().put("position_seconds", position).put("duration_seconds", duration)
         val entries = load()
         if (!entries.has(path)) {
@@ -487,22 +527,18 @@ internal class Checkpoints(
         } else {
             val entry = entries.getJSONObject(path)
             val prior = entry.optJSONObject("next")
-            // Preserve completion across a reset or a subsequent backward seek.
+            // Preserve completion across a subsequent backward seek.
             if (prior != null && reachedEnd(prior.getDouble("position_seconds"), prior.getDouble("duration_seconds")) &&
                 !reachedEnd(position, duration)
             ) {
-                // A final zero after actual EOF may be a media reset. At
-                // the viewed threshold a seek to zero is still a real edit.
-                val reset =
-                    prior.getDouble("position_seconds") >= prior.getDouble("duration_seconds") &&
-                        position == 0.0 && message.optBoolean("final") && !message.optBoolean("replay")
-                if (!reset) entry.put("after", sample)
+                entry.put("after", sample)
             } else {
                 entry.put("next", sample)
                 entry.remove("after")
             }
         }
         persist(entries)
+        watch.ended = position == duration
         return watch.receipt
     }
 
@@ -512,6 +548,7 @@ internal class Checkpoints(
         server: CheckpointApi,
         message: JSONObject,
         fromWriter: Boolean = false,
+        confirmed: (JSONObject) -> Unit = {},
     ): SaveOutcome {
         val path = message.getString("path")
         while (true) {
@@ -533,6 +570,7 @@ internal class Checkpoints(
                 return if (path in pending()) SaveOutcome.JOURNALED else SaveOutcome.STALE
             }
             val saved = decode(reply)
+            if (status == 200 || status == 201) confirmed(saved)
             synchronized(this) {
                 val entries = load()
                 val entry = entries.getJSONObject(path)

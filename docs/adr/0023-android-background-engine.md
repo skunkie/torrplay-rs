@@ -156,7 +156,10 @@ Do not wake unrelated memory torrents. Revoke built-in grants on detach.
 Use one ongoing notification with aggregate transfer rates, the number of
 distinct torrents being streamed and one Stop action. Count active and
 idle playback readers once per torrent, excluding preloads and background
-downloads. Omit private identifiers. Tapping it opens
+downloads. Use the selected app language for the title, action and rates.
+Refresh the text on language changes even when transfer counts and rates
+are unchanged. Android controls the icon tint and background.
+Omit private identifiers. Tapping it opens
 TorrPlay. Request notification permission when appropriate. If
 [notifications are denied][permission], keep Stop available in Settings
 and provide a native Stop button when Settings is unavailable. Reattach

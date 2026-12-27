@@ -87,7 +87,7 @@ SPDX-License-Identifier: MIT
   let repeated = $state("");
   let revokeAll = $state(false);
   /** Why the password fields cannot be sent, once they were tried. */
-  let passwordProblem = $state<string>();
+  let passwordProblem = $state<"tooShort" | "mismatch">();
   let removing = $state(false);
 
   let creating = $state(false);
@@ -150,9 +150,9 @@ SPDX-License-Identifier: MIT
     event.preventDefault();
     if (busy || passwordIncomplete) return;
     if (newPassword.length < PASSWORD_MIN_LENGTH) {
-      passwordProblem = t().security.tooShort;
+      passwordProblem = "tooShort";
     } else if (newPassword !== repeated) {
-      passwordProblem = t().security.mismatch;
+      passwordProblem = "mismatch";
     } else {
       passwordProblem = undefined;
       const worked = await onsetpassword({
@@ -268,7 +268,7 @@ SPDX-License-Identifier: MIT
               </label>
             {/if}
             {#if passwordProblem}
-              <InlineError message={passwordProblem} />
+              <InlineError message={t().security[passwordProblem]} />
             {/if}
             {#if failure?.place === "password"}
               <InlineError message={failure.message} />

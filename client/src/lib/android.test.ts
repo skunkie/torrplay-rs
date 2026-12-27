@@ -219,14 +219,17 @@ it("gives the password write a fresh deadline after a slow Android confirmation"
 });
 
 it("does not send a password when the caller cancels during native confirmation", async () => {
-  const { adapter, messages, reply } = await connect();
+  vi.resetModules();
+  const { messages, reply } = await connect();
+  const { createHttp } = await import("./api/http");
+  const { httpBackend } = await import("./backend");
+  const backend = httpBackend(createHttp({ token: () => undefined, unauthorized: () => {} }));
   const controller = new AbortController();
-  const pending = adapter.androidFetch(origin + "/api/v1/password", {
-    method: "PUT",
-    body: "secret",
-    signal: controller.signal,
-  });
-  expect(messages()[0]).toMatchObject({ action: "confirmPassword" });
+  const pending = backend.setPassword(
+    { password: "secret", revoke_access_tokens: true },
+    controller.signal,
+  );
+  await vi.waitFor(() => expect(messages()[0]).toMatchObject({ action: "confirmPassword" }));
   expect(messages()[0]).not.toHaveProperty("body");
   controller.abort();
   await expect(pending).rejects.toThrow();
@@ -346,31 +349,34 @@ it("requests foreground service recovery only on a visible launch or return", as
     expect(messages()).toHaveLength(0);
     hidden.mockReturnValue(false);
     document.dispatchEvent(new Event("visibilitychange"));
-    expect(messages()[0]).toMatchObject({ action: "foreground", command: "resume" });
-    reply({ id: 1, status: 200 });
+    expect(messages()[0]).toMatchObject({ action: "recoverProgress" });
+    expect(messages()[1]).toMatchObject({ action: "foreground", command: "resume" });
+    reply({ id: 1, status: 204 });
+    reply({ id: 2, status: 200 });
   } finally {
     close();
     hidden.mockRestore();
   }
   document.dispatchEvent(new Event("visibilitychange"));
-  expect(messages()).toHaveLength(1);
+  expect(messages()).toHaveLength(2);
 });
 
 it("retries foreground authorization when native attachment follows visibility", async () => {
   const { adapter, messages, reply } = await connect();
   const close = adapter.resumeAndroidForeground("token");
   reply({ id: 1, status: 503 });
+  reply({ id: 2, status: 503 });
   document.dispatchEvent(new Event("torrplay-android-ready"));
-  expect(messages()[1]).toMatchObject({ action: "recoverProgress" });
-  expect(messages()[2]).toMatchObject({
+  expect(messages()[2]).toMatchObject({ action: "recoverProgress" });
+  expect(messages()[3]).toMatchObject({
     command: "resume",
     headers: { authorization: "Bearer token" },
   });
-  reply({ id: 2, status: 204 });
-  reply({ id: 3, status: 200 });
+  reply({ id: 3, status: 204 });
+  reply({ id: 4, status: 200 });
   close();
   document.dispatchEvent(new Event("torrplay-android-ready"));
-  expect(messages()).toHaveLength(3);
+  expect(messages()).toHaveLength(4);
 });
 
 it("accepts a locally journaled final sample without suspending the writer", async () => {
@@ -485,6 +491,37 @@ it("retries only the observed promotion after a journal failure and reload", asy
   await expect(recovery).resolves.toBe(true);
   expect(adapter.androidPromotionFailed()).toBe(false);
   expect(localStorage.getItem("torrplay.android.promotions")).toBeNull();
+});
+
+it("still recovers on return if promotion succeeded while hidden", async () => {
+  vi.resetModules();
+  const { adapter, messages, reply } = await connect();
+  const keep = adapter.androidPromoted("saved", "observed");
+  reply({ id: 1, status: 503 });
+  await keep;
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const close = adapter.resumeAndroidForeground("token");
+  try {
+    expect(messages()[1]).toMatchObject({ action: "promoted" });
+    expect(messages()[2]).toMatchObject({ command: "resume" });
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    reply({ id: 2, status: 204 });
+    reply({ id: 3, status: 200 });
+    await vi.waitFor(() => expect(adapter.androidPromotionFailed()).toBe(false));
+    expect(messages()).toHaveLength(3);
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(messages().slice(3)).toMatchObject([
+      { action: "recoverProgress" },
+      { command: "resume" },
+    ]);
+    reply({ id: 4, status: 204 });
+    reply({ id: 5, status: 200 });
+  } finally {
+    close();
+    hidden.mockRestore();
+  }
 });
 
 it("preserves the replay signal on the final Android checkpoint", async () => {
@@ -714,12 +751,102 @@ it("forgets the stored credential even when native sign-out throws", async () =>
   expect(values.has("torrplay.access-token")).toBe(false);
 });
 
+it("distinguishes a network interruption from picker cancellation", async () => {
+  const { adapter, reply } = await connect();
+  const pending = adapter.androidBackup(false, undefined);
+  reply({ id: 1, status: 503, interruption: "network" });
+  await expect(pending).resolves.toMatchObject({ status: 503, interruption: "network" });
+});
+
 it("preserves uncertainty after the service submits a restore", async () => {
   const { adapter, reply } = await connect();
   const pending = adapter.androidBackup(true, undefined);
   reply({ id: 1, status: 502, uncertain: true });
   await expect(pending).resolves.toMatchObject({ status: 502, uncertain: true });
 });
+
+it("recovers a dirty editor once after stale replies without replaying its mutation", async () => {
+  vi.resetModules();
+  const { adapter, messages, reply } = await connect();
+  const release = (await import("./navigation-guard")).guardNavigation();
+  const close = adapter.resumeAndroidForeground("token");
+  try {
+    const write = adapter.androidFetch(origin + "/api/v1/settings", { method: "PATCH" });
+    reply({ id: 1, status: 410 });
+    reply({ id: 2, status: 410 });
+    document.dispatchEvent(new Event("torrplay-android-ready"));
+    expect(messages().map((m) => m.action)).toEqual([
+      "recoverProgress",
+      "foreground",
+      undefined,
+      "bind",
+    ]);
+    reply({ id: 4, status: 200, generation: "backend-b" });
+    await vi.waitFor(() => expect(messages()).toHaveLength(6));
+    expect(messages().slice(4)).toMatchObject([
+      {
+        action: "recoverProgress",
+        generation: "backend-b",
+        headers: { authorization: "Bearer token" },
+      },
+      { command: "resume", generation: "backend-b", headers: { authorization: "Bearer token" } },
+    ]);
+    reply({ id: 3, status: 410 });
+    expect((await write).status).toBe(410);
+    reply({ id: 5, status: 204 });
+    reply({ id: 6, status: 200 });
+    expect(messages()).toHaveLength(6);
+    expect(window.location.reload).not.toHaveBeenCalled();
+  } finally {
+    close();
+    release();
+  }
+});
+
+it.each(["hidden", "signed out", "failed", "unchanged"])(
+  "guards replacement recovery when %s",
+  async (state) => {
+    vi.resetModules();
+    const { adapter, messages, reply } = await connect();
+    const release = (await import("./navigation-guard")).guardNavigation();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    let active = true;
+    const close = adapter.resumeAndroidForeground("token", () => active);
+    try {
+      reply({ id: 1, status: 410 });
+      reply({ id: 2, status: 410 });
+      expect(messages()[2]).toMatchObject({ action: "bind" });
+      active = state !== "signed out";
+      hidden.mockReturnValue(state === "hidden");
+      reply(
+        state === "failed"
+          ? { id: 3, status: 503 }
+          : { id: 3, status: 200, generation: state === "unchanged" ? "backend-a" : "backend-b" },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(messages()).toHaveLength(3);
+      if (state === "signed out") return;
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      if (state === "failed") {
+        expect(messages()[3]).toMatchObject({ action: "bind" });
+        reply({ id: 4, status: 200, generation: "backend-b" });
+      }
+      await vi.waitFor(() =>
+        expect(messages().slice(-2)).toMatchObject([
+          { action: "recoverProgress" },
+          { command: "resume" },
+        ]),
+      );
+      reply({ id: messages().length - 1, status: 204 });
+      reply({ id: messages().length, status: 200 });
+    } finally {
+      close();
+      release();
+      hidden.mockRestore();
+    }
+  },
+);
 
 it("keeps unsaved edits across a backend restart without replaying a stale mutation", async () => {
   const { adapter, reply, messages } = await connect();
@@ -810,4 +937,99 @@ it("keeps an unfinished magnet when the document picker sees a stale service gen
     await unmount(view);
     target.remove();
   }
+});
+
+it("keeps focused category text when an Android request detects a backend restart", async () => {
+  vi.resetModules();
+  const { adapter, reply } = await connect();
+  const bridgeWindow = window;
+  vi.unstubAllGlobals();
+  const { mount, unmount, tick } = await import("svelte");
+  const { default: EditView } = await import("../pages/EditView.svelte");
+  const { configuration } = await import("../testing");
+  const target = document.createElement("div");
+  document.body.append(target);
+  const held = configuration();
+  const view = mount(EditView, {
+    target,
+    props: {
+      configuration: held,
+      stored: held,
+      partlySaved: false,
+      name: "Harbor Lights",
+      automaticKind: null,
+      poster: undefined,
+      hasPoster: false,
+      cancelHref: "/",
+      busy: false,
+      error: undefined,
+      fieldErrors: {},
+      stale: false,
+      onreload: vi.fn(),
+      onedit: vi.fn(),
+      onsave: vi.fn(),
+    },
+  });
+  try {
+    const input = target.querySelector<HTMLInputElement>('input[aria-label="Add to Categories"]');
+    if (!input) throw new Error("Expected the category input");
+    input.focus();
+    input.value = "Mystery";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    vi.stubGlobal("window", bridgeWindow);
+    try {
+      const pending = adapter.androidFetch(origin + "/readyz");
+      reply({ id: 1, status: 410 });
+      expect((await pending).status).toBe(410);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(bridgeWindow.location.reload).not.toHaveBeenCalled();
+    expect(input).toHaveFocus();
+    expect(input.value).toBe("Mystery");
+  } finally {
+    await unmount(view);
+    target.remove();
+  }
+});
+
+it("keeps password cancellation distinct from a busy native service", async () => {
+  vi.resetModules();
+  const { adapter, messages, reply } = await connect();
+  const { UserCancelled } = await import("./user-cancelled");
+  const submit = () => adapter.androidFetch(origin + "/api/v1/password", { method: "PUT" });
+  const canceled = submit();
+  reply({ id: 1, status: 499 });
+  await expect(canceled).rejects.toBeInstanceOf(UserCancelled);
+  const busy = submit();
+  reply({ id: 2, status: 503 });
+  expect((await busy).status).toBe(503);
+  expect(messages().every((message) => message.action === "confirmPassword")).toBe(true);
+});
+
+it("sends dialog language changes without binding the engine", async () => {
+  vi.resetModules();
+  const { adapter, messages } = await connect(origin, false);
+  adapter.setAndroidLanguage("ru");
+  adapter.setAndroidLanguage("en-US");
+  expect(messages()).toEqual([
+    { action: "language", locale: "ru" },
+    { action: "language", locale: "en-US" },
+  ]);
+});
+
+it("releases only the canceled snapshot attempt", async () => {
+  const { adapter, messages, reply } = await connect();
+  const controller = new AbortController();
+  const first = adapter.androidWatch("p", "t", "f", undefined, controller.signal);
+  const second = adapter.androidWatch("p", "t", "f", undefined);
+  controller.abort();
+  await expect(first).rejects.toMatchObject({ name: "AbortError" });
+  const [a, b, c] = messages();
+  expect(a?.request).toBeTruthy();
+  expect(a?.request).not.toBe(b?.request);
+  expect(c).toMatchObject({ action: "cancelSnapshot", request: a?.request });
+  reply({ id: 2, status: 200, body: btoa('{"progress":null}'), writer: "second" });
+  expect((await second).save).toBeDefined();
 });

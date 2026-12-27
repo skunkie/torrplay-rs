@@ -3605,7 +3605,10 @@ paths:
         The archive is written from one consistent view of
         the database to a temporary file in the data directory, then sent,
         and needs no engine; one backup is written at a time, and another
-        download waits for it. A HEAD request answers the headers without
+        download waits for it. On Android, downloads and restores share
+        one archive slot across both listeners. Waiting for the slot longer
+        than the request body timeout (30 seconds by default) returns
+        503 engine-unavailable. A HEAD request answers the headers without
         writing the archive, and so without Content-Length. Saved tracker
         URLs appear in full, and torrent sources can also carry tracker
         credentials. Treat a backup as a secret. Playback tokens cannot read
@@ -3646,6 +3649,10 @@ paths:
       operationId: setBackup
       summary: Restore a backup
       description: >-
+        On Android, a restore shares the archive slot with downloads and
+        other restores across both listeners. Waiting for that slot beyond
+        the request body timeout (30 seconds by default) returns
+        503 engine-unavailable.
         Replaces the application's records with a backup's, as
         docs/lifecycle.md describes. The whole archive is checked before
         anything changes. One write replaces the torrent, profile, and
@@ -5462,7 +5469,9 @@ components:
       description: >-
         The torrent engine cannot serve the request right now, or, after a
         start, the stored torrents are still being restored. Android also
-        returns this response when a listener's write limit is reached.
+        returns this response when a listener's write limit is reached,
+        the shared archive slot wait times out, or DLNA discovery
+        preparation fails.
       headers:
         Retry-After:
           $ref: '#/components/headers/RetryAfter'

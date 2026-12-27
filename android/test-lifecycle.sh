@@ -22,6 +22,6 @@ if [[ ! -f "$json" ]] || ! verify_json "$json"; then
   trap - EXIT
 fi
 kotlinc -Werror -classpath "$json" \
-  android/native/{AndroidCheckpointFile,ArchiveSession,CheckpointCoordinator,Checkpoints,BridgeAdmission,LanController,TransferMessages,TransferRequests,LifecycleCoordinator,TorrentImport}.kt \
+  android/native/{AndroidCheckpointFile,ArchiveSession,DocumentWorkers,CheckpointCoordinator,Checkpoints,BridgeAdmission,LanController,TransferMessages,TransferRequests,LifecycleCoordinator,TorrentImport}.kt \
   android/tests/*.kt -include-runtime -d target/android-lifecycle-tests.jar
 java -Xmx64m -cp "target/android-lifecycle-tests.jar:$json" org.torrplay.android.LifecycleTestKt

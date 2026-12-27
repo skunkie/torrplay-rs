@@ -28,12 +28,13 @@ internal class TransferNotification(
             foreground = false
             return
         }
+        val localized = service.localized(service.serviceAlerts().language)
         val channel = "transfers"
         val manager = requireNotNull(service.getSystemService(NotificationManager::class.java))
         manager.createNotificationChannel(
             NotificationChannel(
                 channel,
-                service.getString(R.string.transfer_channel),
+                localized.getString(R.string.transfer_channel),
                 NotificationManager.IMPORTANCE_LOW,
             ),
         )
@@ -52,7 +53,7 @@ internal class TransferNotification(
                 .setOnlyAlertOnce(true)
                 .setSmallIcon(R.drawable.torrplay_notification)
                 .setContentTitle(
-                    service.getString(
+                    localized.getString(
                         if (pendingStop) R.string.stopping_transfers else R.string.foreground_service,
                     ),
                 )
@@ -64,18 +65,18 @@ internal class TransferNotification(
         ) {
             val stop = Intent(service, BackendService::class.java).setAction(name).setIdentifier(id)
             val pending = PendingIntent.getService(service, 0, stop, PendingIntent.FLAG_IMMUTABLE)
-            builder.addAction(Notification.Action.Builder(null, service.getString(label), pending).build())
+            builder.addAction(Notification.Action.Builder(null, localized.getString(label), pending).build())
         }
         if (foregroundId != null) {
             action("disableForeground", foregroundId, R.string.disable_foreground)
         }
         if (stats != null) {
-            val units = service.resources.getStringArray(R.array.transfer_units)
-            val locale = service.resources.configuration.locales[0]
+            val units = localized.resources.getStringArray(R.array.transfer_units)
+            val locale = localized.resources.configuration.locales[0]
 
             fun rate(key: String) = transferSize(stats.getLong(key), locale, units)
             builder.setContentText(
-                service.getString(
+                localized.getString(
                     R.string.transfer_rates,
                     stats.getInt("streaming_torrents"),
                     rate("down"),

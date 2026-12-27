@@ -298,9 +298,13 @@ downloads use the client device’s file controls.
 
 Use one native 14-minute deadline from dispatch through confirmation,
 document selection and transfer. Dismiss an expired prompt and ignore
-late picker results. Report cancellation only after fencing a restore
-that could have committed. A failure while preparing network policy
-before the upload starts does not require a backend restart.
+late picker results. Only a deliberate cancellation of the confirmation
+or file picker is silent. Treat a successful picker response without a
+usable document URI as a provider error. Distinguish leaving the app from
+network loss and backend failure. Preserve any incomplete-file warning or
+uncertainty about a submitted restore. Report cancellation only after
+fencing a restore that could have committed. A failure while preparing
+network policy before the upload starts does not require a backend restart.
 
 Start transfers while the app is visible. Use bounded buffers with
 backpressure and cancellation in both directions. Avoid whole-archive

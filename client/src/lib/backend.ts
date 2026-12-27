@@ -123,7 +123,7 @@ export interface Backend {
     torrentId: string,
     patch: TorrentConfigurationPatch,
     etag: string,
-  ): Promise<void>;
+  ): Promise<{ data: TorrentConfiguration; etag: string }>;
   /** Stores an image as a torrent's poster. */
   setPoster(torrentId: string, image: File): Promise<void>;
   /** Removes a torrent's poster. */
@@ -200,7 +200,7 @@ export interface Backend {
   /** When the password was set, or `undefined` while none is. */
   getPassword(): Promise<Password | undefined>;
   /** Sets the first password or, with the current one, changes it. */
-  setPassword(change: PasswordChange): Promise<void>;
+  setPassword(change: PasswordChange, confirmationSignal?: AbortSignal): Promise<void>;
   /** Removes the password, which revokes every token. */
   deletePassword(): Promise<void>;
   /** Every access token that has not expired, oldest first. */
@@ -235,35 +235,15 @@ export function cursorOf(next: string | undefined): string | undefined {
 }
 
 /** What a refused change says is wrong with each of its members. */
-export function errorsOf(failure: ApiError): { pointer?: string; detail: string }[] {
-  return (
-    (failure.problem as { errors?: { pointer?: string; detail: string }[] } | undefined)?.errors ??
-    []
-  );
-}
-
-/** What a refused change says of each top-level member, the first detail of each:
- * a pointer may name an item of a list, as `/categories/1` does. A failure
- * naming no member has `undefined` in `other`. */
-export function memberErrors(failure: ApiError): {
-  members: Record<string, string>;
-  other: string | undefined;
-} {
-  const members: Record<string, string> = {};
-  let other: string | undefined;
-  for (const { pointer, detail } of errorsOf(failure)) {
-    const member = pointer?.split("/")[1];
-    if (member) members[member] ??= detail;
-    else other ??= detail;
-  }
-  return { members, other };
+export function errorsOf(failure: ApiError): Schemas["ValidationError"][] {
+  return failure.problem?.errors ?? [];
 }
 
 /** The ID of the torrent a creation found it already has, or `undefined`
  * for any other failure. */
 export function duplicateOf(failure: unknown): string | undefined {
   if (!(failure instanceof ApiError) || failure.type !== "duplicate-torrent") return undefined;
-  const link = (failure.problem as Schemas["CreationConflictProblem"] | undefined)?.torrent;
+  const link = failure.problem?.torrent;
   return link?.split("/").pop();
 }
 
@@ -342,13 +322,12 @@ export function httpBackend(
     patch: TorrentConfigurationPatch,
     etag: string,
   ) {
-    unwrap(
-      await http.PATCH("/api/v1/torrents/{torrent_id}/configuration", {
-        params: { path: { torrent_id: torrentId }, header: { "If-Match": etag } },
-        headers: { "Content-Type": "application/merge-patch+json" },
-        body: patch,
-      }),
-    );
+    const result = await http.PATCH("/api/v1/torrents/{torrent_id}/configuration", {
+      params: { path: { torrent_id: torrentId }, header: { "If-Match": etag } },
+      headers: { "Content-Type": "application/merge-patch+json" },
+      body: patch,
+    });
+    return { data: unwrap(result), etag: etagOf(result.response) };
   }
 
   return {
@@ -728,12 +707,14 @@ export function httpBackend(
       return unwrap(result);
     },
 
-    async setPassword(change) {
+    async setPassword(change, confirmationSignal) {
       unwrap(
         await http.PUT("/api/v1/password", {
           body: change,
           // The Android bridge starts this deadline after its native confirmation.
-          ...(!android && { signal: AbortSignal.timeout(CREDENTIAL_WRITE_TIMEOUT_MS) }),
+          signal: android
+            ? (confirmationSignal ?? null)
+            : AbortSignal.timeout(CREDENTIAL_WRITE_TIMEOUT_MS),
         }),
       );
     },

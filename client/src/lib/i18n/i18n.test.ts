@@ -7,7 +7,7 @@ import { expect, it } from "vitest";
 import { profile } from "../../testing";
 import { ApiError } from "../api/http";
 import { en } from "./en";
-import { detect, failureMessage, i18n, profileName } from "./index.svelte";
+import { detect, failureMessage, i18n, profileName, torrentFailure } from "./index.svelte";
 import { ru } from "./ru";
 
 it.each([
@@ -20,19 +20,24 @@ it.each([
   expect(detect(languages)).toBe(expected);
 });
 
-function problem(type: string, detail?: string): ApiError {
-  return new ApiError(403, {
+function problem(type: string, detail?: string, status = 403): ApiError {
+  return new ApiError(status, {
     type: `tag:skunkie.github.io,2026:torrplay/problems/${type}`,
     title: "",
-    status: 403,
+    status,
     ...(detail ? { detail } : {}),
   });
 }
 
-it("tells a known problem in the current language and others as the server does", () => {
+it("uses translated problems and does not mix raw English details into Russian errors", () => {
   i18n.locale = "ru";
   expect(failureMessage(problem("invalid-credentials", "Wrong."))).toBe("Неверный пароль.");
-  expect(failureMessage(problem("duplicate-torrent", "Already added."))).toBe("Already added.");
+  expect(failureMessage(problem("duplicate-torrent", "Already added."))).toBe(
+    "Этот торрент уже добавлен.",
+  );
+  expect(failureMessage(problem("unexpected", "Unknown."))).toBe(
+    "Запрос не выполнен, код ответа 403.",
+  );
   expect(failureMessage(new ApiError(502, undefined))).toBe("Запрос не выполнен, код ответа 502.");
   expect(failureMessage(new TypeError("fetch failed"))).toBe("Не удалось подключиться к TorrPlay.");
 });
@@ -61,9 +66,10 @@ function texts(messages: object, path = ""): [string, string][] {
 it("has every message in Russian, in Russian typography", () => {
   for (const [at, text] of texts(ru)) {
     // The translation skill keeps these names, and the IMDb ID's form, in Latin letters.
-    const message = at.startsWith("backup.limits.")
-      ? text.replaceAll(/\bZIP(?:64)?\b|\.torrent\b|\bbackup\.json\b/g, "")
-      : text;
+    const message =
+      at.startsWith("backup.limits.") || at === "backup.demoRestore"
+        ? text.replaceAll(/\bZIP(?:64)?\b|\.torrent\b|\bbackup\.json\b/g, "")
+        : text;
     const words = message.replaceAll(
       /TorrPlay(?:er)?|\bAndroid\b|\bplayer\.json\b|Wi-Fi|Ethernet|IPv4|magnet|\bID\b|IMDb|tt0000000|DLNA|DHT|\bHTTPS?\b|\bUDP\b|--no-dht|--log-level|--log-filter|--listen|127\.0\.0\.1|Stremio|MCP|localhost|\b(?:error|warn|info|debug|trace)\b/gi,
       "",
@@ -76,6 +82,47 @@ it("has every message in Russian, in Russian typography", () => {
   }
 });
 
+it("explains the Android label budget without matching server prose", () => {
+  const failure = problem("library-label-limit-exceeded", "Server detail.", 422);
+  i18n.locale = "ru";
+  expect(failureMessage(failure)).toContain("1\u00A0МиБ");
+  i18n.locale = "en-US";
+  expect(failureMessage(failure)).toContain("1 MiB");
+});
+
 it("gives each English message a Russian one", () => {
   expect(texts(ru).map(([at]) => at)).toEqual(texts(en).map(([at]) => at));
+});
+
+it("distinguishes runtime and storage errors without parsing server text", () => {
+  const failure = { detail: "Server diagnostic." };
+  const storage_failure = { target_storage_mode: "disk" as const, ...failure };
+  i18n.locale = "ru";
+  expect(torrentFailure({ failure, storage_failure })).toBe(ru.torrentFailure);
+  expect(torrentFailure({ failure: null, storage_failure })).toBe(ru.storageFailure);
+  expect(torrentFailure({ failure: null, storage_failure: null })).toBeUndefined();
+  i18n.locale = "en-US";
+  expect(torrentFailure({ failure: null, storage_failure })).toBe(failure.detail);
+  expect(failureMessage(problem("unexpected", "Unknown."))).toBe("Unknown.");
+});
+
+it.each([
+  ["too-many-access-tokens", 409, "Достигнут лимит токенов доступа. Сначала отзовите один из них."],
+  ["unsupported-torrent", 422, "TorrPlay не поддерживает этот торрент."],
+  ["insufficient-storage", 507, "Недостаточно свободного места на диске."],
+] as const)(
+  "localizes %s by type and preserves diagnostics in English",
+  (type, status, message) => {
+    const failure = problem(type, "Specific server detail.", status);
+    i18n.locale = "ru";
+    expect(failureMessage(failure)).toBe(message);
+    expect(failureMessage(problem(type, undefined, status))).toBe(message);
+    i18n.locale = "en-US";
+    expect(failureMessage(failure)).toBe("Specific server detail.");
+    expect(failureMessage(problem(type, undefined, status))).toBe(en.problems[type]);
+  },
+);
+
+it("explains the limited demo restore check in Russian", () => {
+  expect(ru.backup.demoRestore).toContain("В\u00A0демо TorrPlay проверит только начало ZIP-архива");
 });

@@ -1505,7 +1505,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
         ((patch.desired_state === "started" && torrent.observed_state === "idle") ||
           (patch.desired_state === "paused" && item.paused))
       )
-        return;
+        return { data: configurationOf(item), etag };
       if (
         patch.desired_state &&
         !(patch.desired_state === "started" && torrent.observed_state === "idle")
@@ -1558,6 +1558,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
       if (patch.genres !== undefined) torrent.genres = patch.genres ?? [];
       item.configurationVersion = (item.configurationVersion ?? 1) + 1;
       changed(item);
+      return { data: configurationOf(item), etag: configurationTag(item) };
     },
 
     async setPoster(torrentId, image) {

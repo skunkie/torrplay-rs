@@ -571,6 +571,19 @@ impl ArchivePolicy {
     fn mobile(self) -> bool {
         matches!(self, Self::Android(_))
     }
+
+    fn open_zip(self, file: File) -> zip::result::ZipResult<ZipArchive<File>> {
+        // Offset detection indexes candidate headers even inside payloads.
+        // Honor the absolute offset checked on Android, including on reopen.
+        let config = if self.mobile() {
+            zip::read::Config {
+                archive_offset: zip::read::ArchiveOffset::Known(0),
+            }
+        } else {
+            zip::read::Config::default()
+        };
+        ZipArchive::with_config(config, file)
+    }
 }
 
 // Only the private Android bridge receives the reason and, where available,
@@ -665,13 +678,21 @@ fn check_directory(file: &mut File, limits: AndroidLimits) -> Result<(), Problem
     if len > limits.zip() {
         return Err(exceeded("zip", limits.zip(), len));
     }
-    let mut tail = vec![0; len.min(65557) as usize];
+    // Cover zip's full search window (64 KiB plus its in-memory end
+    // structure and signature), including room for a preceding ZIP64 locator.
+    const SEARCH_BYTES: u64 = (1 << 16) + 64;
+    let mut tail = vec![0; len.min(SEARCH_BYTES) as usize];
     file.seek(SeekFrom::End(-(tail.len() as i64)))
         .and_then(|_| file.read_exact(&mut tail))
         .map_err(|e| io_failed(&e))?;
     let Some(offset) = tail.windows(4).rposition(|w| w == b"PK\x05\x06") else {
         return Err(invalid_archive("Missing ZIP directory."));
     };
+    // If parsing fails, zip retries earlier end records, whose directory
+    // limits we have not verified. Require a single unambiguous signature.
+    if tail[..offset].windows(4).any(|w| w == b"PK\x05\x06") {
+        return Err(capacity("directory"));
+    }
     let end = &tail[offset..];
     if end.len() < 22 {
         return Err(invalid_archive("Truncated ZIP directory."));
@@ -1140,20 +1161,24 @@ pub(crate) async fn set<E: Engine>(
     if policy.mobile() && restored.explicit.dlna_enabled == Some(true) {
         restored.explicit.dlna_enabled = Some(false);
     }
-    app.restore_backup(restored, images(path, Some(upload)), permit)
+    app.restore_backup(restored, images(path, Some(upload), policy), permit)
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Reads the posters and avatars of the archive at `path` as a replacement
 /// writes them, keeping `upload`, the archive's temporary file, until then.
-fn images(path: PathBuf, upload: Option<TemporaryFile>) -> ImageReader {
+fn images(path: PathBuf, upload: Option<TemporaryFile>, policy: ArchivePolicy) -> ImageReader {
     let mut archive = None;
     Box::new(move |owner: ImageOwner<'_>| {
         let _owned = &upload;
         let archive = match &mut archive {
             Some(archive) => archive,
-            None => archive.insert(ZipArchive::new(File::open(&path)?).map_err(io::Error::other)?),
+            None => archive.insert(
+                policy
+                    .open_zip(File::open(&path)?)
+                    .map_err(io::Error::other)?,
+            ),
         };
         let name = match owner {
             ImageOwner::Torrent(id) => poster_entry(id),
@@ -1333,7 +1358,7 @@ impl Restored {
             titles: self.titles,
             temporary_progress: self.temporary_progress,
             dismissals: self.dismissals,
-            images: images(archive.to_owned(), None),
+            images: images(archive.to_owned(), None, ArchivePolicy::Standard),
         })
     }
 }
@@ -1395,8 +1420,9 @@ fn read_archive(path: &Path, policy: ArchivePolicy) -> Result<Parsed, Problem> {
     if let ArchivePolicy::Android(limits) = policy {
         check_directory(&mut file, limits)?;
     }
-    let mut archive =
-        ZipArchive::new(file).map_err(|_| invalid_archive("The backup is not a zip archive."))?;
+    let mut archive = policy
+        .open_zip(file)
+        .map_err(|_| invalid_archive("The backup is not a zip archive."))?;
     let mut names = HashSet::new();
     let mut total = 0u64;
     for index in 0..archive.len() {
@@ -3666,6 +3692,63 @@ mod tests {
                 assert!(LibrqbitEngine::inspect_offline(&file, &mut remaining).is_ok());
             }
             assert!(LibrqbitEngine::inspect_offline(&file, &mut remaining).is_err());
+        }
+    }
+
+    #[test]
+    fn mobile_preflight_rejects_ambiguous_end_records_and_zip64_before_maximum_comment() {
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        for comment_len in [0, u16::MAX] {
+            for prefix in [&b""[..], &b"PK\x05\x06"[..], &b"PK\x06\x07"[..]] {
+                let mut file = tempfile::tempfile().unwrap();
+                let mut preceding = [0u8; 20];
+                preceding[..prefix.len()].copy_from_slice(prefix);
+                file.write_all(&preceding).unwrap();
+                end[16] = 20;
+                end[20..].copy_from_slice(&comment_len.to_le_bytes());
+                file.write_all(&end).unwrap();
+                file.write_all(&vec![0; usize::from(comment_len)]).unwrap();
+                let result = check_directory(&mut file, AndroidLimits::BASE);
+                if prefix.is_empty() {
+                    result.unwrap();
+                } else {
+                    let failure = result.unwrap_err().into_response();
+                    assert_eq!(failure.headers()["x-torrplay-capacity"], "directory");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_preflight_requires_absolute_directory_offsets_and_no_zip64_locator() {
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        let mut zip64 = [0u8; 76];
+        zip64[..4].copy_from_slice(b"PK\x06\x06");
+        zip64[4] = 44;
+        zip64[12] = 45;
+        zip64[14] = 45;
+        zip64[56..60].copy_from_slice(b"PK\x06\x07");
+        zip64[72] = 1;
+        for (prefix, offset, accepted) in [
+            (&b""[..], 0u32, true),
+            (&b"stub"[..], 0, false),
+            (&b"stub"[..], 4, true),
+            (&zip64[..], 0, false),
+            (&zip64[..], 76, false),
+        ] {
+            let mut file = tempfile::tempfile().unwrap();
+            end[16..20].copy_from_slice(&offset.to_le_bytes());
+            file.write_all(prefix).unwrap();
+            file.write_all(&end).unwrap();
+            let result = check_directory(&mut file, AndroidLimits::BASE);
+            if accepted {
+                result.unwrap();
+            } else {
+                let failure = result.unwrap_err().into_response();
+                assert_eq!(failure.headers()["x-torrplay-capacity"], "directory");
+            }
         }
     }
 

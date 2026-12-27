@@ -1220,6 +1220,13 @@ peers can supply again.
   encrypted entry is invalid. Directory entries for `metainfo/`,
   `posters/`, and `avatars/` may be present. The application deflates
   `backup.json` and stores the other files as they are.
+  Android checks the directory before allocating its index. Even a small
+  archive with a ZIP64 end locator fails this check. Android also rejects
+  multiple end signatures in the search window so the reader cannot fall
+  back to an unchecked directory. The central directory
+  must start at its recorded offset from the beginning of the file and end
+  immediately before the ordinary end record. A prefix added without
+  adjusting the offset therefore also causes a directory capacity error.
 - It leaves out the password, access tokens, and the key that signs playback
   tokens, so a backup grants no access, and a restore keeps the
   application's own. It leaves out the DLNA media server's device UUID as

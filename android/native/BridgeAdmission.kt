@@ -4,6 +4,47 @@
 package org.torrplay.android
 
 import org.json.JSONObject
+import java.util.Locale
+
+internal fun dialogLocale(tag: String): Locale? =
+    when (tag) {
+        "en-US" -> Locale.US
+        "ru" -> Locale.forLanguageTag("ru")
+        else -> null
+    }
+
+// Ticket cancellation belongs to the caller. Sign-out belongs to a credential,
+// including when a late sign-in response is being discarded.
+internal class PendingPlayer {
+    private class Launch(
+        val ticket: String,
+        val credential: String,
+    )
+
+    private var launch: Launch? = null
+    val active get() = launch != null
+
+    fun begin(
+        ticket: String,
+        credential: String,
+    ) {
+        launch = Launch(ticket, credential)
+    }
+
+    fun current(ticket: String) = launch?.ticket == ticket
+
+    fun cancel(ticket: String) {
+        if (current(ticket)) clear()
+    }
+
+    fun signedOut(credential: String) {
+        if (credential.isNotEmpty() && launch?.credential == credential) clear()
+    }
+
+    fun clear() {
+        launch = null
+    }
+}
 
 internal fun JSONObject.revokesToken() =
     !has("action") && !has("grant") && optString("method") == "DELETE" &&
@@ -32,24 +73,28 @@ internal fun permitsExternalPlayback(
 // Polls continue while Android blocks the network. Compare with the last
 // notification so unchanged rates reappear when access returns.
 internal class TransferDisplay {
-    private var displayed: JSONObject? = null
+    private data class Content(
+        val streams: Int?,
+        val down: Long?,
+        val up: Long?,
+        val language: Locale?,
+    )
+
+    private var displayed = Content(null, null, null, null)
 
     fun update(
         stats: JSONObject?,
         allowed: Boolean,
         force: Boolean = false,
+        locale: Locale? = null,
         render: (JSONObject?) -> Unit,
     ) {
         val current = stats.takeIf { allowed }
-        val previous = displayed
-        if (!force && previous?.getInt("streaming_torrents") == current?.getInt("streaming_torrents") &&
-            previous?.optLong("down") == current?.optLong("down") &&
-            previous?.optLong("up") == current?.optLong("up")
-        ) {
-            return
-        }
+        val next =
+            Content(current?.getInt("streaming_torrents"), current?.optLong("down"), current?.optLong("up"), locale)
+        if (!force && displayed == next) return
         render(current)
-        displayed = current
+        displayed = next
     }
 }
 

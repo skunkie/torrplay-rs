@@ -23,7 +23,7 @@ SPDX-License-Identifier: MIT
   const backend = useBackend();
 
   let torrents = $state.raw<Torrent[]>();
-  let error = $state<string>();
+  let error = $state<() => string>();
   let etag: string | undefined;
   let reading = false;
 
@@ -85,7 +85,7 @@ SPDX-License-Identifier: MIT
     <h1 class="text-2xl font-bold">{t().temporaryTorrents.title}</h1>
   </div>
   {#if error}
-    <RetryAlert message={error} onretry={() => refresh()} />
+    <RetryAlert message={error()} onretry={() => refresh()} />
   {/if}
   {#if torrents === undefined}
     {#if !error}

@@ -10,8 +10,15 @@ SPDX-License-Identifier: MIT
   import { errorsOf } from "../lib/backend";
   import { useBackend } from "../lib/context";
   import { formatBytes } from "../lib/format";
-  import { failureMessage, i18n, t } from "../lib/i18n/index.svelte";
+  import {
+    deferredFailure,
+    failureMessage,
+    i18n,
+    localizedDetail,
+    t,
+  } from "../lib/i18n/index.svelte";
   import { resetProfiles } from "../lib/profile.svelte";
+  import { demo } from "../lib/routes";
   import { androidServer } from "../lib/server-platform";
   import { session } from "../lib/session.svelte";
   import BackupView from "./BackupView.svelte";
@@ -23,8 +30,8 @@ SPDX-License-Identifier: MIT
 
   let downloading = $state(false);
   let restoring = $state(false);
-  let downloadError = $state<string>();
-  let restoreError = $state<string>();
+  let downloadError = $state<() => string>();
+  let restoreError = $state<() => string>();
   let restored = $state(false);
 
   /** Hands `archive` to the browser as a download. The request needs the access
@@ -51,7 +58,16 @@ SPDX-License-Identifier: MIT
       return failureMessage(error);
     }
     const [first] = errorsOf(error);
-    return first ? `${t().backup.notBackup} ${first.detail}` : t().backup.notBackup;
+    const words = t().backup;
+    if (!first) return words.notBackup;
+    const hints: Record<string, string> = {
+      profiles: first.pointer === "/profiles" ? words.invalidProfiles : words.invalidProfile,
+      torrents: words.invalidTorrent,
+      settings: words.invalidSettings,
+    };
+    const section = first.pointer?.split("/")[1];
+    const hint = section && Object.hasOwn(hints, section) ? hints[section] : "";
+    return [words.notBackup, localizedDetail(first.detail, hint ?? "")].filter(Boolean).join(" ");
   }
   function capacityMessage(reason?: string): string {
     const words = t().backup;
@@ -72,86 +88,89 @@ SPDX-License-Identifier: MIT
         : "";
     return [message, words.maximum.replace("{0}", format(limit)), actual].filter(Boolean).join(" ");
   }
-  const problemPrefix = "tag:skunkie.github.io,2026:torrplay/problems/";
-  const restoreRefusals = new Map([
-    [problemPrefix + "internal-error", 500],
-    [problemPrefix + "backup-capacity-exceeded", 500],
-    [problemPrefix + "engine-unavailable", 503],
-    [problemPrefix + "insufficient-storage", 507],
-  ]);
+  const restoreRefusals = [
+    [408, "request-timeout"],
+    [413, "content-too-large"],
+    [415, "unsupported-media-type"],
+    [422, "validation-failed"],
+    [500, "internal-error"],
+    [500, "backup-capacity-exceeded"],
+    [503, "engine-unavailable"],
+    [507, "insufficient-storage"],
+  ] as const;
 
   // A proxy may replace the response after the write committed. Only the
   // documented server failures confirm that the replacement failed.
-  function restoreFailure(error: unknown, archive: File): string {
+  function restoreFailure(error: unknown, size: number): string {
     if (!(error instanceof ApiError)) return t().backup.unconfirmed;
-    if (error.status >= 500) {
-      const problem = error.problem;
-      if (problem?.status !== error.status || restoreRefusals.get(problem.type) !== error.status) {
-        return t().backup.unconfirmed;
-      }
+    if (!restoreRefusals.some(([status, name]) => error.confirms(status, name))) {
+      return t().backup.unconfirmed;
     }
+    if (error.status === 408) return t().backup.timedOut;
+    if (error.status === 415) return t().backup.notBackup;
     if (
       androidServer &&
       error.backupLimitBytes !== undefined &&
-      archive.size > error.backupLimitBytes &&
-      error.status === 413 &&
-      error.type === "content-too-large"
+      size > error.backupLimitBytes &&
+      error.status === 413
     ) {
-      return capacityMessage("zip:" + error.backupLimitBytes + ":" + archive.size);
+      return capacityMessage("zip:" + error.backupLimitBytes + ":" + size);
     }
     return refusal(error);
   }
 
   let transferred = $state(0);
-  let result = $state<string>();
+  let result = $state<() => string | undefined>();
+  function transferMessage({
+    status,
+    uncertain,
+    interruption,
+    capacity,
+    conflict,
+  }: Awaited<ReturnType<typeof androidBackup>>) {
+    const words = t().backup;
+    if (uncertain) return words.uncertain;
+    if (interruption === "background") return words.backgroundInterrupted;
+    if (interruption === "network") return words.interrupted;
+    switch (status) {
+      case 200:
+        return words.saved;
+      case 204:
+        return words.restored;
+      case 401: // The bridge routes rejected credentials to sign-in.
+      case 499:
+        return undefined;
+      case 408:
+        return words.timedOut;
+      case 409:
+        return conflict === "foreground" ? words.foreground : words.busy;
+      case 503:
+        return words.busy;
+      case 413:
+        return capacityMessage(capacity);
+      case 507:
+        return words.transferNoSpace;
+      case 424:
+        return words.partial;
+      case 400:
+      case 422:
+        return words.notBackup;
+      default:
+        return words.provider;
+    }
+  }
+
   async function transfer(restore: boolean) {
     transferred = 0;
     downloading = !restore;
     restoring = restore;
     result = undefined;
     try {
-      const { status, capacity, conflict, uncertain } = await androidBackup(
-        restore,
-        session.token,
-        (count) => (transferred = count),
-      );
-      const words = t().backup;
-      if (uncertain) {
-        result = words.uncertain;
-        return;
-      }
-      switch (status) {
-        case 200:
-          result = words.saved;
-          break;
-        case 204:
-          resetProfiles();
-          result = words.restored;
-          break;
-        case 401: // The bridge routes rejected credentials to sign-in.
-        case 499:
-          break;
-        case 409:
-          result = conflict === "foreground" ? words.foreground : words.busy;
-          break;
-        case 413:
-          result = capacityMessage(capacity);
-          break;
-        case 507:
-          result = words.transferNoSpace;
-          break;
-        case 424:
-          result = words.partial;
-          break;
-        case 400:
-        case 422:
-          result = words.notBackup;
-          break;
-        default:
-          result = words.provider;
-      }
+      const reply = await androidBackup(restore, session.token, (count) => (transferred = count));
+      if (reply.status === 204 && !reply.uncertain) resetProfiles();
+      result = () => transferMessage(reply);
     } catch (error) {
-      result = failureMessage(error);
+      result = deferredFailure(error);
     } finally {
       downloading = false;
       restoring = false;
@@ -180,15 +199,15 @@ SPDX-License-Identifier: MIT
       {#if (downloading || restoring) && transferred}
         <p>{formatBytes(transferred)}</p>
       {/if}
-      <p role="status">{result ?? ""}</p>
+      <p role="status">{result?.() ?? ""}</p>
     </div>
   </SettingsShell>
 {:else}
   <BackupView
     {downloading}
     {restoring}
-    {downloadError}
-    {restoreError}
+    downloadError={downloadError?.()}
+    restoreError={restoreError?.()}
     {restored}
     ondownload={async () => {
       downloading = true;
@@ -197,7 +216,7 @@ SPDX-License-Identifier: MIT
         const { archive, name } = await backend.getBackup();
         save(archive, name);
       } catch (error) {
-        downloadError = refusal(error);
+        downloadError = () => refusal(error);
       } finally {
         downloading = false;
       }
@@ -210,9 +229,10 @@ SPDX-License-Identifier: MIT
         await backend.restoreBackup(archive);
         restored = true;
         // The current profile may be gone, and the rest may have changed.
-        resetProfiles();
+        if (!demo) resetProfiles();
       } catch (error) {
-        restoreError = restoreFailure(error, archive);
+        const size = archive.size;
+        restoreError = () => restoreFailure(error, size);
       } finally {
         restoring = false;
       }

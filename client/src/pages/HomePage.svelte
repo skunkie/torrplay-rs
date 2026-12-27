@@ -19,7 +19,7 @@ SPDX-License-Identifier: MIT
   import { useBackend } from "../lib/context";
   import { pollFailure } from "../lib/engine.svelte";
   import { imageGrant, refreshGrant } from "../lib/grant.svelte";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { deferredFailure, t } from "../lib/i18n/index.svelte";
   import { posterUrl } from "../lib/playback";
   import {
     playerChoice,
@@ -41,7 +41,7 @@ SPDX-License-Identifier: MIT
   let entries = $state.raw<UpNextEntry[]>();
   let recent = $state.raw<Torrent[]>();
   let temporary = $state.raw<TorrentPage>();
-  let error = $state<string>();
+  let error = $state<() => string>();
   interface CachedPage {
     cursor: string | undefined;
     pageSize: number;
@@ -152,15 +152,18 @@ SPDX-License-Identifier: MIT
   async function dismiss(entry: UpNextEntry): Promise<void> {
     const profileId = profiles.current?.id;
     if (!profileId) return;
+    const mine = generation;
+    const current = () => mine === generation && profiles.current?.id === profileId;
     entries = entries?.filter((held) => held.id !== entry.id);
     try {
       await backend.dismissUpNext(profileId, entry.id);
     } catch (failure) {
-      error = failureMessage(failure);
+      if (!current()) return;
+      error = deferredFailure(failure);
     }
-    if (profiles.current?.id !== profileId) return;
+    if (!current()) return;
     upNextPages = [];
-    await refresh(profileId, generation);
+    await refresh(profileId, mine);
   }
 
   async function refreshTemporary(): Promise<void> {
@@ -185,6 +188,7 @@ SPDX-License-Identifier: MIT
     const profileId = watching;
     const mine = ++generation;
     entries = undefined;
+    error = undefined;
     upNextPages = [];
     if (!profileId) return;
     return poll(() => refresh(profileId, mine), POLL_MS);
@@ -203,7 +207,7 @@ SPDX-License-Identifier: MIT
     {entries}
     {recent}
     {temporary}
-    {error}
+    error={error?.()}
     canResume={android
       ? defaultAndroidPlayer() === "built_in"
       : playerChoice.options?.player !== "installed"}

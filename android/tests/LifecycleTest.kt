@@ -379,6 +379,23 @@ private fun trailingPosition(
     else -> listOf(45.0)
 }
 
+private fun deferFinalSample(
+    journal: Checkpoints,
+    message: JSONObject,
+    api: CheckpointApi,
+) {
+    val window = FinalSampleWindow()
+    window.retire(api.generation, 1000)
+    window.retire(null, 1250)
+    val final = JSONObject(message.toString()).put("final", true).put("position", 90.198)
+    check(window.accept(final.getString("generation"), final.getBoolean("final"), 1500))
+    val stale = JSONObject(final.toString()).put("writer", "obsolete")
+    check(runCatching { journal.defer(stale) }.exceptionOrNull() is StaleWriter)
+    journal.defer(final)
+    window.clear()
+    check(!window.accept(api.generation, true, 1600))
+}
+
 private fun replayJournalAfterTimeout(
     sameProcess: Boolean,
     deferDuringPut: Boolean = false,
@@ -386,16 +403,7 @@ private fun replayJournalAfterTimeout(
     eof: Boolean = false,
     replay: Boolean = false,
 ) {
-    val file =
-        object : CheckpointFile {
-            private var saved: ByteArray? = null
-
-            override fun read() = saved?.copyOf()
-
-            override fun write(bytes: ByteArray) {
-                saved = bytes.copyOf()
-            }
-        }
+    val file = MemoryCheckpointFile()
     val path = "/api/v1/profiles/p/torrents/t/progress/f"
     val attempts = mutableListOf<JSONObject>()
     val api =
@@ -438,20 +446,28 @@ private fun replayJournalAfterTimeout(
     val message = JSONObject().put("path", path).put("generation", api.generation).put("headers", JSONObject())
     val snapshot = journal.snapshot(api, message)
     message.put("writer", snapshot.getString("writer")).put("duration", 100.22)
+    if (deferDuringPut && eof) {
+        journal.record(message.put("position", 100.22))
+        api.onPut = {
+            api.onPut = null
+            journal.record(message.put("position", 0.0).put("final", true).put("replay", replay))
+        }
+        check(journal.save(api, message) == SaveOutcome.CONFIRMED)
+        check(attempts.size == if (replay) 2 else 1)
+        if (!replay) {
+            // The EOF receipt has already removed the pending journal entry.
+            journal.record(message.put("position", 0.0).put("final", true))
+            check(journal.pending().isEmpty())
+            journal.record(message.put("replay", true))
+            check(journal.pending() == listOf(path))
+        }
+        return
+    }
     journal.record(message.put("position", 10.0))
     if (deferDuringPut) {
         api.onPut = {
             api.onPut = null
-            val window = FinalSampleWindow()
-            window.retire(api.generation, 1000)
-            window.retire(null, 1250)
-            val final = JSONObject(message.toString()).put("final", true).put("position", 90.198)
-            check(window.accept(final.getString("generation"), final.getBoolean("final"), 1500))
-            val stale = JSONObject(final.toString()).put("writer", "obsolete")
-            check(runCatching { journal.defer(stale) }.exceptionOrNull() is StaleWriter)
-            journal.defer(final)
-            window.clear()
-            check(!window.accept(api.generation, true, 1600))
+            deferFinalSample(journal, message, api)
         }
         check(journal.save(api, message) == SaveOutcome.JOURNALED)
         check(attempts.size == 1 && journal.pending() == listOf(path))
@@ -993,6 +1009,90 @@ private fun recoveredPromotion(openWatch: Boolean) {
     check(api.writes == 2)
 }
 
+private fun partialRecoveryResumesAtConfirmedPosition(timed: Boolean) {
+    var timer: (() -> Unit)? = null
+    val journal = Checkpoints(MemoryCheckpointFile())
+    val api =
+        object : CheckpointApi {
+            override val generation = "backend"
+            var position = 0
+
+            override fun checkpointRequest(call: JSONObject): JSONObject {
+                val body =
+                    when {
+                        call.getString("method") == "PUT" -> {
+                            if (position != 0) {
+                                if (timed) requireNotNull(timer).invoke()
+                                throw java.net.SocketTimeoutException()
+                            }
+                            val update = JSONObject(String(Base64.getDecoder().decode(call.getString("body"))))
+                            position = update.getJSONObject("progress").getInt("position_seconds")
+                            JSONObject()
+                                .put("revision", "r$position")
+                                .put("viewed", false)
+                                .put("position_seconds", position)
+                        }
+
+                        call.getString("path").endsWith("/snapshot") -> {
+                            if (position != 0) throw java.net.SocketTimeoutException()
+                            JSONObject()
+                                .put("revision", "r$position")
+                                .put("temporary", false)
+                                .put("progress", JSONObject().put("position_seconds", position))
+                        }
+
+                        else -> {
+                            JSONObject("""{"info_hashes":[{"value":"hash"}]}""")
+                        }
+                    }
+                return JSONObject()
+                    .put("status", 200)
+                    .put("body", Base64.getEncoder().encodeToString(body.toString().toByteArray()))
+            }
+        }
+    val path = "/api/v1/profiles/p/torrents/t/progress/f"
+    val message = JSONObject().put("path", path).put("generation", api.generation).put("headers", JSONObject())
+    val first = journal.snapshot(api, message)
+    message.put("writer", first.getString("writer")).put("duration", 100)
+    journal.record(message.put("position", 20))
+    journal.record(message.put("position", 40).put("final", true))
+    val direct = java.util.concurrent.Executor { it.run() }
+    val replies = mutableListOf<JSONObject>()
+    journal.openWatch(api, message, WatchExecutors(direct, direct, direct), { timer = it }, { true }) {
+        replies.add(it)
+    }
+    requireNotNull(timer).invoke()
+    val reopened = replies.single()
+    check(reopened.getInt("status") == 200)
+    val body = JSONObject(String(Base64.getDecoder().decode(reopened.getString("body"))))
+    check(!reopened.has("writer") && journal.pending() == listOf(path))
+    check(body.getJSONObject("progress").getInt("position_seconds") == 20)
+}
+
+private fun canceledSnapshot(
+    checkpoints: Checkpoints,
+    api: CheckpointApi,
+    request: JSONObject,
+    replacement: JSONObject,
+    interrupt: ((() -> Unit)?) -> Unit,
+) {
+    val opening = checkpoints.attempts.begin(api.generation, "leaving")
+    interrupt {
+        checkpoints.attempts.cancel("older", "leaving")
+        checkpoints.attempts.cancel(api.generation, "older")
+        check(checkpoints.attempts.current(opening))
+        checkpoints.attempts.cancel(api.generation, "leaving")
+    }
+    val canceled = checkpoints.snapshot(api, request, opening)
+    interrupt(null)
+    check(canceled.getInt("status") == 409 && !canceled.has("writer") && checkpoints.owns(replacement))
+    checkpoints.record(replacement.put("duration", 100).put("position", 42).put("final", true))
+    val abandoned = checkpoints.attempts.begin(api.generation)
+    checkpoints.attempts.detach(api.generation)
+    check(runCatching { checkpoints.snapshot(api, request, abandoned) }.isFailure)
+    check(checkpoints.owns(replacement))
+}
+
 private fun snapshotUnderPressure() {
     val checkpoints = Checkpoints(MemoryCheckpointFile())
     val api =
@@ -1045,12 +1145,7 @@ private fun snapshotUnderPressure() {
     replacement.put("writer", checkpoints.snapshot(api, replacement, attempt).getString("writer"))
     requireNotNull(held).run()
     check(!replies.single().has("writer") && checkpoints.owns(replacement))
-    checkpoints.record(replacement.put("duration", 100).put("position", 42).put("final", true))
-    val abandoned = checkpoints.attempts.begin(api.generation)
-    checkpoints.attempts.detach(api.generation)
-    check(runCatching { checkpoints.snapshot(api, message("c"), abandoned) }.isFailure)
-    check(checkpoints.owns(replacement))
-
+    canceledSnapshot(checkpoints, api, message("leaving"), replacement) { api.interrupt = it }
     for (condition in listOf("full", "queued", "running", "healthy")) {
         var timer: (() -> Unit)? = null
         var delayed: Runnable? = null
@@ -1118,7 +1213,7 @@ private fun signOutBeforeDetach() {
 }
 
 private fun restoreRefusals() {
-    for (status in listOf(408, 413, 507, 204, 500, null)) {
+    for (status in listOf(408, 413, 503, 507, 204, 500, null)) {
         val session = ArchiveSession("")
         session.upload(1024L, ByteArrayInputStream(byteArrayOf(1)), { true }, {}) {
             OutputStream.nullOutputStream()
@@ -1248,6 +1343,94 @@ private fun detachedPasswordRecovery() {
     }
 }
 
+private fun playerLaunchOwnership() {
+    val pending = PendingPlayer()
+    pending.begin("old", "Bearer A")
+    pending.begin("new", "Bearer B")
+    pending.signedOut("Bearer A")
+    pending.cancel("old")
+    check(pending.current("new"))
+    pending.signedOut("Bearer B")
+    check(!pending.active)
+    pending.begin("anonymous", "")
+    pending.signedOut("")
+    check(pending.active)
+    pending.clear()
+    check(!pending.active)
+}
+
+private fun archiveDismissal() {
+    var now = 0L
+    val budget = ArchiveDeadline { now }
+    val prompt = ActivityPrompt()
+    val results = mutableListOf<JSONObject>()
+
+    fun begin() = prompt.begin { results.add(budget.dismissal(ArchiveStop.BACKGROUND)) }
+    val late = begin()
+    prompt.clear()
+    check(!late() && results.single().getString("interruption") == "background")
+    check(budget.dismissal(ArchiveStop.CANCELED).getInt("status") == 499)
+    val expired = begin()
+    now += budget.remaining
+    prompt.clear()
+    check(!expired() && results.last().getInt("status") == 408 && !results.last().has("interruption"))
+    val preparation = ArchiveSession("")
+    preparation.cancel(reason = ArchiveStop.BACKEND)
+    for (code in listOf(499, 503)) {
+        val result = preparation.result(code, null)
+        check(result.getInt("status") == 503 && !result.has("interruption"))
+    }
+}
+
+private fun archiveLifecycle() {
+    check(pickerFailure(true, null) == 499)
+    check(pickerFailure(false, null) == 502)
+    check(pickerFailure(false, "file") == 502)
+    check(pickerFailure(false, "content") == null)
+    for (deleted in listOf(true, false)) {
+        val task = ArchiveSession("")
+        task.selectedExport()
+        task.cancel(reason = ArchiveStop.BACKGROUND)
+        val result = task.result(task.finishExport(499) { deleted }, null)
+        check(result.getInt("status") == if (deleted) 503 else 424)
+        check(result.optString("interruption") == if (deleted) "background" else "")
+    }
+    val upload = ArchiveSession("")
+    upload.upload(1024L, ByteArrayInputStream(byteArrayOf(1)), { true }, {}) { OutputStream.nullOutputStream() }
+    upload.cancel(reason = ArchiveStop.BACKGROUND)
+    check(upload.result(499, null).getBoolean("uncertain"))
+}
+
+private fun archiveNetworkLoss() {
+    val worker = ArchiveSession("")
+    val failure =
+        runCatching {
+            worker.upload(1024L, ByteArrayInputStream(byteArrayOf(1)), { false }, {}) { error("no upload") }
+        }
+    check(failure.isFailure)
+    check(worker.result(499, null).getString("interruption") == "network")
+    val picker = ArchiveSession("")
+    picker.cancel(reason = ArchiveStop.NETWORK)
+    check(picker.result(499, null).getString("interruption") == "network")
+    val canceled = ArchiveSession("")
+    canceled.cancel()
+    check(canceled.result(499, null).getInt("status") == 499)
+    for (deleted in listOf(false, true)) {
+        val export = ArchiveSession("")
+        export.selectedExport()
+        export.cancel(reason = ArchiveStop.NETWORK)
+        val result = export.result(export.finishExport(499) { deleted }, null)
+        check(result.has("interruption") == deleted)
+        check(result.getInt("status") == if (deleted) 503 else 424)
+    }
+    val upload = ArchiveSession("")
+    upload.upload(1024L, ByteArrayInputStream(byteArrayOf(1)), { true }, {}) { OutputStream.nullOutputStream() }
+    upload.cancel(reason = ArchiveStop.NETWORK)
+    check(upload.result(499, null).getBoolean("uncertain"))
+    upload.response(204)
+    check(upload.result(204, null).getInt("status") == 204)
+}
+
 private fun archiveConflictsAndTimeouts() {
     for (status in listOf(502, 499, 408, 413, 507)) {
         check(archiveResult(status, true, null).getBoolean("uncertain"))
@@ -1264,7 +1447,7 @@ private fun archiveConflictsAndTimeouts() {
     val complete = ArchiveSession("")
     complete.selectedExport()
     check(complete.finishExport(200) { error("must keep a completed export") } == 200)
-    check(complete.timeoutStatus == 499)
+    check(complete.timeoutStatus == 200)
     for (deleted in listOf(true, false)) {
         val session = ArchiveSession("")
         session.selectedExport()
@@ -1298,11 +1481,16 @@ private fun archiveAdmission() {
     }
     var now = 0L
     val deadline = ArchiveDeadline { now }
+    val waiting = ArchiveSession("", deadline)
+    val refused = ArchiveSession("", deadline)
+    refused.response(503)
     now += 2 * 60_000
     check(deadline.remaining == 12 * 60_000L)
     val delayed = ArchiveSession("", deadline)
     now += 13 * 60_000
     check(deadline.expired && delayed.cancelled)
+    check(waiting.expiredStatus == 408)
+    check(refused.expiredStatus == 503)
     var opened = false
     for (scenario in listOf("expired", "policy", "cancel", "late", "network")) {
         val budget = ArchiveDeadline { now }
@@ -1361,11 +1549,44 @@ private fun hiddenInterruptionSurvivesCleanupAndRecreation() {
     val prefs = mutableMapOf<String, String?>()
 
     fun alerts() = ServiceAlerts({ prefs[it] }, { key, value -> prefs[key] = value })
-    for (reason in listOf("timeout", "network", "transfer_failed", "foreground_stop_failed")) {
-        alerts().remember(reason, true)
-        alerts().remember("late cleanup", false)
-        check(alerts().take() == reason)
-        check(alerts().take() == null)
+    check(alerts().language == null)
+    alerts().language = dialogLocale("ru")
+    alerts().remember(ServiceNotice.SAVE_FAILED, false)
+    alerts().language = dialogLocale("en-US")
+    check(alerts().takeAll() == listOf(ServiceNotice.SAVE_FAILED) && alerts().language == java.util.Locale.US)
+    val interruptions =
+        listOf(
+            ServiceNotice.SESSION_TIMEOUT,
+            ServiceNotice.NETWORK_STOP,
+            ServiceNotice.TRANSFER_FAILED,
+            ServiceNotice.FOREGROUND_STOP_FAILED,
+        )
+    val warnings = listOf(ServiceNotice.PARTIAL_ZIP, ServiceNotice.RESTORE_UNCERTAIN)
+
+    fun verifyDelivery(
+        reason: ServiceNotice?,
+        archive: List<ServiceNotice>,
+    ) {
+        for (position in 0..archive.size) {
+            val events = archive.toMutableList()
+            if (reason != null) events.add(position, reason)
+            for (event in events) {
+                repeat(2) { alerts().remember(event, event == reason) }
+            }
+            alerts().remember(ServiceNotice.SAVE_FAILED, false)
+            val expected =
+                listOfNotNull(reason) + warnings.filter { it in archive } +
+                    listOfNotNull(ServiceNotice.SAVE_FAILED.takeIf { reason == null })
+            check(alerts().takeAll() == expected)
+            check(alerts().takeAll().isEmpty())
+        }
+    }
+
+    // Recreate the service between every event, varying which event arrives last.
+    for (reason in interruptions + null) {
+        for (archive in listOf(emptyList(), warnings.take(1), warnings.takeLast(1), warnings, warnings.reversed())) {
+            verifyDelivery(reason, archive)
+        }
     }
     val lifecycle = LifecycleCoordinator()
     lifecycle.attach()
@@ -1429,6 +1650,124 @@ private fun pendingImportAcrossRecreation() {
         check(PendingImport.restore(magnet.key) == null && timers.isEmpty())
     } finally {
         directory.deleteRecursively()
+    }
+}
+
+private fun queuedArchiveDelivery() {
+    for (state in listOf("attached", "detached", "replaced")) {
+        val picker = ArchivePicker<Any>()
+        val original = Any()
+        picker.launch(original, true) {}
+        var attached: Any? = null
+        val delivered = mutableListOf<Pair<Any, Boolean>>()
+        val queued =
+            picker.delivery(
+                { attached === it },
+                { owner, usable -> delivered.add(owner to usable) },
+                { error("a live task owns export cleanup") },
+            )
+        // Android may deliver the result from super.onStart before attach.
+        check(picker.owner == null && picker.export == null)
+        attached =
+            when (state) {
+                "attached" -> original
+                "replaced" -> Any()
+                else -> null
+            }
+        queued.run()
+        check(delivered == listOf(original to (state == "attached")))
+    }
+    for (export in listOf(true, false)) {
+        val restored = ArchivePicker<Any>(export)
+        var discarded = 0
+        repeat(2) {
+            restored.delivery({ error("no owner") }, { _, _ -> error("no transfer") }, { discarded++ }).run()
+        }
+        check(discarded == if (export) 1 else 0)
+    }
+}
+
+private fun stalledDocumentWorkers() {
+    val workers = DocumentWorkers()
+    val pools =
+        listOf(
+            workers.imports,
+            workers.archives,
+            workers.cleanup,
+            workers.signals,
+            workers.descriptors,
+            workers.connections,
+        )
+    val gate = CountDownLatch(1)
+    val queued = CountDownLatch(pools.sumOf { it.maximumPoolSize })
+    val entered = CountDownLatch(3)
+    val unexpected = CountDownLatch(1)
+    try {
+        for (pool in pools) {
+            repeat(pool.maximumPoolSize) {
+                pool.execute {
+                    queued.countDown()
+                    gate.await()
+                }
+            }
+        }
+        check(queued.await(5, TimeUnit.SECONDS))
+        repeat(10) {
+            // A recreated service/activity sees the same saturated pools.
+            for (pool in listOf(workers.imports, workers.archives, workers.cleanup)) {
+                val failure = runCatching { pool.execute { unexpected.countDown() } }
+                check(failure.exceptionOrNull() is RejectedExecutionException)
+            }
+            for (pool in listOf(workers.signals, workers.descriptors, workers.connections)) {
+                pool.tryCancel { unexpected.countDown() }
+            }
+        }
+        check(unexpected.count == 1L)
+        gate.countDown()
+        // Synchronize worker exit without tying the test to an idle timeout.
+        for (pool in pools) {
+            pool.setKeepAliveTime(1, TimeUnit.MILLISECONDS)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (pool.poolSize != 0 && System.nanoTime() < deadline) Thread.yield()
+            check(pool.poolSize == 0)
+        }
+        for (pool in listOf(workers.imports, workers.archives, workers.cleanup)) {
+            pool.execute { entered.countDown() }
+        }
+        check(entered.await(5, TimeUnit.SECONDS))
+    } finally {
+        gate.countDown()
+        pools.forEach { it.shutdown() }
+        pools.forEach { check(it.awaitTermination(5, TimeUnit.SECONDS)) }
+    }
+}
+
+private fun orphanCleanupUsesCurrentVisibility() {
+    for (timeout in listOf(false, true)) {
+        for (recreated in listOf(false, true)) {
+            val prefs = mutableMapOf<String, String?>()
+
+            fun alerts() = ServiceAlerts({ prefs[it] }, { key, value -> prefs[key] = value })
+            val delivery = NoticeDelivery()
+            val shown = mutableListOf<ServiceNotice>()
+            lateinit var cleanup: Runnable
+            lateinit var deadline: Runnable
+            delivery.start()
+            discardExport({ cleanup = it }, { task, _ -> deadline = task }, { false }) {
+                delivery.report(alerts(), ServiceNotice.PARTIAL_ZIP, false) { shown.add(it) }
+            }
+            if (recreated) delivery.start()
+            delivery.stop()
+            if (timeout) deadline.run()
+            cleanup.run()
+            deadline.run()
+            check(shown.size == if (recreated) 1 else 0)
+            if (!recreated) delivery.start()
+            shown.addAll(alerts().takeAll())
+            check(shown == listOf(ServiceNotice.PARTIAL_ZIP))
+            check(alerts().takeAll().isEmpty())
+            delivery.stop()
+        }
     }
 }
 
@@ -1507,6 +1846,10 @@ private fun restoresRatesAfterNetworkBlock() {
     display.update(idle, allowed = true) { shown.add(it) }
     display.update(idle, allowed = true) { shown.add(it) }
     check(shown == listOf(downloading, null, idle))
+    for (language in listOf("ru", "ru", "en-US")) {
+        display.update(idle, allowed = true, locale = dialogLocale(language)) { shown.add(it) }
+    }
+    check(shown == listOf(downloading, null, idle, idle, idle))
 }
 
 private fun failedLaunchRevokesOnlyItsOwnGrant() {
@@ -1558,7 +1901,31 @@ private fun localizedTransfers() {
     )
 }
 
+private fun importReadTimeouts() {
+    val removed = mutableListOf<Any>()
+    val canceled = mutableListOf<Any>()
+    val reads = ImportRead<Any>({ removed.add(it) }, { canceled.add(it) })
+    val first = Any()
+    val second = Any()
+    val last = Any()
+    reads.start(first)
+    reads.start(second)
+    check(!reads.finish(first) && reads.pending)
+    check(removed == listOf(first) && canceled == listOf(first))
+    check(reads.finish(second) && !reads.pending)
+    reads.start(last)
+    reads.clear()
+    reads.clear()
+    check(!reads.finish(last))
+    check(removed == listOf(first, second, last))
+    check(canceled == listOf(first, last))
+}
+
 fun main() {
+    importReadTimeouts()
+    check(dialogLocale("ru")?.language == "ru")
+    check(dialogLocale("en-US")?.toLanguageTag() == "en-US")
+    check(dialogLocale("unsupported") == null)
     localizedTransfers()
     lanLifecycle()
     importSurvivesLockedWebViewPolls()
@@ -1572,18 +1939,28 @@ fun main() {
     recoveredPromotion(false)
     externalPlaybackAfterSlowPreload()
     pendingImportAcrossRecreation()
+    queuedArchiveDelivery()
+    repeat(2) { stalledDocumentWorkers() }
+    check(!documentWorkers.imports.isShutdown)
+    orphanCleanupUsesCurrentVisibility()
     recreatedArchivePicker()
     recreatedTorrentPicker()
     hiddenInterruptionSurvivesCleanupAndRecreation()
     checkedJournalPublication()
     policyBurstDuringArchivePreparation()
     detachedPasswordRecovery()
+    playerLaunchOwnership()
+    archiveDismissal()
+    archiveLifecycle()
+    archiveNetworkLoss()
     archiveConflictsAndTimeouts()
     archiveAdmission()
     attachmentPromptOwnership()
     promptAfterHome()
     foregroundPromptExpiry()
     foregroundPermissionAfterConfirmation()
+    partialRecoveryResumesAtConfirmedPosition(false)
+    partialRecoveryResumesAtConfirmedPosition(true)
     snapshotUnderPressure()
     stopDuringInitialPromotion()
     signOutBeforeDetach()
@@ -1591,6 +1968,8 @@ fun main() {
     libraryAdmissionAfterHome()
     promoteDuringPlayback()
     replayJournalAfterTimeout(true, deferDuringPut = true)
+    replayJournalAfterTimeout(true, deferDuringPut = true, eof = true)
+    replayJournalAfterTimeout(true, deferDuringPut = true, eof = true, replay = true)
     replayJournalAfterTimeout(false)
     replayJournalAfterTimeout(false, seekToStart = true)
     replayJournalAfterTimeout(false, seekToStart = true, eof = true)

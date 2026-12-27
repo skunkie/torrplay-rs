@@ -9,6 +9,8 @@ import { plural } from "./plural";
  * type is the shape every other language's messages must have. */
 export const en = {
   common: {
+    invalidForm: "Check the values you entered.",
+    invalidField: (label: string) => "Check the value of “" + label + "”.",
     nameRequired: "Enter a name.",
     play: "Play",
     rate: (size: string) => `${size}/s`,
@@ -609,7 +611,13 @@ export const en = {
       "No address for other devices was found, so this link works on this computer only.",
     thisComputerHint: "To reach it from a TV or phone, start TorrPlay without --listen 127.0.0.1.",
   },
+  torrentFailure: "The torrent failed.",
+  storageFailure: "Could not change how the torrent is stored.",
   backup: {
+    invalidProfiles: "The backup must contain one Devices profile and 1 to 32 personal profiles.",
+    invalidProfile: "Check the profile data.",
+    invalidTorrent: "Check the torrent records and torrent files.",
+    invalidSettings: "Check the settings in the backup.",
     saved: "Backup saved.",
     serverCapacity: "The library exceeds the Android server’s backup capacity.",
     capacity: "The library exceeds this device’s backup capacity.",
@@ -635,7 +643,7 @@ export const en = {
       filename: "A file path in the ZIP archive exceeds 256 bytes.",
       record: "A record in backup.json is too large.",
       complexity: "The structure of backup.json is too complex for Android.",
-      profiles: "The backup exceeds the limit of 33 profiles including the default profile.",
+      profiles: "The backup exceeds the limit of 33 profiles including the Devices profile.",
       memory: "Android has too little free memory. Close other apps and try again.",
       inspection16:
         "Checking the torrents requires more than 16\u00A0MiB of memory. Close other apps or free up storage and try again.",
@@ -657,6 +665,11 @@ export const en = {
     download: "Download",
     downloading: "Preparing…",
     restoreTitle: "Restore from a backup",
+    backgroundInterrupted: "Transfer interrupted. Try again and keep TorrPlay open.",
+    interrupted: "Transfer interrupted. Check your network connection and try again.",
+    timedOut: "The transfer timed out. Try again.",
+    demoChecked: "File checked. Your data is unchanged.",
+    demoRestore: "This demo checks the ZIP signature without replacing your data.",
     androidRestore:
       "Restoring interrupts playback on the server and disables DLNA on Android. The archive contains no downloaded media.",
     restoreBody: "Replaces today’s library, profiles, and settings with the file’s. Asks first.",
@@ -689,10 +702,15 @@ export const en = {
   /** Messages for the problem types the client shows its own text for, by
    * the type's name; any other type shows the server's detail. */
   problems: {
+    "too-many-access-tokens": "The access token limit has been reached. Revoke a token first.",
+    "unsupported-torrent": "TorrPlay does not support this torrent.",
+    "insufficient-storage": "Not enough free space on disk.",
     "library-label-limit-exceeded":
       "The library’s category and genre lists exceed the combined 1 MiB limit. Shorten a name or reuse an existing one.",
+    "validation-failed": "Check the values you entered.",
+    "duplicate-torrent": "This torrent has already been added.",
     "duplicate-profile": "Another profile has this name.",
-    "too-many-profiles": "TorrPlay keeps at most 32 profiles. Delete one first.",
+    "too-many-profiles": "TorrPlay keeps at most 32 personal profiles. Delete one first.",
     "too-many-temporary-torrents":
       "There’s no room for another temporary torrent. Remove a temporary torrent or add this one to the library.",
     "content-too-large": "The request is too large.",

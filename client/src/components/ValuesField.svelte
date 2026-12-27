@@ -10,14 +10,13 @@ SPDX-License-Identifier: MIT
     label: string;
     /** The list being edited, in order. */
     values: string[];
+    typed: string;
   }
 
-  let { label, values = $bindable() }: Props = $props();
-
-  let typed = $state("");
+  let { label, values = $bindable(), typed = $bindable() }: Props = $props();
 
   /** Moves what was typed into the list, once. */
-  function commit(): void {
+  export function commit(): void {
     const value = typed.trim();
     typed = "";
     if (value && !values.includes(value)) values = [...values, value];

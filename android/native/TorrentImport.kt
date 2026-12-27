@@ -234,3 +234,30 @@ internal class TorrentImport private constructor(
         }
     }
 }
+
+// The active read also owns its main-thread timeout token.
+internal class ImportRead<T : Any>(
+    private val removeTimeout: (Any) -> Unit,
+    private val cancel: (T) -> Unit,
+) {
+    private var active: T? = null
+    val pending get() = active != null
+
+    fun start(task: T) {
+        clear()
+        active = task
+    }
+
+    fun finish(task: T): Boolean {
+        if (active !== task) return false
+        active = null
+        removeTimeout(task)
+        return true
+    }
+
+    fun clear() {
+        val task = active ?: return
+        finish(task)
+        cancel(task)
+    }
+}

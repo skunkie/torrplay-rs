@@ -8,6 +8,7 @@ import { expect, it, vi } from "vitest";
 import { ApiError } from "../lib/api/http";
 import type { AccessToken, Backend, Password } from "../lib/backend";
 import { backendContext } from "../lib/context";
+import { i18n } from "../lib/i18n/index.svelte";
 import { chooseOption, fakeBackend, system } from "../testing";
 import StremioPage from "./StremioPage.svelte";
 
@@ -240,4 +241,19 @@ it("offers to try again when the page cannot be read", async () => {
   await fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
 
   expect((await field()).value).toContain(LAN);
+});
+
+it("retranslates the load error without retrying the request", async () => {
+  const getPassword = vi.fn(async () => {
+    throw new ApiError(503, undefined);
+  });
+  show(fakeBackend({ getPassword }));
+  await screen.findByText("The request failed with status 503.");
+  try {
+    i18n.locale = "ru";
+    await screen.findByText("Запрос не выполнен, код ответа 503.");
+    expect(getPassword).toHaveBeenCalledOnce();
+  } finally {
+    i18n.locale = "en-US";
+  }
 });

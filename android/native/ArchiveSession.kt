@@ -18,13 +18,18 @@ internal fun archiveConflict(foreground: Boolean): JSONObject =
     }
 
 internal fun archiveResult(
-    status: Int,
+    outcome: Int,
     submitted: Boolean,
     capacity: String?,
-): JSONObject =
-    JSONObject().put("status", status).put("capacity", capacity).apply {
+    stop: ArchiveStop? = null,
+): JSONObject {
+    val failure = stop?.takeIf { it != ArchiveStop.CANCELED && outcome in listOf(499, 502, 503) }
+    val status = if (failure != null) 503 else outcome
+    return JSONObject().put("status", status).put("capacity", capacity).apply {
+        failure?.interruption?.let { put("interruption", it) }
         if (submitted && (status >= 500 || status in listOf(499, 413, 408))) put("uncertain", true)
     }
+}
 
 // Only the operation kind survives recreation. A restore URI belongs to the
 // user and must never enter cleanup, even if the transfer was canceled.
@@ -45,6 +50,24 @@ internal class ArchivePicker<T>(
         open()
         owner = task
         export = creating
+    }
+
+    // Capture ownership on receipt, then check the live attachment when
+    // onStart has finished. A replacement service never inherits the result.
+    fun delivery(
+        current: (T) -> Boolean,
+        selected: (T, Boolean) -> Unit,
+        discard: () -> Unit,
+    ): Runnable {
+        val task = detach()
+        val created = consume()
+        return Runnable {
+            if (task != null) {
+                selected(task, current(task))
+            } else if (created) {
+                discard()
+            }
+        }
     }
 
     fun detach(): T? = owner.also { owner = null }
@@ -103,11 +126,32 @@ internal class ArchiveDeadline(
     private val end = now() + 14 * 60 * 1000L
     val remaining get() = (end - now()).coerceAtLeast(0L)
     val expired get() = remaining == 0L
+
+    fun dismissal(reason: ArchiveStop) = archiveResult(if (expired) 408 else 499, false, null, reason)
 }
 
 internal class Capacity(
     val reason: String,
 ) : Exception()
+
+internal enum class ArchiveStop(
+    val interruption: String?,
+) {
+    CANCELED(null),
+    BACKEND(null),
+    NETWORK("network"),
+    BACKGROUND("background"),
+}
+
+internal fun pickerFailure(
+    canceled: Boolean,
+    scheme: String?,
+): Int? =
+    when {
+        canceled -> 499
+        scheme != "content" -> 502
+        else -> null
+    }
 
 // Order sign-out and request admission before opening a restore connection.
 // Never hold this lock during provider or loopback I/O.
@@ -121,12 +165,12 @@ internal class ArchiveSession(
 
     // The HTTP reply can precede both disconnect and delivery on main.
     // Once committed, even a queued timeout must report success.
-    @Volatile private var committed = false
+    @Volatile private var confirmedStatus: Int? = null
     val timeoutStatus get() =
-        when {
-            committed -> 204
+        confirmedStatus ?: when {
             exportPending -> 424
-            else -> 499
+            stopped -> 499
+            else -> 408
         }
     val expiredStatus get() = if (deadline?.expired == true) timeoutStatus else null
 
@@ -141,18 +185,32 @@ internal class ArchiveSession(
         val canceled = cancelled
         if ((code != 200 || canceled) && !delete()) return 424
         exportPending = false
-        return if (canceled) 499 else code
+        if (!canceled && code == 200) confirmedStatus = code
+        return if (canceled) timeoutStatus else code
     }
 
-    @Volatile private var stopped = false
+    @Volatile private var stop: ArchiveStop? = null
+
+    private val stopped get() = stop != null
     val cancelled get() = stopped || deadline?.expired == true
+
+    fun result(
+        outcome: Int,
+        capacity: String?,
+    ): JSONObject {
+        val code = if (outcome == 499) expiredStatus ?: outcome else outcome
+        return archiveResult(code, submitted, capacity, stop.takeIf { confirmedStatus == null })
+    }
 
     @Volatile var submitted = false
         private set
 
-    @Synchronized fun cancel(credential: String? = null): Boolean {
+    @Synchronized fun cancel(
+        credential: String? = null,
+        reason: ArchiveStop = ArchiveStop.CANCELED,
+    ): Boolean {
         if (stopped || (credential != null && (credential.isEmpty() || authorization != credential))) return false
-        stopped = true
+        stop = reason
         return true
     }
 
@@ -164,14 +222,23 @@ internal class ArchiveSession(
     // Only an actual server reply proves the upload was rejected. An
     // ENOSPC from the provider after dispatch cannot establish rollback.
     fun response(status: Int) {
-        if (status == 204) committed = true
-        if (status == 408 || status == 413 || status == 507) submitted = false
+        if (status == 204 || status in 400..499 || status == 503 || status == 507) {
+            if (status != 204) submitted = false
+            confirmedStatus = status
+        }
     }
 
     @Synchronized private fun refuse(reason: String): Nothing {
         // A cancellation racing a provider error still needs drain/restart.
         if (!cancelled) submitted = false
         throw Capacity(reason)
+    }
+
+    // The worker can observe a changed network before the service callback.
+    fun requireNetwork(allowed: () -> Boolean) {
+        check(!cancelled)
+        if (!allowed()) cancel(reason = ArchiveStop.NETWORK)
+        check(!cancelled)
     }
 
     fun upload(
@@ -184,7 +251,7 @@ internal class ArchiveSession(
     ) {
         fun submit(): OutputStream {
             prepare()
-            check(allowed())
+            requireNetwork(allowed)
             beginRequest()
             return open()
         }
@@ -192,9 +259,9 @@ internal class ArchiveSession(
         var count = 0L
         var output: OutputStream? = null
         while (true) {
-            check(!cancelled && allowed())
+            requireNetwork(allowed)
             val size = input.read(buffer)
-            check(!cancelled && allowed())
+            requireNetwork(allowed)
             if (size < 0) break
             count += size
             if (count > maxZipBytes) refuse("pickerZip:$maxZipBytes:$count")
@@ -202,12 +269,12 @@ internal class ArchiveSession(
             output.write(buffer, 0, size)
             progress(count)
         }
-        check(!cancelled && allowed())
+        requireNetwork(allowed)
         val stream = output ?: submit()
         // The server waits for the complete chunked body before validation.
         // On local rejection disconnect without closing the output stream.
         // From this point a failed close or a lost reply is ambiguous.
-        check(!cancelled && allowed())
+        requireNetwork(allowed)
         stream.close()
     }
 }

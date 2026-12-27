@@ -25,7 +25,7 @@ SPDX-License-Identifier: MIT
   import { useBackend } from "../lib/context";
   import { playbackSubtitle, torrentTitle } from "../lib/describe";
   import { episodeNeighbors, playables } from "../lib/episodes";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { deferredFailure, failureMessage, t } from "../lib/i18n/index.svelte";
   import {
     finishAndroidHandoff,
     goBack,
@@ -94,11 +94,11 @@ SPDX-License-Identifier: MIT
   /** Read once rather than the renewed one: a new token in the content's URL would
    * load the file playing again. */
   let grant = $state.raw<PlaybackGrant | undefined | null>(null);
-  let error = $state<string>();
+  let error = $state<() => string>();
   let missingTorrent = $state(false);
   let adding = $state(false);
   let added = $state(false);
-  let libraryError = $state<string>();
+  let libraryError = $state<() => string>();
   /** Whether the file is viewed, which every save keeps. */
   let viewed = false;
   let replaying = false;
@@ -296,7 +296,7 @@ SPDX-License-Identifier: MIT
           await recheckPasswordRemoval(backend);
         } catch (failure) {
           if (externalAttempted) externalFailed = true;
-          else error = failureMessage(failure);
+          else error = deferredFailure(failure);
           return;
         }
         if (!mobileSession.current(epoch) || watchVisit !== location.visit) return;
@@ -501,12 +501,12 @@ SPDX-License-Identifier: MIT
         resume?.progress ??
         stored.find((entry) => entry.file_id === fileId);
       viewed = progress?.viewed ?? false;
-      if (!hasFile) error = t().player.fileNotFound;
+      if (!hasFile) error = () => t().player.fileNotFound;
       else if (startingBuiltIn) playbackRequested = true;
       else if (external && playbackRequested && !externalAttempted) void openAndroidPlayer();
       return hasFile;
     } catch (failure) {
-      if (currentLoad()) error = failureMessage(failure);
+      if (currentLoad()) error = deferredFailure(failure);
       return false;
     }
   }
@@ -517,7 +517,7 @@ SPDX-License-Identifier: MIT
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 404) {
         missingTorrent = true;
-        error = t().title.notFound;
+        error = () => t().title.notFound;
       }
     }
   }
@@ -566,7 +566,7 @@ SPDX-License-Identifier: MIT
       await backend.keepTorrent(torrentId, "memory");
       added = true;
     } catch (failure) {
-      libraryError = failureMessage(failure);
+      libraryError = deferredFailure(failure);
     } finally {
       adding = false;
     }
@@ -639,7 +639,7 @@ SPDX-License-Identifier: MIT
           held = true;
           usingFallback = false;
           externalFailed = true;
-        } else error = failureMessage(failure);
+        } else error = deferredFailure(failure);
       },
     );
     return () => {
@@ -678,7 +678,7 @@ SPDX-License-Identifier: MIT
         };
       } catch (failure) {
         if (failure instanceof ApiError && failure.status === 404) void confirmRemoval();
-        error =
+        error = () =>
           failure instanceof ApiError && failure.type === "not-found"
             ? t().title.notFound
             : failureMessage(failure);
@@ -847,7 +847,7 @@ SPDX-License-Identifier: MIT
     ? preload
     : undefined}
   onskippreload={() => preload?.skip()}
-  {error}
+  error={error?.()}
   library={error || torrent?.retention !== "temporary"
     ? undefined
     : added
@@ -855,7 +855,7 @@ SPDX-License-Identifier: MIT
       : adding
         ? "adding"
         : "offered"}
-  {libraryError}
+  libraryError={libraryError?.()}
   onaddtolibrary={addToLibrary}
   onreplay={() => {
     replaying = true;

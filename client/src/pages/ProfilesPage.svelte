@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT
   import { Actions } from "../lib/action.svelte";
   import type { Profile } from "../lib/backend";
   import { useBackend } from "../lib/context";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { deferredFailure, t } from "../lib/i18n/index.svelte";
   import { IMAGE_MAX_BYTES } from "../lib/limits";
   import { loadProfiles } from "../lib/profile.svelte";
   import ProfilesView from "./ProfilesView.svelte";
@@ -15,21 +15,21 @@ SPDX-License-Identifier: MIT
   const backend = useBackend();
 
   let all = $state.raw<Profile[]>();
-  let loadError = $state<string>();
+  let loadError = $state<() => string>();
   /** A failure's place is the profile it is about, if any. It shows what a change
    * did here and everywhere else that shows profiles. */
   const actions = new Actions<string | undefined>(() =>
     Promise.all([load(), loadProfiles(backend)]),
   );
   /** Why an image was not sent, shown like a failure. */
-  let refused = $state<{ place: string; message: string }>();
+  let refused = $state<string>();
 
   async function load(): Promise<void> {
     loadError = undefined;
     try {
       all = await backend.listProfiles();
     } catch (error) {
-      loadError = failureMessage(error);
+      loadError = deferredFailure(error);
     }
   }
 
@@ -45,8 +45,8 @@ SPDX-License-Identifier: MIT
 
 <ProfilesView
   profiles={all}
-  {loadError}
-  failure={refused ?? actions.failure}
+  loadError={loadError?.()}
+  failure={refused ? { place: refused, message: t().profiles.avatarTooLarge } : actions.failure}
   busy={actions.busy}
   onretry={load}
   onadd={(name) => act(undefined, () => backend.createProfile(name))}
@@ -54,7 +54,7 @@ SPDX-License-Identifier: MIT
   ondelete={(profile) => act(profile.id, () => backend.deleteProfile(profile.id))}
   onavatar={(profile, image) => {
     if (image.size > IMAGE_MAX_BYTES) {
-      refused = { place: profile.id, message: t().profiles.avatarTooLarge };
+      refused = profile.id;
       return;
     }
     void act(profile.id, () => backend.setAvatar(profile.id, image));

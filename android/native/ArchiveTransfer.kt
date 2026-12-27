@@ -4,6 +4,7 @@
 package org.torrplay.android
 
 import android.net.Uri
+import android.os.Handler
 import android.provider.DocumentsContract
 import android.system.ErrnoException
 import android.system.OsConstants
@@ -11,23 +12,36 @@ import org.json.JSONObject
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.util.concurrent.RejectedExecutionException
 
 internal class ArchiveTransfer(
-    private val service: BackendService,
+    val service: BackendService,
     val server: Endpoint,
     private val message: JSONObject,
     val deadline: ArchiveDeadline,
-    val reply: (JSONObject) -> Unit,
+    reply: (JSONObject) -> Unit,
 ) {
+    // A provider can outlive the deadline. Release the WebView on the last
+    // main-thread delivery, independently of worker completion.
+    private var receiver: ((JSONObject) -> Unit)? = reply
+
+    fun report(result: JSONObject) {
+        receiver?.invoke(result)
+    }
+
+    fun finish(result: JSONObject) {
+        val deliver = receiver
+        receiver = null
+        deliver?.invoke(result)
+    }
+
     var revision = 0L
     private val session = ArchiveSession(message.getJSONObject("headers").optString("authorization"), deadline)
-    val submitted get() = session.submitted
     val expiredStatus get() = session.expiredStatus
 
     fun selectedExport() = session.selectedExport()
 
-    var capacityReason: String? = null
-        private set
+    private var capacityReason: String? = null
     private val document = DocumentIO()
     val cancelled get() = session.cancelled || document.cancelled
     private var lastProgress = 0L
@@ -36,10 +50,15 @@ internal class ArchiveTransfer(
     val restore = message.optBoolean("restore")
     private val resolver = service.contentResolver
 
-    fun cancel(credential: String? = null) {
-        if (!session.cancel(credential)) return
+    fun result(outcome: Int) = session.result(outcome, capacityReason)
+
+    fun cancel(
+        credential: String? = null,
+        reason: ArchiveStop = ArchiveStop.CANCELED,
+    ) {
+        if (!session.cancel(credential, reason)) return
         document.cancel()
-        active?.let { link -> Thread { link.disconnect() }.start() }
+        active?.let { link -> documentWorkers.connections.tryCancel(link::disconnect) }
     }
 
     private fun copy(
@@ -49,7 +68,7 @@ internal class ArchiveTransfer(
         val buffer = ByteArray(ARCHIVE_CHUNK_BYTES)
         var count = 0L
         while (true) {
-            check(!cancelled && service.networkAllowed())
+            session.requireNetwork(service::networkAllowed)
             val size = input.read(buffer)
             if (size < 0) return count
             count += size
@@ -114,15 +133,36 @@ internal class ArchiveTransfer(
 
     fun deleteOutput(uri: Uri) = runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
 
+    fun submit(
+        uri: Uri,
+        main: Handler,
+        finish: (Int) -> Unit,
+    ) {
+        fun deliver(status: Int) {
+            main.post { finish(status) }
+        }
+        try {
+            documentWorkers.archives.execute { deliver(transfer(uri)) }
+        } catch (_: RejectedExecutionException) {
+            rejectedTransfer(
+                restore,
+                documentWorkers.cleanup,
+                { task, delay -> main.postDelayed(task, delay) },
+                { deleteOutput(uri) },
+                ::deliver,
+            )
+        }
+    }
+
     // Document providers can propagate arbitrary exceptions across Binder.
     // Always finish the request and attempt to remove an incomplete export.
     @Suppress("TooGenericExceptionCaught")
-    fun transfer(uri: Uri): Int {
+    private fun transfer(uri: Uri): Int {
         val code =
             try {
                 val link = server.connection("/api/v1/backup", if (restore) "PUT" else "GET", 120000)
                 active = link
-                check(!cancelled && service.networkAllowed())
+                session.requireNetwork(service::networkAllowed)
                 stream(uri, link)
             } catch (error: Capacity) {
                 capacityReason = error.reason

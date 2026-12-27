@@ -135,6 +135,10 @@ English message.
 | Episodes (button) | Серии | Opens a series' title page |
 | Details (button) | Подробнее | Opens the title page of anything else |
 | Audio (button) | Звук | The player's menu button; the menu's items are audio tracks |
+| Opens in 8 seconds | Откроется через 8 секунд | Next episode requires a separate tap to play |
+| The transfer timed out | Время ожидания истекло | Backup transfer deadline |
+| Transfer interrupted | Передача прервана | A network interruption stopped a local backup transfer. |
+| ZIP signature | Начало ZIP-архива | In demo copy, describe the bytes checked without implying a full validation. |
 | Play now / Stay here | Смотреть сейчас / Остаться | The end of an episode; `Начнётся через 8 секунд` counts down |
 | Search | Поиск | `Найти` for the action |
 | Player | Плеер | Inanimate: `выберите плеер` |

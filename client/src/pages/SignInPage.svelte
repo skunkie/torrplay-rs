@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
   import { android } from "../lib/android";
   import { useBackend } from "../lib/context";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { deferredFailure, t } from "../lib/i18n/index.svelte";
   import { leaveSignIn } from "../lib/navigation.svelte";
   import { resetProfiles } from "../lib/profile.svelte";
   import { beginSignIn, session } from "../lib/session.svelte";
@@ -23,7 +23,7 @@ SPDX-License-Identifier: MIT
   let attempt: ReturnType<typeof beginSignIn> | undefined;
   onDestroy(() => attempt?.cancel());
   let busy = $state(false);
-  let error = $state<string>();
+  let error = $state<() => string>();
 
   async function submit(password: string): Promise<void> {
     if (session.token || busy) return;
@@ -45,11 +45,11 @@ SPDX-License-Identifier: MIT
       resetProfiles();
       leaveSignIn();
     } catch (failure) {
-      error = failureMessage(failure);
+      error = deferredFailure(failure);
     } finally {
       busy = false;
     }
   }
 </script>
 
-<SignInView {busy} {error} onsubmit={submit} />
+<SignInView {busy} error={error?.()} onsubmit={submit} />

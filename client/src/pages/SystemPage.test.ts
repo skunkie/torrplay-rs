@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../lib/api/http";
 import type { Backend, LogQuery, LogRecord, LogRecordPage } from "../lib/backend";
 import { backendContext } from "../lib/context";
+import { i18n } from "../lib/i18n/index.svelte";
 import {
   cacheStatistics,
   chooseOption,
@@ -270,13 +271,10 @@ it("saves the log level at once, against the settings as they are then", async (
 });
 
 it("shows the stored level again when saving fails", async () => {
-  show(
-    fakeBackend({
-      updateSettings: vi.fn(async () => {
-        throw new ApiError(500, undefined);
-      }),
-    }),
-  );
+  const updateSettings = vi.fn(async () => {
+    throw new ApiError(500, undefined);
+  });
+  show(fakeBackend({ updateSettings }));
   const select = await screen.findByRole<HTMLButtonElement>("combobox", { name: "Log level" });
   await waitFor(() => {
     expect(select.disabled).toBe(false);
@@ -286,6 +284,13 @@ it("shows the stored level again when saving fails", async () => {
 
   await screen.findByRole("alert");
   await waitFor(() => expect(select).toHaveTextContent(/^info$/));
+  try {
+    i18n.locale = "ru";
+    await screen.findByText("Запрос не выполнен, код ответа 500.");
+    expect(updateSettings).toHaveBeenCalledOnce();
+  } finally {
+    i18n.locale = "en-US";
+  }
 });
 
 it.each([

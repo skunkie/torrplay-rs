@@ -44,7 +44,7 @@ export function fakeBackend(members: Partial<Backend> = {}): Backend {
     deleteTorrent: vi.fn(async () => {}),
     getTorrentStatistics: vi.fn(async () => statistics(0.34)),
     getConfiguration: vi.fn(async () => ({ data: configuration(), etag: '"c"' })),
-    updateConfiguration: vi.fn(async () => {}),
+    updateConfiguration: vi.fn(async () => ({ data: configuration(), etag: '"updated"' })),
     setPoster: vi.fn(async () => {}),
     deletePoster: vi.fn(async () => {}),
     previewTorrent: vi.fn(),

@@ -7,9 +7,10 @@ SPDX-License-Identifier: MIT
   import InlineError from "../components/InlineError.svelte";
   import { android } from "../lib/android";
   import { ApiError } from "../lib/api/http";
-  import { type Backend, memberErrors, type Settings, type System } from "../lib/backend";
+  import { type Backend, type Settings, type System } from "../lib/backend";
   import { useBackend } from "../lib/context";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { FormErrors } from "../lib/form-errors.svelte";
+  import { deferredFailure, failureMessage, t } from "../lib/i18n/index.svelte";
   import { guardNavigation } from "../lib/navigation.svelte";
   import { pagePath } from "../lib/routes";
   import { androidServer } from "../lib/server-platform";
@@ -37,10 +38,10 @@ SPDX-License-Identifier: MIT
   let settings = $state.raw<Settings>();
   let etag: string | undefined;
   let draft = $state<SettingsDraft>({});
+  let loadError = $state<() => string>();
+  const errors = new FormErrors(() => t().settings.fields);
   let lanDirty = $state(false);
-  let loadError = $state<string>();
-  let saveError = $state<string>();
-  let fieldErrors = $state<Partial<Record<SettingKey, string>>>({});
+  let requiresLan = $state(false);
   let stale = $state(false);
   let saved = $state(false);
   let busy = $state(false);
@@ -64,7 +65,7 @@ SPDX-License-Identifier: MIT
       const read = await backend.getSettings({ bypassCache });
       applyRead(read, refreshBase);
     } catch (failure) {
-      loadError =
+      loadError = () =>
         failure instanceof ApiError && failure.status >= 400
           ? failureMessage(failure)
           : t().settings.loadFailed;
@@ -93,6 +94,7 @@ SPDX-License-Identifier: MIT
     }
     draft = fresh;
     settings = read.data;
+    if (read.data.dlna_enabled) requiresLan = false;
     etag = read.etag;
     refreshBase = undefined;
   }
@@ -131,7 +133,7 @@ SPDX-License-Identifier: MIT
 
   const STATUS_POLL_MS = 5000;
   const STATUS_TIMEOUT_MS = 10000;
-  let retryError = $state<string>();
+  let retryError = $state<() => string>();
   let observed = $state.raw<System["dlna"]>();
   let refresh = $state(0);
   $effect(() => {
@@ -190,8 +192,8 @@ SPDX-License-Identifier: MIT
     saved = false;
     retryError = undefined;
     stale = false;
-    saveError = undefined;
-    fieldErrors = {};
+    errors.clear();
+    requiresLan = false;
     const submitted = $state.snapshot(draft);
     const patch = retry ? { dlna_enabled: true } : patchOf(settings, submitted);
     try {
@@ -212,16 +214,17 @@ SPDX-License-Identifier: MIT
         failure.status === 409 &&
         failure.type === "lifecycle-conflict"
       ) {
-        if (retry) retryError = t().settings.discovery.requiresLan;
-        else saveError = t().settings.discovery.requiresLan;
+        if (retry) retryError = () => t().settings.discovery.requiresLan;
+        else requiresLan = draft.dlna_enabled === submitted.dlna_enabled;
       } else if (retry) {
-        retryError = failureMessage(failure);
+        retryError = deferredFailure(failure);
       } else {
-        const { members, other } =
-          failure instanceof ApiError ? memberErrors(failure) : { members: {}, other: undefined };
-        fieldErrors = members;
-        if (other) saveError = other;
-        else if (Object.keys(members).length === 0) saveError = failureMessage(failure);
+        // The form stays editable during the request. Only the submitted
+        // values were rejected, not any corrections made since then.
+        const edited = (Object.keys(submitted) as SettingKey[]).filter(
+          (key) => draft[key] !== submitted[key],
+        );
+        errors.report(failure, edited);
       }
     } finally {
       refresh++;
@@ -239,9 +242,9 @@ SPDX-License-Identifier: MIT
   trackersOverridden={settings?.overrides.additional_trackers === true}
   {changes}
   {problems}
-  {fieldErrors}
-  {loadError}
-  {saveError}
+  fieldErrors={errors.fields}
+  loadError={loadError?.()}
+  saveError={requiresLan ? t().settings.discovery.requiresLan : errors.general}
   {stale}
   {saved}
   busy={busy || refreshing}
@@ -249,15 +252,15 @@ SPDX-License-Identifier: MIT
   onchange={(key, value) => {
     saved = false;
     draft[key] = value;
-    const { [key]: _forgotten, ...others } = fieldErrors;
-    fieldErrors = others;
+    errors.clear(key);
+    if (key === "dlna_enabled") requiresLan = false;
   }}
   onsave={() => save()}
   ondiscard={() => {
     if (refreshBase) draft = { ...refreshBase };
     else if (settings) draft = draftOf(settings);
-    fieldErrors = {};
-    saveError = undefined;
+    errors.clear();
+    requiresLan = false;
     stale = false;
   }}
 >
@@ -280,7 +283,7 @@ SPDX-License-Identifier: MIT
     </p>
     {#if observed?.status === "failed"}
       {#if android || androidServer}
-        {#if retryError}<InlineError message={retryError} />{/if}
+        {#if retryError}<InlineError message={retryError()} />{/if}
         <button
           type="button"
           class="btn self-start"

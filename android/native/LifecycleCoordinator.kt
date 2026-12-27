@@ -291,8 +291,7 @@ internal class LifecycleCoordinator {
 
     enum class Admission { RUN, WAIT, REJECT }
 
-    // A grant queued here
-    // could register its owner after the matching close has already run.
+    // A queued grant could register its owner after the matching close.
     fun libraryAdmission(
         action: String,
         release: Boolean,
@@ -514,28 +513,81 @@ internal class ActivityPrompt {
     }
 }
 
+// Persist identities so delivery can use the current app language.
+internal enum class ServiceNotice {
+    NETWORK_STOP,
+    TRANSFER_FAILED,
+    FOREGROUND_STOP_FAILED,
+    SESSION_TIMEOUT,
+    LAN_FAILED,
+    PARTIAL_ZIP,
+    TRANSFER_BACKGROUND,
+    TRANSFER_INTERRUPTED,
+    RESTORED,
+    RESTORE_UNCERTAIN,
+    SAVE_FAILED,
+}
+
+// Main-thread only. A document provider can finish after the activity
+// that launched it has been replaced. Never retain that activity.
+internal class NoticeDelivery {
+    private var started = 0
+
+    fun start() {
+        started++
+    }
+
+    fun stop() {
+        started--
+    }
+
+    fun report(
+        alerts: ServiceAlerts,
+        notice: ServiceNotice,
+        urgent: Boolean,
+        show: (ServiceNotice) -> Unit,
+    ) {
+        if (started > 0) show(notice) else alerts.remember(notice, urgent)
+    }
+}
+
 // Main-thread only. A late cleanup error must not replace the reason
 // foreground work stopped, even across Service recreation.
 internal class ServiceAlerts(
     private val read: (String) -> String?,
     private val write: (String, String?) -> Unit,
 ) {
+    var language: java.util.Locale?
+        get() = read("language")?.let(::dialogLocale)
+        set(value) = write("language", value?.toLanguageTag())
+
     fun remember(
-        message: String,
+        message: ServiceNotice,
         interruption: Boolean,
     ) {
-        if (interruption) {
-            write("interruption", message)
-        } else {
-            write("pending", message)
-        }
+        // Coalesce repeats, but preserve each independent data-loss warning.
+        val slot =
+            when (message) {
+                ServiceNotice.PARTIAL_ZIP, ServiceNotice.RESTORE_UNCERTAIN -> message.name
+                else -> if (interruption) "interruption" else "pending"
+            }
+        write(slot, message.name)
     }
 
-    fun take(): String? {
-        val message = read("interruption") ?: read("pending") ?: return null
-        write("interruption", null)
-        write("pending", null)
-        return message
+    fun takeAll(): List<ServiceNotice> {
+        fun take(key: String): ServiceNotice? {
+            val name = read(key) ?: return null
+            write(key, null)
+            return ServiceNotice.entries.firstOrNull { it.name == name }
+        }
+        val interruption = take("interruption")
+        val pending = take("pending")
+        return listOfNotNull(
+            interruption,
+            take(ServiceNotice.PARTIAL_ZIP.name),
+            take(ServiceNotice.RESTORE_UNCERTAIN.name),
+            pending.takeIf { interruption == null },
+        )
     }
 }
 
