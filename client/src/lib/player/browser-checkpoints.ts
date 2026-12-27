@@ -10,7 +10,12 @@ const MAX_OUTSTANDING = 64;
 const REMOVAL_CHECKS = 4;
 
 function removed(cause: unknown) {
-  return cause instanceof ApiError && cause.status === 404 && cause.type === "not-found";
+  return cause instanceof ApiError && cause.confirms(404, "not-found");
+}
+
+// Match the server's integer millisecond comparison at exactly 90%.
+function reachedEnd(sample: Sample) {
+  return Math.round(sample.position * 1000) * 10 >= Math.round(sample.duration * 1000) * 9;
 }
 
 interface Save extends Sample {
@@ -44,7 +49,7 @@ export class BrowserCheckpoints {
   // A live writer can be promoted even between saves, when it has
   // nothing in the journal. Closing it leaves pending receipts intact.
   #live = new Set<Entry>();
-  #reads = new Set<Set<Entry>>();
+  #reads = new Set<Map<Entry, Progress>>();
   #cleanup: Promise<void> | undefined;
 
   // A deleted profile or persisted registration cannot be reopened to retry
@@ -116,7 +121,7 @@ export class BrowserCheckpoints {
       if (!saved.revision) throw new Error("Missing checkpoint revision");
       return saved;
     } catch (error) {
-      if (error instanceof ApiError && error.type === "stale-progress-save") {
+      if (error instanceof ApiError && error.confirms(409, "stale-progress-save")) {
         this.#entries.delete(entry);
       } else if (error instanceof ApiError && error.status === 404) {
         // A missing temporary registration may return under another ID.
@@ -151,7 +156,7 @@ export class BrowserCheckpoints {
         const { sample, id } = entry.outstanding;
         const saved = await this.#submit(backend, entry, sample, id, true);
         if (!saved?.revision) return stop();
-        for (const read of this.#reads) read.add(entry);
+        for (const read of this.#reads) read.set(entry, saved);
         entry.revision = saved.revision;
         entry.viewed = saved.viewed;
         delete entry.outstanding;
@@ -179,13 +184,13 @@ export class BrowserCheckpoints {
         (snapshot.temporary && entry.temporary && hash && entry.hash === hash));
     // Track receipts only while a snapshot is in flight. A previous
     // episode finishing in the meantime cannot invalidate this file.
-    const receipts = new Set<Entry>();
+    const receipts = new Map<Entry, Progress>();
     this.#reads.add(receipts);
     let snapshot: Awaited<ReturnType<typeof getSnapshot>>;
     const held = () => [...this.#entries].find(matches);
-    const raced = () => [...receipts].some(matches);
-    const stopped = () => ({
-      progress: snapshot.progress,
+    const raced = () => [...receipts.keys()].some(matches);
+    const stopped = (progress = snapshot.progress) => ({
+      progress,
       suspended: true,
       save: () => undefined,
       close: () => undefined,
@@ -197,7 +202,7 @@ export class BrowserCheckpoints {
       if (
         !result.temporary &&
         hash &&
-        [...this.#entries, ...this.#live, ...receipts].some(
+        [...this.#entries, ...this.#live, ...receipts.keys()].some(
           (entry) => entry.temporary && entry.torrent === torrent && entry.hash === hash,
         )
       )
@@ -224,7 +229,10 @@ export class BrowserCheckpoints {
           pending.active = this.#drain(backend, pending, () => undefined);
           await pending.active;
         }
-        if (held()) return stopped();
+        // A prefix of the queue can commit while its final PUT is still
+        // uncertain. Resume at that receipt without authorizing more saves.
+        const uncertain = held();
+        if (uncertain) return stopped(receipts.get(uncertain));
         receipts.clear();
         snapshot = await read();
         if (held() || raced()) return stopped();
@@ -243,6 +251,7 @@ export class BrowserCheckpoints {
       queue: [],
     };
     let retired = false;
+    let ended = false;
     if (entry.temporary) this.#live.add(entry);
     const close = () => {
       this.#live.delete(entry);
@@ -257,26 +266,18 @@ export class BrowserCheckpoints {
       suspended: false,
       close,
       save: (sample, keepalive, replay = false) => {
-        if (retired) return;
+        if (retired || (ended && keepalive && sample.position === 0 && !replay)) return;
+        // An acknowledgement empties the queue but does not restart playback.
+        ended = sample.position === sample.duration;
         if (!entry.active) {
           if (held() || this.#entries.size >= MAX_OUTSTANDING) return stop();
           this.#entries.add(entry);
         }
-        // Coalesce periodic samples, preserving the first completion
-        // before a backward seek or replay resets the position.
+        // Keep the latest completion ahead of a backward seek. A later
+        // completion supersedes both the prior completion and any seek.
         const first = entry.queue[0];
-        // Match the server's integer millisecond comparison at exactly 90%.
-        const completed =
-          first && Math.round(first.position * 1000) * 10 >= Math.round(first.duration * 1000) * 9;
-        if (
-          completed &&
-          first.position === first.duration &&
-          sample.position === 0 &&
-          keepalive &&
-          !replay
-        )
-          return;
-        entry.queue[completed ? 1 : 0] = { ...sample, keepalive };
+        const preserve = first && reachedEnd(first) && !reachedEnd(sample);
+        entry.queue.splice(preserve ? 1 : 0, 2, { ...sample, keepalive });
         entry.active ??= this.#drain(backend, entry, stop);
       },
     };

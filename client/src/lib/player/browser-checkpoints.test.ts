@@ -36,11 +36,13 @@ it("retries the identical checkpoint before a final save and advances from the r
 it("retires the writer and drops queued samples after a restore", async () => {
   const app = fakeBackend({ progressSnapshot: snapshot });
   const retire = vi.fn();
-  const save = vi
-    .mocked(app.setProgress)
-    .mockRejectedValue(
-      new ApiError(409, { type: "/stale-progress-save", status: 409, title: "Stale" }),
-    );
+  const save = vi.mocked(app.setProgress).mockRejectedValue(
+    new ApiError(409, {
+      type: "tag:skunkie.github.io,2026:torrplay/problems/stale-progress-save",
+      status: 409,
+      title: "Stale",
+    }),
+  );
   const writer = await new BrowserCheckpoints().open(app, "p", "t", "f", "hash", retire);
   writer.save(sample, false);
   writer.save(sample, true);
@@ -109,7 +111,11 @@ it("discards a checkpoint on confirmed permanent removal", async () => {
   const app = fakeBackend({
     progressSnapshot: snapshot,
     getTorrent: async () => {
-      throw new ApiError(404, { type: "/not-found", status: 404, title: "Gone" });
+      throw new ApiError(404, {
+        type: "tag:skunkie.github.io,2026:torrplay/problems/not-found",
+        status: 404,
+        title: "Gone",
+      });
     },
   });
   const retire = vi.fn();
@@ -225,7 +231,11 @@ it("settles a save and a same-turn snapshot before reopening", async () => {
 
 it("checks permanent removal when a live temporary writer was promoted before saving", async () => {
   const journal = new BrowserCheckpoints();
-  const removed = new ApiError(404, { type: "/not-found", status: 404, title: "Gone" });
+  const removed = new ApiError(404, {
+    type: "tag:skunkie.github.io,2026:torrplay/problems/not-found",
+    status: 404,
+    title: "Gone",
+  });
   const app = fakeBackend({
     progressSnapshot: async () => ({ ...(await snapshot()), temporary: true }),
     getTorrent: vi.fn().mockRejectedValue(removed),
@@ -285,7 +295,11 @@ it.each(["profile", "torrent", "uncertain"])(
   "checks permanent removal at journal capacity (%s)",
   async (kind) => {
     const journal = new BrowserCheckpoints();
-    const missing = new ApiError(404, { type: "/not-found", status: 404, title: "Gone" });
+    const missing = new ApiError(404, {
+      type: "tag:skunkie.github.io,2026:torrplay/problems/not-found",
+      status: 404,
+      title: "Gone",
+    });
     const app = fakeBackend({
       progressSnapshot: async (_, id) => ({ ...(await snapshot()), temporary: id === "temporary" }),
       getProfile: vi.fn().mockRejectedValue(kind === "profile" ? missing : new TypeError()),
@@ -333,3 +347,108 @@ it.each([false, true])(
     );
   },
 );
+
+it.each([
+  [404, "https://proxy.example/not-found"],
+  [409, "https://proxy.example/stale-progress-save"],
+  [503, "tag:skunkie.github.io,2026:torrplay/problems/stale-progress-save"],
+] as const)("retains an uncertain checkpoint after %i %s", async (status, type) => {
+  const journal = new BrowserCheckpoints();
+  const failure = new ApiError(status, { type, status, title: "Unavailable" });
+  const app = fakeBackend({
+    progressSnapshot: snapshot,
+    getProfile: vi.fn().mockRejectedValue(failure),
+    getTorrent: vi.fn().mockRejectedValue(failure),
+  });
+  const retire = vi.fn();
+  const save = vi.mocked(app.setProgress).mockRejectedValue(failure);
+  const writer = await journal.open(app, "p", "t", "f", "hash", retire);
+  writer.save(sample, false);
+  writer.save({ ...sample, position: 60 }, true);
+  await vi.waitFor(() => expect(retire).toHaveBeenCalledOnce());
+  const first = save.mock.calls[0];
+  save
+    .mockClear()
+    .mockResolvedValue({ ...progress(file(torrent(1), "test.mp4"), "viewed"), revision: "next" });
+  await journal.open(app, "p", "t", "f", "hash", vi.fn());
+  expect(save.mock.calls[0]).toEqual(first);
+  expect(save.mock.calls[1]?.[3].position_seconds).toBe(60);
+});
+
+it.each([false, true])(
+  "handles a final zero while the first EOF write is outstanding (replay %s)",
+  async (replay) => {
+    const journal = new BrowserCheckpoints();
+    const app = fakeBackend({ progressSnapshot: snapshot });
+    const save = vi
+      .mocked(app.setProgress)
+      .mockResolvedValue({ ...progress(file(torrent(1), "test.mp4"), "viewed"), revision: "next" });
+    const writer = await journal.open(app, "p", "t", "f", "hash", vi.fn());
+    writer.save({ ...sample, position: 60 }, false);
+    writer.save({ ...sample, position: 0 }, true, replay);
+    await journal.open(app, "p", "t", "f", "hash", vi.fn());
+    expect(save.mock.calls.map((call) => call[3].position_seconds)).toEqual(
+      replay ? [60, 0] : [60],
+    );
+  },
+);
+
+it.each([false, true])(
+  "keeps EOF after a queued 90% checkpoint and a final zero (replay %s)",
+  async (replay) => {
+    const journal = new BrowserCheckpoints();
+    const app = fakeBackend({ progressSnapshot: snapshot });
+    const save = vi
+      .mocked(app.setProgress)
+      .mockResolvedValue({ ...progress(file(torrent(1), "test.mp4"), "viewed"), revision: "next" });
+    const writer = await journal.open(app, "p", "t", "f", "hash", vi.fn());
+    writer.save(sample, false);
+    writer.save({ ...sample, position: 54 }, false);
+    writer.save({ ...sample, position: 60 }, false);
+    writer.save({ ...sample, position: 0 }, true, replay);
+    await journal.open(app, "p", "t", "f", "hash", vi.fn());
+    expect(save.mock.calls.map((call) => call[3].position_seconds)).toEqual(
+      replay ? [1, 60, 0] : [1, 60],
+    );
+  },
+);
+
+it("resumes read-only at a confirmed prefix when the queued final PUT fails", async () => {
+  const journal = new BrowserCheckpoints();
+  const receipt = { ...progress(file(torrent(1), "test.mp4"), 0.4), revision: "next" };
+  let committed = false;
+  const app = fakeBackend({
+    progressSnapshot: vi.fn(async () => {
+      if (committed) throw new TypeError("Snapshot unavailable");
+      return snapshot();
+    }),
+  });
+  let finish: () => void = vi.fn();
+  const pending = new Promise<typeof receipt>((resolve) => {
+    finish = () => {
+      committed = true;
+      resolve(receipt);
+    };
+  });
+  vi.mocked(app.setProgress).mockReturnValueOnce(pending).mockRejectedValue(new TypeError());
+  const first = await journal.open(app, "p", "t", "f", "hash", vi.fn());
+  first.save(sample, false);
+  first.save({ ...sample, position: 3 }, true);
+  const opening = journal.open(app, "p", "t", "f", "hash", vi.fn());
+  await vi.waitFor(() => expect(app.progressSnapshot).toHaveBeenCalledTimes(2));
+  finish();
+  expect(await opening).toMatchObject({ suspended: true, progress: receipt });
+});
+
+it.each([false, true])("remembers EOF after its receipt until replay (%s)", async (replay) => {
+  const journal = new BrowserCheckpoints();
+  const app = fakeBackend({ progressSnapshot: snapshot });
+  const save = vi
+    .mocked(app.setProgress)
+    .mockResolvedValue({ ...progress(file(torrent(1), "test.mp4"), "viewed"), revision: "end" });
+  const writer = await journal.open(app, "p", "t", "f", "hash", vi.fn());
+  writer.save({ ...sample, position: 60 }, false);
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  writer.save({ ...sample, position: 0 }, true, replay);
+  expect(save).toHaveBeenCalledTimes(replay ? 2 : 1);
+});

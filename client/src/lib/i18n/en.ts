@@ -73,6 +73,7 @@ export const en = {
     launching: "Opening player…",
     stopInstalled: "Have you stopped playback in the installed player?",
     previousProgressFailed: "Progress for the previous video could not be saved.",
+    progressSuspended: "Progress saving suspended. Reopen the file to try again.",
     progressStopped: "Progress saving stopped. Reopen the file to resume from the saved position.",
     progressUnconfirmed: "Some playback progress could not be confirmed.",
   },
@@ -288,8 +289,8 @@ export const en = {
     preloading: "Preloading",
     preloadQueued: "Waiting for other preloads",
     stay: "Stay here",
-    nextIn: (seconds: number) =>
-      `Plays in ${seconds}\u00A0${plural("en-US", seconds, { one: "second", other: "seconds" })}`,
+    nextIn: (seconds: number, requiresPlay = false) =>
+      `${requiresPlay ? "Opens in" : "Plays in"} ${seconds}\u00A0${plural("en-US", seconds, { one: "second", other: "seconds" })}`,
   },
   audio: {
     track: "Audio track",

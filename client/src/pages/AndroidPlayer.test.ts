@@ -21,6 +21,7 @@ import {
   pickAndroidTorrent,
   releaseMedia,
   resumeAndroidForeground,
+  setAndroidLanguage,
   setAndroidPlayer,
 } from "../lib/android";
 import { ApiError } from "../lib/api/http";
@@ -39,6 +40,7 @@ const launch = vi.hoisted(() => vi.fn(async (): Promise<boolean | undefined> => 
 vi.mock("../lib/android", async (original) => ({
   ...(await original<typeof Android>()),
   android: true,
+  setAndroidLanguage: vi.fn(),
   pollInbox: vi.fn(),
   discardImport: vi.fn(),
   importAvailable: vi.fn(),
@@ -804,7 +806,7 @@ it("waits for Play when the next episode countdown ends after Android fallback",
       await screen.findByRole("button", { name: "Play in the built-in player" }),
     );
     await fireEvent.ended(await playingVideo());
-    await screen.findByText(/^Plays in 10/);
+    await screen.findByText(/^Opens in 10/);
     await vi.advanceTimersByTimeAsync(12000);
     expect(location.path).toBe(watchPath(show.id, next.id));
     const play = await screen.findByRole("button", { name: "Play" });
@@ -1273,9 +1275,9 @@ it("keeps a suspension notice when a profile recovers during a read-only watch",
   navigatePlayback(path);
   render(App, { backend: app });
   await playingVideo();
-  await screen.findByText(/Progress saving stopped/);
+  await screen.findByText(/Progress saving suspended/);
   await loadProfiles(app);
-  expect(screen.getByText(/Progress saving stopped/)).toBeInTheDocument();
+  expect(screen.getByText(/Progress saving suspended/)).toBeInTheDocument();
   expect(androidWatch).not.toHaveBeenCalled();
 });
 
@@ -1321,7 +1323,7 @@ it("plays the committed position without a writer when checkpoint recovery is bu
   const video = await playingVideo();
   await fireEvent(video, new Event("loadedmetadata"));
   expect(video.currentTime).toBe(40);
-  await screen.findByText(/Progress saving stopped/);
+  await screen.findByText(/Progress saving suspended/);
 });
 
 it("asks before preloading and offers built-in playback when foreground mode is declined", async () => {
@@ -1774,4 +1776,30 @@ it("protects external access drafts separately from ordinary settings", async ()
   await fireEvent.input(port, { target: { value: "8642" } });
   await fireEvent.click(playback);
   await waitFor(() => expect(location.path).toBe(settingsPath("playback")));
+});
+
+it("keeps native confirmation dialogs in the selected app language", async () => {
+  const previous = i18n.locale;
+  try {
+    i18n.locale = "en-US";
+    render(App, { backend: backend() });
+    await waitFor(() => expect(setAndroidLanguage).toHaveBeenLastCalledWith("en-US"));
+    i18n.locale = "ru";
+    await waitFor(() => expect(setAndroidLanguage).toHaveBeenLastCalledWith("ru"));
+  } finally {
+    i18n.locale = previous;
+  }
+});
+
+it("cancels the native snapshot when leaving a loading watch", async () => {
+  const pending = delayed<Awaited<ReturnType<typeof androidWatch>>>();
+  vi.mocked(androidWatch).mockReturnValueOnce(pending.promise);
+  navigatePlayback(path);
+  render(App, { backend: backend() });
+  await waitFor(() => expect(androidWatch).toHaveBeenCalledOnce());
+  const signal = vi.mocked(androidWatch).mock.calls[0]?.[4];
+  expect(signal?.aborted).toBe(false);
+  navigate("/");
+  await waitFor(() => expect(signal?.aborted).toBe(true));
+  pending.finish({ progress: undefined, save: undefined });
 });

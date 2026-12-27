@@ -75,6 +75,7 @@ export const ru: Messages = {
     launching: "Открываем плеер…",
     stopInstalled: "Вы остановили воспроизведение в установленном плеере?",
     previousProgressFailed: "Не удалось сохранить прогресс просмотра предыдущего видео.",
+    progressSuspended: "Прогресс просмотра пока не сохраняется. Попробуйте открыть файл заново.",
     progressStopped:
       "Прогресс просмотра больше не сохраняется. Откройте файл заново, чтобы продолжить просмотр с\u00A0последней сохранённой позиции.",
     progressUnconfirmed: "Не удалось подтвердить сохранение прогресса просмотра.",
@@ -292,8 +293,8 @@ export const ru: Messages = {
     preloading: "Предзагрузка",
     preloadQueued: "В\u00A0очереди на предзагрузку",
     stay: "Остаться",
-    nextIn: (seconds: number) =>
-      `Начнётся через ${seconds}\u00A0${plural("ru", seconds, { one: "секунду", few: "секунды", many: "секунд", other: "секунды" })}`,
+    nextIn: (seconds: number, requiresPlay = false) =>
+      `${requiresPlay ? "Откроется через" : "Начнётся через"} ${seconds}\u00A0${plural("ru", seconds, { one: "секунду", few: "секунды", many: "секунд", other: "секунды" })}`,
   },
   audio: {
     track: "Звуковая дорожка",

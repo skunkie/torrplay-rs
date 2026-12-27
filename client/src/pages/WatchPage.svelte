@@ -105,9 +105,27 @@ SPDX-License-Identifier: MIT
   let mobileSave: ReturnType<AndroidPlaybackSession["writer"]> | undefined;
   let writer = $state<number | null>(null);
   let suspended = $state(false);
+  let readOnly = $state(false);
+  let snapshotRequest: AbortController | undefined;
+
+  function cancelSnapshot() {
+    snapshotRequest?.abort();
+    snapshotRequest = undefined;
+  }
+
+  async function openSnapshot(profile: string) {
+    const request = new AbortController();
+    snapshotRequest = request;
+    try {
+      return await androidWatch(profile, torrentId, fileId, session.token, request.signal);
+    } finally {
+      if (snapshotRequest === request) snapshotRequest = undefined;
+    }
+  }
   let browserWriter: Awaited<ReturnType<BrowserCheckpoints["open"]>> | undefined;
   onDestroy(() => {
     loadGeneration++;
+    cancelSnapshot();
     browserWriter?.close();
   });
   let saver: ProgressSaver | undefined;
@@ -184,6 +202,7 @@ SPDX-License-Identifier: MIT
         // The bridge can detach before even the initial snapshot resolves.
         // Ignore its result and reload only the held page on return.
         loadGeneration++;
+        cancelSnapshot();
         if (!torrent) retryAndroidLoad = true;
         if (media && !held) {
           // A profile may have advanced on another device. Only an anonymous
@@ -411,6 +430,7 @@ SPDX-License-Identifier: MIT
     };
   });
   async function load(profile: string | undefined, startingBuiltIn = false): Promise<boolean> {
+    cancelSnapshot();
     const generation = ++loadGeneration;
     const currentLoad = () =>
       generation === loadGeneration && watchVisit === location.visit && profile === profileId;
@@ -459,9 +479,7 @@ SPDX-License-Identifier: MIT
             )
           : undefined;
       const mobile =
-        android && needsWriter && profile && hasFile
-          ? await androidWatch(profile, torrentId, fileId, session.token)
-          : undefined;
+        android && needsWriter && profile && hasFile ? await openSnapshot(profile) : undefined;
       const resume =
         desktop && profile && hasFile
           ? await resumeBuiltIn(profile, torrentId, fileId, watchVisit)
@@ -487,11 +505,11 @@ SPDX-License-Identifier: MIT
       }
       writer = resume?.writer ?? null;
       // Late profile recovery cannot safely adopt a revision mid-watch.
-      suspended =
-        (useBrowserCheckpoints && (!browser || browser.suspended)) ||
-        (android && needsWriter && (profiles.failed || (!!profile && !mobile?.save))) ||
-        resume?.writer === null ||
-        (playerChoice.supported && !profile);
+      readOnly =
+        (useBrowserCheckpoints &&
+          (profiles.failed || (!!profile && (!browser || browser.suspended)))) ||
+        (android && needsWriter && (profiles.failed || (!!profile && !mobile?.save)));
+      suspended = resume?.writer === null || (playerChoice.supported && !profile);
       torrent = read.data;
       files = listed;
       grant = current;
@@ -584,6 +602,7 @@ SPDX-License-Identifier: MIT
     untrack(() => {
       if (!torrent && (!android || !document.hidden)) void load(profile);
     });
+    return cancelSnapshot;
   });
 
   const startAt = $derived(resumePosition ?? (progress === null ? 0 : startPosition(progress)));
@@ -761,11 +780,15 @@ SPDX-License-Identifier: MIT
   const progressNotice = $derived(
     (!playerChoice.supported && !android && !useBrowserCheckpoints) || !file
       ? undefined
-      : suspended || playerChoice.suspendedWriter === writer || playerChoice.options?.saving_stopped
-        ? t().playerChoice.progressStopped
-        : playerChoice.unconfirmed || playerChoice.options?.unconfirmed
-          ? t().playerChoice.progressUnconfirmed
-          : undefined,
+      : readOnly
+        ? t().playerChoice.progressSuspended
+        : suspended ||
+            playerChoice.suspendedWriter === writer ||
+            playerChoice.options?.saving_stopped
+          ? t().playerChoice.progressStopped
+          : playerChoice.unconfirmed || playerChoice.options?.unconfirmed
+            ? t().playerChoice.progressUnconfirmed
+            : undefined,
   );
 </script>
 
@@ -879,6 +902,7 @@ SPDX-License-Identifier: MIT
   subtitlesFailed={subtitles?.failed ?? false}
   onsubtitles={(index) => subtitles?.select(subtitles.tracks[index]?.id ?? null)}
   onmedia={(element) => (media = element)}
+  nextRequiresPlay={preferExternal}
   onautonext={preferExternal
     ? (href) => replaceAndroidEpisode(href, "countdown")
     : navigatePlayback}

@@ -1017,6 +1017,22 @@ it.each(["home", "episode"])(
   },
 );
 
+it("does not report a failed LAN progress save before a viewer chooses a profile", async () => {
+  platform.androidServer = true;
+  try {
+    const fake = backend(show, [e1]);
+    fake.listProfiles = async () => [ana, profile(2, "Alex")];
+    fake.progressSnapshot = vi.fn();
+    navigate(watchPath(show.id, e1.id));
+    render(App, { backend: fake });
+    await video();
+    expect(fake.progressSnapshot).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Progress saving (stopped|suspended)/)).toBeNull();
+  } finally {
+    platform.androidServer = false;
+  }
+});
+
 it("warns the LAN browser when a restore invalidates the current watch", async () => {
   platform.androidServer = true;
   try {
@@ -1028,7 +1044,11 @@ it("warns the LAN browser when a restore invalidates the current watch", async (
       links: { self: "", progress: "" },
     });
     vi.mocked(fake.setProgress).mockRejectedValue(
-      new ApiError(409, { status: 409, type: "/stale-progress-save", title: "stale" }),
+      new ApiError(409, {
+        status: 409,
+        type: "tag:skunkie.github.io,2026:torrplay/problems/stale-progress-save",
+        title: "stale",
+      }),
     );
     navigate(watchPath(show.id, e1.id));
     render(App, { backend: fake });

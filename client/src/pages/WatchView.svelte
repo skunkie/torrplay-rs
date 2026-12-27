@@ -74,6 +74,7 @@ SPDX-License-Identifier: MIT
     onmedia: (media: HTMLMediaElement | undefined) => void;
     /** Moves to an adjacent episode in the built-in player. */
     onwatchepisode: (href: string) => void;
+    nextRequiresPlay?: boolean;
     onautonext?: (href: string) => void;
     onmediaerror?: () => void;
     /** Handles an explicit Play now action when the desktop owns playback. */
@@ -114,6 +115,7 @@ SPDX-License-Identifier: MIT
     onsubtitles,
     onmedia,
     onwatchepisode,
+    nextRequiresPlay = false,
     onautonext,
     onmediaerror,
     onplaynext,
@@ -634,7 +636,9 @@ SPDX-License-Identifier: MIT
             <p class="mono text-accent-text uppercase">{t().progress.nextEpisode}</p>
             <h2 id="after-episode" class="text-display-small font-bold">{next.label}</h2>
             {#if !staying}
-              <p role="status" class="text-text-muted">{t().player.nextIn(secondsLeft)}</p>
+              <p role="status" class="text-text-muted">
+                {t().player.nextIn(secondsLeft, nextRequiresPlay)}
+              </p>
               <span class="h-1.5 overflow-hidden rounded-full bg-empty" aria-hidden="true">
                 <span
                   class="block h-full rounded-full bg-accent"
