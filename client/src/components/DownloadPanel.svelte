@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 <script lang="ts">
   import type { Torrent, TorrentStatistics } from "../lib/backend";
   import { formatBytes } from "../lib/format";
-  import { t, torrentFailure } from "../lib/i18n/index.svelte";
+  import { i18n, t, torrentFailure } from "../lib/i18n/index.svelte";
   import { pieceTiles } from "../lib/pieces";
   import InlineError from "./InlineError.svelte";
   import PieceLegend from "./PieceLegend.svelte";
@@ -142,7 +142,7 @@ SPDX-License-Identifier: MIT
     <dt class="text-text-muted">{t().download.speed}</dt>
     <dd class="text-right mono">{speedLabel}</dd>
     <dt class="text-text-muted">{t().download.peers}</dt>
-    <dd class="text-right mono">{statistics?.peer_count ?? "—"}</dd>
+    <dd class="text-right mono">{statistics?.peer_count.toLocaleString(i18n.locale) ?? "—"}</dd>
     <dt class="text-text-muted">{t().download.readers}</dt>
     <dd class="text-right mono">
       {statistics ? t().download.readerCounts(activeReaders, readers.length - activeReaders) : "—"}

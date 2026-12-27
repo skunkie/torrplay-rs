@@ -668,7 +668,7 @@ test.describe("settings", () => {
 
     await memory.fill("1");
     await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
-    await expect(page.getByRole("alert")).toContainText("from 4 to 65536");
+    await expect(page.getByRole("alert")).toContainText("from 4 to 65,536");
   });
 });
 

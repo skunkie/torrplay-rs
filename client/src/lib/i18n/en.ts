@@ -5,6 +5,8 @@
 import { percentText } from "./percent";
 import { plural } from "./plural";
 
+const number = new Intl.NumberFormat("en-US");
+
 /** The client's messages in American English, the source language. Their
  * type is the shape every other language's messages must have. */
 export const en = {
@@ -173,7 +175,7 @@ export const en = {
       },
       idle_reader_timeout_seconds: {
         label: "Keep an idle reader",
-        hint: "Lets a player's next request continue where the last one ended. At 0, a reader is released at once.",
+        hint: "The player can reuse the same reader for another request during this time. At 0, a reader is released at once.",
       },
       torrent_idle_reader_limit: {
         label: "Idle readers per torrent",
@@ -232,9 +234,10 @@ export const en = {
     trackersOverride:
       "TorrPlay is using the command-line list for this run. Your saved list takes effect at a later start without the option.",
     dhtOverride: "The --no-dht option keeps it off for this run.",
-    range: (min: number, max: number) => `Enter a whole number from ${min} to ${max}.`,
+    range: (min: number, max: number) =>
+      `Enter a whole number from ${number.format(min)} to ${number.format(max)}.`,
     changes: (count: number) =>
-      `${count}\u00A0${plural("en-US", count, { one: "change", other: "changes" })}`,
+      `${number.format(count)}\u00A0${plural("en-US", count, { one: "change", other: "changes" })}`,
     fixFirst: "Some values need fixing. Their sections are marked.",
     needsFixing: "needs fixing",
     changedElsewhere: "The settings changed somewhere else. Check them and save again.",
@@ -267,7 +270,7 @@ export const en = {
     resume: "Resume",
     previousEpisode: "Previous episode",
     nextEpisode: "Next episode",
-    minutesLeft: (minutes: number) => `${minutes}\u00A0min left`,
+    minutesLeft: (minutes: number) => `${number.format(minutes)}\u00A0min left`,
   },
   episodes: {
     short: (season: number, episode: number) => `S${season}\u00A0E${episode}`,
@@ -294,7 +297,7 @@ export const en = {
     mono: "Mono",
     stereo: "Stereo",
     channels: (count: number) =>
-      `${count}\u00A0${plural("en-US", count, { one: "channel", other: "channels" })}`,
+      `${number.format(count)}\u00A0${plural("en-US", count, { one: "channel", other: "channels" })}`,
     failed: "This audio track could not be played.",
   },
   subtitles: {
@@ -323,12 +326,12 @@ export const en = {
     searchPlaceholder: "Search titles",
     kind: "Kind",
     all: "All",
-    allCount: (count: number) => `All (${count})`,
+    allCount: (count: string) => `All (${count})`,
     movies: "Movies",
     series: "Series",
     other: "Other",
     category: "Category",
-    uncategorized: (count: number) => `Uncategorized (${count})`,
+    uncategorized: (count: string) => `Uncategorized (${count})`,
     genre: "Genre",
     nothingMatches: "Nothing matches.",
     empty: "The library is empty.",
@@ -366,9 +369,9 @@ export const en = {
     inLibrary: "Already in the library",
     magnetUnknown: ["Magnet link", "size and files not known yet"],
     files: (count: number) =>
-      `${count}\u00A0${plural("en-US", count, { one: "file", other: "files" })}`,
+      `${number.format(count)}\u00A0${plural("en-US", count, { one: "file", other: "files" })}`,
     moreFiles: (count: number) =>
-      `And ${count}\u00A0more ${plural("en-US", count, { one: "file", other: "files" })}`,
+      `And ${number.format(count)}\u00A0more ${plural("en-US", count, { one: "file", other: "files" })}`,
     openTitle: "Open the title",
     notTwice: "Nothing is added twice.",
     storage: "Storage",
@@ -405,7 +408,8 @@ export const en = {
     readerIdle: "Idle",
     readerPiece: (piece: number) => `piece ${piece.toLocaleString("en-US")}`,
     readers: "Readers",
-    readerCounts: (active: number, idle: number) => `${active} active, ${idle} idle`,
+    readerCounts: (active: number, idle: number) =>
+      `${number.format(active)} active, ${number.format(idle)} idle`,
     storage: "Storage",
     memory: "Memory",
     disk: "Disk",
@@ -547,12 +551,15 @@ export const en = {
     memoryHint: "The whole process",
     urls: "Other devices reach TorrPlay at",
     readers: "Readers",
-    activeReaders: (count: number) => `${count} active`,
-    otherReaders: (idle: number, waiting: number) => [`${idle} idle`, `${waiting} waiting`],
+    activeReaders: (count: number) => `${number.format(count)} active`,
+    otherReaders: (idle: number, waiting: number) => [
+      `${number.format(idle)} idle`,
+      `${number.format(waiting)} waiting`,
+    ],
     speed: "Speed",
-    upload: (rate: string, peers: number) => [`Up ${rate}`, `peers: ${peers}`],
+    upload: (rate: string, peers: number) => [`Up ${rate}`, `peers: ${number.format(peers)}`],
     torrents: "Torrents",
-    state: (name: string, count: number) => `${name}: ${count}`,
+    state: (name: string, count: number) => `${name}: ${number.format(count)}`,
     downloading: "Downloading",
     transferred: "Downloaded since start",
     uploaded: (uploaded: string, streamed: string) => [`Up ${uploaded}`, `streamed ${streamed}`],
@@ -606,10 +613,10 @@ export const en = {
     revokeTitle: "Revoke this link?",
     revokeBody: "Stremio stops reaching TorrPlay wherever this link is installed.",
     fromLoopback:
-      "You opened TorrPlay at localhost, which other devices cannot use, so the link uses this computer’s network address instead.",
+      "You opened TorrPlay at a local address. The link uses this computer’s network address so other devices can connect.",
     thisComputer:
       "No address for other devices was found, so this link works on this computer only.",
-    thisComputerHint: "To reach it from a TV or phone, start TorrPlay without --listen 127.0.0.1.",
+    thisComputerHint: "Check that TorrPlay accepts connections at this computer’s network address.",
   },
   torrentFailure: "The torrent failed.",
   storageFailure: "Could not change how the torrent is stored.",

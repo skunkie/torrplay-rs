@@ -28,7 +28,7 @@ SPDX-License-Identifier: MIT
 **Открыть в браузере**, нажмите её. Можно также вручную
 открыть файл `/usr/share/doc/torrplay-client/help/ru/index.html` в браузере.
 
-## Если клиент не подключается к местной службе {#troubleshooting}
+## Если клиент не подключается к службе на этом компьютере {#troubleshooting}
 
 Проверьте адрес и порт в `/etc/torrplay/torrplay.env` или в файле,
 указанном в `TORRPLAY_SETTINGS_FILE`. Команда

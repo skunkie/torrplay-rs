@@ -60,7 +60,7 @@ it("shows the link at once without a password, and asks for no tokens", async ()
   );
 
   expect((await field()).value).toBe(`${LAN}/stremio/manifest.json`);
-  expect(screen.getByText(/You opened TorrPlay at localhost/)).toBeTruthy();
+  expect(screen.getByText(/You opened TorrPlay at a local address/)).toBeTruthy();
   expect(screen.getByText(/No password is set/)).toBeTruthy();
   expect(screen.getByRole("link", { name: "Open in Stremio" }).getAttribute("href")).toBe(
     "stremio://192.168.1.10:8642/stremio/manifest.json",
@@ -92,7 +92,7 @@ it("says when the link works on this computer only", async () => {
 
   expect((await field()).value).toBe(`${window.location.origin}/stremio/manifest.json`);
   expect(screen.getByText(/works on this computer only/)).toBeTruthy();
-  expect(screen.getByText(/--listen 127.0.0.1/)).toBeTruthy();
+  expect(screen.getByText(/Check that TorrPlay accepts connections/)).toBeTruthy();
   expect(screen.getByText(/open Add-ons and paste this link/)).toBeTruthy();
 });
 
@@ -141,7 +141,7 @@ it("explains the address of a link created at localhost", async () => {
   await createLink();
 
   await field();
-  expect(screen.getByText(/You opened TorrPlay at localhost/)).toBeTruthy();
+  expect(screen.getByText(/You opened TorrPlay at a local address/)).toBeTruthy();
 });
 
 it("keeps showing a new link when the page cannot be read after it", async () => {

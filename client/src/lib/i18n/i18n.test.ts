@@ -123,6 +123,26 @@ it.each([
   },
 );
 
+it("groups counts while selecting plurals from the original number", () => {
+  expect(en.add.files(12345)).toBe("12,345\u00A0files");
+  expect(en.add.moreFiles(12345)).toBe("And 12,345\u00A0more files");
+  expect(ru.add.files(12341)).toBe("12\u00A0341\u00A0файл");
+  expect(ru.add.files(12342)).toBe("12\u00A0342\u00A0файла");
+  expect(ru.add.moreFiles(12345)).toBe("И ещё 12\u00A0345\u00A0файлов");
+  expect(ru.download.readerCounts(12345, 23456)).toBe(
+    "активных:\u00A012\u00A0345, простаивают:\u00A023\u00A0456",
+  );
+});
+
+it("groups both bounds and remaining minutes in each locale", () => {
+  expect(en.settings.range(1024, 65536)).toBe("Enter a whole number from 1,024 to 65,536.");
+  expect(ru.settings.range(1024, 65536)).toBe(
+    "Введите целое число от 1\u00A0024\u00A0до 65\u00A0536.",
+  );
+  expect(en.progress.minutesLeft(12345)).toBe("12,345\u00A0min left");
+  expect(ru.progress.minutesLeft(12345)).toBe("Осталось 12\u00A0345\u00A0мин");
+});
+
 it("explains the limited demo restore check in Russian", () => {
   expect(ru.backup.demoRestore).toContain("В\u00A0демо TorrPlay проверит только начало ZIP-архива");
 });

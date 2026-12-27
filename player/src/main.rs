@@ -1330,7 +1330,10 @@ impl Player {
             .py_2()
             .text_sm()
             .text_color(rgb(ARRIVING_TEXT))
-            .child(self.text("Could not switch episodes", "Не удалось переключить серию"))
+            .child(self.text(
+                "Could not switch episodes",
+                "Не удалось перейти к другой серии",
+            ))
     }
 
     fn send(&mut self, command: Value, cx: &mut Context<Self>) {

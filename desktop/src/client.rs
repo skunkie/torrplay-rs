@@ -188,20 +188,21 @@ fn not_the_service(locale: Option<&str>) -> &'static str {
     let russian = locale.is_some_and(|locale| locale.starts_with("ru"));
     match (cfg!(target_os = "linux"), russian) {
         (true, true) => {
-            "Её запустила не служба TorrPlay и не вы, поэтому клиент не открывает её: \
-             страница могла бы прочитать ваш вход в TorrPlay."
+            "Программа запущена не от вашего имени и не от имени службы TorrPlay. \
+             Клиент не открыл её страницу, поскольку она могла бы получить доступ \
+             к данным для входа в TorrPlay."
         }
         (true, false) => {
             "Neither the TorrPlay service nor you started it, so the client does not open \
-             it: its page could read your TorrPlay sign-in."
+             it: its page could access your TorrPlay sign-in information."
         }
         (false, true) => {
-            "Это не служба TorrPlay, поэтому клиент не открывает её: страница могла бы \
-             прочитать ваш вход в TorrPlay."
+            "Это не служба TorrPlay. Клиент не открыл страницу этой программы, поскольку \
+             она могла бы получить доступ к данным для входа в TorrPlay."
         }
         (false, false) => {
             "It is not the TorrPlay service, so the client does not open it: its page \
-             could read your TorrPlay sign-in."
+             could access your TorrPlay sign-in information."
         }
     }
 }

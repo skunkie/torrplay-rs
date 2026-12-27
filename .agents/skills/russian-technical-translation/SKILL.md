@@ -121,6 +121,7 @@ English message.
 | Progress | Прогресс просмотра; often omitted | `Осталось 26 мин` says it without the noun |
 | Dismissal | Убрать из раздела «Продолжить просмотр» | The action; the noun is rarely shown |
 | Profile | Профиль | The chooser's heading is `Выберите профиль`; not `Кто смотрит?`, a calque, nor `Кто будет смотреть?` |
+| Personal profile | Личный профиль | Includes the default profile and excludes the device profile when counting profiles. |
 | Device profile | Устройства | The client's label for it; never offered as someone to watch as |
 | Recently added | Недавно добавленные | |
 | Home | Главная | The page, in navigation |
@@ -268,6 +269,7 @@ the application starts, restores, or stops, the banner says
 | Backup limit | Лимит для резервной копии | Use «не менее» for a partial measurement when reading stopped at the limit. |
 | Restore capacity | Лимит памяти для восстановления | Explain when a backup exceeds the device budget. |
 | Partial backup | Неполная резервная копия | A canceled export may leave a file. |
+| File picker | Окно выбора файла | Android document selection. |
 | Document provider | Приложение для работы с файлами | Android file access errors. |
 | Restore (a backup) | Восстановить | |
 
@@ -369,8 +371,10 @@ fractions use `other`.
 
 - The server's Problem Details `detail` is English. Show the client's own
   message for each problem type it knows (`Неверный пароль.`,
-  `Слишком много попыток. Подождите немного.`), and the server's text only
-  for a type the client does not know.
+  `Слишком много попыток. Подождите немного.`). For unknown types in Russian,
+  show a localized fallback with the HTTP status. Keep server diagnostics
+  in English only. Choose translations by structured fields, never by
+  matching the text of a diagnostic.
 - Say what happened and what to do, without blame or apology:
   `Не удалось подключиться к TorrPlay. Попробуйте ещё раз.`
 

@@ -305,6 +305,32 @@ it("says nothing new while it reads again by itself", async () => {
   engine.status = "ready";
 });
 
+it("formats every library filter count in the current locale", async () => {
+  const data = page([torrent(1)]);
+  data.facets = {
+    ...data.facets,
+    total_count: 34567,
+    uncategorized_count: 12345,
+    categories: [{ name: "Drama", torrent_count: 22222 }],
+    genres: [{ name: "Comedy", torrent_count: 23456 }],
+  };
+  const { fake } = backend(() => ({ unchanged: false, data, etag: '"1"' }));
+  render(LibraryPage, { context: backendContext(fake) });
+  const category = await screen.findByRole("combobox", { name: "Category" });
+  expect(category).toHaveTextContent("All (34,567)");
+  try {
+    i18n.locale = "ru";
+    await screen.findByText("Все (34 567)");
+    await fireEvent.click(category);
+    await screen.findByText("Drama (22 222)");
+    await screen.findByText("Без категории (12 345)");
+    await fireEvent.click(screen.getByRole("combobox", { name: "Жанр" }));
+    await screen.findByText("Comedy (23 456)");
+  } finally {
+    i18n.locale = "en-US";
+  }
+});
+
 it("translates a failed next page without fetching it again", async () => {
   const { fake, calls } = backend((_, request) => {
     if (request.cursor) throw new TypeError("offline");

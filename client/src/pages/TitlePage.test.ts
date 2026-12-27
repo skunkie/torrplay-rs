@@ -226,7 +226,7 @@ describe("the Download panel", () => {
     render(App, {
       backend: {
         ...backend(() => shown, []),
-        getTorrentStatistics: vi.fn(async () => statistics(0.5, { peer_count: 7 })),
+        getTorrentStatistics: vi.fn(async () => statistics(0.5, { peer_count: 12345 })),
       },
     });
 
@@ -234,7 +234,14 @@ describe("the Download panel", () => {
     expect(await within(found).findByText("50%")).toBeInTheDocument();
     expect(within(found).getByText(/512(\.0)?\sMiB \/ 1(\.0)?\sGiB/)).toBeInTheDocument();
     expect(within(found).getByText(/^2(\.0)?\sMiB\/s$/)).toBeInTheDocument();
-    expect(within(found).getByText("7")).toBeInTheDocument();
+    expect(within(found).getByText("12,345")).toBeInTheDocument();
+    try {
+      i18n.locale = "ru";
+      expect((await within(found).findByText("12 345")).textContent).toBe("12\u00A0345");
+    } finally {
+      i18n.locale = "en-US";
+      await tick();
+    }
     expect(within(found).getByText("Memory")).toBeInTheDocument();
   });
 
