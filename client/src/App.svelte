@@ -59,6 +59,7 @@ SPDX-License-Identifier: MIT
     updateChoice,
   } from "./lib/player/choice.svelte";
   import { poll } from "./lib/poll";
+  import { startPosterPressGuard } from "./lib/poster-press";
   import { loadProfiles, profiles, resetProfiles } from "./lib/profile.svelte";
   import {
     addPath,
@@ -181,6 +182,7 @@ SPDX-License-Identifier: MIT
   });
   $effect(() => startNavigation(followPlaybackAction));
   $effect(() => startArrowNavigation());
+  $effect(() => startPosterPressGuard());
   $effect(() => followSystem());
 
   $effect(() => {
@@ -544,7 +546,7 @@ SPDX-License-Identifier: MIT
     <AppMenu overHero />
   </div>
 {:else if page?.name !== "watch"}
-  <header class="flex h-16 items-center gap-3 px-4 md:h-19 md:gap-5 md:px-10">
+  <header class="flex min-h-16 flex-wrap items-center gap-3 px-4 md:min-h-19 md:gap-5 md:px-10">
     <a href={homePath} class="flex items-center gap-2.5 text-lg font-bold md:text-xl">
       <Logo />
       <!-- A phone has no room for this beside the demo's label. -->
@@ -560,7 +562,7 @@ SPDX-License-Identifier: MIT
         {@render navigation("segment")}
       </nav>
     {/if}
-    <div class="ml-auto flex items-center gap-2.5 md:gap-3">
+    <div class="ml-auto flex max-w-full flex-wrap items-center gap-2.5 md:gap-3">
       {#if browsing && page?.name !== "add"}
         <a
           href={addPath}
@@ -678,6 +680,7 @@ SPDX-License-Identifier: MIT
   <div class="h-20 md:hidden"></div>
   <!-- Phones reach the main pages from a bar under the thumb. -->
   <nav
+    data-bottom-nav
     class="fixed inset-x-0 bottom-0 z-10 grid grid-cols-2 gap-1 bg-tile p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:hidden"
     aria-label={t().nav.main}
   >
@@ -692,6 +695,7 @@ SPDX-License-Identifier: MIT
   {#if !playerChoice.preparing && ((android && androidPromotionFailed()) || playerChoice.previousSaveFailed || (page?.name !== "watch" && (launchPending() || playerChoice.options?.saving_stopped || playerChoice.suspendedWriter !== undefined || playerChoice.unconfirmed || playerChoice.options?.unconfirmed)))}
     <p
       role="status"
+      data-fixed-notice
       class="fixed right-4 bottom-24 z-20 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4"
     >
       {#if launchPending()}
@@ -738,6 +742,7 @@ SPDX-License-Identifier: MIT
 {#if pickerFailed}
   <div
     role="alert"
+    data-fixed-notice
     class="fixed inset-x-4 top-[calc(env(safe-area-inset-top,0px)+1rem)] z-50 mx-auto flex max-w-md items-center gap-3 rounded-panel bg-raised px-4 py-2 text-sm shadow-lg"
   >
     {t().add.pickerFailed}

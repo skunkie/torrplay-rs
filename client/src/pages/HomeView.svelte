@@ -9,7 +9,7 @@ SPDX-License-Identifier: MIT
   import Icon from "../components/Icon.svelte";
   import MediaIcon from "../components/MediaIcon.svelte";
   import PlayerChooser from "../components/PlayerChooser.svelte";
-  import Poster from "../components/Poster.svelte";
+  import PosterGrid from "../components/PosterGrid.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
   import TemporaryTorrentRows from "../components/TemporaryTorrentRows.svelte";
   import WatchedBar from "../components/WatchedBar.svelte";
@@ -19,7 +19,6 @@ SPDX-License-Identifier: MIT
     entrySubject,
     heroTitleClasses,
     resumeNote,
-    torrentDetails,
     torrentTitle,
   } from "../lib/describe";
   import { t } from "../lib/i18n/index.svelte";
@@ -224,17 +223,7 @@ SPDX-License-Identifier: MIT
       <p class="text-text-muted" role="status">{t().common.loading}</p>
     {:else if recent.length === 0}
       <p class="text-text-muted">{t().home.libraryEmpty}</p>
-    {:else}
-      <ul class="poster-grid max-md:[&>li:nth-child(n+13)]:hidden">
-        {#each recent as torrent (torrent.id)}
-          <li>
-            <a href={titlePath(torrent.id)} class="flex flex-col gap-2 rounded-button">
-              <Poster url={poster(torrent)} title={torrentTitle(torrent)} kind={torrent.kind} />
-              <Dotted parts={torrentDetails(torrent)} class="text-xs text-text-muted" />
-            </a>
-          </li>
-        {/each}
-      </ul>
     {/if}
+    <PosterGrid torrents={recent ?? []} {poster} class="max-md:[&>li:nth-child(n+13)]:hidden" />
   </section>
 </div>

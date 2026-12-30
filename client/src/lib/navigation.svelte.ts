@@ -37,11 +37,11 @@ const positions = new Map<number, number>();
 /** Stops putting an entry back where it was, if that is under way. */
 let stopRestoring: (() => void) | undefined;
 
-/** The link last followed from each page, by the page's path and query: its address,
- * and which of the links with that address it was, since a page may have several. */
+/** Track repeated links within their group. A title can become the Home
+ * hero during playback and gain a new link before the original poster. */
 // Bookkeeping that no page reads.
 // eslint-disable-next-line svelte/prefer-svelte-reactivity
-const linksFollowed = new Map<string, { href: string; index: number }>();
+const linksFollowed = new Map<string, { href: string; group: string | undefined; index: number }>();
 
 /** Stops putting focus back on a link, if that is under way. */
 let stopFocusing: (() => void) | undefined;
@@ -123,9 +123,9 @@ function listUrl(target: unknown): string | undefined {
 }
 
 /** The links in the page's content to `href`, in the page's order. */
-function linksTo(href: string): HTMLElement[] {
+function linksTo(href: string, group: string | undefined): HTMLElement[] {
   return [...document.querySelectorAll<HTMLElement>("main a[href]")].filter(
-    (link) => link.getAttribute("href") === href,
+    (link) => link.getAttribute("href") === href && link.dataset.focusGroup === group,
   );
 }
 
@@ -136,7 +136,8 @@ function noteLinkFollowed(): void {
   const link = document.activeElement?.closest<HTMLElement>("main a[href]");
   const href = pageName() === "watch" ? null : link?.getAttribute("href");
   if (link && href) {
-    linksFollowed.set(here(), { href, index: linksTo(href).indexOf(link) });
+    const group = link.dataset.focusGroup;
+    linksFollowed.set(here(), { href, group, index: linksTo(href, group).indexOf(link) });
   } else {
     linksFollowed.delete(here());
   }
@@ -150,9 +151,13 @@ function restoreFocus(): void {
   if (!followed) return;
   stopFocusing = retryEachFrame(
     () => {
-      const link = linksTo(followed.href)[followed.index];
-      link?.focus();
-      return link !== undefined;
+      const link = linksTo(followed.href, followed.group)[followed.index];
+      if (!link) return false;
+      link.focus();
+      // After a grid reflow the saved offset may be unreachable. Retrying
+      // it would scroll the restored poster out of view on the next frame.
+      if (followed.group === "posters" && document.activeElement === link) stopRestoring?.();
+      return true;
     },
     () => (stopFocusing = undefined),
   );

@@ -246,9 +246,9 @@ function sidewaysFrom(
   return entered?.querySelector<HTMLElement>("[aria-current=page]") ?? target;
 }
 
-/** Where up or down goes from `active`. What is straight ahead in its own column or the
- * header comes first, then what is straight ahead anywhere, for a column laid out above
- * or below this one, and then the nearest row of its own column or the header. */
+/** Down prefers content straight ahead in the same column before the phone bar.
+ * Otherwise try the column and header, then anywhere straight ahead, then
+ * the nearest row in the column or header. */
 function verticallyFrom(
   active: Element,
   direction: Direction,
@@ -257,6 +257,13 @@ function verticallyFrom(
   const column = columnOf(active);
   const own = all.filter((element) => columnOf(element) === column || !inContent(element));
   const from = boxOf(active);
+  // The fixed phone bar can be closer than the next row, including
+  // the first row below the Library filters. Finish the column first.
+  if (direction === "down" && inContent(active)) {
+    const content = own.filter(inContent);
+    const next = nearest(from, direction, content.map(boxOf), true);
+    if (next !== undefined) return content[next];
+  }
   for (const [pool, ahead] of [
     [own, true],
     [all, true],
@@ -266,6 +273,17 @@ function verticallyFrom(
     if (index !== undefined) return pool[index];
   }
   return undefined;
+}
+
+function focusTarget(target: HTMLElement) {
+  target.focus();
+  // Native focus scrolling doesn't account for the fixed phone bar.
+  if (!inContent(target)) return;
+  const bar = document.querySelector("[data-bottom-nav]")?.getBoundingClientRect();
+  if (!bar?.height) return;
+  const box = target.getBoundingClientRect();
+  if (box.bottom > bar.top && box.height <= bar.top)
+    window.scrollBy(0, Math.ceil(box.bottom - bar.top));
 }
 
 function moveFocus(event: KeyboardEvent): void {
@@ -279,7 +297,7 @@ function moveFocus(event: KeyboardEvent): void {
       const first = start();
       if (first) {
         event.preventDefault();
-        first.focus();
+        focusTarget(first);
       }
     }
     return;
@@ -290,7 +308,7 @@ function moveFocus(event: KeyboardEvent): void {
     const first = start();
     if (first) {
       event.preventDefault();
-      first.focus();
+      focusTarget(first);
     }
     return;
   }
@@ -302,9 +320,8 @@ function moveFocus(event: KeyboardEvent): void {
   const target = isSideways(direction)
     ? sidewaysFrom(active, direction, all)
     : verticallyFrom(active, direction, all);
-  // With nowhere to go, the browser's own handling scrolls the page.
-  if (target) target.focus();
-  // A slider would otherwise change as focus passes through it.
+  if (target) focusTarget(target);
+  // Consume arrows on a slider too, so its value cannot change on the way out.
   if (target || active.getAttribute("role") === "slider") {
     event.preventDefault();
     event.stopPropagation();

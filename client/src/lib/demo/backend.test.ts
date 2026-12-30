@@ -65,6 +65,21 @@ async function playFirstFile(backend: Backend, torrent: string): Promise<() => v
 }
 
 describe("the library", () => {
+  it("starts with an idle title that has no cached pieces and wakes on playback", async () => {
+    const { backend } = start();
+    const idle = (await listedTorrents(backend)).find((item) => item.observed_state === "idle");
+    if (!idle) throw new Error("The demo library needs an idle title");
+    expect(idle.storage_mode).toBe("memory");
+    expect(await backend.getTorrentStatistics(idle.id)).toMatchObject({
+      completion_ratio: 0,
+      readers: [],
+      peer_count: 0,
+    });
+    const stop = await playFirstFile(backend, idle.id);
+    expect((await torrentOf(backend, idle.id)).observed_state).toBe("downloading");
+    stop();
+  });
+
   it("keeps an idle memory title available and wakes it for playback and preloads", async () => {
     const { backend, advance } = start();
     const { id } = await backend.createTorrent(

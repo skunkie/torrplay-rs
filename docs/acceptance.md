@@ -294,8 +294,40 @@ These scenarios accept serving the [web client](adr/0011-web-client.md)
 | WEB-02 | GET `/`, page paths, a missing file, paths under `/api`, `/dlna`, `/stremio`, `/.well-known`, and `/livez`, and POST a page path | `index.html` with `no-cache` and the client's Content-Security-Policy for each page, which allows compiling WebAssembly but not evaluating JavaScript (`script-src 'self' 'wasm-unsafe-eval'`); `404 not-found` for the rest |
 | WEB-03 | GET a page and a script with a password set, and a page path without a bundle | `200` without a credential, while the API still needs one; `404 not-found` |
 | WEB-04 | Open Home with zero, three, and four temporary torrents | The row is absent with zero. It lists up to three below **Up next** and shows **See all** when more exist. **See all** opens the full list, which can be reloaded |
-| WEB-05 | Let a temporary torrent expire while browsing Home or **Temporary torrents**, then open the Library | The expired torrent disappears on refresh. The Library shows only saved torrents, with a hard-drive icon for disk storage alongside any state badge |
+| WEB-05 | Let a temporary torrent expire while browsing Home or **Temporary torrents**, then open the Library | The expired torrent disappears on refresh. **Recently added** and the Library show only saved torrents. A hard-drive icon on the poster marks disk storage. An icon beside the year and media type shows the state, including a crescent moon for idle torrents |
 | WEB-06 | Open a temporary torrent with a title and poster from Home or the full list and use **Add to library** in its **Download** panel | Its title and poster appear on the temporary row. It keeps its ID, title, and poster when it moves to the Library |
+| WEB-07 | At 568 × 320 with a 48 px bottom safe area, press Down from the magnet field on Add | The entire **Choose a file** button receives focus above the fixed navigation bar. The [remote navigation tests](../client/e2e/smoke.spec.ts) check this outside the poster grid. |
+
+#### Poster interaction matrix
+
+The Library and **Recently added** on Home share a poster grid. The
+[layout tests](../client/e2e/poster-layout.spec.ts) and
+[refresh tests](../client/e2e/poster-refresh.spec.ts) exercise these rules
+in Chrome. Specific screen sizes, zoom levels and input sequences belong
+in those tests. Repeat checks on both pages when layout or navigation
+affects the outcome.
+
+| ID | Interaction | Expected result |
+|---|---|---|
+| POST-01 | Read a poster in English or Russian | A long title fits one line with an ellipsis. The status icon sits beside the metadata. Unknown states omit that icon. The disk icon stays inside the upper-right corner of the artwork. The link's accessible name includes the full title and each applicable label exactly once. |
+| POST-02 | Hover, click or tap a badge | The pointer can move from icon to label. A click or tap pins the label, a second closes it, and activating the other badge switches the pin. An outside press or moving focus away clears the pin. A hover can end when focus leaves and its icon is offscreen. |
+| POST-03 | Activate a badge or the surrounding link | Badge presses never open the title. Artwork, title, metadata and visible labels retain normal link behavior, including middle-click. Scrolling does not activate anything. Labels leave neighboring badge targets reachable. |
+| POST-04 | Navigate by keyboard or D-pad | Each poster is one focus stop with separate labels near the icons. Enter opens that title. Returning by history or the title's Back link restores focus if the same poster is present when the list reloads. The Library reloads only its first page. |
+| POST-05 | Dismiss labels with Escape or remote Back | An open menu or dialog gets priority. Otherwise one press closes visible labels and preserves focus. Hidden or fully obscured labels leave Back available. |
+| POST-06 | Scroll, resize, rotate or zoom | Show the label without scrolling the page. Keep the focused title, status icon and open labels in view when space permits, including above fixed navigation. If a full label cannot fit, keep the badge and its neighbors tappable. Respect a deliberate scroll away. Dismissed labels stay closed. |
+| POST-07 | Refresh the list or change a torrent's state | Focus follows the same torrent across reordering. Unrelated updates preserve a stationary pin. Moving the poster in the list or scrolling the icon away clears the pin. A hover follows a state change. A status pin closes when that status changes. A disk pin survives a pause and closes when the disk icon disappears. |
+| POST-08 | Change the target during a press | Removing, reordering or changing a pressed target, even through navigation, cannot redirect its activation to a replacement. The next deliberate press works. |
+
+The [card tests](../client/src/components/PosterCard.test.ts) and
+[press tests](../client/src/lib/poster-press.test.ts) cover state transitions
+and interrupted presses. Keep browser coverage for hit testing, scrolling
+and focus. Measure against the visible viewport without scrolling the
+target into view during assertions.
+
+**Device checks.** For POST-01, use a screen reader with a long title and
+both icons. For POST-05, verify that a TV remote's Back key delivered to
+the page dismisses labels first and Android system Back keeps its native
+behavior. Browser simulations cover only the events delivered to the page.
 
 ### Settings
 
