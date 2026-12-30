@@ -18,9 +18,9 @@ read -r -a mpv_cflags <<< "$cflags"
 read -r -a mpv_libs <<< "$libs"
 
 cargo build --release --locked --manifest-path player/Cargo.toml \
-  --target-dir target/gpui-player
+  --target-dir target/torrplayer
 mkdir -p "$out"
-strip --strip-unneeded -o "$out/torrplayer$suffix" target/gpui-player/release/torrplayer
+strip --strip-unneeded -o "$out/torrplayer$suffix" target/torrplayer/release/torrplayer
 cc -std=c11 -O2 -Wall -Wextra -Werror "${mpv_cflags[@]}" player/mpv-surface.c \
   "${mpv_libs[@]}" -lm -o "$out/torrplay-mpv-surface$suffix"
 strip --strip-unneeded "$out/torrplay-mpv-surface$suffix"

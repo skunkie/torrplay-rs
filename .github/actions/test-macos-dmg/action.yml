@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 TorrPlay
+#
+# SPDX-License-Identifier: MIT
+
+name: Test the copied macOS application
+description: Check startup, Help, the chooser and playback with Homebrew hidden
+inputs:
+  dmg-url:
+    description: Disk image from the tested build attempt
+    required: true
+  sources-url:
+    description: Runtime sources from the same build attempt
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Set up Python for the playback check
+      id: smoke-python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.12.10"
+        update-environment: false
+    - name: Test the drag-installed application and companion
+      shell: bash
+      env:
+        SMOKE_PYTHON: ${{ steps.smoke-python.outputs.python-path }}
+      run: /bin/bash scripts/check-macos-release-dmg.sh target/dmg/TorrPlay-arm64.dmg "$SMOKE_PYTHON"
+    - name: Link the tested image and matching runtime sources
+      shell: bash
+      env:
+        DMG_URL: ${{ inputs.dmg-url }}
+        SOURCES_URL: ${{ inputs.sources-url }}
+      run: |
+        printf '[Apple Silicon DMG](%s) · [Runtime sources](%s)\n' \
+          "$DMG_URL" "$SOURCES_URL" >> "$GITHUB_STEP_SUMMARY"

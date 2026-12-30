@@ -257,14 +257,14 @@ Run [Profiler validation](../.github/workflows/profiler-validation.yml)
 manually in GitHub Actions. Select the revision and choose whether to
 enable automatic startup (`auto_start`, off by default). Download the
 artifact and its SHA-256 file from the run within seven days. Keep the
-exact binary and its matching symbols (PDB on Windows or universal dSYM
+exact binary and its matching symbols (PDB on Windows or dSYM
 on macOS) to symbolize captures.
 
 | Platform | Diagnostic artifacts |
 | --- | --- |
 | Linux x86-64 and ARM64 | Service `.deb` and portable desktop binary |
 | Windows x64 and ARM64 | Portable server and desktop executables with PDBs |
-| macOS Intel and Apple Silicon | Universal desktop binary, ad hoc signed |
+| macOS on Apple Silicon | ARM64 desktop binary, ad hoc signed |
 | Android x64 and ARM64 | Experimental backends for the Android shell, tested in the x64 emulator only |
 
 The diagnostic `.deb` replaces the regular service. It satisfies the

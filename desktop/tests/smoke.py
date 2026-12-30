@@ -1943,14 +1943,30 @@ event('completed', 2, 100)
 
     def exercise_installed_app_launch(self, repeat=False, pick=False, switch_to=None):
         environment = self.environment
+        appdir = os.environ.get("TORRPLAY_SMOKE_APPDIR")
+        if appdir and (image := os.environ.get("TORRPLAY_SMOKE_APPIMAGE")):
+            # The unpacked wrapper sets APPDIR. The mounted runtime also sets APPIMAGE.
+            environment.variables["APPIMAGE"] = str(Path(image).resolve())
         application_id = "org.torrplay.TestPlayer.desktop"
         applications = os.path.join(environment.variables["XDG_DATA_HOME"], "applications")
         os.makedirs(applications)
-        capture_path = os.path.join(environment.root, "received-uri")
-        helper = os.path.join(environment.root, "capture-player-uri")
-        with open(helper, "w", encoding="utf-8") as output:
-            output.write(f'#!/bin/sh\nprintf "%s" "$1" > "{capture_path}"\n')
-        os.chmod(helper, stat.S_IRWXU)
+        helper = Path(environment.root) / "capture-player"
+        capture_path = helper.with_suffix(".json")
+        helper.write_text(
+            """#!/usr/bin/python3 -I
+import json, os, sys
+from pathlib import Path
+
+result = Path(__file__).with_suffix(".json")
+pending = result.with_suffix(".tmp")
+keys = ("APPDIR", "APPIMAGE", "PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS")
+env = {key: os.environ[key] for key in keys if key in os.environ}
+pending.write_text(json.dumps({"uri": sys.argv[1], "env": env}))
+pending.replace(result)
+""",
+            encoding="utf-8",
+        )
+        helper.chmod(stat.S_IRWXU)
         with open(os.path.join(applications, application_id), "w", encoding="utf-8") as entry:
             entry.write(
                 "[Desktop Entry]\nType=Application\nName=Sample Media App\n"
@@ -2066,12 +2082,18 @@ event('completed', 2, 100)
                 driver.click("//ul[@popover]//button[normalize-space()='Sample Media App']")
                 driver.click("//a[@data-playback-choice]")
                 self.skip_external_preload(driver)
-            wait_until(lambda: os.path.getsize(capture_path) if os.path.exists(capture_path) else
-                       0, 15, "the installed app to receive the media URI")
-            with open(capture_path, encoding="utf-8") as received:
-                url = received.read()
+            wait_until(capture_path.exists, 15, "the installed app to receive the media URI")
+            invocation = json.loads(capture_path.read_text(encoding="utf-8"))
+            url = invocation["uri"]
             self.assertTrue(url.startswith(f"{ORIGIN}/api/v1/torrents/{torrent['id']}/files/"))
             self.assertTrue(url.endswith("/content"))
+            if appdir:
+                child = invocation["env"]
+                self.assertNotIn("APPDIR", child)
+                self.assertNotIn("APPIMAGE", child)
+                bundle = str(Path(appdir).resolve())
+                for name in ("PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS"):
+                    self.assertNotIn(bundle, child.get(name, ""), name)
             driver.go(watch)
             wait_until(
                 lambda: driver.script(
@@ -2405,7 +2427,7 @@ class PackagedPlayerTests(unittest.TestCase):
             )
 
 
-class LifecycleTests(unittest.TestCase):
+class ApplicationTestCase(unittest.TestCase):
     """Starting and stopping, each with a fresh application and no WebDriver."""
 
     def setUp(self):
@@ -2448,6 +2470,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn("recording the clean shutdown", messages)
         self.assertEqual(messages[-1], "stopped")
 
+
+class AppImageHelpTests(ApplicationTestCase):
     @unittest.skipUnless(os.environ.get("TORRPLAY_SMOKE_APPDIR"), "requires packaged Help")
     def test_offline_viewer_paints_the_system_theme_on_its_first_title_bar_frame(self):
         import gi
@@ -2953,6 +2977,8 @@ result.with_suffix(".finished").touch()
         finally:
             self.windows.close_all()
 
+
+class LifecycleTests(ApplicationTestCase):
     def test_closing_the_window_stops_cleanly(self):
         process = self.start_and_open()
         window = wait_until(lambda: next(iter(self.windows.closable()), None), 10, "the main window")

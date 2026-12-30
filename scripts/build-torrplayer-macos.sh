@@ -9,18 +9,17 @@ if [[ "$(uname -s)" != Darwin ]]; then
     exit 1
 fi
 arch=$(uname -m)
-case "$arch" in
-    arm64) target=aarch64-apple-darwin ;;
-    x86_64) target=x86_64-apple-darwin ;;
-    *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
-esac
+if [[ $arch != arm64 ]]; then
+    echo "Build TorrPlayer on Apple Silicon." >&2
+    exit 1
+fi
+target=aarch64-apple-darwin
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo"
 
 xcrun --find metal >/dev/null
 xcrun --find metallib >/dev/null
-xcrun --find actool >/dev/null
 mpv_prefix=$(brew --prefix mpv)
 mpv_includedir="$mpv_prefix/include"
 mpv_libdir="$mpv_prefix/lib"
@@ -28,9 +27,9 @@ if [[ ! -f "$mpv_includedir/mpv/render.h" || ! -f "$mpv_libdir/libmpv.dylib" ]];
     echo "Install the Homebrew mpv formula (brew install mpv)." >&2
     exit 1
 fi
-target_dir="$repo/target/gpui-player"
+target_dir="$repo/target/torrplayer"
 out="$repo/target/torrplayer-macos"
-export MACOSX_DEPLOYMENT_TARGET="${TORRPLAY_MACOS_MINIMUM:-26.0}"
+export MACOSX_DEPLOYMENT_TARGET=15.0
 
 cargo build --locked --release --manifest-path player/Cargo.toml \
     --target "$target" --target-dir "$target_dir"
@@ -74,32 +73,8 @@ cat > "$contents/Info.plist" <<'EOF'
 </plist>
 EOF
 plutil -insert LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$contents/Info.plist"
-# The hosted macOS 15 runners use the fallback icon because Icon Composer fails there.
-if [[ "$MACOSX_DEPLOYMENT_TARGET" != 15.0 ]]; then
-    # Use the catalog name the standard TorrPlay bundler uses.
-    cp -R desktop/icons/torrplayer.icon "$staging/Icon.icon"
-    catalog="$staging/catalog"
-    mkdir "$catalog"
-    xcrun actool "$staging/Icon.icon" --compile "$catalog" \
-        --output-format human-readable-text --notices --warnings \
-        --output-partial-info-plist "$catalog/Info.plist" \
-        --app-icon Icon --include-all-app-icons \
-        --enable-on-demand-resources NO --development-region en \
-        --target-device mac --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" --platform macosx
-    icon_name=$(assetutil --info "$catalog/Assets.car" | python3 -c '
-import json, sys
-for asset in json.load(sys.stdin):
-    if asset.get("AssetType") == "Icon Image" and asset.get("Name"):
-        print(asset["Name"])
-        break
-else:
-    sys.exit("the TorrPlayer catalog has no app icon")
-')
-    cp "$catalog/Assets.car" "$contents/Resources/"
-    plutil -insert CFBundleIconName -string "$icon_name" "$contents/Info.plist"
-fi
+python3 scripts/macos_icons.py install "$app"
 plutil -lint "$contents/Info.plist" "$renderer_app/Contents/Info.plist"
-bash scripts/check-macos-icon.sh "$app" desktop/icons/torrplayer.icns
 cellar=$(brew --cellar)
 python3 scripts/bundle-macos-player-libraries.py "$arch" "$contents" "$cellar" \
     "$staging/homebrew-kegs.txt"

@@ -9,6 +9,7 @@ on:
     branches:
       - feat/heap-profiling
     paths:
+      - .github/actions/setup-web-client/**
       - .github/workflows/profiler-validation.yml
       - Cargo.toml
       - Cargo.lock
@@ -30,7 +31,6 @@ on:
       - scripts/windows-service-edition.ps1
       - scripts/windows-offline-help.ps1
       - packaging/windows/torrplay.env
-      - packaging/macos/torrplay.env
       - docs/adr/0019-heap-profiling.md
   workflow_dispatch:
     inputs:
@@ -59,24 +59,18 @@ jobs:
     outputs:
       id: ${{ steps.assets.outputs.artifact-id }}
     env:
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       CARGO_ABOUT_VERSION: 0.9.2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
+      - uses: ./.github/actions/setup-web-client
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           cache: false
       - name: Build the shared web client
         working-directory: client
-        run: |
-          corepack enable pnpm
-          pnpm install --frozen-lockfile
-          pnpm build
+        run: pnpm build
       - name: Install the pinned cargo-about release
         run: |
           release="cargo-about-$CARGO_ABOUT_VERSION-x86_64-unknown-linux-musl"
@@ -105,7 +99,7 @@ jobs:
             target/notices
             target/man
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 2
 
   deb:
     name: Diagnostic service package (${{ matrix.runner }})
@@ -135,7 +129,6 @@ jobs:
           go install "github.com/google/pprof@$PPROF_VERSION"
           scripts/test-profiler-deb.sh "$PROFILE_MODE" "$GOBIN/pprof"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'workflow_dispatch'
         with:
           name: diagnostic-service-deb-${{ matrix.runner }}-${{ env.PROFILE_MODE }}-attempt-${{ github.run_attempt }}
           path: diagnostic/
@@ -410,11 +403,10 @@ jobs:
 
   macos:
     needs: assets
-    name: macOS universal desktop capture and shutdown (Apple Silicon)
+    name: macOS desktop capture and shutdown (Apple Silicon)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 40
-    outputs:
-      artifact-id: ${{ steps.universal.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -437,65 +429,34 @@ jobs:
           binary=bench/profiler/target/release/torrplay-profiler-spike
           python3 bench/profiler/verify_capture.py capture --binary "$binary" --pprof "$GOBIN/pprof" \
             --platform macos --symbolizer /usr/bin/atos
-      - name: Check the integrated listener natively on Apple Silicon
+      - name: Check the archived executable and debug symbols on Apple Silicon
         env:
           GOBIN: ${{ runner.temp }}/profiler-tools
           CARGO_PROFILE_RELEASE_DEBUG: '1'
           CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: packed
         run: |
           test "$(uname -m)" = arm64
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --locked --release --manifest-path desktop/Cargo.toml --features heap-profiling --target "$target"
-          done
-          binary="$RUNNER_TEMP/torrplay-desktop-universal"
-          lipo -create -output "$binary" \
-            desktop/target/aarch64-apple-darwin/release/torrplay-desktop \
-            desktop/target/x86_64-apple-darwin/release/torrplay-desktop
-          lipo "$binary" -verify_arch arm64 x86_64
+          build=$(mktemp -d "$RUNNER_TEMP/profiler-build.XXXXXX")
+          cargo build --locked --release --manifest-path desktop/Cargo.toml --features heap-profiling \
+            --target aarch64-apple-darwin --target-dir "$build"
+          binary="$build/aarch64-apple-darwin/release/torrplay-desktop"
           codesign --force --sign - "$binary"
+          archive="$RUNNER_TEMP/profiler-macos-arm64"
+          python3 bench/profiler/archive.py "$binary" "$archive" "$PROFILE_MODE"
+          # Keep the original dSYM out of the symbol lookup.
+          cargo clean --manifest-path desktop/Cargo.toml --target-dir "$build"
+          extracted=$(mktemp -d "$RUNNER_TEMP/profiler-extracted.XXXXXX")
+          tar -xzf "$archive.tar.gz" -C "$extracted"
           python3 bench/profiler/check_listener.py --target aarch64-apple-darwin --memory resident_size_bytes \
             --pprof "$GOBIN/pprof" --symbolizer /usr/bin/atos \
-            launch "$binary" --arch arm64
-          python3 bench/profiler/archive.py "$binary" "$RUNNER_TEMP/profiler-macos-universal" "$PROFILE_MODE" \
-            desktop/target/aarch64-apple-darwin/release/torrplay-desktop.dSYM \
-            desktop/target/x86_64-apple-darwin/release/torrplay-desktop.dSYM
+            launch "$extracted/torrplay-desktop"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: universal
         with:
-          name: profiler-macos-universal-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/profiler-macos-universal.tar.gz*
+          name: profiler-macos-arm64-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/profiler-macos-arm64.tar.gz*
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
-
-  macos-intel:
-    name: macOS universal desktop capture and shutdown (Intel)
-    needs: macos
-    runs-on: macos-15-intel
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.macos.outputs.artifact-id }}
-          path: ${{ runner.temp }}
-      - name: Check the integrated listener natively on Intel
-        env:
-          GOBIN: ${{ runner.temp }}/profiler-tools
-        run: |
-          test "$(uname -m)" = x86_64
-          go install "github.com/google/pprof@$PPROF_VERSION"
-          tar -xzf "$RUNNER_TEMP/profiler-macos-universal.tar.gz" -C "$RUNNER_TEMP"
-          python3 bench/profiler/check_listener.py --target x86_64-apple-darwin --memory resident_size_bytes \
-            --pprof "$GOBIN/pprof" --symbolizer /usr/bin/atos \
-            launch "$RUNNER_TEMP/torrplay-desktop-universal" --arch x86_64
 
   linux-x64:
     name: Linux x86_64 capture and shutdown

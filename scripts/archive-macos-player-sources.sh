@@ -13,8 +13,8 @@ if [[ "$mode" != archive && "$mode" != --list-source-builds ]]; then
 fi
 arch=$(lipo -archs "$out/TorrPlayer.app/Contents/MacOS/torrplayer")
 case "$arch" in
-    arm64|x86_64) archive="torrplayer-macos-$arch-runtime-source.tar.gz" ;;
-    *) echo "Expected a single macOS architecture in TorrPlayer, found: $arch" >&2; exit 1 ;;
+    arm64) archive="torrplayer-macos-$arch-runtime-source.tar.gz" ;;
+    *) echo "Expected arm64 in TorrPlayer, found: $arch" >&2; exit 1 ;;
 esac
 
 core=$(brew --repository homebrew/core)

@@ -34,10 +34,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          cache-on-failure: false
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache: false
           build-warnings: warn
-          cache-workspaces: player -> ../target/gpui-player
       - name: Build and check TorrPlayer
         shell: pwsh
         run: scripts/build-torrplayer-windows.ps1
@@ -48,7 +46,7 @@ jobs:
           path: target/torrplayer-windows/
           if-no-files-found: error
           overwrite: true
-          retention-days: 30
+          retention-days: 2
 
   application-installer:
     name: Application installer
@@ -61,12 +59,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          cache-on-failure: false
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache: false
           build-warnings: warn
-          cache-workspaces: |
-            .
-            desktop
       - name: Download the production web bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -79,11 +73,11 @@ jobs:
         with:
           name: package-notices
           path: target/package-notices
-      - name: Download the NSIS reference
+      - name: Download the package references
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: nsis-reference
-          path: target/reference/nsis
+          name: package-references
+          path: target
       - name: Download TorrPlayer
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -135,12 +129,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          cache-on-failure: false
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache: false
           build-warnings: warn
-          cache-workspaces: |
-            .
-            desktop
       - name: Check the listener probe deadline
         shell: pwsh
         run: |
@@ -165,11 +155,11 @@ jobs:
         with:
           name: package-notices
           path: target/package-notices
-      - name: Download the MSI references
+      - name: Download the package references
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: msi-references
-          path: target/reference/msi
+          name: package-references
+          path: target
       - name: Download TorrPlayer
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

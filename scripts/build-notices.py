@@ -40,7 +40,6 @@ PLAYER_TARGETS = (
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
 )
@@ -221,7 +220,7 @@ def main():
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--android", action="store_true",
                          help="include the standalone Android app and its client")
-    options.add_argument("--gpui-target", help="include the GPUI player for this Rust target")
+    options.add_argument("--torrplayer-target", help="include TorrPlayer for this Rust target")
     options.add_argument("--package-variants", action="store_true",
                          help="write the common and player notices into the output directory")
     args = parser.parse_args()
@@ -255,7 +254,7 @@ def main():
         return
 
     manifests = [manifest for manifest, _ in MANIFESTS]
-    if args.gpui_target or args.package_variants:
+    if args.torrplayer_target or args.package_variants:
         manifests.append(PLAYER_MANIFEST)
     for manifest in manifests:
         subprocess.run([command("cargo"), "fetch", "--locked", "--manifest-path", manifest],
@@ -269,12 +268,9 @@ def main():
             groups = deepcopy(common)
             collect_crates([(PLAYER_MANIFEST, ("--target", target))], groups)
             write_notices(args.out / target / NOTICE_FILENAME, header, groups, footer)
-        macos_targets = ("aarch64-apple-darwin", "x86_64-apple-darwin")
-        collect_crates([(PLAYER_MANIFEST, ("--target", target)) for target in macos_targets], common)
-        write_notices(args.out / "universal-apple-darwin" / NOTICE_FILENAME, header, common, footer)
     else:
-        if args.gpui_target:
-            collect_crates([(PLAYER_MANIFEST, ("--target", args.gpui_target))], common)
+        if args.torrplayer_target:
+            collect_crates([(PLAYER_MANIFEST, ("--target", args.torrplayer_target))], common)
         write_notices(args.out, header, common, footer)
 
 

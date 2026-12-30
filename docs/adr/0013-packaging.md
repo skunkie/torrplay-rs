@@ -59,8 +59,7 @@ For the service edition's Windows installer:
 | --- | --- | --- | --- |
 | Linux: Debian 13+, Ubuntu 24.04+ | x86_64, aarch64 | `.deb`, AppImage | `.deb` |
 | Windows 11 | x86_64, arm64 | NSIS installer | MSI installer |
-| macOS 15+ | one universal build for arm64 and x86_64 | `.dmg` with TorrPlayer and private libmpv for both architectures | none |
-| macOS 26+ | arm64, x86_64 | separate `.dmg` for each architecture with TorrPlayer and private libmpv | none |
+| macOS 15+ | Apple Silicon (arm64) | `.dmg` with TorrPlayer and private libmpv | none |
 
 The Linux versions are the first with systemd 254, which the unit's
 restart backoff needs, and WebKitGTK 4.1, which Tauri 2 needs. Windows and
@@ -77,23 +76,25 @@ from source and lack package coverage.
 Packages for each architecture build on GitHub's runners of that
 architecture. The `.deb` and AppImage packages build on Ubuntu 24.04, the
 oldest supported system, since a binary needs the C library and WebKitGTK it
-was linked against or newer, which Debian 13 also has. The rest of CI keeps
-its newer runners. Windows packages build on `windows-latest`, Windows
-Server, for x86_64, and on `windows-11-arm` for arm64. Automated tests run
-on those same images. Interactive validation of the installer and OS prompts on
-Windows 11 is still pending.
+was linked against or newer, which Debian 13 also has. Windows packages
+build on `windows-latest` (Windows Server) for x86_64 and on
+`windows-11-arm` for arm64. Automated tests run on those same images.
+Interactive validation of the installer and OS prompts on Windows 11 is
+still pending.
 
 The Debian and Fedora desktop service clients package TorrPlayer and its
 renderer under the client's private libexec directory. They use the
 distribution's mpv and libmpv and include the player's third-party
 notices. Service-only installs have no player dependencies.
 
-The universal macOS `.dmg` bundles TorrPlayer for both architectures on
-macOS 15 and later. The separate Apple Silicon and Intel disk images for
-macOS 26 and later also bundle TorrPlayer. CI tests the same universal
-image on fresh Intel and Apple Silicon macOS 15 runners with Homebrew
-unavailable, then uploads it with both matching runtime source archives.
-Each macOS 26 image has an archive for its own runtime.
+Routine CI exercises the applications and services on Linux and Windows.
+It checks macOS scripts and icon catalogs on Linux. Package downloads
+come from extended CI and the standalone Android and macOS workflows.
+Weekly and manual package runs cover Ubuntu, Fedora and Windows on both
+architectures and use one Apple Silicon runner for native tests, packaging
+and playback. The build runner hides Homebrew for the copied-app checks,
+but build tools can still mask missing dependencies. Full release validation
+runs the copied-app checks on a fresh macOS 15 runner instead.
 
 ### The application
 
@@ -290,11 +291,9 @@ Each macOS 26 image has an archive for its own runtime.
   Linux application packages. The Debian package depends on mpv and
   libmpv2. The AppImage includes both and their notices and ships with
   a matching mpv source archive.
-- The universal macOS 15+ package bundles TorrPlayer, its private libmpv
-  runtime, and native library notices for both architectures. Both matching
-  runtime source archives accompany the universal disk image. Each
-  architecture-specific macOS 26 disk image bundles the player, runtime,
-  and notices for its architecture and ships with its matching source archive.
+- The Apple Silicon package bundles TorrPlayer, its private libmpv runtime
+  and native library notices. Its matching runtime source archive ships
+  alongside the disk image.
 
 ### Signing
 
@@ -345,9 +344,10 @@ Each macOS 26 image has an archive for its own runtime.
   linuxdeploy AppImage plugin, by a SHA-256 recorded when it was pinned,
   since its releases publish none; Ubuntu 24.04 runners for x86_64 and Arm,
   the `windows-latest` and `windows-11-arm` runners, and a macOS runner with
-  both Rust targets for the universal build and Xcode 26 or later, whose
-  `actool` compiles the application's light and dark icon; with an older
-  Xcode the bundler leaves that icon out and logs only an error.
+  the Apple Silicon Rust target and Xcode 26. TorrPlay and TorrPlayer
+  bundle precompiled Icon Composer catalogs for macOS 26 and later and
+  retain their `.icns` icons for macOS 15. Only artwork updates need
+  [catalog compilation on macOS 26](../development.md#update-the-macos-dock-icons).
 - The client's identifier, `org.torrplay.client`, moves its data and log
   from `org.torrplay.desktop`, so the development guide's log paths and the
   client smoke test's `IDENTIFIER` change with the configuration overlay.
@@ -361,10 +361,9 @@ Each macOS 26 image has an archive for its own runtime.
 - The Windows package smoke tests install, start, and remove both
   editions on x64 and arm64 and exercise the settings pages in both wizards.
   The MSI tests also upgrade the service and check the preshutdown timeout,
-  data directory permissions, and firewall rules. The universal macOS
-  checks verify both architecture slices, run the packaged CLI and
-  application, launch TorrPlayer from the chooser, and play a local
-  fixture on each architecture.
+  data directory permissions, and firewall rules. The macOS checks run
+  the packaged CLI and application, launch TorrPlayer from the chooser,
+  and test playback from the mounted image and the copied app.
 - Two checks still need interactive sessions:
   - The [Windows 11 manual install test](../development.md#windows-11-manual-install)
     checks wizard layout, installation as a standard user, and OS prompts.

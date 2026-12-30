@@ -21,6 +21,8 @@ import tempfile
 import time
 import zipfile
 
+from archive import macos_symbol_files
+
 
 BUNDLE = "/debug/pprof/bundle"
 PROFILE = "/debug/pprof/heap"
@@ -157,15 +159,11 @@ def symbolize(heap, build_id, binary, target, pprof, symbolizer):
                                       text=True, timeout=15)
         base, offset, frames = app_frames(raw, binary.name, build_id)
         if target.endswith("-darwin"):
-            arch = "arm64" if target.startswith("aarch64-") else "x86_64"
-            uuids = subprocess.check_output(["dwarfdump", "--uuid", binary], text=True, timeout=15)
-            architecture_ids = {
-                uuid.replace("-", "").lower()
-                for uuid, cpu in re.findall(r"UUID: ([0-9A-Fa-f-]+) \(([^)]+)\)", uuids)
-                if cpu == arch
-            }
-            assert offset == 0 and build_id in architecture_ids
-            command = [symbolizer, "-arch", arch, "-o", binary, "-l", hex(base),
+            assert target == "aarch64-apple-darwin" and offset == 0
+            # Resolve from the shipped DWARF file, even when the executable
+            # itself still contains a usable symbol table.
+            _, dwarf = macos_symbol_files(binary, build_id)
+            command = [symbolizer, "-arch", "arm64", "-o", dwarf, "-l", hex(base),
                        *(hex(address) for address in frames)]
         elif target.endswith("-windows-msvc"):
             assert offset == 0
@@ -247,12 +245,12 @@ def arguments(api, data):
             "--data-dir", str(data)]
 
 
-def launch(binary, target, memory, pprof, symbolizer, arch):
+def launch(binary, target, memory, pprof, symbolizer):
     for enabled in (False, True):
-        launch_once(binary, target, memory, pprof, symbolizer, arch, enabled)
+        launch_once(binary, target, memory, pprof, symbolizer, enabled)
 
 
-def launch_once(binary, target, memory, pprof, symbolizer, arch, enabled):
+def launch_once(binary, target, memory, pprof, symbolizer, enabled):
     with tempfile.TemporaryDirectory(prefix="torrplay-profiler-") as temporary:
         directory = Path(temporary)
         api, profiler = free_ports()
@@ -265,8 +263,7 @@ def launch_once(binary, target, memory, pprof, symbolizer, arch, enabled):
         else:
             profiler = 8643
             assert_closed(profiler)
-        command = [*(["arch", f"-{arch}"] if arch else []),
-                   str(binary.resolve()), *arguments(api, directory / "data")]
+        command = [str(binary.resolve()), *arguments(api, directory / "data")]
         with subprocess.Popen(command, env=env) as process:
             try:
                 if enabled:
@@ -386,8 +383,6 @@ def main():
     for mode in ("launch", "android"):
         command = commands.add_parser(mode)
         command.add_argument("binary", type=Path)
-        if mode == "launch":
-            command.add_argument("--arch", choices=("arm64", "x86_64"))
     commands.add_parser("windows-archive").add_argument("directory", type=Path)
     check = commands.add_parser("verify")
     check.add_argument("api", type=int)
@@ -401,7 +396,7 @@ def main():
     elif args.mode == "windows-archive":
         windows_archive(args.directory, args.target, args.memory, args.pprof, args.symbolizer)
     elif args.mode == "launch":
-        launch(args.binary, args.target, args.memory, args.pprof, args.symbolizer, args.arch)
+        launch(args.binary, args.target, args.memory, args.pprof, args.symbolizer)
     else:
         android(args.binary, args.target, args.memory, args.pprof)
 

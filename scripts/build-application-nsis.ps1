@@ -13,9 +13,9 @@ with desktop\tauri.bundle.conf.json merged over it, and TorrPlay's license
 and the third-party notices beside it, from desktop\tauri.notices.conf.json.
 The staged offline help is bundled through desktop\tauri.nsis-help.conf.json.
 Stage the reference at target\reference\nsis using the command in
-docs/development.md or the nsis-reference CI artifact. Run the build from
-the repository root once the web client is built (pnpm build in client),
-with the Tauri CLI and cargo-about installed and Python 3.11 or later
+docs/development.md or extract the package-references CI artifact into
+target. Run pnpm build in client first. Run this script from the repository
+root with the Tauri CLI and cargo-about installed and Python 3.11 or later
 available as python on PATH. Out is the installer to write. The bundler
 downloads NSIS itself and checks it against the hash it carries. Notices,
 when given, supplies the prebuilt third-party notices to bundle.
@@ -68,7 +68,7 @@ if ($Notices) {
     }
 } else {
     $noticeArguments = @('scripts/build-notices.py', $noticesFile)
-    if ($playerPath) { $noticeArguments += @('--gpui-target', $target) }
+    if ($playerPath) { $noticeArguments += @('--torrplayer-target', $target) }
     Invoke-Checked python $noticeArguments
 }
 New-Item -ItemType Directory -Force -Path 'desktop/binaries' | Out-Null

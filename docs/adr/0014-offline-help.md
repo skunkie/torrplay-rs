@@ -296,16 +296,17 @@ report it. The menu and recovery route use the same bundled file.
 1. Add a portable build command that assembles the selected Markdown and
    invokes the repository's pinned Pandoc. Take the platform, edition,
    Linux distribution where applicable, packaged client features,
-   package version, and output directory as inputs. One Linux CI job
-   uses the existing checksum-verified Pandoc installer and uploads the
-   architecture-independent references for the package jobs. It renders
-   the MSI upgrade fixture using the same next-version calculation as
-   the MSI build. The standalone Linux build generates and checks its
-   guide before bundling the Debian package and AppImage. Local package
-   builds can generate the reference with the pinned Pandoc or use a
-   staged reference that passes the target
-   and version checks. Generate deterministic HTML without timestamps
-   or checkout paths. Fail packaging when the required reference is
+   package version, and output directory as inputs. In extended CI, the
+   package references job runs on Linux and verifies the pinned Pandoc
+   checksum. It bundles the Debian, Fedora and Windows references in one
+   artifact and uploads macOS Help separately for the DMG. The Windows
+   references include the MSI upgrade fixture.
+   The fixture uses the same next-version calculation as the MSI build.
+   The standalone Linux build generates and checks its guide before
+   bundling the Debian package and AppImage. Local builds can generate
+   the reference with the pinned Pandoc or use a staged reference that
+   passes the target and version checks. Generate deterministic HTML
+   without timestamps or checkout paths. Fail packaging when the reference is
    missing or mismatched. Run the same target and version preflight
    before `cargo deb` for the Linux client in both the documented local
    build and CI, including builds using `--no-build`.

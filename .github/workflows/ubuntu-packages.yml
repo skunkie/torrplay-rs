@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-name: Ubuntu packaging and install checks
+name: Debian package and AppImage checks on Ubuntu
 
 on:
   workflow_call:
@@ -14,11 +14,10 @@ on:
         required: true
         type: string
       pandoc-sha256:
-        required: true
         type: string
-      references-ready:
-        required: true
+      player-only:
         type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,10 +40,12 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          # The same x86_64 player job runs in routine CI and package validation.
+          cache: ${{ inputs.arch == 'x86_64' }}
           cache-on-failure: false
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           build-warnings: warn
-          cache-workspaces: player -> ../target/gpui-player
+          cache-workspaces: player -> ../target/torrplayer
       - name: Install TorrPlayer build dependencies
         run: |
           sudo apt-get -o Acquire::Languages=none update
@@ -52,9 +53,10 @@ jobs:
             libxcb1-dev libxkbcommon-x11-dev
       - name: Build TorrPlayer and its renderer
         run: bash scripts/build-torrplayer-linux.sh target/linux-service-companion
-      - name: Test the GPUI player
-        run: cargo test --release --locked --manifest-path player/Cargo.toml --target-dir target/gpui-player
+      - name: Test TorrPlayer
+        run: cargo test --release --locked --manifest-path player/Cargo.toml --target-dir target/torrplayer
       - name: Upload TorrPlayer and its renderer
+        if: ${{ !inputs.player-only }}
         id: player
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -63,11 +65,12 @@ jobs:
             target/linux-service-companion/torrplayer
             target/linux-service-companion/torrplay-mpv-surface
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 2
           compression-level: 0
           overwrite: ${{ github.run_attempt > 1 }}
 
   ubuntu-service-build:
+    if: ${{ !inputs.player-only }}
     name: Build the service executable
     # Match the oldest supported Ubuntu package targets (ADR 13).
     runs-on: ${{ inputs.runner }}
@@ -78,11 +81,7 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          cache-on-failure: false
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-          # Keep Cargo downloads for the service and Docker test seeder.
-          cache-bin: false
-          cache-targets: false
+          cache: false
           build-warnings: warn
       - name: Download the production web bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -114,7 +113,7 @@ jobs:
             target/release/torrplay
             target/release/ubuntu-service-build.json
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 2
           compression-level: 0
           overwrite: ${{ github.run_attempt > 1 }}
       - name: Upload the local Docker test seeder
@@ -123,14 +122,13 @@ jobs:
           name: torrplay-docker-seeder-${{ inputs.arch }}
           path: target/release/torrplay-bench
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 2
           compression-level: 0
           overwrite: ${{ github.run_attempt > 1 }}
 
   service-package:
-    name: Build and test the service packages
+    name: Build and test the service and client .deb packages
     needs: [ubuntu-service-build, torrplayer]
-    if: inputs.references-ready
     # The oldest supported system, as ADR 13 decides: a binary needs the C
     # library and WebKitGTK it was linked against or newer.
     runs-on: ${{ inputs.runner }}
@@ -145,10 +143,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          cache-on-failure: false
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache: false
           build-warnings: warn
-          cache-workspaces: desktop -> target/client
       - name: Install WebKitGTK and reference check tools
         run: |
           # Packaging does not use translated package descriptions.
@@ -183,10 +179,10 @@ jobs:
         run: |
           toolchain="$(rustup show active-toolchain)"
           cargo "+${toolchain%% *}" install cargo-deb --version "${CARGO_DEB_VERSION}" --locked
-      - name: Download the Debian references
+      - name: Download the package references
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: debian-references
+          name: package-references
           path: target
       - name: Install Pandoc for reference checks
         if: inputs.arch == 'x86_64'
@@ -214,10 +210,10 @@ jobs:
       # The runner is disposable, so the test installs the packages on it.
       - name: Install and test the packages
         run: scripts/test-linux-service.sh --package target/debian/torrplay-service.deb target/debian/torrplay-client.deb
-      - name: Upload the tested packages
+      - name: Upload the service and client .deb packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: service-linux-${{ inputs.arch }}
+          name: service-debian-${{ inputs.arch }}
           path: |
             target/debian/torrplay-service.deb
             target/debian/torrplay-client.deb
@@ -226,7 +222,7 @@ jobs:
           compression-level: 0
 
   application-package:
-    name: Build and test the application packages
+    name: Build and test the application .deb and AppImage
     needs: [ubuntu-service-build, torrplayer]
     # The oldest supported system, as ADR 13 decides.
     runs-on: ${{ inputs.runner }}
@@ -241,10 +237,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          cache-on-failure: false
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache: false
           build-warnings: warn
-          cache-workspaces: desktop
       # Ubuntu 24.04 names WebKit's WebDriver webkit2gtk-driver, as Debian does;
       # later releases call it webkitgtk-webdriver.
       - name: Install WebKitGTK and what the smoke test drives it with
@@ -300,9 +294,12 @@ jobs:
         working-directory: desktop
         env:
           TORRPLAY_SMOKE_PACKAGED_PLAYER: "1"
-        run: dbus-run-session -- python3 tests/smoke.py /usr/bin/torrplay-desktop
+        run: >-
+          dbus-run-session -- python3 tests/smoke.py /usr/bin/torrplay-desktop
+          LifecycleTests.test_closing_the_window_stops_cleanly
+          WindowTests.test_plays_a_video PackagedPlayerTests
       - name: Remove the package
-        run: scripts/test-application-deb.sh target/debian/torrplay.deb
+        run: scripts/test-application-deb.sh --remove
       - name: Check the AppImage
         run: scripts/test-application-appimage.sh target/appimage/torrplay.AppImage "${RUNNER_TEMP}/appimage"
       # The unpacked AppImage, started as its runtime would, without the FUSE
@@ -313,11 +310,15 @@ jobs:
           TORRPLAY_SMOKE_APPDIR: ${{ runner.temp }}/appimage/squashfs-root
           TORRPLAY_SMOKE_APPIMAGE: ${{ github.workspace }}/target/appimage/torrplay.AppImage
           TORRPLAY_SMOKE_PACKAGED_PLAYER: "1"
-        run: dbus-run-session -- python3 tests/smoke.py "${RUNNER_TEMP}/appimage/run"
-      - name: Upload the tested packages
+        run: >-
+          dbus-run-session -- python3 tests/smoke.py "${RUNNER_TEMP}/appimage/run"
+          LifecycleTests.test_closing_the_window_stops_cleanly
+          PlayerTests.test_a_one_launch_choice_uses_an_app_picked_after_startup
+          WindowTests.test_plays_a_video PackagedPlayerTests AppImageHelpTests
+      - name: Upload the application .deb and AppImage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: application-linux-${{ inputs.arch }}
+          name: application-debian-${{ inputs.arch }}
           path: |
             target/debian/torrplay.deb
             target/appimage/torrplay.AppImage

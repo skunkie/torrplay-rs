@@ -8,6 +8,7 @@ import gzip
 import io
 import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import call, patch
 
@@ -45,7 +46,7 @@ class ListenerCheckTest(unittest.TestCase):
             process.pid = 99
             process.poll.return_value = None
             process.wait.return_value = 0
-            check_listener.launch(Path("desktop"), "target", "memory", "pprof", None, None)
+            check_listener.launch(Path("desktop"), "target", "memory", "pprof", None)
             disabled, enabled = [invocation.kwargs["env"] for invocation in start.call_args_list]
             self.assertTrue(env.keys().isdisjoint(disabled))
             self.assertEqual(enabled["TORRPLAY_PROFILER_PORT"], "2345")
@@ -53,7 +54,7 @@ class ListenerCheckTest(unittest.TestCase):
             self.assertEqual(closed.call_args_list, [call(8643), call(8643), call(8643), call(2345)])
             closed.side_effect = [None, AssertionError("unexpected listener after readiness")]
             with self.assertRaisesRegex(AssertionError, "unexpected listener"):
-                check_listener.launch(Path("desktop"), "target", "memory", "pprof", None, None)
+                check_listener.launch(Path("desktop"), "target", "memory", "pprof", None)
 
     def test_windows_archive_uses_launcher_token_and_checks_cleanup(self):
         archive = Path("extracted")
@@ -112,7 +113,15 @@ Mappings
             app_frames(raw, "torrplay.exe", "4321abcd")
 
     def test_macos_symbolization_requires_a_torrplay_function(self):
-        binary = Path("torrplay-desktop-universal")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        binary = Path(directory.name) / "torrplay-desktop"
+        binary.touch()
+        bundle = binary.with_suffix(".dSYM") / "Contents"
+        dwarf = bundle / "Resources/DWARF/torrplay_desktop-abc123"
+        dwarf.parent.mkdir(parents=True)
+        dwarf.touch()
+        (bundle / "Info.plist").touch()
         raw = f"""Samples:
           1    65536: 4
 Locations
@@ -120,7 +129,8 @@ Locations
 Mappings
 1: 0x1200/0x1300/0x0 {binary.name} 1234abcd
 """
-        uuids = "UUID: 1234-ABCD (arm64) torrplay-desktop-universal\n"
+        uuids = "UUID: 1234-ABCD (arm64) torrplay-desktop\n"
+        args = (b"profile", "1234abcd", binary, "aarch64-apple-darwin", "pprof", "atos")
         for symbol, accepted in (
             ("_RNvNtCsbEDFCn7rZ9b_16torrplay_desktop11application4main", True),
             ("_RINvC8torrplay3runmE", True),
@@ -137,13 +147,22 @@ Mappings
         ):
             with self.subTest(symbol=symbol):
                 atos = f"{symbol} (in {binary.name}) (application.rs:474)\n"
-                args = (b"profile", "1234abcd", binary, "aarch64-apple-darwin", "pprof", "atos")
-                with patch("check_listener.subprocess.check_output", side_effect=[raw, uuids, atos]):
+                with patch("check_listener.subprocess.check_output",
+                           side_effect=[raw, uuids, uuids, atos]) as run:
                     if accepted:
                         symbolize(*args)
+                        command = run.call_args.args[0]
+                        self.assertEqual(command[command.index("-o") + 1], dwarf)
                     else:
                         with self.assertRaises(AssertionError):
                             symbolize(*args)
+        other = uuids.replace("1234", "9876")
+        with patch("check_listener.subprocess.check_output", side_effect=[raw, uuids, other]):
+            with self.assertRaisesRegex(ValueError, "do not match"):
+                symbolize(*args)
+        with patch("check_listener.subprocess.check_output", side_effect=[raw, other, other]):
+            with self.assertRaisesRegex(ValueError, "captured build ID"):
+                symbolize(*args)
 
     def test_symbolization_rejects_a_torrplay_type_inside_a_dependency(self):
         raw = """Samples:

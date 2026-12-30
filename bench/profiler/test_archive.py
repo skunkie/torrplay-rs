@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from archive import archive, merge_symbols
+from archive import archive
 
 
 class ArchiveTest(unittest.TestCase):
@@ -61,45 +61,52 @@ while :; do sleep 0.1; done
                 pass
             process.wait(timeout=5)
 
-    def test_merge_accepts_hashed_names_and_rejects_ambiguous_slices(self):
-        binary = self.root / "torrplay-desktop-universal"
-        arm, intel = self.root / "arm.dSYM", self.root / "intel.dSYM"
-        inputs = []
-        for bundle, name in ((arm, "torrplay_desktop-abc123"), (intel, "torrplay-desktop")):
-            dwarf = bundle / "Contents/Resources/DWARF" / name
-            dwarf.parent.mkdir(parents=True)
-            (bundle / "Contents/Info.plist").touch()
-            dwarf.touch()
-            inputs.append(dwarf)
-        with patch("subprocess.run") as lipo:
-            merge_symbols(binary, arm, intel)
-            self.assertEqual(lipo.call_args.args[0][-2:], inputs)
-            inputs[0].with_name("extra").touch()
-            with self.assertRaises(ValueError):
-                merge_symbols(binary, arm, intel)
-            inputs[1].unlink()
-            with self.assertRaises(ValueError):
-                merge_symbols(binary, intel, arm)
-            lipo.assert_called_once()
+    @unittest.skipUnless(os.name == "posix", "requires directory symlinks")
+    @patch("archive.sys.platform", "darwin")
+    def test_macos_archive_contains_symbols_behind_cargo_symlink(self):
+        binary = self.root / "torrplay-desktop"
+        binary.touch()
+        bundle = self.root / "torrplay-desktop.dSYM"
+        target = self.root / "deps/torrplay_desktop-abc123.dSYM"
+        dwarf = Path("Contents/Resources/DWARF/torrplay_desktop-abc123")
+        (target / dwarf).parent.mkdir(parents=True)
+        (target / dwarf).write_bytes(b"symbols")
+        (target / "Contents/Info.plist").write_bytes(b"metadata")
+        bundle.symlink_to(target.relative_to(self.root), target_is_directory=True)
+        with patch("subprocess.check_output", return_value="UUID: AABB (arm64) binary\n"):
+            archive(binary, self.output, "manual", self.root)
 
-    def test_universal_archive_contains_matching_debug_symbols(self):
-        binary = self.root / "torrplay-desktop-universal"
+        extracted = self.root / "extracted"
+        with tarfile.open(self.output.with_suffix(".tar.gz")) as result:
+            result.extractall(extracted, filter="data")
+        symbols = extracted / bundle.name
+        self.assertFalse(symbols.is_symlink())
+        self.assertEqual((symbols / dwarf).read_bytes(), b"symbols")
+        self.assertEqual((symbols / "Contents/Info.plist").read_bytes(), b"metadata")
+
+    @patch("archive.sys.platform", "darwin")
+    def test_macos_archive_requires_matching_arm64_symbols(self):
+        binary = self.root / "torrplay-desktop"
         binary.touch()
         bundle = self.root / (binary.name + ".dSYM")
-        dwarf = bundle / "Contents/Resources/DWARF" / binary.name
+        dwarf = bundle / "Contents/Resources/DWARF/torrplay_desktop-abc123"
         dwarf.parent.mkdir(parents=True)
         dwarf.write_bytes(b"symbols")
         (bundle / "Contents/Info.plist").touch()
-        ids = "UUID: AABB (arm64) binary\nUUID: CCDD (x86_64) binary\n"
+        ids = "UUID: AABB (arm64) binary\n"
         with patch("subprocess.check_output", return_value=ids):
             archive(binary, self.output, "manual", self.root)
         with tarfile.open(self.output.with_suffix(".tar.gz")) as result:
             self.assertEqual(result.extractfile(str(dwarf.relative_to(self.root))).read(), b"symbols")
             self.assertIn(bundle.name + "/Contents/Info.plist", result.getnames())
-        for other in (ids.splitlines()[0], ids.replace("AABB", "AAFF")):
+        for other in ("", ids * 2, ids.replace("arm64", "x86_64"), ids.replace("AABB", "AAFF")):
             with patch("subprocess.check_output", side_effect=[ids, other]):
                 with self.assertRaises(ValueError):
                     archive(binary, self.output, "manual", self.root)
+
+        dwarf.with_name("extra").touch()
+        with self.assertRaisesRegex(ValueError, "invalid debug symbol bundle"):
+            archive(binary, self.output, "manual", self.root)
 
     def test_windows_symbols_and_optional_launcher(self):
         binary = self.root / "torrplay-desktop.exe"

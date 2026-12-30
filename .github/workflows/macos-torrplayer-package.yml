@@ -7,16 +7,12 @@ name: macOS package with TorrPlayer
 on:
   workflow_call:
     inputs:
-      intel:
+      clean-machine:
+        description: Test the copied app on a fresh runner for release validation
         type: boolean
         default: false
       validation:
-        type: boolean
-        default: false
-      macos15:
-        type: boolean
-        default: false
-      companion_only:
+        description: Generate notices locally for standalone DMG validation
         type: boolean
         default: false
 
@@ -25,34 +21,30 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ inputs.macos15 && (inputs.intel && 'macos-15-intel' || 'macos-15') || (inputs.intel && 'macos-26-intel' || 'macos-26') }}
-    # A cold Intel build can spend most of 90 minutes on TorrPlayer alone,
-    # before compiling the desktop app and testing the disk image.
-    timeout-minutes: ${{ (inputs.intel && !inputs.companion_only) && 180 || (inputs.intel || inputs.validation || inputs.macos15) && 90 || 60 }}
+    name: Build and test the macOS 15+ DMG
+    runs-on: macos-15
+    timeout-minutes: 150
+    outputs:
+      artifact-id: ${{ steps.dmg.outputs.artifact-id }}
+      dmg-url: ${{ steps.dmg.outputs.artifact-url }}
+      sources-url: ${{ steps.sources.outputs.artifact-url }}
     env:
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       RUSTUP_AUTO_INSTALL: "0"
       CARGO_BUILD_WARNINGS: warn
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
       CARGO_TERM_COLOR: always
-      CARGO_UNSTABLE_SPARSE_REGISTRY: "true"
       RUST_BACKTRACE: short
       HOMEBREW_NO_AUTO_UPDATE: "1"
-      PLAYER_ARCH: ${{ inputs.intel && 'x86_64' || 'arm64' }}
-      PLAYER_TARGET: ${{ inputs.intel && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
-      VALIDATION: ${{ inputs.validation }}
-      TORRPLAY_MACOS_MINIMUM: ${{ inputs.macos15 && '15.0' || '26.0' }}
-      # Intel and macOS 15 need the snapshot with Sonoma bottles.
-      # Apple Silicon uses mpv 0.42.0_1 and FFmpeg 9.1 from the Tahoe snapshot.
-      HOMEBREW_CORE_REVISION: ${{ (inputs.intel || inputs.macos15) && 'a18de1aa60a07cc0b90be90c00ffffa6a7a787bb' || '821148295aacd439daa4229e6facaefd137b2832' }}
+      PLAYER_ARCH: arm64
+      PLAYER_TARGET: aarch64-apple-darwin
+      TORRPLAY_MACOS_MINIMUM: "15.0"
+      HOMEBREW_CORE_REVISION: a18de1aa60a07cc0b90be90c00ffffa6a7a787bb
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Select Xcode on macOS 15
-        if: inputs.macos15
         env:
           DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
         run: |
@@ -63,18 +55,23 @@ jobs:
           printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install --no-self-update
-      # Rustup already installed the toolchain. Restore the cache directly to
-      # avoid compiling Bash from source on Intel runners without bottles.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          shared-key: macos-15-arm64
           cache-on-failure: false
-          # Cargo can reuse compiled dependencies across deployment targets.
-          key: ${{ inputs.macos15 && 'macos-15' || '' }}
-          # Standalone validation restores the caches written by regular CI on main.
-          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.validation }}
+          cache-bin: false
+          save-if: >-
+            ${{ github.ref == 'refs/heads/main' &&
+                (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+                !inputs.clean-machine && !inputs.validation }}
           workspaces: |
-            . -> target
-            player -> ../target/gpui-player
+            . -> target/macos-tests
+            desktop -> ../target/macos-app
+            player -> ../target/torrplayer
+      - name: Test default features
+        run: cargo test --locked --workspace --target-dir target/macos-tests
+      - name: Test all features
+        run: cargo test --locked --workspace --all-features --target-dir target/macos-tests
       - name: Prepare the native toolchain
         shell: bash
         env:
@@ -85,16 +82,6 @@ jobs:
           if ! xcrun --find metal || ! xcrun --find metallib; then
             xcodebuild -downloadComponent MetalToolchain
           fi
-          if [[ "$PLAYER_ARCH" == x86_64 ]]; then
-            # The Intel runner's Homebrew predates the pinned tap's bottle manifest DSL.
-            brew_repo=$(brew --repository)
-            brew_tag=refs/tags/7.0.19
-            brew_revision=b8443ca5951c6e793802490f83ebfab3c45aa338
-            git -C "$brew_repo" fetch --depth 1 https://github.com/Homebrew/brew.git "$brew_tag:$brew_tag"
-            test "$(git -C "$brew_repo" rev-parse "$brew_tag^{commit}")" = "$brew_revision"
-            git -C "$brew_repo" checkout --detach --force "$brew_revision"
-            brew --version
-          fi
           core=$(brew --repository homebrew/core)
           mkdir -p "$core"
           if [[ ! -d "$core/.git" ]]; then
@@ -104,10 +91,7 @@ jobs:
           git -C "$core" fetch --depth 1 https://github.com/Homebrew/homebrew-core.git "$HOMEBREW_CORE_REVISION"
           # Runner images may patch local recipes such as rustup.rb.
           git -C "$core" checkout --detach --force "$HOMEBREW_CORE_REVISION"
-          if [[ "$TORRPLAY_MACOS_MINIMUM" == 15.0 ]]; then
-            # Discard leftover untracked files from the runner's tap.
-            git -C "$core" clean -fd
-          fi
+          git -C "$core" clean -fd
           # Use the pinned formulae even if the runner preinstalled these tools.
           for formula in mpv ffmpeg; do
             if [[ -n "$(brew list --formula --versions "$formula")" ]]; then
@@ -143,69 +127,40 @@ jobs:
           renderer="$player/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"
           python3 scripts/check-mpv-surface.py "$renderer"
       - name: Test the TorrPlayer crate
-        if: ${{ !inputs.validation && !inputs.companion_only }}
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ env.TORRPLAY_MACOS_MINIMUM }}
         run: >-
           cargo test --release --locked --manifest-path player/Cargo.toml
-          --target "$PLAYER_TARGET" --target-dir target/gpui-player
-      - name: Archive the player and bundled runtime sources
+          --target "$PLAYER_TARGET" --target-dir target/torrplayer
+      - name: Archive the bundled runtime sources
         env:
           HOMEBREW_NO_INSTALL_FROM_API: "1"
         run: |
           bash scripts/archive-macos-player-sources.sh target/torrplayer-macos \
             2> >(bash scripts/format-macos-brew-diagnostics.sh >&2)
-      - name: Zip the companion for universal packaging
-        if: inputs.companion_only
-        run: |
-          ditto -c -k --keepParent target/torrplayer-macos/TorrPlayer.app \
-            "target/torrplayer-macos/TorrPlayer-$PLAYER_ARCH.zip"
-      - name: Upload the companion and its matching sources
-        if: inputs.companion_only
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: universal-macos-player-${{ env.PLAYER_ARCH }}
-          path: |
-            target/torrplayer-macos/TorrPlayer-${{ env.PLAYER_ARCH }}.zip
-            target/torrplayer-macos/torrplayer-macos-${{ env.PLAYER_ARCH }}-runtime-source.tar.gz
-          if-no-files-found: error
-          overwrite: ${{ github.run_attempt > 1 }}
-          retention-days: 7
-          compression-level: 0
       - name: Upload sources and notices
-        if: ${{ !inputs.companion_only }}
+        id: sources
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: torrplayer-macos-${{ env.PLAYER_ARCH }}-runtime-source
+          name: torrplayer-macos-${{ env.PLAYER_ARCH }}-runtime-source-attempt-${{ github.run_attempt }}
           path: target/torrplayer-macos/torrplayer-macos-${{ env.PLAYER_ARCH }}-runtime-source.tar.gz
           if-no-files-found: error
-          overwrite: ${{ github.run_attempt > 1 }}
-          retention-days: 7
+          # Sources are uploaded before the DMG and must outlast it.
+          retention-days: 8
           compression-level: 0
-      # Regular CI supplies the web bundle and notices from shared jobs.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: inputs.validation && !inputs.companion_only
-        with:
-          node-version-file: client/.node-version
-      - name: Install the web client's dependencies
-        if: inputs.validation && !inputs.companion_only
-        working-directory: client
-        run: |
-          corepack enable pnpm
-          pnpm install --frozen-lockfile
+      # Standalone validation generates notices here using the web dependencies.
+      - uses: ./.github/actions/setup-web-client
+        if: inputs.validation
       - name: Download the production web bundle
-        if: ${{ !inputs.companion_only }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-client-dist
           path: client/dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ !inputs.companion_only }}
         with:
           name: macos-reference
           path: target/reference/macos
       - name: Install packaging tools
-        if: ${{ !inputs.companion_only }}
         run: |
           python3 scripts/install-tauri-cli.py
           python3 -m venv "$RUNNER_TEMP/dmgbuild"
@@ -213,44 +168,29 @@ jobs:
             -r packaging/macos/dmg-requirements.txt
           echo "$RUNNER_TEMP/dmgbuild/bin" >> "$GITHUB_PATH"
       - name: Run the native desktop tests
-        if: ${{ !inputs.validation && !inputs.companion_only }}
-        run: cargo test --locked --manifest-path desktop/Cargo.toml --target-dir target --target "$PLAYER_TARGET"
+        run: |
+          cargo test --locked --manifest-path desktop/Cargo.toml --target-dir target/macos-app --target "$PLAYER_TARGET"
+          cargo test --locked --manifest-path desktop/Cargo.toml --target-dir target/macos-app --target "$PLAYER_TARGET" \
+            --no-default-features --features client
       - name: Download the package notices
-        if: ${{ !inputs.validation && !inputs.companion_only }}
+        if: ${{ !inputs.validation }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: package-notices
           path: target/package-notices
       - name: Generate validation package notices
-        if: inputs.validation && !inputs.companion_only
+        if: inputs.validation
         run: |
           cargo install --locked --features cli --version 0.9.2 cargo-about
           cargo about --version
           python3 scripts/build-notices.py target/package-notices/"$PLAYER_TARGET"/THIRD-PARTY-NOTICES.txt \
-            --gpui-target "$PLAYER_TARGET"
+            --torrplayer-target "$PLAYER_TARGET"
       - name: Build the disk image
-        if: ${{ !inputs.companion_only }}
         run: |
           TORRPLAY_NOTICES_FILE="target/package-notices/$PLAYER_TARGET/THIRD-PARTY-NOTICES.txt" \
             bash scripts/build-application-macos.sh "target/dmg/TorrPlay-$PLAYER_ARCH.dmg" \
             target/torrplayer-macos/TorrPlayer.app
-      - name: Work around the Intel runner icon service hang
-        if: inputs.intel && !inputs.companion_only
-        run: |
-          # The disposable Intel VM's per-user agent crash-loops; AppKit then
-          # blocks in icon lookup. Unloading it lets AppKit use generic icons.
-          # https://github.com/actions/runner-images/issues/14751
-          agent="gui/$(id -u)/com.apple.iconservices.iconservicesagent"
-          if launchctl print "$agent" >/dev/null 2>&1; then
-            launchctl bootout "$agent" || ! launchctl print "$agent" >/dev/null 2>&1
-          fi
-          launchctl disable "$agent"
-          if launchctl print "$agent" >/dev/null 2>&1; then
-            echo "::error::The Intel runner's icon service is still loaded."
-            exit 1
-          fi
       - name: Check the integrated disk image
-        if: ${{ !inputs.companion_only }}
         run: |
           mount=$(mktemp -d "$RUNNER_TEMP/torrplay.XXXXXX")
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" \
@@ -258,14 +198,18 @@ jobs:
           notices_dir=$(mktemp -d "$RUNNER_TEMP/torrplayer-notices.XXXXXX")
           trap 'rm -rf -- "$notices_dir"; hdiutil detach "$mount"' EXIT
           python3 tests/check_macos_dmg_layout.py "$mount"
+          cmp desktop/icons/icon.icns "$mount/.VolumeIcon.icns"
           app="$mount/TorrPlay.app"
           bash scripts/check-macos-help-bundle.sh "$app"
           test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = "$TORRPLAY_MACOS_MINIMUM"
           cmp LICENSES/MIT.txt "$app/Contents/Resources/LICENSE.txt"
           cmp target/notices/THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
-          cmp target/reference/macos/help/index.html "$app/Contents/Resources/help/index.html"
-          cmp target/reference/macos/help/ru/index.html "$app/Contents/Resources/help/ru/index.html"
-          scripts/check-macos-icon.sh "$app"
+          help="$app/Contents/Resources/help"
+          cmp target/reference/macos/help/index.html "$help/index.html"
+          cmp target/reference/macos/help/ru/index.html "$help/ru/index.html"
+          version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+          python3 scripts/check-reference.py --macos-help "$help/index.html" --version "$version"
+          python3 scripts/macos_icons.py verify "$app"
           lipo "$app/Contents/MacOS/torrplay-desktop" -verify_arch "$PLAYER_ARCH"
           lipo "$app/Contents/MacOS/torrplay" -verify_arch "$PLAYER_ARCH"
           "$app/Contents/MacOS/torrplay" --version
@@ -273,45 +217,50 @@ jobs:
           player="$companion/Contents"
           renderer="$player/Helpers/TorrPlayerRenderer.app/Contents"
           test "$(plutil -extract LSMinimumSystemVersion raw "$player/Info.plist")" = "$TORRPLAY_MACOS_MINIMUM"
-          if [[ "$TORRPLAY_MACOS_MINIMUM" == 15.0 ]]; then
-            python3 scripts/check-macos-deployment-target.py "$TORRPLAY_MACOS_MINIMUM" \
-              "$app/Contents/MacOS/torrplay-desktop" "$app/Contents/MacOS/torrplay" \
-              "$player/MacOS/torrplayer" "$renderer/MacOS/torrplay-mpv-surface" \
-              "$player"/Frameworks/*.dylib
-          fi
           tar -xzf "target/torrplayer-macos/torrplayer-macos-$PLAYER_ARCH-runtime-source.tar.gz" \
             -C "$notices_dir" runtime/NATIVE-NOTICES.txt runtime/notices
           cmp "$notices_dir/runtime/NATIVE-NOTICES.txt" "$player/Resources/NATIVE-NOTICES.txt"
           diff -r "$notices_dir/runtime/notices" "$player/Resources/runtime-notices"
           [[ $(/usr/libexec/PlistBuddy -c 'Print :LSBackgroundOnly' "$renderer/Info.plist") == true ]]
-          bash scripts/check-macos-icon.sh "$companion" desktop/icons/torrplayer.icns
+          python3 scripts/macos_icons.py verify "$companion"
           env -i PATH=/usr/bin:/bin "$player/MacOS/torrplayer" --surface-version
           bash scripts/check-macos-application-startup.sh "$app"
-          status=0
-          if [[ "$VALIDATION" != true ]]; then
-            python3 scripts/check-torrplayer-playback.py "$player/MacOS/torrplayer" \
-              client/e2e/fixtures/test-pattern.webm || status=1
-          fi
-          # Exercise the normal drag-installed app location after checking the mounted image.
-          installed="$notices_dir/TorrPlay.app"
-          ditto "$app" "$installed"
-          codesign --verify --deep --strict "$installed"
-          player="$installed/Contents/Helpers/TorrPlayer.app/Contents"
-          TEST_RUNNER_TORRPLAY_SMOKE_APP="$installed" xcodebuild test \
-            -project tests/macos-chooser/ChooserSmoke.xcodeproj -scheme ChooserSmoke \
-            -destination "platform=macOS,arch=$PLAYER_ARCH" -parallel-testing-enabled NO \
-            MACOSX_DEPLOYMENT_TARGET="$TORRPLAY_MACOS_MINIMUM" \
-            -derivedDataPath "$RUNNER_TEMP/chooser-smoke" || status=1
           python3 scripts/check-torrplayer-playback.py "$player/MacOS/torrplayer" \
-            client/e2e/fixtures/test-pattern.webm || status=1
-          exit "$status"
-      - name: Upload the tested disk image
-        if: ${{ !inputs.companion_only }}
+            client/e2e/fixtures/test-pattern.webm
+      - name: Upload the disk image
+        id: dmg
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ inputs.macos15 && format('validation-macos-15-{0}-dmg', env.PLAYER_ARCH) || (inputs.validation && format('validation-macos-{0}-dmg', env.PLAYER_ARCH) || format('application-macos-{0}', env.PLAYER_ARCH)) }}
+          name: application-macos-arm64-attempt-${{ github.run_attempt }}
           path: target/dmg/TorrPlay-${{ env.PLAYER_ARCH }}.dmg
           if-no-files-found: error
-          overwrite: ${{ github.run_attempt > 1 }}
           retention-days: 7
           compression-level: 0
+      - name: Test the copied app without Homebrew
+        if: ${{ !inputs.clean-machine }}
+        uses: ./.github/actions/test-macos-dmg
+        with:
+          dmg-url: ${{ steps.dmg.outputs.artifact-url }}
+          sources-url: ${{ steps.sources.outputs.artifact-url }}
+
+  smoke:
+    name: Test the copied app on a fresh Mac
+    if: inputs.clean-machine
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: target/dmg
+      - name: Test the copied app without Homebrew
+        uses: ./.github/actions/test-macos-dmg
+        with:
+          dmg-url: ${{ needs.build.outputs.dmg-url }}
+          sources-url: ${{ needs.build.outputs.sources-url }}

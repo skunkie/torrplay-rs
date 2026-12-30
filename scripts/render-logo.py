@@ -32,8 +32,8 @@ also draws the installation artwork:
 - desktop/icons/help.png, help.ico, and help.icns, the open guide over
   the same grid, for the Help viewer, shortcuts, and embedded favicon;
 - desktop/icons/icon.icon and desktop/icons/torrplayer.icon, layered
-  light and dark icons for macOS 26 and later. Xcode's actool compiles
-  each into its app's Assets.car.
+  light and dark artwork for macOS 26 and later. When these change, run
+  python3 scripts/macos_icons.py update on macOS 26 to rebuild the catalogs.
 
 Run it from the repository root with Pillow 11.3.0:
     python3 scripts/render-logo.py

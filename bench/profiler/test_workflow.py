@@ -28,6 +28,7 @@ class ProfilerWorkflowTest(unittest.TestCase):
             if line.strip().startswith("- ")
         ]
         for path in (
+            ".github/actions/setup-web-client/action.yml",
             "bench/profiler/playback.py",
             "bench/profiler/check_listener.py",
             "crates/torrplay-profiler/src/listener.rs",
@@ -49,28 +50,30 @@ class ProfilerWorkflowTest(unittest.TestCase):
             "scripts/windows-service-edition.ps1",
             "scripts/windows-offline-help.ps1",
             "packaging/windows/torrplay.env",
-            "packaging/macos/torrplay.env",
             "rust-toolchain.toml",
         ):
             with self.subTest(path=path):
                 self.assertTrue(any(fnmatchcase(path, pattern) for pattern in patterns))
+        macos_config = "packaging/macos/torrplay.env"
+        self.assertFalse(any(fnmatchcase(macos_config, pattern) for pattern in patterns))
 
-    def test_x64_listener_checks_run_natively(self):
+    def test_macos_and_debian_package_checks_require_manual_dispatch(self):
         jobs = workflow_jobs()
-        for job, runner, target in (
-            ("macos-intel", "macos-15-intel", "x86_64-apple-darwin"),
-            ("linux-x64", "ubuntu-24.04", "x86_64-unknown-linux-gnu"),
+        for job in ("macos", "deb"):
+            with self.subTest(job=job):
+                self.assertIn("\n    if: github.event_name == 'workflow_dispatch'\n", jobs[job])
+
+    def test_listener_checks_run_natively(self):
+        jobs = workflow_jobs()
+        for job, runner, target, arch in (
+            ("macos", "macos-15", "aarch64-apple-darwin", "arm64"),
+            ("linux-x64", "ubuntu-24.04", "x86_64-unknown-linux-gnu", "x86_64"),
         ):
             with self.subTest(job=job):
                 self.assertIn(f"\n    runs-on: {runner}\n", jobs[job])
-                self.assertIn('test "$(uname -m)" = x86_64', jobs[job])
+                self.assertIn(f'test "$(uname -m)" = {arch}', jobs[job])
                 self.assertIn(f"check_listener.py --target {target} ", jobs[job])
-        self.assertIn("\n    needs: macos\n", jobs["macos-intel"])
-        self.assertIn("launch \"$RUNNER_TEMP/torrplay-desktop-universal\"", jobs["macos-intel"])
-        self.assertIn("lipo \"$binary\" -verify_arch arm64 x86_64", jobs["macos"])
-        self.assertIn("name: profiler-macos-universal-attempt-${{ github.run_attempt }}", jobs["macos"])
-        self.assertIn("artifact-id: ${{ steps.universal.outputs.artifact-id }}", jobs["macos"])
-        self.assertIn("artifact-ids: ${{ needs.macos.outputs.artifact-id }}", jobs["macos-intel"])
+        self.assertIn("name: profiler-macos-arm64-attempt-${{ github.run_attempt }}", jobs["macos"])
 
     def test_native_desktop_matrix_includes_both_linux_and_windows_architectures(self):
         desktop = workflow_jobs()["desktop"]
@@ -86,12 +89,10 @@ class ProfilerWorkflowTest(unittest.TestCase):
     def test_macos_jobs_provision_go_before_building_pprof(self):
         jobs = workflow_jobs()
         install_command = 'go install "github.com/google/pprof@$PPROF_VERSION"'
-        for job in ("macos", "macos-intel"):
-            with self.subTest(job=job):
-                setup, install, _ = jobs[job].partition(install_command)
-                self.assertTrue(install, "missing pinned pprof install command")
-                self.assertIn("uses: actions/setup-go@", setup)
-                self.assertIn("go-version: ${{ env.GO_VERSION }}", setup)
+        setup, install, _ = jobs["macos"].partition(install_command)
+        self.assertTrue(install, "missing pinned pprof install command")
+        self.assertIn("uses: actions/setup-go@", setup)
+        self.assertIn("go-version: ${{ env.GO_VERSION }}", setup)
 
     def test_android_capture_binaries_request_a_linker_build_id(self):
         build = workflow_jobs()["android"].split("      - name: Build the Android backend and probes\n", 1)[1]
@@ -107,6 +108,15 @@ class ProfilerWorkflowTest(unittest.TestCase):
         self.assertIn("windows-archive extracted", archive)
         self.assertNotIn("--help", archive)
 
+    def test_macos_listener_runs_from_the_archive_before_upload(self):
+        job = workflow_jobs()["macos"].split("uses: actions/upload-artifact@", 1)[0]
+        after_archive = job.split("python3 bench/profiler/archive.py", 1)[1]
+        clean, extract, check = after_archive.partition("tar -xzf")
+        self.assertIn("cargo clean", clean)
+        self.assertTrue(extract)
+        self.assertIn("check_listener.py", check)
+        self.assertIn('launch "$extracted/torrplay-desktop"', check)
+
     def test_artifact_upload_retention_and_attempt_names(self):
         steps = re.split(r"(?m)^      - ", WORKFLOW.read_text())
         uploads = [
@@ -118,7 +128,8 @@ class ProfilerWorkflowTest(unittest.TestCase):
             name = re.search(r"(?m)^          name: (.+)$", step)
             self.assertIsNotNone(name, step)
             with self.subTest(artifact=name[1]):
-                self.assertRegex(step, r"(?m)^          retention-days: 7$")
+                days = 2 if name[1].startswith("profiler-inputs-") else 7
+                self.assertRegex(step, rf"(?m)^          retention-days: {days}$")
                 self.assertTrue(name[1].endswith("-attempt-${{ github.run_attempt }}"))
 
 
