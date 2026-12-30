@@ -71,7 +71,7 @@ if [[ -n "${TORRPLAY_NOTICES_FILE:-}" ]]; then
   fi
 else
   python3 scripts/build-notices.py "$notices_file" \
-    --gpui-target "$target" >/dev/null
+    --torrplayer-target "$target" >/dev/null
 fi
 
 # The bundler takes an extra executable named for the target, from beside the

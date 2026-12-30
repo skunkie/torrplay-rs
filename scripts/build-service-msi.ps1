@@ -80,7 +80,7 @@ try {
         Copy-Item -LiteralPath $Notices -Destination $noticePath
     } else {
         $noticeArguments = @('scripts/build-notices.py', $noticePath)
-        if ($playerPath) { $noticeArguments += @('--gpui-target', $target) }
+        if ($playerPath) { $noticeArguments += @('--torrplayer-target', $target) }
         Invoke-Checked python $noticeArguments
     }
     # The fragment's sources, which candle reads from the environment; the

@@ -81,7 +81,7 @@ function Invoke-Checked {
 . (Join-Path $PSScriptRoot 'windows-torrplayer-runtime.ps1')
 
 $root = Split-Path -Parent $PSScriptRoot
-$target = Join-Path $root 'target/gpui-player'
+$target = Join-Path $root 'target/torrplayer'
 $output = Join-Path $root 'target/torrplayer-windows'
 $cache = Join-Path $target $asset
 $stage = Join-Path $target ([Guid]::NewGuid().ToString('N'))

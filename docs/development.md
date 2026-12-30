@@ -40,6 +40,9 @@ for script in scripts/*.sh android/*.sh; do
 done
 sh -n packaging/docker/torrplay-ready
 shellcheck scripts/*.sh android/*.sh packaging/linux/preinst packaging/docker/torrplay-ready
+python3 tests/test_ci_checks.py
+python3 scripts/macos_icons.py check
+python3 -m unittest discover -s tests -p test_macos_icons.py
 scripts/check-vacuum-rules.sh vacuum
 scripts/check-linux-service.sh
 git diff --check
@@ -57,22 +60,53 @@ untracked files. Add SPDX headers to handwritten files and keep license texts
 in `LICENSES/`. Add explicit REUSE annotations when introducing generated or
 binary files that cannot carry headers.
 
-GitHub Actions runs on pull requests, pushes to `main`, manual dispatch, and
-reusable workflow calls. Licensing and workflow validation run immediately,
-as does `scripts/check-linux-service.sh`; `scripts/test-linux-service.sh`
-runs once the browser smoke test has built the application, and
-`scripts/test-windows-service.ps1` in the Windows service job.
-The repository-stage job enables Rust jobs once a root `Cargo.toml` exists.
-It rejects a manifest without `Cargo.lock` and `rust-toolchain.toml`, and
-rejects committed Rust sources or nested manifests without a root manifest.
-Without a root manifest, Rust jobs are explicitly skipped. The contract job
-checks the vacuum rules on every run and lints `api/openapi.yaml` once it
-exists.
+### Choosing a CI run
 
-Successful regular CI jobs on `main` can save compiled Rust dependency
-caches. Pull requests and feature branch runs can restore matching caches.
-Standalone macOS DMG validation is restore-only, even when run on `main`.
-The cache keys distinguish the runner, toolchain, and workspace inputs.
+Pull requests and pushes to `main` run the repository, dependency, API,
+web, Rust, Kotlin and Android host checks. Linux and Windows exercise both
+desktop editions and their services. Linux also tests TorrPlayer on x86_64.
+The browser job reuses its release build to test the Linux service.
+Routine CI checks the macOS icon catalogs and shell scripts on Linux.
+It uses no Mac runners and uploads no installable packages.
+
+Every push to `main` also checks Rust wire generation, generates all
+notice variants and builds the ARM64 debug APK. This covers changes from
+earlier pushes whose runs were canceled. Pull requests select these checks
+from the full diff against the base branch.
+
+Repository checks verify licenses, workflows, shell scripts, Linux service
+files and the API contract. The Cargo check requires a committed lockfile
+and toolchain when the root manifest exists. Rust sources or nested
+manifests without a root manifest fail the check.
+
+For packaging or macOS changes, run **Actions → CI → Run workflow** on
+the branch. Extended CI also runs on `main` every Monday at 03:23 UTC.
+It builds and uploads both Android debug APKs, Debian packages, AppImages,
+Fedora RPMs, Windows installers, Docker images and the Apple Silicon DMG.
+It also runs the Fedora VM tests. One Apple Silicon runner handles native
+tests, builds the DMG and tests playback from both the mounted image and
+the copied app.
+
+Select **Test the copied app on a fresh Mac for release validation** to
+run the copied-app checks on a second runner. Reusable CI calls default
+to this full run. Release validation must use the exact tagged commit.
+For just the Mac checks and downloads, run
+[macOS DMG validation](#macos-dmg-validation).
+
+Only successful CI jobs on `main` can save Rust caches. Pull requests and
+feature branches can restore matching entries. Routine Linux and Windows
+checks, including Android host tests, cache compiled dependencies. The
+Linux x86_64 TorrPlayer job uses the same cache in routine and package runs.
+Scheduled and default manual package runs on `main` can update the Apple
+Silicon Rust cache for the workspace, desktop and TorrPlayer after a
+successful Mac job. Other branches only restore it. Full release checks
+and standalone DMG validation are restore-only even on `main`. Other Ubuntu
+packaging jobs, Fedora, Windows installers and profiler builds run without
+Rust caches.
+
+Android APK builds share Cargo downloads only. The ARM64 job in CI on
+`main` saves them. The x86_64 job and the standalone Android APK workflow
+only restore them.
 
 ## API contract checks
 
@@ -115,14 +149,8 @@ For macOS it draws `desktop/icons/icon.icns`, the light tile inside the
 margin and shadow of Apple's icon grid, which the Dock shows at the size of
 other applications' icons, and `desktop/icons/icon.icon`, an Icon Composer
 icon that explicitly selects system backgrounds and matching foreground
-artwork for the default and dark variants on macOS 26 and later. The Tauri
-bundler uses Xcode 26's `actool` to compile the icon into the app's
-`Assets.car`. The `.icns` serves as the fallback on earlier macOS versions
-and outside an app bundle. With an older version of `actool`, the bundler
-logs an error and skips asset catalog compilation. The macOS application
-packaging job runs `scripts/check-macos-icon.sh` on the bundled app to
-verify its fallback icon and the foreground layers in both compiled
-appearances.
+artwork for the default and dark variants on macOS 26 and later.
+TorrPlayer has its own `torrplayer.icns` and `torrplayer.icon`.
 The same generator draws the open-book Help icon. The standalone HTML favicon
 and Linux Help launchers use `desktop/icons/help.png`. Windows Help shortcuts
 use `desktop/icons/help.ico`. The macOS Help bundle uses `desktop/icons/help.icns`.
@@ -139,15 +167,36 @@ target/logo-venv/bin/pip install pillow==11.3.0
 target/logo-venv/bin/python scripts/render-logo.py
 ```
 
-### Verify the macOS Dock icon
+### Update the macOS Dock icons
 
-On macOS 26 or later, mount the disk image and copy `TorrPlay.app` to an
-empty test folder. Quit any running copy of TorrPlay and open the copied
-app in Finder. In **System Settings → Appearance**, set **Icon & widget
-style** to **Default** and check that the running app's Dock icon has a
-light background. Switch to **Dark → Always** while the app is running and
-check for a dark background. When investigating an appearance regression,
-repeat both checks with the earlier disk image on the same Mac.
+When either `.icon` directory changes, run the following on macOS 26
+with Xcode 26 selected. Commit both generated catalogs and
+`desktop/icons/macos-catalogs.sha256` with the artwork.
+
+```sh
+python3 scripts/macos_icons.py update
+python3 scripts/macos_icons.py check
+```
+
+The update command compiles the two icons with `actool` and checks their
+light and dark layers with `assetutil`. The repository check compares the
+source files and compiled catalogs against the recorded hashes on Linux.
+The macOS packaging scripts copy `desktop/icons/icon.car` and
+`desktop/icons/torrplayer.car` into the respective apps as
+`Contents/Resources/Assets.car` before signing. Each app declares
+`CFBundleIconName` as `Icon` and keeps its own `.icns` fallback.
+Only the adaptive catalogs target macOS 26. Both apps still target
+macOS 15. The DMG check verifies both sets of icons on the mounted image.
+
+### Verify the macOS Dock icons
+
+On Apple Silicon, quit any running copy of TorrPlay. Mount the disk image,
+copy `TorrPlay.app` to an empty test folder and open the copy in Finder.
+Check that the Dock shows the TorrPlay icon. Launch TorrPlayer from the
+chooser and check its icon too.
+On macOS 26, switch between the default and dark icon styles in System
+Settings → Appearance and check that both icons change their background
+and foreground colors. On macOS 15, verify both fallback icons.
 
 ## Third-party notices
 
@@ -174,11 +223,20 @@ cargo install cargo-about --version 0.9.2 --locked --features cli
 python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt
 ```
 
-One CI job generates the common notices and the three variants that include
-TorrPlayer. Packaging jobs download the matching file and verify that it is
-installed. The lockfiles and vendored bundle pin the common notices. For
-AppImage builds, linuxdeploy's output hook also writes
-`NATIVE-NOTICES.txt` from ELF files in the assembled image directory. It checks
+CI generates the Apple Silicon package notices for every DMG.
+Pull requests check all notice variants when shared inputs change, including
+the notice generator, license policies, Rust and web dependency manifests
+and lockfiles, the web client setup action and vendored Scalar files.
+On pull requests, changes to web dependencies, client setup or notice
+policies alone do not trigger an APK build. Android-only changes generate
+just the Android notices. If neither check is selected, CI skips the
+notices job.
+
+Pushes to `main` and package runs generate all notice variants. Packaging
+jobs download the matching file and verify its installation. The lockfiles
+and vendored bundle pin the common notices. For AppImage builds,
+linuxdeploy's output hook also writes `NATIVE-NOTICES.txt` from ELF files
+in the assembled image directory. It checks
 their build IDs against the installed originals and copies the matching Debian
 or Ubuntu copyright and common license files. The image also includes license
 notices for AppRun and the AppImage runtime.
@@ -198,7 +256,10 @@ cd crates/torrplay-api
 openapi-to-rust generate
 ```
 
-CI installs the same version and runs `openapi-to-rust generate --check` in
+On pull requests, changes to `api/`, `crates/torrplay-api/`, the Rust
+toolchain, workflows or check selection trigger Rust wire generation.
+Pushes to `main` and package runs always include this check. CI runs
+`openapi-to-rust generate --check` in
 `crates/torrplay-api`, which fails when the committed files differ from what
 the document produces, even for a changed description. Upgrading the tool is
 a deliberate change: update the version here and in `.github/workflows/ci.yml`,
@@ -420,13 +481,22 @@ generator in `android/prepare.py` when adjusting Gradle configuration.
 
 ## Android test APK
 
-On pull requests and pushes to `main`, **CI** builds and verifies ARM64
-and x86_64 debug APKs. The `android-test-arm64` and `android-test-x86_64`
-artifacts expire after 7 days.
+Routine CI runs the host tests once. Every push to `main` builds and verifies
+the ARM64 debug APK. Pull requests trigger that build for changes to
+`android/`, the root Cargo manifest or lockfile, `crates/torrplay/Cargo.toml`,
+`crates/torrplay/build.rs`, `crates/torrplay-server/Cargo.toml`,
+`desktop/icons/icon.png` or `LICENSES/MIT.txt`. Changes to the Rust toolchain,
+notice generator, Tauri CLI installer, workflows or check selection also
+trigger the build.
+
+If the PR base revision is unavailable, CI runs the ARM64 build,
+all notice checks and Rust wire generation. Routine runs verify the APK
+without uploading it. Extended CI adds the x86_64 build and uploads
+`android-test-arm64` and `android-test-x86_64`.
 
 For an ARM64 build only, open **Actions → Android APK → Run workflow**
-on GitHub and select the branch. This workflow runs only on manual
-request. Its `TorrPlay-arm64-debug` artifact expires after 14 days.
+on GitHub and select the branch. This manual workflow uploads
+`TorrPlay-arm64-debug`. All Android test APK artifacts expire after seven days.
 
 Sign in to GitHub in a browser and download the ZIP artifact from the
 run summary. Extract the APK before installing it. Each runner uses its
@@ -474,7 +544,7 @@ It checks every loadable segment for 16 KB page alignment separately
 from the APK entry alignment checked by `zipalign`.
 Gradle 9.6.1 signs the test build using its debug key. The script requires
 exactly one APK for the requested variant and copies the verified file to
-`android/target/TorrPlay-<arch>-debug.apk` for CI to upload.
+`android/target/TorrPlay-<arch>-debug.apk`.
 The same ARM64 APK targets phones, tablets and Android TV. The x86_64
 APK is for emulators. Both require Android 11 or later and a current System WebView.
 
@@ -853,19 +923,26 @@ cargo install tauri-cli --version 2.12.4 --locked
 scripts/build-application-linux.sh target/debian/torrplay.deb target/appimage/torrplay.AppImage
 scripts/test-application-deb.sh --keep target/debian/torrplay.deb
 (cd desktop && TORRPLAY_SMOKE_PACKAGED_PLAYER=1 \
-  dbus-run-session -- python3 tests/smoke.py /usr/bin/torrplay-desktop)
-scripts/test-application-deb.sh target/debian/torrplay.deb
+  dbus-run-session -- python3 tests/smoke.py /usr/bin/torrplay-desktop \
+    LifecycleTests.test_closing_the_window_stops_cleanly \
+    WindowTests.test_plays_a_video PackagedPlayerTests)
+scripts/test-application-deb.sh --remove
 scripts/test-application-appimage.sh target/appimage/torrplay.AppImage target/appimage/unpacked
 (cd desktop && TORRPLAY_SMOKE_PACKAGED_PLAYER=1 \
   TORRPLAY_SMOKE_APPDIR="$PWD/../target/appimage/unpacked/squashfs-root" \
-  dbus-run-session -- python3 tests/smoke.py ../target/appimage/unpacked/run)
+  TORRPLAY_SMOKE_APPIMAGE="$PWD/../target/appimage/torrplay.AppImage" \
+  dbus-run-session -- python3 tests/smoke.py ../target/appimage/unpacked/run \
+    LifecycleTests.test_closing_the_window_stops_cleanly \
+    PlayerTests.test_a_one_launch_choice_uses_an_app_picked_after_startup \
+    WindowTests.test_plays_a_video PackagedPlayerTests AppImageHelpTests)
 ```
 
 `scripts/test-application-deb.sh` installs the package and checks its name,
 conflict, files, versions, offline guide, desktop entry, and the companion's
 access to the distribution's mpv and libmpv. The `--keep` flag leaves the
-package installed for the desktop smoke test. Without the flag, the script removes
-it. CI runs these checks on disposable x86_64 and arm64 Ubuntu 24.04 runners.
+package installed for the desktop smoke test. Use `--remove` to purge it
+afterward. Running the script with just the package path does both in one
+pass. Extended CI uses disposable x86_64 and arm64 Ubuntu 24.04 runners.
 `scripts/test-application-appimage.sh` checks that the AppImage's runtime starts
 this version. It unpacks the image and checks its files, versions, offline
 guide, desktop entry, bundled mpv and libmpv, and matching source archive.
@@ -874,8 +951,12 @@ GStreamer's ugly plugin set, which the packages exclude. The script writes
 a `run` wrapper beside the unpacked image so CI can run the desktop smoke
 tests without FUSE. The AppImage Help smoke test checks the opener's
 environment and compares the saved guide with the bundled file after exit.
-These tests use a synthetic companion to exercise the chooser and progress
-handoff. Real media decoding needs a separate playback test.
+Routine CI runs the complete common desktop suite once on Ubuntu 26.04.
+On each packaged build, check startup, clean shutdown, built-in video
+playback and authenticated playback through TorrPlayer. The AppImage test
+also launches an installed player and checks that it receives the media
+URI without inheriting the bundle's private paths. The Help tests exercise
+the mounted runtime when FUSE is available.
 
 On Windows, the same overlay makes the application's NSIS installer, which
 installs for the current user without administrator rights. It defaults to
@@ -918,9 +999,9 @@ scripts\build-application-nsis.ps1 target\nsis\torrplay-setup.exe
 scripts\test-application-nsis.ps1 target\nsis\torrplay-setup.exe
 ```
 
-The generation command uses Pandoc 3.12.1. When using the `nsis-reference`
-artifact from CI, extract it into `target/reference/nsis` instead. The build
-checks the target and installer version before bundling the page.
+The generation command uses Pandoc 3.12.1. To reuse the guide from CI,
+extract `package-references` into `target`. The build checks the target
+and installer version in `target/reference/nsis` before bundling the page.
 
 After installation, open **TorrPlay Help** from Start (**Справка TorrPlay**
 on a Russian Windows desktop), or press **F1** while TorrPlay is focused.
@@ -1109,8 +1190,8 @@ build with that script and tests the service as systemd runs it: its account
 and sandbox, including the DLNA media server and a download directory under
 `/home` given as above, a second install keeping the settings and restarting,
 a clean stop, a usage error that does not restart, the backoff while its port
-is taken, and removal. It changes the system, so CI runs it on a disposable
-runner, in the Linux service job, with the build from the browser smoke test.
+is taken, and removal. The **Browser and Linux service** job runs this test
+on the same disposable runner and release build as the browser smoke test.
 
 cargo-deb 3.8.0 builds the packages, as [ADR 13](adr/0013-packaging.md)
 decides: `torrplay-service` from `[package.metadata.deb]` in
@@ -1142,7 +1223,7 @@ scripts/build-man-pages.sh target/man
 python3 scripts/build-debian-client.py stage-help
 python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt
 python3 scripts/build-notices.py target/notices/torrplay-client/THIRD-PARTY-NOTICES.txt \
-  --gpui-target "$(uname -m)-unknown-linux-gnu"
+  --torrplayer-target "$(uname -m)-unknown-linux-gnu"
 cargo deb --no-build --locked -p torrplay --output target/debian/torrplay-service.deb
 python3 scripts/build-debian-client.py package target/debian/torrplay-client.deb
 scripts/test-linux-service.sh --package target/debian/torrplay-service.deb target/debian/torrplay-client.deb
@@ -1157,7 +1238,8 @@ is outside `PATH`. Preview a page with `man -l <(zcat target/man/torrplay.1.gz)`
 
 The client package command verifies the staged HTML at
 `target/reference/debian/help/index.html` before running `cargo deb --no-build`.
-It accepts a reference staged by CI or generated locally with `stage-help`.
+Extract `package-references` from CI into `target` to get the Debian man
+pages and client Help, or generate the Help locally with `stage-help`.
 The page must match the Debian client target and the full package version,
 including the Debian revision. The Linux client has a separate 32-pixel title
 bar that follows the web interface's theme. Use **Help** in that bar or
@@ -1210,14 +1292,14 @@ bash scripts/build-torrplayer-linux.sh target/linux-service-companion
 cargo install cargo-about --version 0.9.2 --locked --features cli
 python3 scripts/build-notices.py target/notices/THIRD-PARTY-NOTICES.txt
 python3 scripts/build-notices.py target/notices/torrplay-client/THIRD-PARTY-NOTICES.txt \
-  --gpui-target "$(uname -m)-unknown-linux-gnu"
+  --torrplayer-target "$(uname -m)-unknown-linux-gnu"
 python3 scripts/build-fedora-rpms.py stage-references
 python3 scripts/build-fedora-rpms.py package target/fedora
 ```
 
 The package command verifies both binaries and the staged references before
-invoking rpmbuild. To reuse the `fedora-references` CI artifact, extract it
-to `target/reference/fedora` in place of `stage-references`. CI checks the
+invoking rpmbuild. To skip `stage-references`, extract `package-references`
+from CI into `target`. This populates `target/reference/fedora`. CI checks the
 RPM metadata and uploads the unsigned test packages and their SHA-256 checksums.
 
 The service RPM initializes `/etc/torrplay/torrplay.env` from its template
@@ -1356,8 +1438,9 @@ Help launch are covered by the x86_64 desktop job.
 
 The test applies the image's SELinux file contexts to the paths changed on
 the disposable overlay and verifies the labels in the guest before installing
-the RPMs. It checks that the backing disk stays unchanged and uploads the
-serial console. The extracted disk and overlay are removed on exit.
+the RPMs. It checks that the backing disk stays unchanged. The extracted
+disk and overlay are removed on exit. CI uploads the serial console log
+only if the Fedora VM job fails.
 
 Download `signed-dnf-fedora-aarch64` into
 `target/fedora-workstation/fixtures`. On the host, install the shared
@@ -1506,7 +1589,7 @@ python3 scripts/build-reference.py html --platform linux --edition client \
 Add `--markdown` to this command to preview `help/index.md` and
 `help/ru/index.md` instead.
 
-The Linux service package job checks deterministic generation, titles,
+The Debian service package job checks deterministic generation, titles,
 versions, language links, embedded screenshots, and applicable platform
 sections. It checks the reference entries in HTML and man pages against the built
 executables and settings templates. To run the same checks locally, install
@@ -1653,9 +1736,9 @@ if ((Get-FileHash "$upgrade.notices.txt").Hash -eq (Get-FileHash $originalNotice
 }
 ```
 
-The generation commands use Pandoc 3.12.1. To use the `msi-references`
-artifact from CI, extract it into `target/reference/msi` and read the upgrade
-version from `target/reference/msi/upgrade/version.txt`. The build checks that
+The generation commands use Pandoc 3.12.1. To reuse the guides from CI,
+extract `package-references` into `target` and read the upgrade version
+from `target/reference/msi/upgrade/version.txt`. The build checks that
 the reference is the Windows service guide and matches the selected version.
 
 Open **TorrPlay Service Help** from Start. The shortcut is available to all
@@ -1718,87 +1801,50 @@ reinstall preserve the settings file.
 ### Downloading CI packages
 
 CI builds the production web bundle once per run. Browser and packaging jobs
-download that bundle. The Ubuntu 24.04 service and application packages also
-share the release service executable, TorrPlayer, and its renderer for their
-architecture. The Windows application NSIS and service MSI installers share
-the TorrPlayer runtime built for their architecture. Each package goes
-through its own install and runtime checks. The web bundle, package notices,
-Ubuntu executables, and Windows TorrPlayer runtimes are kept for 30 days so
-individual jobs can reuse them on reruns. Package reference artifacts expire
-after seven days.
-After they expire, rerun the full workflow to regenerate the references for
-packaging jobs that need them.
+download that bundle. CI builds the Debian packages and AppImage on Ubuntu
+24.04. They share the release service executable, TorrPlayer, and its renderer
+for their architecture. On Windows, the NSIS and MSI installers share the
+TorrPlayer runtime built for their architecture. Each package goes through
+its own install and runtime checks.
 
-Each packaging job uploads its packages after its tests pass. GitHub Actions
-keeps the installers for seven days.
+GitHub Actions keeps packages, Docker images and index records, and
+diagnostic outputs for seven days. CI uploads the macOS runtime sources
+before the DMG and keeps them for eight days so they outlast the image.
+
+Intermediate artifacts expire after two days. These include the web
+bundle, notices, Help and man pages, shared binaries, and test fixtures.
+If a job's inputs have expired, rerun the entire workflow to regenerate
+them.
+
+Use an [extended CI run](#choosing-a-ci-run) for package downloads.
+For individual builds, use the manual [Android APK](#android-test-apk)
+or [macOS DMG validation](#macos-dmg-validation) workflow.
+Check that the copied-app test passed before using the image.
 
 | Artifact | Packages |
 | --- | --- |
-| `application-linux-x86_64`, `application-linux-arm64` | Application `.deb` and AppImage |
-| `service-linux-x86_64`, `service-linux-arm64` | Service and standalone client `.deb` files |
+| `application-debian-x86_64`, `application-debian-arm64` | Application `.deb`, AppImage and mpv sources |
+| `service-debian-x86_64`, `service-debian-arm64` | Service and standalone client `.deb` files |
+| `service-fedora-x86_64`, `service-fedora-aarch64` | Service and standalone client RPMs and checksums |
 | `application-windows-x64`, `application-windows-arm64` | Application NSIS installer |
 | `service-windows-x64`, `service-windows-arm64` | Service MSI |
-| `application-macos-universal-attempt-{n}` | `TorrPlay.dmg` with TorrPlayer for Intel and Apple Silicon on macOS 15+ |
-| `application-macos-universal-arm64-runtime-source-attempt-{n}` | Sources and notices for the Apple Silicon runtime in the universal DMG |
-| `application-macos-universal-x86_64-runtime-source-attempt-{n}` | Sources and notices for the Intel runtime in the universal DMG |
-| `application-macos-arm64` | `TorrPlay-arm64.dmg` with TorrPlayer for Apple Silicon on macOS 26+ |
-| `application-macos-x86_64` | `TorrPlay-x86_64.dmg` with TorrPlayer for Intel on macOS 26+ |
-| `torrplayer-macos-arm64-runtime-source` | Sources and notices for the runtime in `TorrPlay-arm64.dmg` |
-| `torrplayer-macos-x86_64-runtime-source` | Sources and notices for the runtime in `TorrPlay-x86_64.dmg` |
+| `android-test-arm64`, `android-test-x86_64` | Android debug APKs |
+| `application-macos-arm64-attempt-N` | `TorrPlay-arm64.dmg` with TorrPlayer for Apple Silicon on macOS 15+ |
+| `torrplayer-macos-arm64-runtime-source-attempt-N` | Sources and notices for the runtime in `TorrPlay-arm64.dmg` |
 
 Download an artifact from the run's page or use the run ID from `gh run list`:
 
 ```bash
-gh run download RUN_ID -n application-linux-x86_64
+gh run download RUN_ID -n application-debian-x86_64
 chmod +x appimage/torrplay.AppImage
 ```
 
-Regular CI builds the universal Tauri app with its CLI and offline Help
-on macOS 26 while the two TorrPlayer slices build on native macOS 15
-runners. A separate macOS 26 job combines the player slices and private
-runtimes, adds TorrPlayer to the app, and signs the completed bundle.
-`dmgbuild` adds the Applications shortcut, drag-to-install background,
-and MIT license prompt. CI checks the Finder layout, resources, Help,
-icons, signatures, architectures, and deployment targets.
+### Checking a macOS package
 
-Fresh Intel and Apple Silicon macOS 15 runners each copy the app from the
-same DMG, then check startup, the native chooser, and playback with
-Homebrew and the `/usr/local/lib` fallback hidden. CI provisions Python
-separately for the playback check. After both jobs pass, CI publishes the
-two matching source archives before uploading the tested DMG. All three
-artifact names include the same run attempt number. The publication job
-summary links the exact set, and the source archives are kept for eight
-days so they remain available while the DMG can be downloaded. The
-standard runner images start with Homebrew installed. A physical Mac
-without developer tools can still exercise Finder and Gatekeeper prompts.
-
-To build the universal package locally, use both `universal-macos-player-*`
-artifacts from the same regular CI run for the commit checked out locally.
-Extract the two companion ZIP files and their matching runtime source
-archives from the artifacts into `target/universal-native/`. Keep the
-companion ZIP files intact for the assembly script. Run from the repository
-root with Xcode 26, Python 3.11 or later as `python3`, and Pandoc 3.12.1.
-
-```sh
-(cd client && pnpm install --frozen-lockfile && pnpm build)
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
-cargo install tauri-cli --version 2.12.4 --locked
-cargo install cargo-about --version 0.9.2 --locked --features cli
-python3 scripts/build-reference.py html --platform macos --edition application target/reference/macos
-python3 -m venv target/dmgbuild
-target/dmgbuild/bin/python -m pip install --require-hashes --only-binary=:all: \
-  -r packaging/macos/dmg-requirements.txt
-export PATH="$PWD/target/dmgbuild/bin:$PATH"
-python3 scripts/build-notices.py target/package-notices --package-variants
-bash scripts/build-universal-macos-companion.sh target/universal-native target/universal/TorrPlayer.app
-TORRPLAY_NOTICES_FILE=target/package-notices/universal-apple-darwin/THIRD-PARTY-NOTICES.txt \
-  scripts/build-application-macos.sh target/dmg/TorrPlay.dmg target/universal/TorrPlayer.app
-cp target/universal-native/torrplayer-macos-arm64-runtime-source.tar.gz \
-  target/universal-native/torrplayer-macos-x86_64-runtime-source.tar.gz target/dmg/
-```
-
-With a staged reference from CI, skip the generation command. The build
-checks the target and app version before bundling the help.
+Use the links in the successful copied-app test summary to download the
+image and its matching runtime sources. Both artifacts must come from the
+same run and build attempt (`N`), even if only the test was rerun.
+You can also [build the Apple Silicon package](#apple-silicon-package-with-torrplayer).
 
 Open the resulting image in Finder with the path bar and status bar visible.
 Check that both icons and labels fit without scrolling, then drag TorrPlay
@@ -1903,7 +1949,7 @@ Run the compile check in a matching Visual Studio developer shell:
 
 ```powershell
 $target = (rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
-cargo check --locked --all-targets --manifest-path player/Cargo.toml --target $target --target-dir target/gpui-player
+cargo check --locked --all-targets --manifest-path player/Cargo.toml --target $target --target-dir target/torrplayer
 ```
 
 After preparing the web bundle, Help, and package tools for NSIS, build
@@ -1918,7 +1964,7 @@ scripts/test-application-nsis.ps1 target/nsis/torrplay-setup.exe -TorrPlayerOnly
 
 The installer build includes the player in its generated notices. When
 supplying prebuilt notices with `-Notices`, pass the matching Rust target
-to `--gpui-target` in `scripts/build-notices.py`.
+to `--torrplayer-target` in `scripts/build-notices.py`.
 The component test uses an English-language desktop to check clean
 installs with and without TorrPlayer, quiet updates in both states,
 interactive removal, and uninstall cleanup. It verifies that a locked
@@ -1970,7 +2016,7 @@ scripts/test-windows-service.ps1 @testOptions
 
 ### Developing TorrPlayer on Apple Silicon
 
-Build on an Apple Silicon Mac running macOS 26 or later. Install Xcode 26
+Build on an Apple Silicon Mac running macOS 15 or later. Install Xcode 26
 or later and its Metal toolchain, the Rust Apple Silicon target, Python
 3.11 or later, and Homebrew's libmpv. The build creates an ad hoc signed
 `TorrPlayer.app` with the renderer helper and its private libmpv libraries.
@@ -2062,31 +2108,76 @@ For startup failure, run the same Python command with
 when it shows the playback error. Verify a nonzero exit status, no
 `closed` event, and no new `torrplay-mpv-surface` process left over.
 
-Use an Apple Silicon test Mac running macOS 26 or later without Homebrew.
+Use an Apple Silicon test Mac running macOS 15 or later without Homebrew.
 Move the bundle to another directory on that Mac and repeat playback.
 Use the integrated DMG below to check desktop player selection,
 authenticated handoff, and profile-based resume.
 
 ### Apple Silicon package with TorrPlayer
 
-CI builds `TorrPlay-arm64.dmg` for macOS 26 or later. It places the signed
-companion and private libmpv runtime inside `TorrPlay.app`. The same run
-uploads the runtime sources and notices. Before uploading the disk image,
-CI boots the desktop app from a relocated bundle and verifies that the
-packaged TorrPlayer plays a local fixture and shuts down when its control
-pipe closes. Each source archive starts in a fresh directory and includes
-the installed formulae. CI rebuilds bundled libraries that use tap-local
-patches from the pinned Homebrew checkout and verifies their build
-receipts before collecting those patches. Libraries with self-contained
-recipes can use bottles.
-
-For a local build, prepare the web client, macOS help, and DMG tools as
-for the universal package. Install the Apple Silicon Rust target, then
-pass the signed player bundle to the packaging script.
+The Apple Silicon package targets macOS 15 and later. The signed app
+contains TorrPlayer and its private libmpv runtime. Use the
+[player prerequisites](#developing-torrplayer-on-apple-silicon) and
+Pandoc 3.12.1. For distribution, follow the pinned Homebrew instructions
+below before installing mpv or FFmpeg. Before creating the DMG, the packaging
+script rejects executables or bundled libraries that require a newer macOS
+version than the app declares.
 
 ```sh
+(cd client && pnpm install --frozen-lockfile && pnpm build)
 rustup target add aarch64-apple-darwin
-bash scripts/build-torrplayer-macos.sh
+cargo install tauri-cli --version 2.12.4 --locked
+cargo install cargo-about --version 0.9.2 --locked --features cli
+python3 scripts/build-reference.py html --platform macos --edition application target/reference/macos
+python3 -m venv target/dmgbuild
+target/dmgbuild/bin/python -m pip install --require-hashes --only-binary=:all: \
+  -r packaging/macos/dmg-requirements.txt
+export PATH="$PWD/target/dmgbuild/bin:$PATH"
+```
+
+For local testing with an existing mpv and FFmpeg installation, run
+`bash scripts/build-torrplayer-macos.sh` and skip to the DMG command.
+
+For distribution, use the [paired CI artifacts](#downloading-ci-packages)
+or build both on a disposable Apple Silicon Mac running macOS 15. Start
+with a clean `homebrew/core` checkout at the revision pinned by the
+[Mac workflow](../.github/workflows/macos-torrplayer-package.yml) and
+no existing mpv or FFmpeg installation. Run this block in Bash. It can
+reinstall Homebrew dependencies that use patches from the tap.
+
+```bash
+(
+  set -euo pipefail
+  export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1
+  HOMEBREW_CORE_REVISION=$(awk '$1 == "HOMEBREW_CORE_REVISION:" { print $2 }' \
+    .github/workflows/macos-torrplayer-package.yml)
+  export HOMEBREW_CORE_REVISION
+  core=$(brew --repository homebrew/core)
+  [[ $(git -C "$core" rev-parse HEAD) == "$HOMEBREW_CORE_REVISION" ]]
+  [[ -z $(git -C "$core" status --porcelain) ]]
+  brew install --formula --force-bottle homebrew/core/mpv homebrew/core/ffmpeg
+  out=target/torrplayer-macos
+  for attempt in 1 2 3; do
+    bash scripts/build-torrplayer-macos.sh
+    required=$(bash scripts/archive-macos-player-sources.sh "$out" --list-source-builds)
+    [[ -n "$required" ]] || break
+    if [[ $attempt == 3 ]]; then
+      printf 'Missing pinned source builds for %s\n' "$required" >&2
+      exit 1
+    fi
+    while IFS= read -r formula; do
+      brew reinstall --build-from-source "$formula"
+    done <<< "$required"
+  done
+  bash scripts/archive-macos-player-sources.sh "$out"
+)
+```
+
+Only after the selected build succeeds, create the DMG from that same
+`TorrPlayer.app`. If any bundled library changes, repeat the player build,
+source checks, archiving and DMG build together.
+
+```sh
 scripts/build-application-macos.sh target/dmg/TorrPlay-arm64.dmg \
   target/torrplayer-macos/TorrPlayer.app
 ```
@@ -2103,8 +2194,8 @@ enabled and a test torrent whose seeder you can pause and restart.
    uncached. Choose **Play now** and verify that TorrPlayer opens before
    the preload is ready and starts playing once you start the seeder.
    Check that the Dock shows one TorrPlayer icon and that the grid and
-   play mark appear in both light and dark styles on macOS 26. Double-click
-   the video background to enter and exit fullscreen. Bring TorrPlay
+   play mark are visible. Double-click the video background to enter and
+   exit fullscreen. Bring TorrPlay
    forward, select TorrPlayer again, and play the same file. Verify that
    the existing TorrPlayer window comes forward with keyboard focus.
 2. Seek to a recognizable position and close TorrPlayer. Set TorrPlayer
@@ -2133,80 +2224,28 @@ enabled and a test torrent whose seeder you can pause and restart.
    chooser and the default returns to **Built-in player**.
 5. Confirm that a browser session shows no native player chooser.
 
-The universal package offers TorrPlayer and installed-player selection on
-macOS 15 or later. The separate Apple Silicon and Intel packages require
-macOS 26 or later.
-
 ### macOS DMG validation
 
-Regular CI builds each macOS 26 DMG once. It checks the mounted image and
-plays a local fixture from the app on the DMG. It then copies the app out
-and uses Xcode UI automation to open Help through `--offline-help`, relaunch
-the bundled Help app, and launch TorrPlayer from the desktop chooser. It
-tests playback again from the copy. Both tested images are uploaded with
-their matching source archives.
+Run **Actions → macOS DMG validation → Run workflow** to run the Apple
+Silicon checks separately on macOS 15. The job tests the Rust workspace
+with default and all features, both desktop configurations and TorrPlayer.
+Packaging checks the minimum macOS versions of the executables and
+libraries. CI checks the mounted image's Finder layout, volume icon,
+signatures, license, notices, app icons and declared system requirements.
+It verifies both Help guides against the packaged app's version. It tests
+startup with a relocated copy of TorrPlay and runs TorrPlayer playback
+directly from the mounted DMG.
 
-Run **macOS DMG validation** manually to test macOS packaging on its own.
-Manual dispatch offers **Validate on macOS 15 runners** (off by default)
-and **Architectures to validate** (`both` by default, or `arm64` or `x86_64`).
+Extended CI and standalone validation copy the app from the DMG on the
+build runner. Full release validation downloads the exact uploaded DMG
+on a fresh Apple Silicon runner for this step. In both cases, CI verifies
+the copied app's signature, hides Homebrew and the linker's `/usr/local/lib`
+fallback, repeats the startup check, verifies Help and the player chooser,
+and tests playback again from the copied app.
 
-One Linux job prepares the web bundle and macOS Help. The selected native
-jobs check each mounted DMG, run the same Xcode Help and TorrPlayer UI
-checks on a copy of the app, and play a local fixture from that copy.
-The macOS 15 jobs also verify that each executable and bundled library slice
-declares a minimum system version of 15.0 or earlier.
-
-Successful validation runs upload `validation-macos-{arch}-dmg` for macOS 26
-or `validation-macos-15-{arch}-dmg` for macOS 15. Each image has a matching
-`torrplayer-macos-{arch}-runtime-source` archive in the same run.
-
-To build a universal validation DMG, start a manual run on `main`,
-enable **Validate on macOS 15 runners**, and set **Architectures to
-validate** to **both**. Separate architecture runs from the same `main`
-revision also work. Confirm that both native jobs succeeded and that
-both DMGs and their matching runtime source archives are still available.
-
-In a new manual dispatch, enter both source run IDs in **macOS 15 Apple
-Silicon validation run ID for a universal DMG** and **macOS 15 Intel
-validation run ID for a universal DMG**. If both architectures passed in
-one run, enter that run ID twice. The two IDs select universal mode and
-the workflow tests both architectures. The OS and architecture controls
-apply only to architecture-specific validation.
-
-The assembly job summary links `validation-macos-15-universal-dmg` and
-its matching `validation-macos-15-universal-runtime-sources-attempt-{n}`
-artifact. Earlier source uploads stay available when the assembly is
-retried. The workflow verifies each archive against the bundled notices
-and smoke-tests the same universal image on hosted Intel and Apple
-Silicon runners. Clean-Mac testing is a separate step before release
-packaging.
-
-Build the Intel image on an Intel Mac running macOS 26 with Xcode 26.
-Prepare the web bundle, offline Help, and DMG tools as for the Apple
-Silicon package. Use the Homebrew core revision pinned by the
-[macOS TorrPlayer workflow](../.github/workflows/macos-torrplayer-package.yml).
-Use the workflow's Intel Homebrew core snapshot and disable Homebrew API
-installs. That snapshot still has compatible Intel Sonoma bottles for mpv
-and FFmpeg that can run on Tahoe.
-
-```sh
-export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1
-brew install --formula --force-bottle homebrew/core/mpv homebrew/core/ffmpeg
-rustup target add x86_64-apple-darwin
-bash scripts/build-torrplayer-macos.sh
-bash scripts/build-application-macos.sh target/dmg/TorrPlay-x86_64.dmg \
-  target/torrplayer-macos/TorrPlayer.app
-```
-
-On a clean Intel Mac without Homebrew, verify the mounted image's code
-signature and run the
-[packaged playback checks](#apple-silicon-package-with-torrplayer).
-Check startup, authenticated preload and handoff, visible video and
-overlays, seeking, progress recovery, and shutdown. Before distributing
-the image, collect the matching Homebrew runtime sources and notices using
-`scripts/archive-macos-player-sources.sh` with `HOMEBREW_CORE_REVISION` set
-to the pinned checkout. The Intel archive is
-`torrplayer-macos-x86_64-runtime-source.tar.gz`.
+The [artifacts](#downloading-ci-packages) include a separate
+runtime source archive. A physical Mac is still useful for Finder and
+Gatekeeper prompts.
 
 ### macOS unnotarized updates
 
@@ -2517,12 +2556,15 @@ These are the CI checks:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo build --locked --workspace --all-targets
 cargo test --locked --workspace
 cargo test --locked --workspace --all-features
 RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --all-features --no-deps
 cargo-deny --locked check
 ```
+
+The **Rust quality and dependency policy** job runs the workspace, desktop
+and Android dependency checks even if formatting, Clippy or rustdoc fails.
+Each check reports its own result. All must pass for the job to succeed.
 
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) checks licenses,
 advisories, duplicate versions, and dependency sources against `deny.toml`.
@@ -2535,7 +2577,9 @@ Apply formatting with `cargo fmt --all` before checking it. Run the other
 checks without modifying the lockfile; update dependencies explicitly when
 needed. Add feature-specific configurations when feature behavior is
 introduced, including separate configurations if features are mutually
-exclusive. Native build and test jobs cover Linux, Windows, and macOS.
+exclusive. Pull requests and pushes to `main` run the workspace tests on
+Linux and Windows. [Extended CI](#choosing-a-ci-run) also runs them on
+Apple Silicon.
 
 Use local seeders and HTTP servers for integration tests. Keep public swarms
 and external services out of automated correctness tests. Bound execution

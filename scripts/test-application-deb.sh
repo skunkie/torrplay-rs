@@ -12,8 +12,34 @@
 #
 #   scripts/test-application-deb.sh target/debian/torrplay.deb
 #   scripts/test-application-deb.sh --keep target/debian/torrplay.deb
+#   scripts/test-application-deb.sh --remove
 
 set -euo pipefail
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+remove_package() {
+  local path
+  local -a entries
+  mapfile -t entries < <(dpkg-query --listfiles torrplay | grep '^/usr/share/applications/.*\.desktop$')
+  [[ ${#entries[@]} -gt 0 ]] || fail "no desktop entries found before removal"
+  echo "== removal"
+  sudo DEBIAN_FRONTEND=noninteractive apt-get purge --yes torrplay
+  for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplayer /usr/bin/torrplay-mpv-surface \
+    "${entries[@]}" /usr/share/icons/hicolor/128x128/apps/org.torrplay.desktop.{help,player}.png /usr/share/doc/torrplay; do
+    [[ ! -e $path ]] || fail "removing the package left $path"
+  done
+
+  echo "all package tests passed"
+}
+
+if [[ $# == 1 && $1 == --remove ]]; then
+  remove_package
+  exit 0
+fi
 
 keep=
 if [[ $# -eq 2 && $1 == --keep ]]; then
@@ -21,15 +47,10 @@ if [[ $# -eq 2 && $1 == --keep ]]; then
   shift
 fi
 if [[ $# -ne 1 ]]; then
-  echo "usage: $0 [--keep] DEB" >&2
+  echo "usage: $0 [--keep] DEB | --remove" >&2
   exit 2
 fi
 package=$(realpath "$1")
-
-fail() {
-  echo "FAIL: $*" >&2
-  exit 1
-}
 
 field() {
   dpkg-deb --field "$package" "$1"
@@ -70,9 +91,9 @@ python3 "$(dirname "$0")/check-reference.py" \
 [[ "$(/usr/bin/torrplay --version)" == "torrplay $version" ]] ||
   fail "/usr/bin/torrplay is not this version's"
 mpv_version=$(/usr/bin/torrplayer --mpv-version)
-[[ $mpv_version == mpv\ * ]] || fail "the GPUI player cannot run the system mpv"
+[[ $mpv_version == mpv\ * ]] || fail "TorrPlayer cannot run the system mpv"
 surface_version=$(/usr/bin/torrplayer --surface-version)
-[[ $surface_version == "libmpv client API "* ]] || fail "the GPUI player cannot load the system libmpv"
+[[ $surface_version == "libmpv client API "* ]] || fail "TorrPlayer cannot load the system libmpv"
 python3 "$(dirname "$0")/check-mpv-surface.py" /usr/bin/torrplay-mpv-surface
 
 help_entry=/usr/share/applications/org.torrplay.desktop.help.desktop
@@ -104,11 +125,4 @@ if [[ -n $keep ]]; then
   exit 0
 fi
 
-echo "== removal"
-sudo DEBIAN_FRONTEND=noninteractive apt-get purge --yes torrplay
-for path in /usr/bin/torrplay-desktop /usr/bin/torrplay /usr/bin/torrplayer /usr/bin/torrplay-mpv-surface \
-  "$entry" "$help_entry" "$help_icon" "$player_entry" "$player_icon" /usr/share/doc/torrplay; do
-  [[ ! -e $path ]] || fail "removing the package left $path"
-done
-
-echo "all package tests passed"
+remove_package

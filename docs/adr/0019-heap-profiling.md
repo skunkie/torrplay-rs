@@ -33,8 +33,8 @@ the checks below.
 ### Build and access
 
 Offer opt-in profiling builds across TorrPlay's native backend targets.
-Validate Linux x86_64 and ARM64, Windows MSVC x64 and ARM64, and Intel and
-Apple Silicon macOS, including the architectures in the universal build.
+Validate Linux x86_64 and ARM64, Windows MSVC x64 and ARM64, and macOS on
+Apple Silicon.
 Exercise the standalone Rust backend experimentally on Android. The
 [Android test APK](0020-android-delivery.md) excludes the profiler. Install
 the collector in each executable that owns the torrent engine, including
@@ -237,12 +237,13 @@ does not satisfy a native check.
 | --- | --- | --- |
 | Linux x86_64 and ARM64 | Both architectures | Both architectures |
 | Windows MSVC x64 and ARM64 | Both through SCM | Both architectures |
-| macOS Intel and Apple Silicon | No service edition | Both slices of the universal binary |
+| macOS on Apple Silicon | No service edition | Native ARM64 executable |
 | Android | Experimental x64 emulator and ARM64 build | Profiler excluded from test APK |
 
 The [validation workflow](../../.github/workflows/profiler-validation.yml)
-keeps this matrix separate from release packaging. Require a successful
-run of the expanded desktop matrix before acceptance.
+keeps this matrix separate from release packaging. The macOS check runs
+only on manual dispatch. Before acceptance, start the workflow manually
+and require a successful run across the full desktop matrix.
 
 Use the [standalone spike](../../bench/profiler/README.md) to verify that
 two captures in one process show the known allocation while it is live
@@ -250,9 +251,8 @@ and after it is freed, with a readable Rust stack. Compare optimized
 builds with the system allocator and an instrumented wrapper. Measure
 capture time, tracking overhead, and output size. Capture from the
 release-style standalone service and embedded desktop builds on their
-supported architectures, including both slices of the universal macOS
-app. Verify offline symbolization with the matching release debug
-artifacts. Open the exported profile with the standard `pprof` tool and
+supported architectures. Verify offline symbolization with the matching
+release debug artifacts. Open the exported profile with `pprof` and
 verify that it shows the expected change in live bytes on the same Rust
 stack across the two captures.
 

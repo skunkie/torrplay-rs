@@ -107,8 +107,7 @@ The web version uses only the built-in player. It shows neither the
 The first desktop rollout is the standalone Linux application. It offers
 GPUI when the companion is available on X11 or XWayland. The standalone
 macOS application offers bundled TorrPlayer and installed-player
-selection in the universal macOS 15+ package. The separate Apple Silicon
-and Intel packages for macOS 26 or later also bundle TorrPlayer. The Windows
+selection on Apple Silicon with macOS 15 or later. The Windows
 x64 and ARM64 standalone installers offer TorrPlayer as an optional
 component. The Windows Service
 MSIs offer the same companion to clients connected to the local service
@@ -993,13 +992,12 @@ arrow keys still repeat for seeking and volume.
 
 ### macOS and Windows verification
 
-Test the standalone Apple Silicon and Intel builds with a local synthetic
+Test the standalone Apple Silicon build with a local synthetic
 stream to verify visible video and overlays, renderer readiness and mpv
 IPC, seeking, playback from a supplied start position, and cleanup after
 close or startup failure. This check can run separately from Linux hardware
 acceptance and desktop integration.
-Both macOS 26 packages include TorrPlayer with its light and dark Dock
-icon variants and background-only libmpv renderer.
+The package includes the background-only libmpv renderer.
 
 Verify the chooser handoff, authentication, progress recovery, and
 shutdown in the integrated macOS build. Repeat installed-player playback
@@ -1007,11 +1005,10 @@ with VLC and IINA when each app is closed and already running.
 Verify the companion and its bundled runtime on a clean Mac without
 Homebrew. Test a DMG containing the ad hoc-signed app under
 [ADR 13's signing policy](0013-packaging.md#signing).
-Use the [regular Intel disk image](../development.md#downloading-ci-packages)
-to validate the Intel player and private runtime on macOS 26.
-Regular CI tests the same [universal DMG](0013-packaging.md#platforms) on
-fresh Intel and Apple Silicon macOS 15 runners. It hides Homebrew and the
-system linker's `/usr/local/lib` fallback while checking startup, launching
+[Mac validation](../development.md#macos-dmg-validation) checks the
+copied app on the Apple Silicon build runner during extended CI and on a
+fresh runner for release validation. It hides Homebrew and the system
+linker's `/usr/local/lib` fallback while checking startup, launching
 TorrPlayer from the chooser, and playing a local fixture.
 
 On Windows, run a native build and verify video presentation, mpv IPC,

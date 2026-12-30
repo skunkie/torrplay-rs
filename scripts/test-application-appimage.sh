@@ -90,9 +90,9 @@ source_files=$(tar -tf "$source_archive")
 [[ $source_files == *mpv_*.dsc* ]] || fail "the matching mpv source archive has no source description"
 # The player must resolve mpv from inside the AppImage with no executables on PATH.
 mpv_version=$(PATH=/nonexistent LD_LIBRARY_PATH="$root/usr/lib" "$root/usr/bin/torrplayer" --mpv-version)
-[[ $mpv_version == mpv\ * ]] || fail "the GPUI player cannot run the bundled mpv"
+[[ $mpv_version == mpv\ * ]] || fail "TorrPlayer cannot run the bundled mpv"
 surface_version=$(PATH=/nonexistent LD_LIBRARY_PATH="$root/usr/lib" "$root/usr/bin/torrplayer" --surface-version)
-[[ $surface_version == "libmpv client API "* ]] || fail "the GPUI player cannot load the bundled libmpv"
+[[ $surface_version == "libmpv client API "* ]] || fail "TorrPlayer cannot load the bundled libmpv"
 helper="$root/usr/bin/torrplay-mpv-surface"
 resolved_mpv=$(LD_LIBRARY_PATH="$root/usr/lib" ldd "$helper" |
   awk '$1 ~ /^libmpv\.so\./ && $2 == "=>" { print $3 }')

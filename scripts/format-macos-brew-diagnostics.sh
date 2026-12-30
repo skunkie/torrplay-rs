@@ -11,7 +11,6 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   # Match the literal backticks in Homebrew's messages.
   # shellcheck disable=SC2016
   case "${line%%'%0A'*}" in
-    '::warning::You are using macOS on Intel x86_64.' | \
     '::warning::building from source is not supported!' | \
     '::warning::Calling `ln_sf` in an install steps block is deprecated! Use `symlink` instead.' | \
     '::warning::These files were overwritten during the `brew link` step:')

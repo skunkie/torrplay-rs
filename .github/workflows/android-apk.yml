@@ -19,26 +19,27 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-      CARGO_ABOUT_VERSION: 0.9.2
+      CARGO_TERM_COLOR: always
+      RUSTUP_AUTO_INSTALL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
+      - uses: ./.github/actions/setup-web-client
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           target: aarch64-linux-android
+          cache-shared-key: android-apk-downloads
           cache-workspaces: android
+          cache-targets: false
+          cache-bin: false
+          cache-save-if: false
       - name: Build the bundled client
         working-directory: client
-        run: |
-          corepack enable pnpm
-          pnpm install --frozen-lockfile
-          pnpm build
+        run: pnpm build
       - name: Install the pinned cargo-about release
+        env:
+          CARGO_ABOUT_VERSION: 0.9.2
         run: |
           release="cargo-about-$CARGO_ABOUT_VERSION-x86_64-unknown-linux-musl"
           checksum=9099a59e820c38a68b9d65f300662a567d56562f9a10f6aa4c7e86c17c2566af
@@ -71,7 +72,7 @@ jobs:
           compression-level: 6
           path: TorrPlay-arm64-debug.apk
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
       - name: Link the download
         env:
           APK_URL: ${{ steps.upload.outputs.artifact-url }}

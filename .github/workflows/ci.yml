@@ -9,31 +9,59 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    - cron: '23 3 * * 1'
   workflow_dispatch:
+    inputs:
+      full:
+        description: Test the copied app on a fresh Mac for release validation
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      full:
+        description: Run the full release checks, including a fresh Mac
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ inputs.full || false }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   RUSTUP_AUTO_INSTALL: "0"
+  PANDOC_VERSION: 3.12.1
+  PANDOC_SHA256: d0c90410e90204c9ca83b8539fac5c7aed01fd537207e4585849f8abc5df20b8
 
 jobs:
   stage:
-    name: Repository stage
+    name: Repository checks
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    env:
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+      SHELLCHECK_VERSION: v0.11.0
+      SHELLCHECK_SHA256: b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6
+      # Pinned by digest, since it runs against the checked-out repository,
+      # to a release at least two weeks old, so a broken or compromised
+      # release has time to be found and withdrawn before CI runs it.
+      VACUUM_IMAGE: dshanley/vacuum:v0.30.6@sha256:e13b08c36d5858753cafe677282bb38d9b7ca7945f3a3afba403ed47520dc5af
     outputs:
       rust: ${{ steps.project.outputs.rust }}
+      extended: ${{ steps.checks.outputs.extended }}
+      apk: ${{ steps.checks.outputs.apk }}
+      notices: ${{ steps.checks.outputs.notices }}
+      generated: ${{ steps.checks.outputs.generated }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Detect the Cargo project
         id: project
         shell: bash
@@ -55,30 +83,21 @@ jobs:
             echo "rust=false" >> "$GITHUB_OUTPUT"
             echo "Planning stage: Cargo checks start with the root manifest."
           fi
-
-  licensing:
-    name: REUSE lint
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
-
-  workflows:
-    name: Workflow lint
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    env:
-      ACTIONLINT_VERSION: 1.7.12
-      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-      SHELLCHECK_VERSION: v0.11.0
-      SHELLCHECK_SHA256: b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: Select additional checks
+        id: checks
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          EXTENDED: ${{ inputs.full || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        run: bash scripts/ci-checks.sh >> "$GITHUB_OUTPUT"
+      - name: Test check selection
+        run: python3 tests/test_ci_checks.py
+      - name: Check the precompiled macOS icons
+        run: |
+          python3 scripts/macos_icons.py check
+          python3 -m unittest discover -s tests -p test_macos_icons.py
+      - name: Check licenses
+        uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
       - name: Install ShellCheck
         shell: bash
         run: |
@@ -106,18 +125,18 @@ jobs:
           done
           sh -n packaging/docker/torrplay-ready
           shellcheck scripts/*.sh android/*.sh packaging/linux/preinst packaging/docker/torrplay-ready
-
-  service:
-    name: Linux service files
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Verify the unit and the sysusers.d entry
         shell: bash
         run: scripts/check-linux-service.sh
+      - name: Check the project's vacuum rules
+        shell: bash
+        run: scripts/check-vacuum-rules.sh docker run --rm -v "${PWD}:/work:ro" "${VACUUM_IMAGE}"
+      # Any warning or info finding costs a point, so a minimum score of 100
+      # fails on every finding. The rules check above holds that to be true.
+      - name: Lint the specification and validate its examples
+        if: hashFiles('api/openapi.yaml') != ''
+        shell: bash
+        run: docker run --rm -v "${PWD}:/work:ro" "${VACUUM_IMAGE}" lint -r .vacuum.yml --ignore-file .vacuum-ignore.yml --min-score 100 -d -b api/openapi.yaml
 
   windows-service:
     name: Windows service
@@ -153,12 +172,9 @@ jobs:
   package-references:
     name: Package references
     needs: stage
-    if: needs.stage.outputs.rust == 'true'
+    if: needs.stage.outputs.rust == 'true' && needs.stage.outputs.extended == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    env:
-      PANDOC_VERSION: 3.12.1
-      PANDOC_SHA256: d0c90410e90204c9ca83b8539fac5c7aed01fd537207e4585849f8abc5df20b8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -171,7 +187,6 @@ jobs:
           python3 scripts/build-debian-client.py stage-help
           python3 scripts/build-fedora-rpms.py stage-references
           python3 scripts/build-fedora-rpms.py stage-references --revision 2
-          python3 scripts/build-reference.py html --platform macos --edition application target/reference/macos
           python3 scripts/build-reference.py html --platform windows --edition application target/reference/nsis
           python3 scripts/build-reference.py html --platform windows --edition service target/reference/msi
           next=$(PYTHONPATH=scripts python3 - <<'PY'
@@ -184,71 +199,45 @@ jobs:
           )
           python3 scripts/build-reference.py html --platform windows --edition service target/reference/msi/upgrade --version "$next"
           printf '%s\n' "$next" > target/reference/msi/upgrade/version.txt
-      - name: Upload the Debian references
+          python3 scripts/build-reference.py html --platform macos --edition application target/macos-reference
+      - name: Upload the package references
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: debian-references
+          name: package-references
           path: |
             target/man/*.gz
-            target/reference/debian/help/
+            target/reference/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 2
       - name: Upload the macOS reference
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-reference
-          path: target/reference/macos/
+          path: target/macos-reference/
           if-no-files-found: error
-          retention-days: 7
-      - name: Upload the Fedora references
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fedora-references
-          path: target/reference/fedora/
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload the NSIS reference
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nsis-reference
-          path: target/reference/nsis/
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload the MSI references
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: msi-references
-          path: target/reference/msi/
-          if-no-files-found: error
-          retention-days: 7
+          retention-days: 2
 
   package-notices:
     name: Third-party package notices
     needs: stage
-    if: needs.stage.outputs.rust == 'true'
+    if: needs.stage.outputs.rust == 'true' && (needs.stage.outputs.notices == 'true' || needs.stage.outputs.apk == 'true')
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       CARGO_ABOUT_VERSION: 0.9.2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-workspaces: |
             .
             desktop
             player
-      - name: Install the web client's dependencies
-        working-directory: client
-        run: |
-          corepack enable pnpm
-          pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-web-client
       - name: Install the pinned cargo-about release
         run: |
           release="cargo-about-$CARGO_ABOUT_VERSION-x86_64-unknown-linux-musl"
@@ -262,25 +251,33 @@ jobs:
           printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --strict
           tar -xzf "$archive" -C "$download" "$release/cargo-about"
           install -m 0755 "$download/$release/cargo-about" "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-about"
-      - name: Generate the package notices
-        run: |
-          python3 scripts/build-notices.py target/package-notices --package-variants
-          python3 scripts/build-notices.py --android target/package-notices/android/THIRD-PARTY-NOTICES.txt
+      - name: Generate desktop and server notices
+        if: needs.stage.outputs.notices == 'true'
+        run: python3 scripts/build-notices.py target/package-notices --package-variants
+      - name: Generate Android notices
+        run: python3 scripts/build-notices.py --android target/package-notices/android/THIRD-PARTY-NOTICES.txt
       - name: Upload the package notices
+        if: needs.stage.outputs.extended == 'true' || needs.stage.outputs.apk == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-notices
           path: target/package-notices
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 2
+
+  player:
+    name: Linux x86_64
+    needs: stage
+    if: needs.stage.outputs.rust == 'true' && needs.stage.outputs.extended != 'true'
+    uses: ./.github/workflows/ubuntu-packages.yml
+    with:
+      runner: ubuntu-24.04
+      arch: x86_64
+      player-only: true
 
   ubuntu-packages:
-    name: Ubuntu packages (${{ matrix.arch }})
+    name: Debian packages and AppImage (${{ matrix.arch }})
     needs: [package-references, web-client-build, package-notices]
-    # Only the service packages need the shared Debian references.
-    if: >-
-      ${{ !cancelled() && needs.web-client-build.result == 'success' &&
-          needs.package-notices.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -296,7 +293,6 @@ jobs:
       arch: ${{ matrix.arch }}
       runner: ${{ matrix.os }}
       pandoc-sha256: ${{ matrix.pandoc-sha256 }}
-      references-ready: ${{ needs.package-references.result == 'success' }}
 
   docker-amd64:
     name: Docker image (amd64)
@@ -374,7 +370,7 @@ jobs:
           name: torrplay-docker-index-${{ matrix.arch }}-attempt-${{ github.run_attempt }}
           path: target/docker-index
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 7
 
   fedora:
     name: Fedora (${{ matrix.arch }})
@@ -408,50 +404,6 @@ jobs:
       arch: ${{ matrix.arch }}
       target: ${{ matrix.target }}
 
-  service-live:
-    name: Linux service
-    needs: browser
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: torrplay-linux
-          path: ${{ runner.temp }}/build
-      # The runner is disposable, so the test installs the service on it.
-      - name: Install and test the service
-        shell: bash
-        run: |
-          systemctl --version | head -n 1
-          chmod +x "${RUNNER_TEMP}/build/torrplay"
-          scripts/test-linux-service.sh "${RUNNER_TEMP}/build/torrplay"
-
-  contract:
-    name: API contract lint
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    env:
-      # Pinned by digest, since it runs against the checked-out repository,
-      # to a release at least two weeks old, so a broken or compromised
-      # release has time to be found and withdrawn before CI runs it.
-      VACUUM_IMAGE: dshanley/vacuum:v0.30.6@sha256:e13b08c36d5858753cafe677282bb38d9b7ca7945f3a3afba403ed47520dc5af
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Check the project's vacuum rules
-        shell: bash
-        run: scripts/check-vacuum-rules.sh docker run --rm -v "${PWD}:/work:ro" "${VACUUM_IMAGE}"
-      # Any warning or info finding costs a point, so a minimum score of 100
-      # fails on every finding. The rules check above holds that to be true.
-      - name: Lint the specification and validate its examples
-        if: hashFiles('api/openapi.yaml') != ''
-        shell: bash
-        run: docker run --rm -v "${PWD}:/work:ro" "${VACUUM_IMAGE}" lint -r .vacuum.yml --ignore-file .vacuum-ignore.yml --min-score 100 -d -b api/openapi.yaml
-
   client:
     name: Web client
     runs-on: ubuntu-26.04
@@ -459,19 +411,11 @@ jobs:
     defaults:
       run:
         working-directory: client
-    env:
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
-      - name: Enable pnpm
-        run: corepack enable pnpm
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-web-client
       - name: Check the generated API types
         run: |
           pnpm generate
@@ -487,20 +431,11 @@ jobs:
     name: Web client bundle
     runs-on: ubuntu-26.04
     timeout-minutes: 10
-    env:
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
-      - name: Install the web client's dependencies
-        working-directory: client
-        run: |
-          corepack enable pnpm
-          pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-web-client
       - name: Build the web client
         working-directory: client
         run: pnpm build
@@ -510,7 +445,7 @@ jobs:
           name: web-client-dist
           path: client/dist
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 2
 
   kotlin:
     name: Kotlin quality and lifecycle tests
@@ -539,19 +474,12 @@ jobs:
           PATH="$compiler/kotlinc/bin:$PATH" bash android/test-lifecycle.sh
           python3 -m unittest discover -s android
 
-  android:
-    name: Android test APK (${{ matrix.arch }})
-    needs: [web-client-build, package-notices]
+  android-host:
+    name: Android host tests
+    needs: [stage, web-client-build]
+    if: needs.stage.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-linux-android
-          - arch: x86_64
-            target: x86_64-linux-android
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -562,7 +490,42 @@ jobs:
           path: client/dist
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          target: ${{ matrix.target }}
+          cache-workspaces: android
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test Android loopback isolation and restart
+        run: |
+          cargo fmt --manifest-path android/Cargo.toml --check
+          cargo test --manifest-path android/Cargo.toml --locked --lib
+
+  android:
+    name: Android test APK (${{ matrix.arch }})
+    needs: [stage, web-client-build, package-notices]
+    if: needs.stage.outputs.apk == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.stage.outputs.extended == 'true' && '["arm64","x86_64"]' || '["arm64"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-client-dist
+          path: client/dist
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          target: ${{ matrix.arch == 'arm64' && 'aarch64-linux-android' || 'x86_64-linux-android' }}
+          # Both ABIs and the standalone APK workflow reuse the same Cargo downloads.
+          cache-shared-key: android-apk-downloads
+          cache-workspaces: android
+          cache-targets: false
+          cache-bin: false
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' && matrix.arch == 'arm64' }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: package-notices
@@ -572,10 +535,6 @@ jobs:
           python3 scripts/install-tauri-cli.py
           mkdir -p android/target/notices
           cp target/package-notices/android/THIRD-PARTY-NOTICES.txt android/target/notices/
-      - name: Test Android loopback isolation and restart
-        run: |
-          cargo fmt --manifest-path android/Cargo.toml --check
-          cargo test --manifest-path android/Cargo.toml --locked --lib
       - name: Lint Android, assemble and verify the debug APK
         env:
           ARCH: ${{ matrix.arch }}
@@ -584,7 +543,9 @@ jobs:
           export PATH="$JAVA_HOME/bin:$PATH"
           bash android/check-sdk.sh --install
           bash android/build-test.sh "$ARCH"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload the verified APK
+        if: needs.stage.outputs.extended == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-test-${{ matrix.arch }}
           compression-level: 6
@@ -593,16 +554,20 @@ jobs:
           retention-days: 7
 
   quality:
-    name: Rust quality
+    name: Rust quality and dependency policy
     needs: stage
     if: needs.stage.outputs.rust == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      CARGO_DENY_VERSION: 0.20.2
+      CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        id: rust
         with:
           cache-on-failure: false
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -616,6 +581,30 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --all-features --no-deps
+      # Report policy violations even if formatting, Clippy or rustdoc failed.
+      - name: Install cargo-deny
+        id: deny
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        shell: bash
+        run: |
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 --retry-all-errors -o "${RUNNER_TEMP}/${name}.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${name}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  ${RUNNER_TEMP}/${name}.tar.gz" | sha256sum --check --strict
+          tar -xzf "${RUNNER_TEMP}/${name}.tar.gz" -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/${name}" >> "$GITHUB_PATH"
+      - name: Check licenses, advisories, bans, and sources
+        if: ${{ !cancelled() && steps.deny.outcome == 'success' }}
+        run: cargo-deny --locked check
+      - name: Check that the desktop application's policy follows the root's
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: scripts/check-desktop-deny.sh
+      - name: Check the desktop application's dependencies
+        if: ${{ !cancelled() && steps.deny.outcome == 'success' }}
+        run: cargo-deny --manifest-path desktop/Cargo.toml --locked check
+      - name: Check Android dependencies against the Tauri policy
+        if: ${{ !cancelled() && steps.deny.outcome == 'success' }}
+        run: cargo-deny --manifest-path android/Cargo.toml --config desktop/deny.toml --locked check
 
   desktop:
     name: Desktop application (ubuntu-26.04)
@@ -677,287 +666,19 @@ jobs:
           TORRPLAY_SMOKE_SERVICE_PLAYER: "1"
         run: dbus-run-session -- python3 tests/client_smoke.py target/release/torrplay-desktop
 
-  macos-torrplayer-package:
-    name: Application package (macOS ${{ matrix.platform }} with TorrPlayer)
+  macos:
+    name: Apple Silicon
     needs: [package-references, web-client-build, package-notices]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: Apple Silicon
-            intel: false
-          - platform: Intel
-            intel: true
     uses: ./.github/workflows/macos-torrplayer-package.yml
     with:
-      intel: ${{ matrix.intel }}
+      clean-machine: ${{ inputs.full || false }}
 
-  macos-universal-companion:
-    name: Universal TorrPlayer input (${{ matrix.arch }})
+  windows-desktop:
+    name: Windows desktop
     needs: stage
     if: needs.stage.outputs.rust == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            intel: false
-          - arch: x86_64
-            intel: true
-    uses: ./.github/workflows/macos-torrplayer-package.yml
-    with:
-      intel: ${{ matrix.intel }}
-      macos15: true
-      companion_only: true
-
-  macos-package:
-    name: Build the universal macOS app
-    needs: [package-references, web-client-build, package-notices]
-    # Xcode 26's actool compiles the Icon Composer icon; earlier ones cannot.
-    runs-on: macos-26
-    timeout-minutes: 60
-    outputs:
-      artifact-id: ${{ steps.app.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
-        with:
-          cache-on-failure: false
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-          build-warnings: warn
-          cache-workspaces: .
-      - name: Install the Rust targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Download the production web bundle
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: web-client-dist
-          path: client/dist
-      - name: Install the Tauri CLI
-        run: python3 scripts/install-tauri-cli.py
-      - name: Download the package notices
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: package-notices
-          path: target/package-notices
-      - name: Download the macOS reference
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: macos-reference
-          path: target/reference/macos
-      - name: Build and archive the universal app
-        env:
-          TORRPLAY_NOTICES_FILE: target/package-notices/universal-apple-darwin/THIRD-PARTY-NOTICES.txt
-        run: scripts/build-application-macos.sh --app-only target/universal-app/TorrPlay.zip
-      - name: Upload the app for assembly
-        id: app
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: candidate-macos-universal-app-attempt-${{ github.run_attempt }}
-          path: target/universal-app/TorrPlay.zip
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-
-  macos-universal-assembly:
-    name: Assemble the macOS universal package
-    needs: [macos-package, macos-universal-companion]
-    runs-on: macos-26
-    timeout-minutes: 60
-    outputs:
-      artifact-id: ${{ steps.candidate.outputs.artifact-id }}
-      sources-artifact-id: ${{ steps.sources.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Download the built app
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.macos-package.outputs.artifact-id }}
-          path: target/universal-app
-      - name: Download the package notices
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: package-notices
-          path: target/package-notices
-      - name: Download the macOS reference
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: macos-reference
-          path: target/reference/macos
-      - name: Download the native companions and matching sources
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: universal-macos-player-*
-          merge-multiple: true
-          path: target/universal-native
-      - name: Install dmgbuild
-        run: |
-          python3 -m venv "${RUNNER_TEMP}/dmgbuild"
-          "${RUNNER_TEMP}/dmgbuild/bin/python" -m pip install --require-hashes --only-binary=:all: \
-            -r packaging/macos/dmg-requirements.txt
-          echo "${RUNNER_TEMP}/dmgbuild/bin" >> "$GITHUB_PATH"
-      - name: Build the disk image
-        run: |
-          ditto -x -k target/universal-app/TorrPlay.zip target/universal
-          codesign --verify --deep --strict target/universal/TorrPlay.app
-          bash scripts/build-universal-macos-companion.sh target/universal-native target/universal/TorrPlayer.app
-          bash scripts/package-application-macos.sh target/dmg/TorrPlay.dmg \
-            target/universal/TorrPlay.app target/universal/TorrPlayer.app
-      - name: Check the packaged application
-        run: |
-          mount=$(mktemp -d "${RUNNER_TEMP}/torrplay-dmg.XXXXXX")
-          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" target/dmg/TorrPlay.dmg <<< Y
-          trap 'hdiutil detach "$mount"' EXIT
-          python3 tests/check_macos_dmg_layout.py "$mount"
-          cmp desktop/icons/icon.icns "$mount/.VolumeIcon.icns"
-          app="$mount/TorrPlay.app"
-          scripts/check-macos-icon.sh "$app"
-          bash scripts/check-macos-help-bundle.sh "$app"
-          cmp LICENSES/MIT.txt "$app/Contents/Resources/LICENSE.txt"
-          cmp target/package-notices/universal-apple-darwin/THIRD-PARTY-NOTICES.txt \
-            "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
-          help="$app/Contents/Resources/help/index.html"
-          cmp target/reference/macos/help/index.html "$help"
-          cmp target/reference/macos/help/ru/index.html "$(dirname "$help")/ru/index.html"
-          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
-          python3 scripts/check-reference.py --macos-help "$help" --version "$version"
-          lipo "$app/Contents/MacOS/torrplay-desktop" -verify_arch arm64 x86_64
-          lipo "$app/Contents/MacOS/torrplay" -verify_arch arm64 x86_64
-          player="$app/Contents/Helpers/TorrPlayer.app/Contents"
-          renderer="$player/Helpers/TorrPlayerRenderer.app/Contents/MacOS/torrplay-mpv-surface"
-          lipo "$player/MacOS/torrplayer" -verify_arch arm64 x86_64
-          lipo "$renderer" -verify_arch arm64 x86_64
-          python3 scripts/check-macos-deployment-target.py 15.0 \
-            "$app/Contents/MacOS/torrplay-desktop" "$app/Contents/MacOS/torrplay" \
-            "$player/MacOS/torrplayer" "$renderer" "$player"/Frameworks/*.dylib
-          hdiutil detach "$mount"
-          trap - EXIT
-      - name: Upload the disk image for testing
-        id: candidate
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: candidate-macos-universal-attempt-${{ github.run_attempt }}
-          path: target/dmg/TorrPlay.dmg
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-      - name: Upload the verified source archives for publication
-        id: sources
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: candidate-macos-universal-sources-attempt-${{ github.run_attempt }}
-          path: |
-            target/universal-native/torrplayer-macos-arm64-runtime-source.tar.gz
-            target/universal-native/torrplayer-macos-x86_64-runtime-source.tar.gz
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-
-  macos-universal-smoke:
-    name: Test the universal DMG without Homebrew (${{ matrix.arch }})
-    needs: macos-universal-assembly
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.macos-universal-assembly.outputs.artifact-id }}
-          path: target/dmg
-      - name: Set up Python for the playback check
-        id: smoke-python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12.10"
-          update-environment: false
-      - name: Test the drag-installed application and companion
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-          SMOKE_PYTHON: ${{ steps.smoke-python.outputs.python-path }}
-        run: |
-          test "$(uname -m)" = "$EXPECTED_ARCH"
-          bash scripts/check-universal-macos-release-dmg.sh target/dmg/TorrPlay.dmg "$SMOKE_PYTHON"
-
-  macos-universal-artifact:
-    name: Publish the tested universal macOS artifact
-    needs: [macos-universal-assembly, macos-universal-smoke]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.macos-universal-assembly.outputs.artifact-id }}
-          path: target/dmg
-      - name: Download the matching source archives
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.macos-universal-assembly.outputs.sources-artifact-id }}
-          path: target/universal-sources
-      - name: Publish the Apple Silicon runtime sources
-        id: arm64-sources
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: application-macos-universal-arm64-runtime-source-attempt-${{ github.run_attempt }}
-          path: target/universal-sources/torrplayer-macos-arm64-runtime-source.tar.gz
-          if-no-files-found: error
-          # Publish sources first and keep them available through the DMG's retention.
-          retention-days: 8
-          compression-level: 0
-      - name: Publish the Intel runtime sources
-        id: intel-sources
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: application-macos-universal-x86_64-runtime-source-attempt-${{ github.run_attempt }}
-          path: target/universal-sources/torrplayer-macos-x86_64-runtime-source.tar.gz
-          if-no-files-found: error
-          retention-days: 8
-          compression-level: 0
-      - name: Upload the tested disk image
-        id: universal-dmg
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: application-macos-universal-attempt-${{ github.run_attempt }}
-          path: target/dmg/TorrPlay.dmg
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-      - name: Link the installer and matching runtime sources
-        env:
-          DMG_URL: ${{ steps.universal-dmg.outputs.artifact-url }}
-          ARM64_SOURCE_URL: ${{ steps.arm64-sources.outputs.artifact-url }}
-          INTEL_SOURCE_URL: ${{ steps.intel-sources.outputs.artifact-url }}
-        run: |
-          printf '\n[Universal DMG](%s) · [Apple Silicon runtime sources](%s) · [Intel runtime sources](%s)\n' \
-            "$DMG_URL" "$ARM64_SOURCE_URL" "$INTEL_SOURCE_URL" >> "$GITHUB_STEP_SUMMARY"
-
-  desktop-platforms:
-    name: Desktop application (${{ matrix.os }})
-    needs: stage
-    if: needs.stage.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - windows-latest
-          - macos-latest
     defaults:
       run:
         working-directory: desktop
@@ -976,12 +697,12 @@ jobs:
       - name: Test the client
         run: >-
           cargo test --locked --no-default-features
-          --features ${{ matrix.os == 'windows-latest' && 'windows-client-player' || 'client' }}
+          --features windows-client-player
 
   generated:
     name: Generated wire types
     needs: stage
-    if: needs.stage.outputs.rust == 'true'
+    if: needs.stage.outputs.rust == 'true' && needs.stage.outputs.generated == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
@@ -995,6 +716,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           build-warnings: warn
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install openapi-to-rust
         shell: bash
         run: |
@@ -1006,65 +729,22 @@ jobs:
         working-directory: crates/torrplay-api
         run: openapi-to-rust generate --check
 
-  dependencies:
-    name: Dependency policy
-    needs: stage
-    if: needs.stage.outputs.rust == 'true'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    env:
-      CARGO_DENY_VERSION: 0.20.2
-      CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
-        with:
-          build-warnings: warn
-      - name: Install cargo-deny
-        shell: bash
-        run: |
-          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
-          curl -fsSL --retry 3 --retry-all-errors -o "${RUNNER_TEMP}/${name}.tar.gz" \
-            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${name}.tar.gz"
-          echo "${CARGO_DENY_SHA256}  ${RUNNER_TEMP}/${name}.tar.gz" | sha256sum --check --strict
-          tar -xzf "${RUNNER_TEMP}/${name}.tar.gz" -C "${RUNNER_TEMP}"
-          echo "${RUNNER_TEMP}/${name}" >> "$GITHUB_PATH"
-      - name: Check licenses, advisories, bans, and sources
-        run: cargo-deny --locked check
-      - name: Check that the desktop application's policy follows the root's
-        run: scripts/check-desktop-deny.sh
-      - name: Check the desktop application's dependencies
-        run: cargo-deny --manifest-path desktop/Cargo.toml --locked check
-      - name: Check Android dependencies against the Tauri policy
-        run: cargo-deny --manifest-path android/Cargo.toml --config desktop/deny.toml --locked check
-
   browser:
-    name: Browser smoke test
+    name: Browser and Linux service
     needs: [stage, web-client-build]
     if: needs.stage.outputs.rust == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
-    env:
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: client/.node-version
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           cache-on-failure: false
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           build-warnings: warn
-      - name: Install the web client's dependencies
-        working-directory: client
-        run: |
-          corepack enable pnpm
-          pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-web-client
       - name: Download the production web bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1089,14 +769,10 @@ jobs:
           google-chrome --version
           aria2c --version | head -n 1
           pnpm test:browser
-      # The service test runs this build as the system service.
-      - name: Keep the application for the Linux service test
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: torrplay-linux
-          path: target/release/torrplay
-          retention-days: 1
-          if-no-files-found: error
+      - name: Install and test the Linux service
+        run: |
+          systemctl --version | head -n 1
+          scripts/test-linux-service.sh target/release/torrplay
       - name: Keep the traces and logs of a failed run
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1109,7 +785,7 @@ jobs:
           if-no-files-found: ignore
 
   native:
-    name: Rust build and tests (${{ matrix.os }})
+    name: Rust tests (${{ matrix.os }})
     needs: stage
     if: needs.stage.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
@@ -1120,7 +796,6 @@ jobs:
         os:
           - ubuntu-26.04
           - windows-latest
-          - macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1130,8 +805,6 @@ jobs:
           cache-on-failure: false
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           build-warnings: warn
-      - name: Build default features
-        run: cargo build --locked --workspace --all-targets
       - name: Test default features
         run: cargo test --locked --workspace
       - name: Test all features

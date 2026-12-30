@@ -44,10 +44,6 @@ RELEASES = {
         "aarch64-apple-darwin.zip",
         "f71a34ada728ca2d1a51c28d6d21639e1e080898ec69ec8d49c5da3b7e8bc1be",
     ),
-    ("macOS", "X64"): (
-        "x86_64-apple-darwin.zip",
-        "164d184c0e50800dcae7bb31f0815066ebd27efc3e3bb73117974bcd2e982192",
-    ),
 }
 
 

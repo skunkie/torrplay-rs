@@ -3,12 +3,12 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Test the release image on a fresh GitHub-hosted macOS 15 runner with its
+# Test the disk image on a disposable GitHub-hosted macOS 15 runner with its
 # Homebrew installations and the linker's /usr/local/lib fallback hidden.
 set -euo pipefail
 
 if [[ $# != 2 || ${RUNNER_ENVIRONMENT:-} != github-hosted || $(uname -s) != Darwin ]]; then
-  echo "usage on a disposable GitHub-hosted Mac: $0 UNIVERSAL_DMG /absolute/path/to/python" >&2
+  echo "usage on a disposable GitHub-hosted Mac: $0 DMG /absolute/path/to/python" >&2
   exit 2
 fi
 dmg=$1
@@ -19,14 +19,7 @@ if [[ "$python" != /* || ! -x "$python" ]]; then
 fi
 [[ $(sw_vers -productVersion) == 15.* ]]
 arch=$(uname -m)
-if [[ "$arch" == x86_64 ]]; then
-  # The Intel hosted image's icon service can hang during AppKit lookups.
-  agent="gui/$(id -u)/com.apple.iconservices.iconservicesagent"
-  if launchctl print "$agent" >/dev/null 2>&1; then
-    launchctl bootout "$agent" || ! launchctl print "$agent" >/dev/null 2>&1
-  fi
-  launchctl disable "$agent"
-fi
+[[ "$arch" == arm64 ]]
 
 stage=$(mktemp -d "$RUNNER_TEMP/torrplay-clean-mac.XXXXXX")
 mount="$stage/mount"
@@ -53,9 +46,10 @@ done
 trap cleanup EXIT
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg" <<< Y
 mounted=true
-# The assembly job checked the Finder layout of this same artifact.
+# The build job checked the Finder layout of this same artifact.
 app="$stage/TorrPlay.app"
 ditto "$mount/TorrPlay.app" "$app"
+codesign --verify --deep --strict "$app"
 for path in "${paths[@]}"; do
   if [[ -e "$path" || -L "$path" ]]; then
     sudo -n /bin/mv "$path" "$path$suffix"

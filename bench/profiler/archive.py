@@ -8,7 +8,6 @@
 import hashlib
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -19,28 +18,28 @@ import zipfile
 NOTICES = Path("target/notices/THIRD-PARTY-NOTICES.txt")
 
 
-def merge_symbols(binary, arm, intel):
-    # Cargo can retain the hashed build filename inside a packed dSYM.
-    slices = []
-    for bundle in (arm, intel):
-        dwarf = bundle / "Contents/Resources/DWARF"
-        files = [path for path in dwarf.iterdir() if path.is_file()]
-        if len(files) != 1:
-            raise ValueError(f"expected one DWARF file in {dwarf}")
-        slices.append(files[0])
-    contents = binary.with_name(binary.name + ".dSYM") / "Contents"
-    output = contents / "Resources/DWARF" / binary.name
-    output.parent.mkdir(parents=True)
-    shutil.copyfile(arm / "Contents/Info.plist", contents / "Info.plist")
-    subprocess.run(["lipo", "-create", "-output", output, *slices], check=True, timeout=120)
-
-
-def universal_ids(path):
+def arm64_uuid(path):
     output = subprocess.check_output(["dwarfdump", "--uuid", path], text=True, timeout=20)
-    ids = {arch: uuid.lower() for uuid, arch in re.findall(r"UUID: ([0-9A-Fa-f-]+) \(([^)]+)\)", output)}
-    if set(ids) != {"arm64", "x86_64"}:
-        raise ValueError(f"missing universal slices in {path}")
-    return ids
+    ids = re.findall(r"UUID: ([0-9A-Fa-f-]+) \(([^)]+)\)", output)
+    if len(ids) != 1 or ids[0][1] != "arm64":
+        raise ValueError(f"expected a single arm64 slice in {path}")
+    return ids[0][0].lower()
+
+
+def macos_symbol_files(binary, build_id=None):
+    symbols = binary.with_name(binary.name + ".dSYM")
+    # Cargo can retain the hashed build filename in a packed dSYM.
+    dwarf = symbols / "Contents/Resources/DWARF"
+    files = [path for path in dwarf.iterdir() if path.is_file()]
+    plist = symbols / "Contents/Info.plist"
+    if len(files) != 1 or not plist.is_file():
+        raise ValueError(f"invalid debug symbol bundle {symbols}")
+    uuid = arm64_uuid(binary)
+    if uuid != arm64_uuid(files[0]):
+        raise ValueError("debug symbols do not match the executable")
+    if build_id is not None and uuid.replace("-", "") != build_id:
+        raise ValueError("executable does not match the captured build ID")
+    return plist, files[0]
 
 
 def archive(binary, output, mode, directory):
@@ -59,16 +58,17 @@ def archive(binary, output, mode, directory):
             for file in files:
                 bundle.write(file, file.name)
     else:
-        if binary.name == "torrplay-desktop-universal":
-            symbols = binary.with_name(binary.name + ".dSYM")
-            dwarf = symbols / "Contents/Resources/DWARF" / binary.name
-            if universal_ids(binary) != universal_ids(dwarf):
-                raise ValueError("debug symbols do not match the universal executable")
-            files.append(symbols)
+        symbol_files = []
+        if sys.platform == "darwin" and binary.name == "torrplay-desktop":
+            # Cargo can symlink the public dSYM directory into deps. Ship the
+            # verified files under the public name without the build-tree link.
+            symbol_files = macos_symbol_files(binary)
         path = output.with_suffix(".tar.gz")
         with tarfile.open(path, "w:gz") as bundle:
             for file in files:
-                bundle.add(file, file.name, recursive=file.is_dir())
+                bundle.add(file, file.name, recursive=False)
+            for file in symbol_files:
+                bundle.add(file.resolve(strict=True), file.relative_to(binary.parent), recursive=False)
     with path.open("rb") as stream:
         checksum = hashlib.sha256()
         for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -79,7 +79,5 @@ def archive(binary, output, mode, directory):
 
 if __name__ == "__main__":
     binary = Path(sys.argv[1])
-    if len(sys.argv) > 4:
-        merge_symbols(binary, *map(Path, sys.argv[4:]))
     with tempfile.TemporaryDirectory() as directory:
         archive(binary, Path(sys.argv[2]), sys.argv[3], Path(directory))

@@ -4,7 +4,6 @@
 
 """Relocate the macOS player's linked libraries into its app bundle."""
 
-from os import environ
 from os.path import relpath
 from pathlib import Path
 import re
@@ -32,9 +31,6 @@ def mach_o(path, arch):
     for block in re.split(r"^Load command \d+\s*$", output, flags=re.MULTILINE):
         command = re.search(r"^\s*cmd (\w+)$", block, re.MULTILINE)
         if not command:
-            continue
-        if command[1] == "LC_CODE_SIGNATURE":
-            commands.append((command[1], ""))
             continue
         if command[1] not in PATH_COMMANDS:
             continue
@@ -109,24 +105,19 @@ def bundle(contents, arch):
         if changes:
             # Sequoia's codesign can leave a __LINKEDIT layout rejected by
             # install_name_tool. The final bundle is signed after rewriting.
-            if environ.get("TORRPLAY_MACOS_MINIMUM") == "15.0":
-                rewrite = subprocess.run(
-                    ["xcrun", "install_name_tool", *changes, destination],
-                    stderr=subprocess.PIPE,
-                    text=True,
+            rewrite = subprocess.run(
+                ["xcrun", "install_name_tool", *changes, destination],
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            diagnostic = rewrite.stderr
+            if rewrite.returncode == 0:
+                diagnostic = diagnostic.replace(
+                    "warning: changes being made to the file will invalidate the code signature in:",
+                    "staging signature will be replaced after relocation:",
                 )
-                diagnostic = rewrite.stderr
-                if rewrite.returncode == 0:
-                    diagnostic = diagnostic.replace(
-                        "warning: changes being made to the file will invalidate the code signature in:",
-                        "staging signature will be replaced after relocation:",
-                    )
-                sys.stderr.write(diagnostic)
-                rewrite.check_returncode()
-                return
-            if ("LC_CODE_SIGNATURE", "") in commands:
-                subprocess.run(["codesign", "--remove-signature", destination], check=True)
-            xcrun("install_name_tool", *changes, destination)
+            sys.stderr.write(diagnostic)
+            rewrite.check_returncode()
 
     binaries = [
         executables / "torrplayer",
@@ -150,7 +141,7 @@ def bundle(contents, arch):
 if __name__ == "__main__":
     try:
         arch, contents, cellar, kegs_path = sys.argv[1:]
-        if arch not in {"arm64", "x86_64"}:
+        if arch != "arm64":
             raise ValueError(f"Unsupported macOS architecture: {arch}")
         libraries = bundle(Path(contents).resolve(strict=True), arch)
         cellar = Path(cellar).resolve(strict=True)

@@ -171,16 +171,18 @@ ADR 19's acceptance checks.
 The dedicated [profiler validation workflow](../../.github/workflows/profiler-validation.yml)
 runs on manual dispatch and on pushes to `feat/heap-profiling` that
 change files matching the workflow's path filters. It exercises profiling
-through Windows SCM on x64 and ARM64 and runs the same universal macOS
-desktop executable on Apple Silicon and Intel runners. Desktop jobs launch
-both Linux and Windows architectures, verify application frames and close
-the application.
+through Windows SCM on x64 and ARM64. On manual runs, the Apple Silicon
+job archives the signed desktop binary and its dSYM, removes the build
+directory and tests the extracted executable. It resolves live frames
+with the extracted symbols after matching both UUIDs to the capture.
+Desktop jobs also launch both Linux and Windows architectures, verify
+application frames and close the application.
 Desktop checks first start without either profiler setting and verify
 that port 8643 remains closed at readiness. The
 Linux jobs also exercise the standalone listener. The experimental Android
 job runs the standalone backend on an x64 emulator and builds the ARM64
 backend and probe.
-TorrPlay does not ship an Android app. The integrated checks confirm the
+The Android probe runs outside the APK. The integrated checks confirm the
 bundle timestamp and resolve live stacks against the profiled build.
 The ARM64 macOS and Linux jobs also run the listener unit tests,
 including stalled HTTP delivery during shutdown. The Linux playback job

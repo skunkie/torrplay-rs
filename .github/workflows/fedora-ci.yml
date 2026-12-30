@@ -40,14 +40,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          cache-on-failure: false
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache: false
           build-warnings: warn
-          cache-workspaces: |
-            .
-            desktop
-            player -> ../target/gpui-player
-          cache-key: ${{ inputs.arch == 'x86_64' && 'fedora-45-no-player-target' || 'fedora-45' }}
       - name: Download the production web bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -70,11 +64,11 @@ jobs:
           arch=$(uname -m)
           install -D -m 0644 "target/package-notices/$arch-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt" \
             target/notices/torrplay-client/THIRD-PARTY-NOTICES.txt
-      - name: Download the Fedora references
+      - name: Download the package references
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fedora-references
-          path: target/reference/fedora
+          name: package-references
+          path: target
       - name: Build and verify both RPMs
         run: |
           python3 scripts/build-fedora-rpms.py package target/fedora
@@ -109,7 +103,7 @@ jobs:
           name: lifecycle-fedora-${{ inputs.arch }}
           path: target/fedora-lifecycle/fixtures/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 2
           compression-level: 0
       - name: Sign Fedora DNF test fixtures
         run: |
@@ -122,18 +116,8 @@ jobs:
           name: signed-dnf-fedora-${{ inputs.arch }}
           path: ${{ runner.temp }}/fedora-dnf/fixtures/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 2
           compression-level: 0
-
-      - name: Measure and trim the x86-64 Rust cache inputs
-        if: inputs.arch == 'x86_64'
-        run: |
-          echo "Rust target sizes before cache cleanup (bytes):"
-          du --apparent-size --block-size=1 --summarize \
-            target/release desktop/target/client target/gpui-player
-          # The root target includes this directory. Keep the player workspace
-          # in rust-cache so it still retains the player's Cargo downloads.
-          rm -rf -- target/gpui-player
 
   fedora-service-lifecycle:
     name: Fedora 45 ${{ matrix.name }} (${{ inputs.arch }})
@@ -211,8 +195,8 @@ jobs:
               ;;
             *) exit 2 ;;
           esac
-      - name: Upload the Fedora VM console
-        if: always()
+      - name: Upload the Fedora VM console on failure
+        if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.console }}-${{ inputs.arch }}${{ github.run_attempt != 1 && format('-attempt-{0}', github.run_attempt) || '' }}
