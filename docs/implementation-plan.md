@@ -420,11 +420,10 @@ the host check that name an unlisted host still receive
 - A wildcard allows every name beneath the configured suffix. Document that
   administrators should use it for zones they control. Clients still need
   local name resolution for bare names and DNS names.
-- Reuse the parser and matcher on Android when the platform is introduced.
-  A client connecting to an existing server relies on that server's allowed
-  hosts. An embedded server used by the app's own WebView can use loopback.
-  If Android later serves other devices, feed an app-local allowed-hosts
-  setting into the same parser at server startup.
+- Android uses the same parser and matcher for the app-local allowed hosts
+  when users confirm or edit access from other devices on an approved network.
+  Its private listener stays on loopback. Android does not use CLI flags.
+  Clients connecting to an existing server rely on that server's allowed hosts.
 
 Update CLI help, service templates, man pages, and the documented host policy
 when implementing the change. Include both the flag and the variable in the

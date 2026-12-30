@@ -50,10 +50,13 @@ pub(crate) enum ProblemType {
     UnsupportedMediaType,
     RangeNotSatisfiable,
     MisdirectedRequest,
+    LibraryLabelLimitExceeded,
     ValidationFailed,
     UnsupportedTorrent,
     PreconditionRequired,
     TooManyAttempts,
+    TorrentUploadBusy,
+    BackupCapacityExceeded,
     InternalError,
     EngineUnavailable,
     InsufficientStorage,
@@ -84,10 +87,13 @@ impl ProblemType {
             Self::UnsupportedMediaType => "unsupported-media-type",
             Self::RangeNotSatisfiable => "range-not-satisfiable",
             Self::MisdirectedRequest => "misdirected-request",
+            Self::LibraryLabelLimitExceeded => "library-label-limit-exceeded",
             Self::ValidationFailed => "validation-failed",
             Self::UnsupportedTorrent => "unsupported-torrent",
             Self::PreconditionRequired => "precondition-required",
             Self::TooManyAttempts => "too-many-attempts",
+            Self::TorrentUploadBusy => "torrent-upload-busy",
+            Self::BackupCapacityExceeded => "backup-capacity-exceeded",
             Self::InternalError => "internal-error",
             Self::EngineUnavailable => "engine-unavailable",
             Self::InsufficientStorage => "insufficient-storage",
@@ -118,10 +124,13 @@ impl ProblemType {
             Self::UnsupportedMediaType => "Unsupported media type",
             Self::RangeNotSatisfiable => "Range not satisfiable",
             Self::MisdirectedRequest => "Misdirected request",
+            Self::LibraryLabelLimitExceeded => "Library label limit exceeded",
             Self::ValidationFailed => "Validation failed",
             Self::UnsupportedTorrent => "Unsupported torrent",
             Self::PreconditionRequired => "Precondition required",
             Self::TooManyAttempts => "Too many attempts",
+            Self::TorrentUploadBusy => "Torrent upload busy",
+            Self::BackupCapacityExceeded => "Backup capacity exceeded",
             Self::InternalError => "Internal error",
             Self::EngineUnavailable => "Engine unavailable",
             Self::InsufficientStorage => "Insufficient storage",
@@ -152,10 +161,12 @@ impl ProblemType {
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::MisdirectedRequest => StatusCode::MISDIRECTED_REQUEST,
-            Self::ValidationFailed | Self::UnsupportedTorrent => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::ValidationFailed | Self::LibraryLabelLimitExceeded | Self::UnsupportedTorrent => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
-            Self::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
-            Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::TooManyAttempts | Self::TorrentUploadBusy => StatusCode::TOO_MANY_REQUESTS,
+            Self::BackupCapacityExceeded | Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             Self::EngineUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::InsufficientStorage => StatusCode::INSUFFICIENT_STORAGE,
         }
@@ -489,7 +500,7 @@ impl From<EngineError> for Problem {
 mod tests {
     use super::*;
 
-    const ALL: [ProblemType; 29] = [
+    const ALL: [ProblemType; 32] = [
         ProblemType::MalformedRequest,
         ProblemType::AuthenticationRequired,
         ProblemType::InsufficientScope,
@@ -512,14 +523,26 @@ mod tests {
         ProblemType::UnsupportedMediaType,
         ProblemType::RangeNotSatisfiable,
         ProblemType::MisdirectedRequest,
+        ProblemType::LibraryLabelLimitExceeded,
         ProblemType::ValidationFailed,
         ProblemType::UnsupportedTorrent,
         ProblemType::PreconditionRequired,
         ProblemType::TooManyAttempts,
+        ProblemType::TorrentUploadBusy,
+        ProblemType::BackupCapacityExceeded,
         ProblemType::InternalError,
         ProblemType::EngineUnavailable,
         ProblemType::InsufficientStorage,
     ];
+
+    #[test]
+    fn documented_problem_names_and_statuses_match_the_contract() {
+        let guide = include_str!("../../../docs/api-conventions.md");
+        for problem in ALL {
+            let row = format!("| `{}` | {} |", problem.name(), problem.status().as_u16());
+            assert!(guide.lines().any(|line| line.starts_with(&row)), "{row}");
+        }
+    }
 
     #[test]
     fn every_problem_type_is_a_tag_uri_under_the_base() {

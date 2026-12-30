@@ -483,6 +483,47 @@ pub async fn restore_preparation_gates_writes() {
         .await;
 }
 
+pub async fn mobile_archive_contention_and_discovery_conflict() {
+    use tower::ServiceExt;
+
+    let server = TestServer::start_mobile(Duration::from_millis(100)).await;
+    let settings = "/api/v1/settings";
+    let current = server.get(settings).await;
+    let change = merge_patch(
+        settings,
+        current.header(header::ETAG).unwrap(),
+        &json!({"dlna_enabled":true}),
+    );
+    assert_problem(
+        &server.send(change).await,
+        StatusCode::CONFLICT,
+        "lifecycle-conflict",
+    );
+
+    // Leave the private download unread while a second client tries to export.
+    let held = torrplay_server::private_router(server.app.clone())
+        .oneshot(
+            http::Request::get(BACKUP)
+                .header("host", "localhost")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(held.status(), StatusCode::OK);
+    assert_problem(
+        &server.get(BACKUP).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "engine-unavailable",
+    );
+    drop(held);
+    assert_eq!(server.get(BACKUP).await.status, StatusCode::OK);
+    server.stop().await;
+}
+
 /// BAK-04: a restore keeps the password and access tokens, and conditional
 /// requests from before it fail.
 pub async fn restores_keep_credentials_and_change_etags() {
@@ -616,6 +657,17 @@ pub async fn invalid_backups_change_nothing() {
             "a repeated torrent",
             archive_of(
                 &with_document(&backup, |doc| {
+                    let first = doc["torrents"][0].clone();
+                    doc["torrents"].as_array_mut().unwrap().push(first);
+                }),
+                false,
+            ),
+            at("/torrents/2/id"),
+        ),
+        (
+            "a repeated ID cannot read the same blobs after a failed poster check",
+            archive_of(
+                &with_document(&without_poster, |doc| {
                     let first = doc["torrents"][0].clone();
                     doc["torrents"].as_array_mut().unwrap().push(first);
                 }),

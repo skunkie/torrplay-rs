@@ -148,7 +148,7 @@ SPDX-License-Identifier: MIT
     )}
     {@render tile(
       t().system.torrents,
-      statistics && String(statistics.torrent_count),
+      statistics && count.format(statistics.torrent_count),
       torrentStates,
     )}
     {@render tile(

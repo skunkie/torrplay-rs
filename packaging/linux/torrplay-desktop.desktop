@@ -9,7 +9,7 @@
 Type=Application
 Name={{name}}
 Comment=Stream torrents to browsers, players, and televisions
-Comment[ru]=Потоковое воспроизведение торрентов в браузерах, плеерах и телевизорах
+Comment[ru]=Потоковое воспроизведение торрентов в браузерах, в плеерах и на телевизорах
 Exec={{exec}} %U
 StartupWMClass=org.torrplay.desktop
 Icon={{icon}}

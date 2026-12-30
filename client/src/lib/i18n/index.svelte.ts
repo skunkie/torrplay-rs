@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { ApiError } from "../api/http";
-import type { Profile } from "../backend";
+import type { Profile, Torrent } from "../backend";
 import { readStored, writeStored } from "../storage";
 import { en, type Messages } from "./en";
 import { ru } from "./ru";
@@ -58,8 +58,26 @@ export function chooseLocale(locale: Locale): void {
   writeStored(KEY, locale);
 }
 
-/** What to tell the user about a failed request: the client's message for
- * a problem type it knows, and otherwise the server's detail. */
+/** Server details are free-form English. Only use structured fields to select translations. */
+export function localizedDetail(detail: string | undefined, fallback: string): string {
+  return i18n.locale === "en-US" && detail ? detail : fallback;
+}
+
+export function torrentFailure(
+  torrent: Pick<Torrent, "failure" | "storage_failure">,
+): string | undefined {
+  if (torrent.failure) return localizedDetail(torrent.failure.detail, t().torrentFailure);
+  if (torrent.storage_failure)
+    return localizedDetail(torrent.storage_failure.detail, t().storageFailure);
+  return undefined;
+}
+
+/** Keep the cause in state and read the locale only while rendering.
+ * Switching languages must not reissue the failed operation. */
+export function deferredFailure(failure: unknown): () => string {
+  return () => failureMessage(failure);
+}
+
 export function failureMessage(failure: unknown): string {
   const messages = t();
   if (!(failure instanceof ApiError)) return messages.common.unreachable;
@@ -68,7 +86,16 @@ export function failureMessage(failure: unknown): string {
     type && Object.hasOwn(messages.problems, type)
       ? messages.problems[type as keyof Messages["problems"]]
       : undefined;
-  return known ?? failure.problem?.detail ?? messages.common.failed(failure.status);
+  // The server can include the token limit, a specific unsupported feature
+  // or the exact byte shortfall. Keep these diagnostics in English.
+  if (
+    type === "too-many-access-tokens" ||
+    type === "unsupported-torrent" ||
+    type === "insufficient-storage"
+  ) {
+    return localizedDetail(failure.problem?.detail, messages.problems[type]);
+  }
+  return known ?? localizedDetail(failure.problem?.detail, messages.common.failed(failure.status));
 }
 
 /** The name a profile is shown under: the client's label for the two

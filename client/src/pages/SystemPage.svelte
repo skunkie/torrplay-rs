@@ -18,7 +18,7 @@ SPDX-License-Identifier: MIT
   } from "../lib/backend";
   import { useBackend } from "../lib/context";
   import { pollFailure } from "../lib/engine.svelte";
-  import { failureMessage } from "../lib/i18n/index.svelte";
+  import { deferredFailure } from "../lib/i18n/index.svelte";
   import { LOG_LEVELS, withNewer } from "../lib/logs";
   import { poll } from "../lib/poll";
   import SystemView from "./SystemView.svelte";
@@ -32,11 +32,11 @@ SPDX-License-Identifier: MIT
   let system = $state.raw<System>();
   let statistics = $state.raw<Statistics>();
   let cache = $state.raw<CacheStatistics>();
-  let readError = $state<string>();
+  let readError = $state<() => string>();
 
   let records = $state.raw<LogRecord[]>();
   let olderCursor = $state<string>();
-  let logError = $state<string>();
+  let logError = $state<() => string>();
   let minLevel = $state<LogLevel>("info");
   let search = $state("");
   /** What the log was last read for: `search` once typing pauses. */
@@ -56,7 +56,7 @@ SPDX-License-Identifier: MIT
   let now = $state(Date.now());
 
   let settings = $state.raw<Settings>();
-  let levelError = $state<string>();
+  let levelError = $state<() => string>();
   let chosenLevel = $state<LogLevel>();
   /** The level to save next, if any: saves run one at a time, since each needs
    * the ETag the one before it leaves. */
@@ -169,7 +169,7 @@ SPDX-License-Identifier: MIT
       olderLoaded = true;
       olderCursor = cursorOf(page.links.next);
     } catch (failure) {
-      if (mine === logQuery) logError = failureMessage(failure);
+      if (mine === logQuery) logError = deferredFailure(failure);
     } finally {
       if (mine === logQuery) loadingOlder = false;
     }
@@ -189,13 +189,13 @@ SPDX-License-Identifier: MIT
           // Otherwise what this level adds to the log would stay out of sight.
           if (LOG_LEVELS.indexOf(level) > LOG_LEVELS.indexOf(minLevel)) minLevel = level;
         } catch (failure) {
-          levelError = failureMessage(failure);
+          levelError = deferredFailure(failure);
         }
       }
       try {
         settings = (await backend.getSettings()).data;
       } catch (failure) {
-        levelError ??= failureMessage(failure);
+        levelError ??= deferredFailure(failure);
       }
       // The dropdown also accepts a choice while the saved value is being read back.
     } while (wantedLevel);
@@ -216,7 +216,7 @@ SPDX-License-Identifier: MIT
       try {
         settings = (await backend.getSettings()).data;
       } catch (failure) {
-        levelError = failureMessage(failure);
+        levelError = deferredFailure(failure);
       }
     })();
   });
@@ -249,17 +249,17 @@ SPDX-License-Identifier: MIT
   {system}
   {statistics}
   {cache}
-  {readError}
+  readError={readError?.()}
   {records}
   {now}
   {behindNewest}
   hasOlder={olderCursor !== undefined}
-  {logError}
+  logError={logError?.()}
   {minLevel}
   {search}
   logLevel={chosenLevel ?? settings?.log_level}
   logLevelOverride={settings?.overrides.log_level}
-  {levelError}
+  levelError={levelError?.()}
   onminlevel={(level) => (minLevel = level)}
   onsearch={(text) => (search = text)}
   onolder={loadOlder}

@@ -15,6 +15,11 @@ export function sampleOf(media: HTMLMediaElement): Sample {
   return { position: media.currentTime, duration: media.duration };
 }
 
+/** Pause before the Android activity stops presenting the built-in player. */
+export function pausePlayback(media: HTMLMediaElement): void {
+  media.pause();
+}
+
 /** Whether `media` is paused. */
 export function isPaused(media: HTMLMediaElement): boolean {
   return media.paused;

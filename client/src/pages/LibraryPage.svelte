@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT
   import { useBackend } from "../lib/context";
   import { pollFailure } from "../lib/engine.svelte";
   import { imageGrant, refreshGrant } from "../lib/grant.svelte";
-  import { failureMessage } from "../lib/i18n/index.svelte";
+  import { deferredFailure } from "../lib/i18n/index.svelte";
   import { formatQuery, parseQuery } from "../lib/library-query";
   import { librarySearch } from "../lib/library-search.svelte";
   import { location, replaceQuery } from "../lib/navigation.svelte";
@@ -30,7 +30,7 @@ SPDX-License-Identifier: MIT
   /** The query that produced the pages and ETag we hold. */
   let readQuery = $state.raw<TorrentQuery>();
   let loading = $state(true);
-  let error = $state<string>();
+  let error = $state<() => string>();
   /** The search as typed, ahead of the page's query while it waits. */
   let searchText = $state(parseQuery(location.search).search ?? "");
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -103,7 +103,7 @@ SPDX-License-Identifier: MIT
         pages = [...pages, page.data];
       }
     } catch (failure) {
-      if (mine === generation && filters === query) error = failureMessage(failure);
+      if (mine === generation && filters === query) error = deferredFailure(failure);
     } finally {
       if (mine === generation && filters === query) loading = false;
     }
@@ -173,7 +173,7 @@ SPDX-License-Identifier: MIT
   total={answered ? pages[0]?.total_count : undefined}
   query={{ ...query, search: searchText }}
   {loading}
-  {error}
+  error={error?.()}
   hasMore={answered && cursorOf(pages.at(-1)?.links.next) !== undefined}
   poster={(torrent) => posterUrl(torrent, imageGrant.current)}
   onsearch={search}

@@ -121,6 +121,7 @@ English message.
 | Progress | Прогресс просмотра; often omitted | `Осталось 26 мин` says it without the noun |
 | Dismissal | Убрать из раздела «Продолжить просмотр» | The action; the noun is rarely shown |
 | Profile | Профиль | The chooser's heading is `Выберите профиль`; not `Кто смотрит?`, a calque, nor `Кто будет смотреть?` |
+| Personal profile | Личный профиль | Includes the default profile and excludes the device profile when counting profiles. |
 | Device profile | Устройства | The client's label for it; never offered as someone to watch as |
 | Recently added | Недавно добавленные | |
 | Home | Главная | The page, in navigation |
@@ -135,6 +136,10 @@ English message.
 | Episodes (button) | Серии | Opens a series' title page |
 | Details (button) | Подробнее | Opens the title page of anything else |
 | Audio (button) | Звук | The player's menu button; the menu's items are audio tracks |
+| Opens in 8 seconds | Откроется через 8 секунд | Next episode requires a separate tap to play |
+| The transfer timed out | Время ожидания истекло | Backup transfer deadline |
+| Transfer interrupted | Передача прервана | A network interruption stopped a local backup transfer. |
+| ZIP signature | Начало ZIP-архива | In demo copy, describe the bytes checked without implying a full validation. |
 | Play now / Stay here | Смотреть сейчас / Остаться | The end of an episode; `Начнётся через 8 секунд` counts down |
 | Search | Поиск | `Найти` for the action |
 | Player | Плеер | Inanimate: `выберите плеер` |
@@ -149,6 +154,12 @@ English message.
 | TorrPlayer buffer | Буфер TorrPlayer | Local setting for how much video TorrPlayer reads ahead |
 | Standard / Larger / Largest | Стандартный / Увеличенный / Максимальный | TorrPlayer buffer presets |
 | Installed player | Установленный плеер | An application chosen with the system picker |
+| External player | Внешний плеер | Android playback in another app |
+| Stopping transfers | Останавливаем передачу данных… | Pending service shutdown |
+| Streaming (notification) | Воспроизведение | Distinct torrents with active or idle playback readers in the Android notification |
+| Progress saving suspended | Прогресс просмотра пока не сохраняется | Playback without a checkpoint writer |
+| Play in the built-in player | Открыть во встроенном плеере | One-time fallback after Android handoff |
+| Partial ZIP file | Неполный архив | A document provider could not remove an unfinished backup. |
 | Playlist | Плейлист | Keep the M3U format name in Latin letters |
 | Audio track | Звуковая дорожка | `Дорожка` alone once the context is clear; not `аудиотрек`. Menus label a track by its language from `Intl.DisplayNames`, capitalized at the start: `Английский (AC-3, 5.1)` |
 | Mono / Stereo / channels | Моно / Стерео / `6 каналов` | Surround layouts stay `5.1` and `7.1` |
@@ -189,9 +200,28 @@ English message.
 | Transfer rate | Скорость, `МиБ/с` | |
 | Piece | Часть | `Кусок` is informal |
 | Piece cache / cache | Кеш | Dictionary spelling, like `хеш`; never `кэш` |
+| TorrPlay for Android | TorrPlay для Android | Device token name. |
+| Metered network | Сеть с лимитом трафика | Android network consent. |
+| Screen lock | Блокировка экрана | Android device authentication. |
 | Peer / seed | Пир / сид | Standard BitTorrent usage |
+| DLNA discovery | Обнаружение по DLNA | Announcing the media server to TVs. |
+| Web interface | Веб-интерфейс | Browser access to the server. |
+| Multicast | Многоадресная передача | Network traffic for discovery. |
 | DHT, DLNA | DHT, DLNA | Stay in Latin letters, as does a command-line option such as `--no-dht` or `--log-level` |
 | Background download | Фоновая загрузка | |
+| Background operation | Работа в фоне | Android settings for the foreground service and idle downloads. |
+| Allow access from other devices | Разрешить доступ с других устройств | Android LAN setting. |
+| External access | Внешний доступ | Android network settings group. |
+| Reset access | Сбросить доступ | Clear the saved LAN configuration after a storage error. |
+| Private IPv4 address | Частный адрес IPv4 | DLNA prerequisite on Android. |
+| Allowed hosts | Разрешённые хосты | Additional names for the LAN listener. |
+| Listen address | Адрес для подключения | Address clients use on the approved network. |
+| Android server | Сервер на Android | The device serving the web interface and API. |
+| Saved address | Сохранённый адрес | Previous Android listener shown for local review. |
+| Copy address | Скопировать адрес | The active server address, without credentials. |
+| Playback and cache | Воспроизведение и кеш | Settings section with the Android foreground service switch. |
+| Download to disk when idle | Загружать на диск во время простоя | Saved Android setting, separate from the current session. |
+| Keep foreground service on | Оставлять службу TorrPlay включённой | Android foreground service with a notification. |
 | Addon (Stremio) | Аддон | `Stremio` stays in Latin letters, as do `MCP`, `localhost`, and a local address |
 | Log / log record | Журнал / запись | Never `лог` |
 | Standard error (stderr) | Стандартный поток ошибок | Includes log messages written to stderr |
@@ -219,6 +249,7 @@ the application starts, restores, or stops, the banner says
 | Authentication | Аутентификация | Proving who is calling: the password or a token |
 | Authorization | Авторизация | What a token's scope allows; never use it for signing in |
 | Password | Пароль | |
+| Remove the password | Удалить пароль | Android recovery after stopping playback and the foreground service. |
 | Access token | Токен доступа | |
 | Playback token | Токен воспроизведения | |
 | Key (of a Stremio link) | Ключ | The token as the link holds it |
@@ -227,6 +258,19 @@ the application starts, restores, or stops, the banner says
 | Token scope | Доступ | `Полный доступ`, `Только воспроизведение`, `Только метрики` |
 | Metrics | Метрики | |
 | Backup | Резервная копия | The file itself may be `архив` |
+| Torrent inspection | Проверка торрентов | Memory needed to validate torrent metadata. |
+| Absolute ZIP limit | Максимальный размер ZIP-архива | The app-wide ceiling. A transfer can have a lower limit. |
+| Storage reserve | Запас свободного места | Space needed for backup or restore, including temporary files. |
+| ZIP directory | Каталог ZIP-архива | Index of files inside an archive. |
+| Uncompressed size | Размер после распаковки | Total across all archive entries. |
+| Current library | Текущая библиотека | Records already on this device before restore. |
+| Free up storage | Освободить место на устройстве | Distinguish storage from available RAM. |
+| Restored library | Восстановленная библиотека | Projected size after backup replacement. |
+| Backup limit | Лимит для резервной копии | Use «не менее» for a partial measurement when reading stopped at the limit. |
+| Restore capacity | Лимит памяти для восстановления | Explain when a backup exceeds the device budget. |
+| Partial backup | Неполная резервная копия | A canceled export may leave a file. |
+| File picker | Окно выбора файла | Android document selection. |
+| Document provider | Приложение для работы с файлами | Android file access errors. |
 | Restore (a backup) | Восстановить | |
 
 ### Animacy of Borrowed Nouns
@@ -327,8 +371,10 @@ fractions use `other`.
 
 - The server's Problem Details `detail` is English. Show the client's own
   message for each problem type it knows (`Неверный пароль.`,
-  `Слишком много попыток. Подождите немного.`), and the server's text only
-  for a type the client does not know.
+  `Слишком много попыток. Подождите немного.`). For unknown types in Russian,
+  show a localized fallback with the HTTP status. Keep server diagnostics
+  in English only. Choose translations by structured fields, never by
+  matching the text of a diagnostic.
 - Say what happened and what to do, without blame or apology:
   `Не удалось подключиться к TorrPlay. Попробуйте ещё раз.`
 

@@ -38,7 +38,17 @@ use torrplay_core::lifecycle::{Configuration, StorageMode};
 use torrplay_core::profiles::{Profile, Progress, TitleKey, TitleProgress};
 pub use torrplay_core::settings::Stored as StoredSettings;
 
-pub use backup::{ImageOwner, ImageReader, Replacement, Snapshot, SnapshotContents};
+/// Both checks run in the same write transaction as the replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplacementStage {
+    Current,
+    Replacement,
+}
+
+pub type CheckReplacement =
+    Box<dyn Fn(ReplacementStage, BackupUsage) -> Result<(), StoreError> + Send>;
+
+pub use backup::{BackupUsage, ImageOwner, ImageReader, Replacement, Snapshot, SnapshotContents};
 
 mod backup;
 mod credentials;
@@ -239,6 +249,16 @@ pub enum StoreError {
     /// An image a [`Replacement`] describes could not be read.
     #[error("an image to restore could not be read: {0}")]
     Image(#[source] std::io::Error),
+    /// The current or replacement library exceeds the device's backup budget.
+    #[error("library exceeds backup capacity ({reason}, {observed} > {limit})")]
+    BackupCapacity {
+        reason: &'static str,
+        limit: u64,
+        observed: u64,
+    },
+    /// The caller withdrew approval before the settings transaction committed.
+    #[error("the settings change is no longer authorized")]
+    SettingsCanceled,
     /// The store was closed, or its worker ended.
     #[error("the store is closed")]
     Closed,
@@ -252,6 +272,11 @@ pub enum StoreError {
 }
 
 impl StoreError {
+    /// Whether SQLite ran out of room while writing the database.
+    pub fn is_storage_full(&self) -> bool {
+        matches!(self, Self::Sqlite(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+    }
+
     /// Whether a read may succeed on retry without repairing stored data.
     pub fn is_transient_read(&self) -> bool {
         use rusqlite::ErrorCode;
@@ -273,6 +298,7 @@ impl StoreError {
 }
 
 type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
+type SnapshotReply = Box<dyn FnOnce(Result<(), StoreError>) + Send>;
 
 #[cfg(feature = "test-support")]
 struct WritePause {
@@ -287,7 +313,7 @@ enum Command {
     SetConfiguration(TorrentId, Configuration, Option<StorageMode>, Reply<()>),
     SetStorageMode(TorrentId, StorageMode, Reply<()>),
     RecordCleanShutdown(Reply<()>),
-    SetSettings(StoredSettings, Reply<()>),
+    SetSettings(StoredSettings, Box<dyn FnOnce() -> bool + Send>, Reply<()>),
     SetMetainfo(TorrentId, Vec<u8>, Reply<()>),
     SetPoster(TorrentId, ImageInfo, Vec<u8>, Reply<()>),
     DeletePoster(TorrentId, Reply<()>),
@@ -317,8 +343,9 @@ enum Command {
     DeleteAccessToken(AccessTokenId, Reply<()>),
     TouchAccessToken(AccessTokenId, SystemTime, Reply<()>),
     Delete(TorrentId, Reply<()>),
-    Snapshot(PathBuf, Reply<()>),
-    Replace(Box<Replacement>, Reply<()>),
+    BackupUsage(Reply<BackupUsage>),
+    Snapshot(PathBuf, SnapshotReply),
+    Replace(Box<Replacement>, Option<CheckReplacement>, Reply<()>),
 }
 
 /// An open store.
@@ -489,7 +516,17 @@ impl Store {
 
     /// Replaces the stored settings.
     pub async fn set_settings(&self, settings: StoredSettings) -> Result<(), StoreError> {
-        self.send(|reply| Command::SetSettings(settings, reply))
+        self.set_settings_if(settings, || true).await
+    }
+
+    /// Check the caller's approval on the worker immediately before commit.
+    /// The check must not block or call back into the store.
+    pub async fn set_settings_if(
+        &self,
+        settings: StoredSettings,
+        approved: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<(), StoreError> {
+        self.send(|reply| Command::SetSettings(settings, Box::new(approved), reply))
             .await
     }
 
@@ -780,22 +817,53 @@ impl Store {
         self.send(|reply| Command::Delete(id, reply)).await
     }
 
+    /// Count live pages and record overhead in one read transaction.
+    pub async fn backup_usage(&self) -> Result<BackupUsage, StoreError> {
+        self.send(Command::BackupUsage).await
+    }
+
     /// Writes a consistent copy of the database to `path`, which must not
     /// exist, for [`Snapshot::open`] to read while the store goes on. The
     /// copy holds everything the database does, credentials included, so
     /// the caller keeps it beside the database and deletes it. Other
     /// commands wait while it is written.
     pub async fn snapshot(&self, path: &Path) -> Result<(), StoreError> {
-        let path = path.to_owned();
-        self.send(|reply| Command::Snapshot(path, reply)).await
+        self.snapshot_with_guard(path.to_owned(), ()).await
+    }
+
+    /// Keep the destination's cleanup guard alive until SQLite finishes,
+    /// even if the caller stops waiting while the command is queued.
+    pub async fn snapshot_with_guard<G: Send + 'static>(
+        &self,
+        path: PathBuf,
+        guard: G,
+    ) -> Result<G, StoreError> {
+        self.send(|reply| {
+            Command::Snapshot(
+                path,
+                Box::new(move |result| {
+                    let _ = reply.send(result.map(|()| guard));
+                }),
+            )
+        })
+        .await
     }
 
     /// Replaces every torrent and profile, with all that refers to them, and
     /// the settings, with `replacement`, in one transaction. The
     /// credentials and the media server's UDN stay.
     pub async fn replace(&self, replacement: Replacement) -> Result<(), StoreError> {
+        self.replace_checked(replacement, None).await
+    }
+
+    /// Check current usage before deleting records and replacement usage before commit.
+    pub async fn replace_checked(
+        &self,
+        replacement: Replacement,
+        check: Option<CheckReplacement>,
+    ) -> Result<(), StoreError> {
         let replacement = Box::new(replacement);
-        self.send(|reply| Command::Replace(replacement, reply))
+        self.send(|reply| Command::Replace(replacement, check, reply))
             .await
     }
 

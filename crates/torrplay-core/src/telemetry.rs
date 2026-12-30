@@ -9,6 +9,7 @@
 //! Recording takes no lock, so the engine's readers and the server's request
 //! path can record on every wait and response.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -114,23 +115,33 @@ pub enum WaitOutcome {
 #[derive(Debug)]
 pub struct PieceWaitRecorder {
     waiting: AtomicU64,
-    ready: Histogram,
-    timed_out: Histogram,
-    canceled: Histogram,
+    ready: Arc<Histogram>,
+    timed_out: Arc<Histogram>,
+    canceled: Arc<Histogram>,
 }
 
 impl Default for PieceWaitRecorder {
     fn default() -> Self {
         Self {
             waiting: AtomicU64::new(0),
-            ready: Histogram::new(PIECE_WAIT_BOUNDS),
-            timed_out: Histogram::new(PIECE_WAIT_BOUNDS),
-            canceled: Histogram::new(PIECE_WAIT_BOUNDS),
+            ready: Arc::new(Histogram::new(PIECE_WAIT_BOUNDS)),
+            timed_out: Arc::new(Histogram::new(PIECE_WAIT_BOUNDS)),
+            canceled: Arc::new(Histogram::new(PIECE_WAIT_BOUNDS)),
         }
     }
 }
 
 impl PieceWaitRecorder {
+    /// A replacement engine shares completed observations, never live readers.
+    pub fn new_session(&self) -> Self {
+        Self {
+            waiting: AtomicU64::new(0),
+            ready: self.ready.clone(),
+            timed_out: self.timed_out.clone(),
+            canceled: self.canceled.clone(),
+        }
+    }
+
     /// Counts a reader that starts waiting. Each call is followed by one
     /// [`end`](Self::end).
     pub fn begin(&self) {
@@ -248,6 +259,26 @@ mod tests {
         assert_eq!(snapshot.ready.count, 1);
         assert_eq!(snapshot.timed_out.count, 1);
         assert_eq!(snapshot.canceled.count, 0);
+    }
+
+    #[test]
+    fn replacement_shares_wait_histograms_but_has_no_waiting_readers() {
+        let waits = PieceWaitRecorder::default();
+        for outcome in [
+            WaitOutcome::Ready,
+            WaitOutcome::TimedOut,
+            WaitOutcome::Canceled,
+        ] {
+            waits.begin();
+            waits.end(outcome, Duration::from_millis(35));
+        }
+        let completed = waits.snapshot();
+        waits.begin();
+        let next = waits.new_session();
+        assert_eq!(next.snapshot(), completed);
+        waits.end(WaitOutcome::Canceled, Duration::from_secs(1));
+        assert_eq!(next.snapshot().canceled.count, 2);
+        assert_eq!(next.snapshot().waiting_reader_count, 0);
     }
 
     #[test]

@@ -22,7 +22,7 @@
 //! background work can react without polling.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -102,7 +102,7 @@ pub struct Playback {
     cache_readers: AtomicU64,
     // Whether disk torrents download the rest of themselves while no reader
     // exists, which settings change.
-    background_downloads_enabled: AtomicBool,
+    download_permissions: AtomicU8,
     // The cache bytes preloads pin, which readers' readahead leaves them.
     preload_pinned: AtomicU64,
     // The engine's preloads, which the cache's bounded fallback ends.
@@ -127,7 +127,7 @@ impl Playback {
             readahead_bytes: AtomicU64::new(config.readahead_bytes),
             readers: AtomicU64::new(0),
             cache_readers: AtomicU64::new(0),
-            background_downloads_enabled: AtomicBool::new(true),
+            download_permissions: AtomicU8::new(Self::USER | Self::SERVICE),
             preload_pinned: AtomicU64::new(0),
             preloads: Mutex::new(Weak::new()),
             opened: AtomicU64::new(0),
@@ -200,13 +200,31 @@ impl Playback {
     /// Whether disk torrents download the pieces they lack while no reader
     /// exists; they do unless turned off.
     pub fn background_downloads_enabled(&self) -> bool {
-        self.background_downloads_enabled.load(Ordering::Acquire)
+        self.download_permissions.load(Ordering::Acquire) == Self::USER | Self::SERVICE
     }
 
     /// Turns background downloads on or off, replanning every torrent so
     /// the change takes effect at once.
     pub fn set_background_downloads(&self, on: bool) {
-        if self.background_downloads_enabled.swap(on, Ordering::AcqRel) != on {
+        self.set_download_permission(Self::USER, on);
+    }
+
+    const USER: u8 = 1;
+    const SERVICE: u8 = 2;
+
+    pub(crate) fn allow_service_downloads(&self, on: bool) {
+        self.set_download_permission(Self::SERVICE, on);
+    }
+
+    // A settings update must never republish an obsolete service decision.
+    // Both bits are sampled together when the scheduler selects pieces.
+    fn set_download_permission(&self, bit: u8, on: bool) {
+        let previous = if on {
+            self.download_permissions.fetch_or(bit, Ordering::AcqRel)
+        } else {
+            self.download_permissions.fetch_and(!bit, Ordering::AcqRel)
+        };
+        if (previous & bit != 0) != on {
             self.replan_all();
         }
     }
@@ -231,6 +249,21 @@ impl Playback {
         }
     }
 
+    /// Count each torrent once across active and idle playback readers.
+    /// Internal reads such as preloads do not represent player demand.
+    pub fn streaming_torrents(&self) -> anyhow::Result<usize> {
+        if self.readers() == 0 {
+            return Ok(0);
+        }
+        let mut count = 0;
+        for scheduler in self.schedulers() {
+            if scheduler.has_playback_readers()? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// The IDs of a scheduler's idle readers.
     pub(crate) fn idle_reader_ids(&self, scheduler: u64) -> HashSet<u64> {
         self.lock()
@@ -238,6 +271,19 @@ impl Playback {
             .items_of(scheduler)
             .map(Reader::id)
             .collect()
+    }
+
+    pub(crate) fn release_owner(&self, owner: &torrplay_core::engine::TransferOwner) {
+        let released = {
+            let mut state = self.lock();
+            let (released, kept): (Vec<_>, _) = std::mem::take(&mut state.idle.entries)
+                .into_iter()
+                .partition(|idle| idle.item.owner.as_ref() == Some(owner));
+            state.idle.entries = kept.into();
+            released
+        };
+        drop(released);
+        self.idle_changed.notify_one();
     }
 
     /// Releases every idle reader, as shutdown does.
@@ -367,10 +413,17 @@ impl Playback {
             reader.file_index(),
             reader.position(),
         );
-        let released = self
-            .lock()
-            .idle
-            .park(Instant::now(), scheduler, file_index, offset, reader);
+        let released = {
+            let mut state = self.lock();
+            // Restore cancels streams before draining this pool. Check under
+            // the same lock so a late return cannot refill it after the drain.
+            if reader.is_canceled() || reader.owner.as_ref().is_some_and(|owner| owner.retired()) {
+                return;
+            }
+            state
+                .idle
+                .park(Instant::now(), scheduler, file_index, offset, reader)
+        };
         drop(released);
         self.idle_changed.notify_one();
     }
@@ -383,7 +436,13 @@ impl Playback {
         file_index: usize,
         offset: u64,
     ) -> Option<Reader> {
-        let reader = self.lock().idle.take(scheduler, file_index, offset);
+        let owner = torrplay_core::engine::TransferOwner::current();
+        let reader = self
+            .lock()
+            .idle
+            .take_matching(scheduler, file_index, offset, |reader| {
+                reader.owner == owner
+            });
         if reader.is_some() {
             self.idle_changed.notify_one();
         }
@@ -573,12 +632,25 @@ impl<T> IdlePool<T> {
 
     /// Takes the idle reader of `file_index` in `scheduler` nearest to `offset`,
     /// the most recent among equally near ones.
+    #[cfg(test)]
     pub(crate) fn take(&mut self, scheduler: u64, file_index: usize, offset: u64) -> Option<T> {
+        self.take_matching(scheduler, file_index, offset, |_| true)
+    }
+
+    fn take_matching(
+        &mut self,
+        scheduler: u64,
+        file_index: usize,
+        offset: u64,
+        accept: impl Fn(&T) -> bool,
+    ) -> Option<T> {
         let (index, _) = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, idle)| idle.scheduler == scheduler && idle.file_index == file_index)
+            .filter(|(_, idle)| {
+                idle.scheduler == scheduler && idle.file_index == file_index && accept(&idle.item)
+            })
             .min_by_key(|(index, idle)| (idle.offset.abs_diff(offset), usize::MAX - index))?;
         self.entries.remove(index).map(|idle| idle.item)
     }
@@ -635,6 +707,22 @@ mod tests {
 
     fn later(start: Instant, millis: u64) -> Instant {
         start + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn overlapping_owners_do_not_share_idle_readers() {
+        let mut readers = pool(4, 6);
+        readers.park(Instant::now(), 1, 0, 100, "private");
+        readers.park(Instant::now(), 1, 0, 100, "dlna");
+        assert_eq!(
+            readers.take_matching(1, 0, 100, |name| *name == "api"),
+            None
+        );
+        assert_eq!(
+            readers.take_matching(1, 0, 100, |name| *name == "private"),
+            Some("private")
+        );
+        assert_eq!(readers.take(1, 0, 100), Some("dlna"));
     }
 
     /// RDR-03: the oldest idle reader in the exceeded scope goes first.

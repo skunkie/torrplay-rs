@@ -9,6 +9,7 @@ import { ApiError } from "../lib/api/http";
 import type { Backend, Profile } from "../lib/backend";
 import { backendContext } from "../lib/context";
 import { imageGrant, refreshGrant } from "../lib/grant.svelte";
+import { i18n } from "../lib/i18n/index.svelte";
 import {
   avatarUrl,
   chooseProfile,
@@ -262,6 +263,12 @@ it("refuses an avatar over the limit without sending it, saying why", async () =
   });
 
   expect(await screen.findByRole("alert")).toHaveTextContent("at most 1");
+  try {
+    i18n.locale = "ru";
+    await screen.findByText(/Размер аватара не должен превышать/);
+  } finally {
+    i18n.locale = "en-US";
+  }
   expect(backend.setAvatar).not.toHaveBeenCalled();
   const row = screen.getByText("Ben").closest("li");
   expect(row).toContainElement(screen.getByRole("alert"));

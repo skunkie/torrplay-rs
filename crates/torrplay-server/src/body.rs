@@ -43,6 +43,40 @@ pub(crate) async fn read_limited(
     limit_text: u64,
     timeout: Duration,
 ) -> Result<Bytes, Problem> {
+    let mut collected = BytesMut::new();
+    consume_limited(headers, body, limit, limit_text, timeout, |data| {
+        collected.extend_from_slice(data);
+    })
+    .await?;
+    Ok(collected.freeze())
+}
+
+/// A fixed-length Android upload writes the entire form before reading
+/// the reply. Drain it on contention without allocating another form.
+pub(crate) async fn discard_form(
+    headers: &HeaderMap,
+    body: Body,
+    timeout: Duration,
+) -> Result<(), Problem> {
+    consume_limited(
+        headers,
+        body,
+        FORM_MAX_BYTES,
+        METAINFO_MAX_BYTES as u64,
+        timeout,
+        |_| {},
+    )
+    .await
+}
+
+async fn consume_limited(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+    limit_text: u64,
+    timeout: Duration,
+    consume: impl FnMut(&[u8]),
+) -> Result<(), Problem> {
     let too_large = || {
         Problem::new(
             ProblemType::ContentTooLarge,
@@ -56,7 +90,7 @@ pub(crate) async fn read_limited(
     if declared.is_some_and(|length| length > limit as u64) {
         return Err(too_large());
     }
-    tokio::time::timeout(timeout, read_frames(body, limit, too_large))
+    tokio::time::timeout(timeout, read_frames(body, limit, too_large, consume))
         .await
         .unwrap_or_else(|_| {
             Err(Problem::new(
@@ -74,9 +108,10 @@ async fn read_frames(
     body: Body,
     limit: usize,
     too_large: impl Fn() -> Problem,
-) -> Result<Bytes, Problem> {
+    mut consume: impl FnMut(&[u8]),
+) -> Result<(), Problem> {
     let mut body = body;
-    let mut collected = BytesMut::new();
+    let mut remaining = limit;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| {
             Problem::new(
@@ -85,13 +120,11 @@ async fn read_frames(
             )
         })?;
         if let Ok(data) = frame.into_data() {
-            if collected.len() + data.len() > limit {
-                return Err(too_large());
-            }
-            collected.extend_from_slice(&data);
+            remaining = remaining.checked_sub(data.len()).ok_or_else(&too_large)?;
+            consume(&data);
         }
     }
-    Ok(collected.freeze())
+    Ok(())
 }
 
 /// One part of a form.

@@ -1389,6 +1389,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
       run_id: DEMO_RUN,
       started_at: new Date(started - RUNNING_MS).toISOString(),
       uptime_seconds: Math.floor((now() - started + RUNNING_MS) / 1000),
+      dlna: { status: settings.dlna_enabled ? "running" : "disabled", reason: null },
       resident_memory_bytes: RESIDENT_MEMORY_BYTES,
       urls: ["http://192.168.1.10:8642", "http://100.84.7.2:8642"],
       links: {
@@ -1504,7 +1505,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
         ((patch.desired_state === "started" && torrent.observed_state === "idle") ||
           (patch.desired_state === "paused" && item.paused))
       )
-        return;
+        return { data: configurationOf(item), etag };
       if (
         patch.desired_state &&
         !(patch.desired_state === "started" && torrent.observed_state === "idle")
@@ -1557,6 +1558,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
       if (patch.genres !== undefined) torrent.genres = patch.genres ?? [];
       item.configurationVersion = (item.configurationVersion ?? 1) + 1;
       changed(item);
+      return { data: configurationOf(item), etag: configurationTag(item) };
     },
 
     async setPoster(torrentId, image) {

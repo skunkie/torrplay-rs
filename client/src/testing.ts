@@ -44,7 +44,7 @@ export function fakeBackend(members: Partial<Backend> = {}): Backend {
     deleteTorrent: vi.fn(async () => {}),
     getTorrentStatistics: vi.fn(async () => statistics(0.34)),
     getConfiguration: vi.fn(async () => ({ data: configuration(), etag: '"c"' })),
-    updateConfiguration: vi.fn(async () => {}),
+    updateConfiguration: vi.fn(async () => ({ data: configuration(), etag: '"updated"' })),
     setPoster: vi.fn(async () => {}),
     deletePoster: vi.fn(async () => {}),
     previewTorrent: vi.fn(),
@@ -96,6 +96,7 @@ export function system(members: Partial<System> = {}): System {
     run_id: "run_a",
     started_at: "2026-11-04T08:00:00Z",
     uptime_seconds: 187_200,
+    dlna: { status: "disabled", reason: null },
     resident_memory_bytes: 412 * 1024 * 1024,
     urls: ["http://192.168.1.10:8642"],
     links: {

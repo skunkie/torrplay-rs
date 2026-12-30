@@ -48,6 +48,12 @@ pub(crate) struct PlayableFile {
     pub(crate) episode: Option<(u32, u32)>,
 }
 
+pub(crate) fn is_playable(media_type: &str) -> bool {
+    ["audio/", "video/", "image/"]
+        .iter()
+        .any(|prefix| media_type.starts_with(prefix))
+}
+
 /// The torrents adapters present, newest first, or `None` while the stored
 /// torrents are being restored.
 pub(crate) async fn torrents<E: Engine>(
@@ -82,9 +88,7 @@ pub(crate) async fn torrents<E: Engine>(
             .filter_map(|(index, file)| {
                 let name = file_name(file);
                 let (media_type, _) = content::media_type(&name);
-                let playable = ["audio/", "video/", "image/"]
-                    .iter()
-                    .any(|prefix| media_type.starts_with(prefix));
+                let playable = is_playable(media_type);
                 playable.then(|| {
                     (
                         index,

@@ -11,9 +11,11 @@ SPDX-License-Identifier: MIT
   import type { Schemas } from "../lib/api/http";
   import type { Torrent, TorrentKind, TorrentQuery } from "../lib/backend";
   import { stateLabel, torrentDetails, torrentTitle } from "../lib/describe";
-  import { t } from "../lib/i18n/index.svelte";
+  import { i18n, t } from "../lib/i18n/index.svelte";
+  import { posterVisibility } from "../lib/poster-visibility";
   import { titlePath } from "../lib/routes";
 
+  const { observe, visible } = posterVisibility();
   interface Props {
     torrents: Torrent[];
     facets: Schemas["TorrentFacets"] | undefined;
@@ -50,6 +52,7 @@ SPDX-License-Identifier: MIT
    * control characters, so no category has this name. */
   const UNCATEGORIZED = "\u0000";
 
+  const counts = $derived(new Intl.NumberFormat(i18n.locale));
   const kinds: { value: TorrentKind | undefined; label: string }[] = $derived([
     { value: undefined, label: t().library.all },
     { value: "movie", label: t().library.movies },
@@ -117,10 +120,10 @@ SPDX-License-Identifier: MIT
           label={t().library.category}
           value={query.uncategorized ? UNCATEGORIZED : (query.category ?? "")}
           options={[
-            { value: "", label: t().library.allCount(facets.total_count) },
+            { value: "", label: t().library.allCount(counts.format(facets.total_count)) },
             ...facets.categories.map(({ name, torrent_count }) => ({
               value: name,
-              label: `${name} (${torrent_count})`,
+              label: `${name} (${counts.format(torrent_count)})`,
             })),
             ...(query.category && !facets.categories.some(({ name }) => name === query.category)
               ? [{ value: query.category, label: query.category }]
@@ -129,7 +132,7 @@ SPDX-License-Identifier: MIT
               ? [
                   {
                     value: UNCATEGORIZED,
-                    label: t().library.uncategorized(facets.uncategorized_count),
+                    label: t().library.uncategorized(counts.format(facets.uncategorized_count)),
                   },
                 ]
               : []),
@@ -151,7 +154,7 @@ SPDX-License-Identifier: MIT
             { value: "", label: t().library.all },
             ...facets.genres.map(({ name, torrent_count }) => ({
               value: name,
-              label: `${name} (${torrent_count})`,
+              label: `${name} (${counts.format(torrent_count)})`,
             })),
             ...(query.genre && !facets.genres.some(({ name }) => name === query.genre)
               ? [{ value: query.genre, label: query.genre }]
@@ -178,8 +181,8 @@ SPDX-License-Identifier: MIT
 
   <ul class="poster-grid">
     {#each torrents as torrent, index (torrent.id)}
-      {@const url = poster(torrent)}
-      <li>
+      {@const url = visible(torrent.id) ? poster(torrent) : undefined}
+      <li use:observe={torrent.id}>
         <a
           href={titlePath(torrent.id)}
           data-focus-start={index === 0 || undefined}

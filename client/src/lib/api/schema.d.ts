@@ -117,13 +117,13 @@ export interface paths {
         };
         /**
          * List torrents
-         * @description Returns a page of torrents, newest first by creation time, with the torrent ID as the tie-breaker. Each filter parameter may repeat, and a torrent matches it if it matches any of its values; a torrent must match every filter parameter the request gives. Category and genre values are normalized as the configuration's are, then compared exactly. With search, only matching torrents are listed, best matches first, as docs/lifecycle.md describes; equal matches keep the newest-first order. The response's facets describe the torrents before the search and the category, uncategorized, and genre filters, so a client can show its menus and counts from any page. The ETag derives from the listing version and the request, and a matching If-None-Match receives 304.
+         * @description Returns a page of torrents, newest first by creation time, with the torrent ID as the tie-breaker. Each filter parameter may repeat, and a torrent matches it if it matches any of its values; a torrent must match every filter parameter the request gives. Category and genre values are normalized as the configuration's are, then compared exactly. With search, only matching torrents are listed, best matches first, as docs/lifecycle.md describes; equal matches keep the newest-first order. The response's facets describe the torrents before the search and the category, uncategorized, and genre filters, so a client can show its menus and counts from any page. The ETag derives from the listing version and the request, and a matching If-None-Match receives 304. Embedded Android listings may return a shorter page to bound the encoded response size. Follow the next link until it is absent. Both Android listeners reserve space for at least one torrent by limiting aggregate categories and genres across all registrations to 1 MiB. Each distinct name per field costs its JSON string size in UTF-8 plus 64 bytes for counts and framing.
          */
         get: operations["listTorrents"];
         put?: never;
         /**
          * Create a torrent
-         * @description Creates a torrent from a magnet URI in JSON or from an uploaded torrent file in a multipart form. The torrent exists as soon as this returns; a persisted torrent is stored so that it survives restarts with its ID. A temporary torrent lives in memory and can resume from the same URL during grace after it goes idle. Metadata for a magnet URI is retrieved in the background. Retrying is safe: a client whose request timed out receives either 201 or a duplicate-torrent problem that links to the torrent its first attempt created. A torrent created in disk storage keeps its files in the download directory, as docs/adr/0009-disk-storage.md describes. The request may also set the configuration's library members for either retention mode; a poster is uploaded afterward. Temporary torrents keep both in memory and save them when promoted to persisted.
+         * @description Creates a torrent from a magnet URI in JSON or from an uploaded torrent file in a multipart form. The torrent exists as soon as this returns; a persisted torrent is stored so that it survives restarts with its ID. A temporary torrent lives in memory and can resume from the same URL during grace after it goes idle. Metadata for a magnet URI is retrieved in the background. Retrying is safe: a client whose request timed out receives either 201 or a duplicate-torrent problem that links to the torrent its first attempt created. A torrent created in disk storage keeps its files in the download directory, as docs/adr/0009-disk-storage.md describes. The request may also set the configuration's library members for either retention mode; a poster is uploaded afterward. Temporary torrents keep both in memory and save them when promoted to persisted. On Android, exceeding the aggregate label budget in listTorrents returns 422 library-label-limit-exceeded.
          */
         post: operations["createTorrent"];
         delete?: never;
@@ -207,7 +207,7 @@ export interface paths {
         head?: never;
         /**
          * Change a torrent's configuration
-         * @description Applies a JSON merge patch to the configuration. The request must carry If-Match with the configuration's current ETag. If the resulting torrent is persisted, the change is stored before this returns, and the configuration and its ETag survive restarts. A temporary torrent's configuration and ETag are kept in memory and discarded with the torrent. Once the server begins storing the change, it can finish even if the client disconnects. Pausing closes the torrent's peer connections and cancels its streams. Pausing an idle torrent does not contact peers. Repeating started leaves an idle torrent idle. Resuming a paused torrent activates it. Pausing and then starting retries a torrent that failed at runtime. After a permanent metainfo rejection during activation, a disk switch returns lifecycle-conflict until recovery. A paused torrent can resume and switch to disk in the same patch. If the engine could not open a stored torrent during restore, changing desired_state or storage_mode returns lifecycle-conflict with one exception. When disk space was insufficient, a patch setting storage_mode to memory opens the torrent in memory and applies any accompanying changes before returning. Other storage mode changes start a transition shown by the torrent's storage_transition. Streams continue after a successful transition or rollback. If adding the replacement fails and rollback also fails, the torrent fails and its streams are canceled. For a reported transition failure, the torrent resource's storage_failure gives the target and cause. TorrPlay attempts to revert the configured storage_mode, with a new ETag when that write succeeds. Changing storage_mode during a transition is lifecycle-conflict. The library members, title through genres, need no engine and change only the configuration and the torrent's representation; docs/lifecycle.md describes how they are normalized.
+         * @description Applies a JSON merge patch to the configuration. The request must carry If-Match with the configuration's current ETag. If the resulting torrent is persisted, the change is stored before this returns, and the configuration and its ETag survive restarts. A temporary torrent's configuration and ETag are kept in memory and discarded with the torrent. Once the server begins storing the change, it can finish even if the client disconnects. Pausing closes the torrent's peer connections and cancels its streams. Pausing an idle torrent does not contact peers. Repeating started leaves an idle torrent idle. Resuming a paused torrent activates it. Pausing and then starting retries a torrent that failed at runtime. After a permanent metainfo rejection during activation, a disk switch returns lifecycle-conflict until recovery. A paused torrent can resume and switch to disk in the same patch. If the engine could not open a stored torrent during restore, changing desired_state or storage_mode returns lifecycle-conflict with one exception. When disk space was insufficient, a patch setting storage_mode to memory opens the torrent in memory and applies any accompanying changes before returning. Other storage mode changes start a transition shown by the torrent's storage_transition. Streams continue after a successful transition or rollback. If adding the replacement fails and rollback also fails, the torrent fails and its streams are canceled. For a reported transition failure, the torrent resource's storage_failure gives the target and cause. TorrPlay attempts to revert the configured storage_mode, with a new ETag when that write succeeds. Changing storage_mode during a transition is lifecycle-conflict. The library members, title through genres, need no engine and change only the configuration and the torrent's representation; docs/lifecycle.md describes how they are normalized. On Android, exceeding the aggregate label budget in listTorrents returns 422 library-label-limit-exceeded.
          */
         patch: operations["updateTorrentConfiguration"];
         trace?: never;
@@ -295,7 +295,7 @@ export interface paths {
         };
         /**
          * List a torrent's files
-         * @description Returns a page of the files in a torrent's metadata, in metadata order. Before metadata is available, the request is a lifecycle-conflict.
+         * @description Returns a page of the files in a torrent's metadata, in metadata order. Android may return fewer files than requested to bound the encoded response size. Follow the next link until it is absent. Before metadata is available, the request is a lifecycle-conflict.
          */
         get: operations["listTorrentFiles"];
         put?: never;
@@ -392,13 +392,13 @@ export interface paths {
         };
         /**
          * List a file's preloads
-         * @description Returns the file's preloads in creation order: those queued, downloading, or ready, and those that expired or failed in the last 5 minutes, at most 16 of them. The collection is never paginated. Preloads are not stored, so a restart empties it. In grace the collection is empty and former preload IDs return not-found.
+         * @description Returns the file's preloads in creation order: those queued, downloading, or ready, and those that expired or failed in the last 5 minutes, at most 16 of them. The collection is never paginated. Preloads are not stored, so a restart empties it. In grace the collection is empty and former preload IDs return not-found. On Android, closing or replacing the LAN listener, even temporarily, removes that listener's queued, downloading, and ready preloads. Expired and failed records keep their usual retention period. Preloads from other listeners are unaffected.
          */
         get: operations["listFilePreloads"];
         put?: never;
         /**
          * Preload part of a file
-         * @description Creates a preload of the file, which fetches its head and tail, or with offset_bytes its first and last pieces and a window around that offset, before playback starts. An admitted preload can be returned as ready immediately if all its pieces are already verified and, in memory storage, the preload holds pins on them. docs/lifecycle.md describes what a preload covers, how it queues, pins, and ranks against readers, and when it expires or fails. The desired state must be started. Reserve preload capacity before waking an idle torrent or resuming one in grace. A transient activation failure returns 503. Permanently invalid or missing saved metainfo returns 409 lifecycle-conflict and marks the torrent failed until recovery.
+         * @description Creates a preload of the file, which fetches its head and tail, or with offset_bytes its first and last pieces and a window around that offset, before playback starts. An admitted preload can be returned as ready immediately if all its pieces are already verified and, in memory storage, the preload holds pins on them. docs/lifecycle.md describes what a preload covers, how it queues, pins, and ranks against readers, and when it expires or fails. The desired state must be started. Reserve preload capacity before waking an idle torrent or resuming one in grace. A transient activation failure returns 503. Permanently invalid or missing saved metainfo returns 409 lifecycle-conflict and marks the torrent failed until recovery. Disconnecting after creation leaves the preload in place. On Android, closing or replacing the LAN listener cancels its queued, downloading, and ready preloads. Reopening access does not recreate them.
          */
         post: operations["createFilePreload"];
         delete?: never;
@@ -432,14 +432,14 @@ export interface paths {
         };
         /**
          * Read a preload
-         * @description Returns a preload's state and progress. An expired or failed preload stays readable for 5 minutes after it ended; a canceled one is gone at once.
+         * @description Returns a preload's state and progress. An expired or failed preload stays readable for 5 minutes after it ended; a canceled one is gone at once. On Android, this includes preloads canceled when the LAN listener closes or is replaced. Subsequent authorized reads of those IDs return 404.
          */
         get: operations["getFilePreload"];
         put?: never;
         post?: never;
         /**
          * Cancel a preload
-         * @description Cancels a preload, whatever its state, and removes it: its pins and piece priorities are released at once, and the pieces it fetched become ordinary eviction candidates.
+         * @description Cancels a preload, whatever its state, and removes it: its pins and piece priorities are released at once, and the pieces it fetched become ordinary eviction candidates. On Android, closing or replacing the LAN listener automatically cancels its queued, downloading, and ready preloads in the same way. A subsequent authorized delete returns 404.
          */
         delete: operations["deleteFilePreload"];
         options?: never;
@@ -876,7 +876,7 @@ export interface paths {
         };
         /**
          * List what is up next
-         * @description Returns a page of what the profile can resume or watch next, most recent activity first, with the entry ID as the tie-breaker. A series has one entry, for the episode to resume or the next unviewed episode; any other torrent has one entry per video file in progress. docs/lifecycle.md gives the rules. The ETag digests the page, and a matching If-None-Match receives 304.
+         * @description Returns a page of what the profile can resume or watch next, most recent activity first, with the entry ID as the tie-breaker. A series has one entry, for the episode to resume or the next unviewed episode; any other torrent has one entry per video file in progress. Android may return a shorter page to bound the encoded response size. Follow links.next until it is absent. docs/lifecycle.md gives the rules. The ETag digests the page, and a matching If-None-Match receives 304.
          */
         get: operations["listUpNext"];
         put?: never;
@@ -1021,7 +1021,7 @@ export interface paths {
         head?: never;
         /**
          * Change the settings
-         * @description Applies a JSON merge patch to the settings. The request must carry If-Match with the settings' current ETag. A member set to null returns to its default, which later releases may change; one omitted keeps its value. The whole patch is validated before anything changes, and the change is stored before this returns and survives restarts. A change the engine refuses, or one that cannot be stored, leaves every setting as it was. Each setting's description says when a change takes effect.
+         * @description Applies a JSON merge patch to the settings. The request must carry If-Match with the settings' current ETag. A member set to null returns to its default, which later releases may change; one omitted keeps its value. The whole patch is validated before anything changes, and the change is stored before this returns and survives restarts. A change the engine refuses, or one that cannot be stored, leaves every setting as it was. Each setting's description says when a change takes effect. On Android, explicit dlna_enabled true also retries failed discovery. It requires an approved private IPv4 listener (409). Discovery preparation failure rejects the patch (503). After commit, announcement failure leaves the patch successful and is reported by the system resource. Android can start without DHT if its socket cannot bind. An explicit dht_enabled true retries that binding unless overridden. Failure returns 500 internal-error. Retrying without changing stored settings keeps the ETag.
          */
         patch: operations["updateSettings"];
         trace?: never;
@@ -1035,12 +1035,12 @@ export interface paths {
         };
         /**
          * Download a backup
-         * @description Returns a backup of the application's records as a zip archive: its persisted torrents with their configurations, sources, and posters; its profiles with their avatars, progress, title progress, temporary torrents' progress, and dismissals; and the settings set explicitly. It holds no downloaded torrent data, TorrPlay credentials, logs, temporary torrents, preloads, viewings, or the DLNA media server's device UUID. The archive's backup.json is a Backup. docs/lifecycle.md describes the archive's other files. The archive is written from one consistent view of the database to a temporary file in the data directory, then sent, and needs no engine; one backup is written at a time, and another download waits for it. A HEAD request answers the headers without writing the archive, and so without Content-Length. Saved tracker URLs appear in full, and torrent sources can also carry tracker credentials. Treat a backup as a secret. Playback tokens cannot read it, and caches do not store it.
+         * @description Returns a backup of the application's records as a zip archive: its persisted torrents with their configurations, sources, and posters; its profiles with their avatars, progress, title progress, temporary torrents' progress, and dismissals; and the settings set explicitly. It holds no downloaded torrent data, TorrPlay credentials, logs, temporary torrents, preloads, viewings, or the DLNA media server's device UUID. The archive's backup.json is a Backup. docs/lifecycle.md describes the archive's other files. The archive is written from one consistent view of the database to a temporary file in the data directory, then sent, and needs no engine; one backup is written at a time, and another download waits for it. On Android, downloads and restores share one archive slot across both listeners. Waiting for the slot longer than the request body timeout (30 seconds by default) returns 503 engine-unavailable. A HEAD request answers the headers without writing the archive, and so without Content-Length. Saved tracker URLs appear in full, and torrent sources can also carry tracker credentials. Treat a backup as a secret. Playback tokens cannot read it, and caches do not store it. Android shares archive capacity and inspection memory limits across both listeners. If the snapshot or its verification exceeds those limits, export fails with 500 backup-capacity-exceeded. For a local picker export Android also verifies that the archive and library fit the projected restore tier after saving a copy on the same volume. Insufficient or unknown storage returns 507. A LAN download requires no local destination copy. Android stops streaming an unfinished download after five minutes. Discard any incomplete archive.
          */
         get: operations["getBackup"];
         /**
          * Restore a backup
-         * @description Replaces the application's records with a backup's, as docs/lifecycle.md describes. The whole archive is checked before anything changes. One write replaces the torrent, profile, and settings records with the backup's records, matched by ID. The password, access tokens, key that signs playback tokens, and DLNA device UUID stay as they are, so a restore never takes another installation's media server identity. The response follows the write and publication of the restored settings. In the background, the application restores torrents, applies engine and DHT settings, and attempts to remove orphaned disk data outside the disk torrent IDs in the backup. Torrent and profile requests receive engine-unavailable during restore. /readyz reports when it is done. A restore blocks new conflicting work before the write. If old torrent teardown cannot be confirmed after the write, /readyz stays unavailable and reports that a restart is required.
+         * @description On Android, a restore shares the archive slot with downloads and other restores across both listeners. Waiting for that slot beyond the request body timeout (30 seconds by default) returns 503 engine-unavailable. Replaces the application's records with a backup's, as docs/lifecycle.md describes. The whole archive is checked before anything changes. One write replaces the torrent, profile, and settings records with the backup's records, matched by ID. The password, access tokens, key that signs playback tokens, and DLNA device UUID stay as they are, so a restore never takes another installation's media server identity. The response follows the write and publication of the restored settings. In the background, the application restores torrents, applies engine and DHT settings, and attempts to remove orphaned disk data outside the disk torrent IDs in the backup. Torrent and profile requests receive engine-unavailable during restore. /readyz reports when it is done. A restore blocks new conflicting work before the write. If teardown or registration fails after the write, /readyz stays unavailable and reports that a restart is required. Android rejects a replacement exceeding the aggregate label budget in listTorrents with 500 backup-capacity-exceeded. Android resets DLNA to disabled in the restore transaction. Android selects a ZIP limit of 12, 24, 48 or 96 MiB from memory and free storage at admission. Larger uploads return 413 content-too-large even if the current library exceeds its limit. If no tier fits, uploads up to 96 MiB return 500 backup-capacity-exceeded for insufficient or unknown memory or 507 insufficient-storage for insufficient or unknown storage. Larger uploads return 413. The same rules apply with or without Content-Length. An archive within that limit can exceed device inspection capacity and return 500 backup-capacity-exceeded.
          */
         put: operations["setBackup"];
         post?: never;
@@ -1201,7 +1201,7 @@ export interface paths {
         };
         /**
          * Check readiness
-         * @description Reports whether the application can serve API requests. It reports unavailable while the engine is starting, while stored torrents are restored after a start or backup restore, and while the application shuts down. If a backup committed but cleanup could not be confirmed, the response explains that a restart is required.
+         * @description Reports whether the application can serve API requests. It reports unavailable while the engine is starting, while stored torrents are restored after a start or backup restore, and while the application shuts down. If a backup committed but recovery could not finish, the response explains that a restart is required.
          */
         get: operations["getReadiness"];
         put?: never;
@@ -1422,7 +1422,7 @@ export interface components {
         /** @description The input that creates a torrent from a magnet URI. */
         TorrentCreation: {
             /**
-             * @description A magnet URI with a BitTorrent v1 or hybrid info hash, at most 8192 characters.
+             * @description A magnet URI with a BitTorrent v1 or hybrid info hash, at most 8192 characters. BEP 53 file selections (so) may specify at most 65,536 file indices in total after expanding inclusive ranges. Duplicate indices and repeated so parameters count toward the limit.
              * @example magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567
              */
             magnet_uri: string;
@@ -1475,7 +1475,7 @@ export interface components {
              */
             file_count: number;
             /**
-             * @description The first 1000 files, in metadata order, as the torrent's file listing would order them.
+             * @description Up to the first 1000 files in metadata order. Android shortens this list to keep the preview within 2 MiB of JSON. If the other fields alone exceed this limit, Android returns unsupported-torrent.
              * @example [
              *       {
              *         "id": "fil_xfuperelxpqq4qhvgmtq62qwv4",
@@ -2071,7 +2071,7 @@ export interface components {
              */
             background_downloads_enabled: boolean;
             /**
-             * @description Whether the DLNA media server announces the library to the local network, as docs/dlna.md describes. Turning it on grants every client with a private address read-only access to torrents' playable files and posters without a token, even while a password is set. Applies at once.
+             * @description Whether the DLNA media server announces the library to the local network, as docs/dlna.md describes. When enabled, clients with private addresses can browse the library and access playable files and posters without a token, even with a password set. They can see the device profile's recently viewed files and resume positions. Playback can update that profile's history. Applies at once. Android preserves this setting across restarts but disables it during restore.
              * @default false
              * @example false
              */
@@ -2485,7 +2485,7 @@ export interface components {
              */
             created_at: string;
             /**
-             * @description The magnet URI it was created from, or null for an uploaded torrent file, whose torrent file the archive must then hold.
+             * @description The original magnet URI, or null if the archive supplies a torrent file instead. Each supplied source must match info_hash, including when the archive supplies both.
              * @example magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567
              */
             magnet_uri: string | null;
@@ -3260,6 +3260,12 @@ export interface components {
                 cache_statistics: string;
             };
         };
+        /**
+         * @description Why DLNA discovery is unavailable or failed.
+         * @example discovery_failed
+         * @enum {string}
+         */
+        DlnaDiscoveryReason: "lan_inactive" | "permission_required" | "no_eligible_ipv4" | "multicast_unavailable" | "discovery_failed";
         /** @description The running process's build, platform, and resource use. */
         System: {
             /**
@@ -3302,13 +3308,29 @@ export interface components {
              */
             uptime_seconds: number;
             /**
+             * @description Observed discovery state, independent of the settings ETag.
+             * @example {
+             *       "status": "failed",
+             *       "reason": "discovery_failed"
+             *     }
+             */
+            dlna: {
+                /**
+                 * @description Running means the worker sent its first announcements.
+                 * @enum {string}
+                 */
+                status: "disabled" | "unavailable" | "starting" | "running" | "failed";
+                /** @description lan_inactive, permission_required or no_eligible_ipv4 when unavailable, multicast_unavailable or discovery_failed when failed, otherwise null. */
+                reason: components["schemas"]["DlnaDiscoveryReason"] | null;
+            };
+            /**
              * Format: int64
              * @description The process's resident set size on Linux, Android, and macOS, or working set size on Windows. It includes resident cache pages and can exceed the cache capacity. Null if the measurement is unavailable.
              * @example 402653184
              */
             resident_memory_bytes: number | null;
             /**
-             * @description The URLs other devices may reach the application at, read from the network interfaces on each request, the likeliest first: IPv4 before IPv6, an interface with a hardware address before a tunnel, the address that routes to the local network's multicast group, and then the ranges a local network usually uses. Listening on every interface lists every address but loopback and link-local ones, and global IPv6 ones while any other remains, since those are mostly temporary. It may include addresses no other device can reach, such as a container bridge's. Listening on one address lists that address. It is empty while the application listens on loopback or the interfaces cannot be read. A reverse proxy's name is not among them.
+             * @description On the Android LAN listener, only its active bound origins. Otherwise, the URLs other devices may reach the application at, read from the network interfaces on each request, the likeliest first: IPv4 before IPv6, an interface with a hardware address before a tunnel, the address that routes to the local network's multicast group, and then the ranges a local network usually uses. Listening on every interface lists every address but loopback and link-local ones, and global IPv6 ones while any other remains, since those are mostly temporary. It may include addresses no other device can reach, such as a container bridge's. Listening on one address lists that address. It is empty while the application listens on loopback or the interfaces cannot be read. A reverse proxy's name is not among them.
              * @example [
              *       "http://192.168.1.10:8642",
              *       "http://100.84.7.2:8642"
@@ -4417,7 +4439,16 @@ export interface components {
                 "application/problem+json": components["schemas"]["ValidationProblem"];
             };
         };
-        /** @description The torrent input is invalid, or it is a valid torrent the engine cannot handle: a v2-only torrent, one in memory storage whose piece length exceeds cache capacity, or one in disk storage whose files the download directory cannot hold. */
+        /** @description The uploaded torrent metadata is invalid or unsupported, or exceeds Android's metadata inspection or path limits. A preview does not reserve storage or add labels to the library. */
+        UnprocessablePreview: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["ValidationProblem"];
+            };
+        };
+        /** @description The torrent input is invalid, or it is a valid torrent the engine cannot handle: a v2-only torrent, one in memory storage whose piece length exceeds cache capacity, or one in disk storage whose files the download directory cannot hold. Android also rejects metadata that exceeds the inspection budget or a file path longer than 1 MiB including the root name and one separator per path component. The root name also has a separate 1 MiB JSON budget for Up Next, counting six bytes per control character, two per quote or backslash, and the UTF-8 length otherwise after replacing invalid sequences. When creating a torrent, Android also rejects categories and genres that would exceed the 1 MiB library limit. This limit does not apply to previews. */
         UnprocessableTorrent: {
             headers: {
                 [name: string]: unknown;
@@ -4426,7 +4457,7 @@ export interface components {
                 "application/problem+json": components["schemas"]["ValidationProblem"];
             };
         };
-        /** @description The configuration patch is invalid, or it asks for a storage mode the torrent cannot use: disk storage for files the download directory cannot hold, or memory storage for pieces longer than cache capacity. */
+        /** @description The configuration patch is invalid, or it asks for a storage mode the torrent cannot use: disk storage for files the download directory cannot hold, or memory storage for pieces longer than cache capacity. Android also rejects changes that would raise the combined size of library categories and genres above 1 MiB. */
         UnprocessableConfiguration: {
             headers: {
                 [name: string]: unknown;
@@ -4453,7 +4484,25 @@ export interface components {
                 "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description The data directory's filesystem has less free space than the backup's temporary file needs. Nothing changed. */
+        /** @description Another torrent file upload occupies the Android preview and creation slot. Retry the same file after that operation finishes. */
+        TorrentUploadBusy: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description Android reports backup-capacity-exceeded when the archive or library exceeds device limits. Specific device limits remain private. Other unexpected failures use internal-error. */
+        BackupError: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description The data directory lacks space for the operation, or Android cannot verify the required storage reserve. The reserve covers temporary files and, for local exports, the projected restore after saving the ZIP. Nothing changed. */
         BackupInsufficientStorage: {
             headers: {
                 [name: string]: unknown;
@@ -4512,7 +4561,7 @@ export interface components {
                 "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description The torrent engine cannot serve the request right now, or, after a start, the stored torrents are still being restored. */
+        /** @description The torrent engine cannot serve the request right now, or, after a start, the stored torrents are still being restored. Android also returns this response when a listener's write limit is reached, the shared archive slot wait times out, or DLNA discovery preparation fails. */
         EngineUnavailable: {
             headers: {
                 "Retry-After": components["headers"]["RetryAfter"];
@@ -5138,6 +5187,7 @@ export interface operations {
             413: components["responses"]["ContentTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
             422: components["responses"]["UnprocessableTorrent"];
+            429: components["responses"]["TorrentUploadBusy"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
             507: components["responses"]["InsufficientStorage"];
@@ -5171,7 +5221,8 @@ export interface operations {
             408: components["responses"]["RequestTimeout"];
             413: components["responses"]["ContentTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
-            422: components["responses"]["UnprocessableTorrent"];
+            422: components["responses"]["UnprocessablePreview"];
+            429: components["responses"]["TorrentUploadBusy"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["EngineUnavailable"];
         };
@@ -7359,6 +7410,7 @@ export interface operations {
             };
             400: components["responses"]["MalformedRequest"];
             408: components["responses"]["RequestTimeout"];
+            409: components["responses"]["LifecycleConflict"];
             412: components["responses"]["SettingsPreconditionFailed"];
             413: components["responses"]["ContentTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
@@ -7390,7 +7442,8 @@ export interface operations {
                     "application/zip": string;
                 };
             };
-            500: components["responses"]["InternalError"];
+            500: components["responses"]["BackupError"];
+            503: components["responses"]["EngineUnavailable"];
             507: components["responses"]["BackupInsufficientStorage"];
         };
     };
@@ -7401,7 +7454,7 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        /** @description A backup archive, at most 17179869184 bytes, which the server writes to a temporary file in the data directory as it arrives. Larger bodies are content-too-large, a body the data directory has no room for is insufficient-storage, and a body that stops arriving for 30 seconds is request-timeout. */
+        /** @description A backup archive, at most the selected limit (up to 100663296 bytes) on Android and 17179869184 bytes on other platforms, which the server writes to a temporary file in the data directory as it arrives. Larger bodies are content-too-large, a body the data directory has no room for is insufficient-storage, and a body that stops arriving for 30 seconds is request-timeout. On Android the same error applies after five minutes of upload staging, even if data keeps arriving. Validation and commit have no upload deadline. */
         requestBody: {
             content: {
                 "application/zip": string;
@@ -7416,10 +7469,20 @@ export interface operations {
                 content?: never;
             };
             408: components["responses"]["RequestTimeout"];
-            413: components["responses"]["ContentTooLarge"];
+            /** @description The request body exceeds the ZIP limit. */
+            413: {
+                headers: {
+                    /** @description Android ZIP limit in bytes, 100663296 if no tier fits. */
+                    "TorrPlay-Backup-Limit-Bytes"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             415: components["responses"]["UnsupportedMediaType"];
             422: components["responses"]["ValidationFailed"];
-            500: components["responses"]["InternalError"];
+            500: components["responses"]["BackupError"];
             503: components["responses"]["EngineUnavailable"];
             507: components["responses"]["BackupInsufficientStorage"];
         };

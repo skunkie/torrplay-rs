@@ -7,6 +7,7 @@ SPDX-License-Identifier: MIT
   import { onDestroy, untrack } from "svelte";
 
   import { add, addition, clearAddition } from "../lib/addition.svelte";
+  import { android, importAvailable } from "../lib/android";
   import { ApiError } from "../lib/api/http";
   import {
     duplicateOf,
@@ -20,7 +21,7 @@ SPDX-License-Identifier: MIT
   import { fileOf } from "../lib/desktop-inbox";
   import { engine, pollFailure } from "../lib/engine.svelte";
   import { firstVideo } from "../lib/episodes";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { deferredFailure, failureMessage, t, torrentFailure } from "../lib/i18n/index.svelte";
   import { type Magnet, parseMagnet } from "../lib/magnet";
   import { navigate, navigatePlayback } from "../lib/navigation.svelte";
   import { playbackAction } from "../lib/player/choice.svelte";
@@ -31,34 +32,47 @@ SPDX-License-Identifier: MIT
   /** How often a torrent waiting for its metadata to play is read. */
   const WAIT_MS = 2000;
 
+  let { chooseAndroidFile }: { chooseAndroidFile: () => Promise<null> } = $props();
   const backend = useBackend();
   const pickTorrent = window.__TORRPLAY_PICK_TORRENT__;
-  const pickNativeFile =
-    pickTorrent &&
-    (async () => {
-      const selected = await pickTorrent(t().add.torrentFiles);
-      return selected ? fileOf(selected.name, selected.contents) : null;
-    });
+  const pickNativeFile = android
+    ? () => chooseAndroidFile()
+    : pickTorrent &&
+      (async () => {
+        const selected = await pickTorrent(t().add.torrentFiles);
+        return selected ? fileOf(selected.name, selected.contents) : null;
+      });
 
   let preview = $state.raw<TorrentContents>();
   let existing = $state.raw<Torrent>();
   let storage = $state<StorageMode>("memory");
   let busy = $state(false);
   let waiting = $state(false);
-  let readError = $state<string>();
-  let error = $state<string>();
+  let readError = $state<() => string>();
+  let error = $state<() => string>();
   /** Why the last read of a torrent waiting for its files failed, which the next
    * read replaces. */
-  let waitError = $state<string>();
+  let waitError = $state<() => string>();
   /** Counts what is being added, so a response for an earlier one is ignored. */
   let generation = 0;
   let retryPreview = $state<number>();
+  let previewFailed = $state(false);
+  let retriedAfterStartup = false;
   let stopWaiting: (() => void) | undefined;
-  /** The temporary torrent a magnet URI runs in to get its files, and whether
-   * this page created it, and so may delete it if it goes unused. */
-  let temporary: { id: string; owned: boolean } | undefined;
+  // A different client can save this registration at any time. Only
+  // server retention can safely clean up an abandoned preview.
+  let temporary: string | undefined;
   /** Whether Play waits for the files to open the first video. */
   let playWhenKnown: ((path: string) => void) | undefined;
+
+  // Keep fetching the preview, but a return to Android needs a fresh Play tap.
+  let playbackGeneration = 0;
+  function cancelHiddenPlay() {
+    if (!android || !document.hidden) return;
+    playbackGeneration++;
+    playWhenKnown = undefined;
+    waiting = false;
+  }
 
   /** Whether the server could not read what it was given, for which its
    * own message speaks of the request rather than the torrent. */
@@ -102,7 +116,7 @@ SPDX-License-Identifier: MIT
     busy = true;
     try {
       let id: string;
-      let owned = true;
+      let duplicateFound = false;
       try {
         id = (await backend.createTorrent({ magnetUri: magnet.uri }, { retention: "temporary" }))
           .id;
@@ -110,15 +124,10 @@ SPDX-License-Identifier: MIT
         const duplicate = duplicateOf(failure);
         if (!duplicate) throw failure;
         id = duplicate;
-        owned = false;
+        duplicateFound = true;
       }
-      // Left already: whatever it created goes with it.
-      if (mine !== generation) {
-        if (owned) void discard(id);
-        return;
-      }
-      temporary = { id, owned };
-      if (!owned) {
+      if (mine !== generation) return;
+      if (duplicateFound) {
         const held = await backend.getTorrent(id);
         if (mine !== generation) return;
         if (!held.unchanged && held.data.retention !== "temporary") {
@@ -129,10 +138,11 @@ SPDX-License-Identifier: MIT
           return;
         }
       }
+      temporary = id;
       watchForFiles(id, mine);
     } catch (failure) {
       if (mine !== generation) return;
-      error = refused(failure) ? t().add.magnetInvalid : failureMessage(failure);
+      error = () => (refused(failure) ? t().add.magnetInvalid : failureMessage(failure));
     } finally {
       if (mine === generation) busy = false;
     }
@@ -141,10 +151,12 @@ SPDX-License-Identifier: MIT
   /** Reads `torrentId` until its metadata arrives, then shows its files, and
    * opens the first video if Play is waiting for it. */
   function watchForFiles(torrentId: string, mine: number): void {
-    const fail = (message: string) => {
+    const fail = (message: () => string) => {
       error = message;
       waitError = undefined;
       waiting = false;
+      playWhenKnown = undefined;
+      temporary = undefined;
       stopWaiting?.();
       stopWaiting = undefined;
     };
@@ -154,7 +166,8 @@ SPDX-License-Identifier: MIT
         if (mine !== generation || read.unchanged) return;
         waitError = undefined;
         if (read.data.observed_state === "failed") {
-          fail(read.data.failure?.detail ?? t().states.failed);
+          const { failure, storage_failure } = read.data;
+          fail(() => torrentFailure({ failure, storage_failure }) ?? t().torrentFailure);
           return;
         }
         if (read.data.observed_state === "retrieving_metadata") return;
@@ -169,35 +182,18 @@ SPDX-License-Identifier: MIT
         playWhenKnown = undefined;
         const file = firstVideo(contents.files);
         if (file) play(watchPath(torrentId, file.id));
-        else fail(t().common.noVideos);
+        else fail(() => t().common.noVideos);
       } catch (failure) {
         if (mine !== generation) return;
         // Only a torrent gone ends the wait, which can take minutes: anything else
         // may pass, and the next read tries again.
         if (failure instanceof ApiError && failure.type === "not-found") {
-          fail(failureMessage(failure));
+          fail(deferredFailure(failure));
         } else {
           waitError = pollFailure(failure);
         }
       }
     }, WAIT_MS);
-  }
-
-  /** Deletes an unused temporary torrent. Retention handles it if deletion fails. */
-  async function discard(torrentId: string): Promise<void> {
-    await backend.deleteTorrent(torrentId).catch(() => undefined);
-  }
-
-  /** Deletes the temporary torrent this page created, if nothing took it. */
-  function abandon(): void {
-    if (temporary?.owned) void discard(temporary.id);
-    temporary = undefined;
-  }
-
-  /** Goes to a page that uses the temporary torrent, which then stays. */
-  function open(path: string): void {
-    temporary = undefined;
-    navigatePlayback(path);
   }
 
   /** Reads what is being added, as far as it can be read before adding it. */
@@ -214,24 +210,56 @@ SPDX-License-Identifier: MIT
       if (hash) await findExisting(hash, mine);
     } catch (failure) {
       if (mine !== generation) return;
-      if (failure instanceof ApiError && failure.type === "engine-unavailable") {
+      if (
+        failure instanceof ApiError &&
+        failure.type === "engine-unavailable" &&
+        !retriedAfterStartup
+      ) {
+        retriedAfterStartup = true;
         pollFailure(failure);
         retryPreview = mine;
         return;
       }
-      readError = refused(failure) ? t().add.fileInvalid : failureMessage(failure);
+      if (
+        failure instanceof ApiError &&
+        (failure.status === 503 || failure.type === "torrent-upload-busy")
+      ) {
+        if (android && (await importAvailable(source.file)) === false) {
+          if (mine !== generation) return;
+          readError = () => t().add.reselectFile;
+          clearAddition();
+          return;
+        }
+        if (mine !== generation) return;
+        // Readiness can remain true while another request owns upload capacity.
+        // Keep the selected file, but require a tap before sending it again.
+        previewFailed = true;
+        error = () =>
+          failure.type === "torrent-upload-busy" ? failureMessage(failure) : t().add.previewBusy;
+        return;
+      }
+      readError = () => (refused(failure) ? t().add.fileInvalid : failureMessage(failure));
       clearAddition();
     }
   }
+
+  $effect(() => {
+    if (addition.invalidMagnet) {
+      readError = () => t().add.magnetInvalid;
+      addition.invalidMagnet = false;
+    }
+  });
 
   $effect(() => {
     const source = addition.source;
     const mine = ++generation;
     untrack(() => {
       retryPreview = undefined;
+      previewFailed = false;
+      retriedAfterStartup = false;
       stopWaiting?.();
       stopWaiting = undefined;
-      abandon();
+      temporary = undefined;
       playWhenKnown = undefined;
       preview = undefined;
       existing = undefined;
@@ -259,7 +287,6 @@ SPDX-License-Identifier: MIT
   onDestroy(() => {
     generation++;
     stopWaiting?.();
-    abandon();
     clearAddition();
   });
 
@@ -293,21 +320,32 @@ SPDX-License-Identifier: MIT
     busy = true;
     error = undefined;
     try {
-      const id = await createOrFind(source, keeping);
-      return mine === generation ? id : undefined;
+      const created = await createOrFind(source, keeping);
+      return mine === generation ? created : undefined;
     } catch (failure) {
       if (mine !== generation) return undefined;
-      error = refused(failure)
-        ? "magnetUri" in source
-          ? t().add.magnetInvalid
-          : t().add.fileInvalid
-        : failureMessage(failure);
+      if (android && "file" in source && (await importAvailable(source.file)) === false) {
+        if (mine === generation) {
+          readError = deferredFailure(failure);
+          clearAddition();
+        }
+        return undefined;
+      }
+      if (mine !== generation) return undefined;
+      error = () =>
+        refused(failure)
+          ? "magnetUri" in source
+            ? t().add.magnetInvalid
+            : t().add.fileInvalid
+          : failureMessage(failure);
       return undefined;
     } finally {
       if (mine === generation) busy = false;
     }
   }
 </script>
+
+<svelte:document onvisibilitychange={cancelHiddenPlay} />
 
 <AddView
   source={addition.source}
@@ -316,45 +354,48 @@ SPDX-License-Identifier: MIT
   {storage}
   busy={busy || engine.status !== "ready"}
   {waiting}
-  {readError}
-  error={error ?? waitError}
+  readError={readError?.()}
+  error={error?.() ?? waitError?.()}
   {pickNativeFile}
   onfile={(file) => add({ kind: "file", file })}
-  onfileerror={() => (readError = t().add.fileInvalid)}
+  onfileerror={() => (readError = () => t().add.fileInvalid)}
   onmagnet={(text, submitted) => {
     const magnet = parseMagnet(text);
     if (magnet) add({ kind: "magnet", magnet });
-    else if (submitted) readError = t().add.magnetInvalid;
+    else if (submitted) readError = () => t().add.magnetInvalid;
     else readError = undefined;
   }}
   onstorage={(mode) => (storage = mode)}
   onplay={async (fileId) => {
-    const play = playbackAction(open, () => {
-      if (temporary) temporary.owned = false;
-    });
+    const play = playbackAction(navigatePlayback);
     if (temporary) {
       if (fileId) {
-        play(watchPath(temporary.id, fileId));
+        play(watchPath(temporary, fileId));
         return;
       }
       const first = preview ? firstVideo(preview.files) : undefined;
       if (first) {
-        play(watchPath(temporary.id, first.id));
+        play(watchPath(temporary, first.id));
       } else {
         playWhenKnown = play;
         waiting = true;
       }
       return;
     }
+    const intent = playbackGeneration;
     const id = await create({ retention: "temporary" });
     if (!id) return;
     if (fileId) {
-      play(watchPath(id, fileId));
+      if (intent === playbackGeneration) play(watchPath(id, fileId));
+      // A successful upload consumes the Android file handle. Reuse the torrent.
+      else temporary = id;
     } else {
       // Starting the magnet URI failed when it was pasted; this tried again.
-      temporary = { id, owned: false };
-      playWhenKnown = play;
-      waiting = true;
+      temporary = id;
+      if (intent === playbackGeneration) {
+        playWhenKnown = play;
+        waiting = true;
+      }
       watchForFiles(id, generation);
     }
   }}
@@ -362,25 +403,33 @@ SPDX-License-Identifier: MIT
     if (temporary) {
       const held = temporary;
       const mine = generation;
-      // Already on its way to the library: leaving now must not delete it.
       temporary = undefined;
       busy = true;
       error = undefined;
       try {
-        await backend.keepTorrent(held.id, storage);
-        if (mine === generation) navigate(titlePath(held.id));
+        await backend.keepTorrent(held, storage);
+        if (mine === generation) navigate(titlePath(held));
       } catch (failure) {
         if (mine === generation) {
           temporary = held;
-          error = failureMessage(failure);
+          error = deferredFailure(failure);
         }
       } finally {
         if (mine === generation) busy = false;
       }
       return;
     }
-    const id = await create({ retention: "persisted", storageMode: storage });
-    if (id) navigate(titlePath(id));
+    const created = await create({ retention: "persisted", storageMode: storage });
+    if (created) navigate(titlePath(created));
   }}
+  onretry={previewFailed
+    ? () => {
+        const source = addition.source;
+        if (!previewFailed || source?.kind !== "file") return;
+        previewFailed = false;
+        error = undefined;
+        void read(source, generation);
+      }
+    : undefined}
   onreset={clearAddition}
 />

@@ -668,7 +668,7 @@ test.describe("settings", () => {
 
     await memory.fill("1");
     await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
-    await expect(page.getByRole("alert")).toContainText("from 4 to 65536");
+    await expect(page.getByRole("alert")).toContainText("from 4 to 65,536");
   });
 });
 
@@ -2353,7 +2353,7 @@ test.describe("the demo", () => {
     }
   });
 
-  test("revokes a token, and offers a backup that restores", async ({ page }) => {
+  test("revokes a token and checks a demo backup without restoring data", async ({ page }) => {
     await page.goto("/demo/settings/security");
     await page.getByRole("button", { name: "Revoke Living room TV" }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Revoke" }).click();
@@ -2366,7 +2366,9 @@ test.describe("the demo", () => {
     ]);
     await page.getByLabel("Choose a file").setInputFiles(await download.path());
     await page.getByRole("dialog").getByRole("button", { name: "Restore" }).click();
-    await expect(page.getByText(/^Restored\./)).toBeVisible();
+    await expect(
+      page.getByText("File checked. Your data is unchanged.", { exact: true }),
+    ).toBeVisible();
   });
 
   test("adds a person with an avatar until the page reloads", async ({ page }) => {

@@ -52,9 +52,10 @@ it("opens only the newest of several", () => {
   expect(addition.source?.kind).toBe("magnet");
 });
 
-it("ignores what is not a magnet URI", () => {
+it("reports an invalid magnet URI without starting a torrent", () => {
   stop = followDesktop(() => {});
   arrive({ kind: "magnet", uri: "magnet:?xt=invented" });
+  expect(addition.invalidMagnet).toBe(true);
   expect(addition.source).toBeUndefined();
 });
 

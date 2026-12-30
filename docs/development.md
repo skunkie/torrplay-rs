@@ -35,11 +35,11 @@ Run from the repository root:
 ```sh
 reuse lint
 actionlint -color
-for script in scripts/*.sh; do
+for script in scripts/*.sh android/*.sh; do
   bash -n "$script"
 done
 sh -n packaging/docker/torrplay-ready
-shellcheck scripts/*.sh packaging/linux/preinst packaging/docker/torrplay-ready
+shellcheck scripts/*.sh android/*.sh packaging/linux/preinst packaging/docker/torrplay-ready
 scripts/check-vacuum-rules.sh vacuum
 scripts/check-linux-service.sh
 git diff --check
@@ -279,9 +279,9 @@ uses the ports 17910 to 17913 and stops at once if something holds one. The
 application and tracker's own ports listen on loopback, while the peer port and
 the seeder's listen on every interface for as long as the test runs.
 
-`TORRPLAY_BIN_DIR` names another directory for the two binaries, by default
-`target/debug`. A debug build reads the client from `client/dist`, so CI tests a
-release build, which embeds it as what ships does. After a failed run,
+`TORRPLAY_BIN_DIR` overrides the default directory for the two binaries,
+`target/debug`. CI tests a release build with the web client embedded.
+After a failed run,
 `client/test-results` holds a trace, which `pnpm exec playwright show-trace`
 opens, and `client/test-logs` each process's log; CI keeps both as an artifact.
 
@@ -302,12 +302,16 @@ ellipses, or a breaking space between a number and its unit, and ESLint
 requires non-breaking spaces to be written as `\u00A0`. Pin new dependencies to exact versions at least two
 weeks old.
 
-`torrplay` serves the bundle at `/`, outside the API's paths, through its
-default `client` feature. A debug build reads `client/dist` as it is, so a
-rebuilt client shows on reload, and before the first `pnpm build` the
-client's paths are `not-found`; a release build embeds it and, without it,
-stops with a message saying to build it, and `--no-default-features` builds
-the server without the client. While developing, `pnpm dev` serves the client with hot reloading and
+`torrplay` serves the bundle at `/` through its default `client` feature.
+Ordinary debug builds read `client/dist` at runtime. Reload the page after
+rebuilding the client. Before the first `pnpm build`, client paths return
+`not-found`. Release builds require the bundle at compile time and embed it
+in the binary. Android also embeds the bundle in debug builds, as does
+`torrplay` with `--features embed-client-in-debug` or `--all-features`.
+Rebuild those binaries after changing `client/dist`. To build the server
+without the client, use `--no-default-features`.
+
+During development, `pnpm dev` serves the client with hot reloading and
 passes `/api`, `/livez`, and `/readyz` to a running TorrPlay at
 `TORRPLAY_URL`, by default `http://127.0.0.1:8642`.
 
@@ -343,6 +347,300 @@ vercel curl "$preview_url/api/v1/torrents" -- --dump-header - --output /dev/null
 
 The first request should return `206 Partial Content` with a `Content-Range`
 header for bytes 0 through 15. The other two requests should return `404`.
+
+## Kotlin checks
+
+Use JDK 21 and Kotlin 2.2.10. From the repository root, the same checks as
+the **Kotlin quality and lifecycle tests** CI job run without an Android
+SDK, Rust build or APK.
+
+```sh
+bash android/check-kotlin.sh
+bash android/test-lifecycle.sh
+python3 -m unittest discover -s android
+```
+
+The first script verifies pinned ktlint 2.0.0 and Detekt 1.23.8 downloads
+under `target/kotlin-tools`. Run `bash android/check-kotlin.sh format` to
+apply ktlint fixes, then repeat the checks. Keep bulk formatting in a
+separate commit. Use `android/.editorconfig` for IDE formatting. Detekt
+extends its default rules with `android/detekt.yml` and analyzes the
+handwritten sources in `android/native` and `android/tests` without a
+Gradle classpath. The JVM script verifies the JSON library from Maven
+Central and compiles the platform-independent tests with `-Werror`.
+
+The packaging script adds the selected debug variant’s runtime dependencies
+and embedded JAR and AAR notices to the Rust and client notices. It verifies
+the packaged asset against that inventory. The Python tests exercise this
+check with synthetic archives, verify the launcher artwork, and check that
+repeated preparation removes obsolete Kotlin sources while keeping generated
+bindings. Cargo writes the original Tauri and Wry sources under
+`android/target/bindings/<target-triple>`. Preparation applies deprecation
+annotations only to copies in the generated Gradle project.
+
+Before packaging, the build script also runs the notice inventory task in
+an isolated Gradle project with local dependencies and warnings treated
+as errors. To repeat this check without assembling an APK, use the prepared
+Gradle 9.6.1 wrapper from the repository root.
+
+```sh
+python3 android/check_notice_inventory.py android/gen/android/gradlew
+```
+
+Android CI also runs Android Lint for each generated debug variant and
+treats Kotlin compiler warnings as errors. After Cargo generates the bindings,
+`android/kotlin_sources.py` exempts only Wry’s deprecated `databaseEnabled`
+assignment and `onBackPressed()` call. Review these exceptions when updating
+Wry. Handwritten Kotlin retains the full warning policy.
+
+Gradle runs on JDK 21. The app targets JVM 17 for both Java and Kotlin.
+The pinned [Tauri Android template](https://github.com/tauri-apps/tauri/pull/15828)
+still needs the external Kotlin plugin and legacy DSL for its library.
+When updating Tauri, check whether both compatibility flags can be removed
+together using the [built-in Kotlin migration guide](https://developer.android.com/build/migrate-to-built-in-kotlin).
+The build prints individual Gradle warnings, including those from dependencies.
+
+The ARM64-only workflow runs the same Gradle checks. To repeat Android Lint
+without assembling an APK,
+use the following commands in an already prepared project with current
+generated bindings.
+
+```sh
+(cd android && python3 prepare.py && python3 kotlin_sources.py \
+  target/bindings/aarch64-linux-android)
+(cd android/gen/android && ./gradlew --warning-mode all --no-daemon --no-configuration-cache \
+  :app:lintArm64Debug -x :app:rustBuildArm64Debug)
+```
+
+For the emulator use `x86_64-linux-android` and `X86_64Debug`. The Gradle
+reports are in
+`android/gen/android/app/build/reports`. A fresh checkout needs the SDK,
+Tauri project, notices and native bindings described below. Change the
+generator in `android/prepare.py` when adjusting Gradle configuration.
+
+## Android test APK
+
+On pull requests and pushes to `main`, **CI** builds and verifies ARM64
+and x86_64 debug APKs. The `android-test-arm64` and `android-test-x86_64`
+artifacts expire after 7 days.
+
+For an ARM64 build only, open **Actions → Android APK → Run workflow**
+on GitHub and select the branch. This workflow runs only on manual
+request. Its `TorrPlay-arm64-debug` artifact expires after 14 days.
+
+Sign in to GitHub in a browser and download the ZIP artifact from the
+run summary. Extract the APK before installing it. Each runner uses its
+own debug key.
+
+[ADR 20](adr/0020-android-delivery.md) describes the standalone Android
+app. The Android workspace has its own lockfile. Keep its librqbit and
+shared path dependencies synchronized with the root workspace. Run the
+adapter tests on a host with loopback networking available. Build the web
+client first (`cd client && pnpm build` in a subshell). Android embeds
+the LAN web client even in debug builds and host adapter tests. From the
+repository root, check the Android dependency graph separately using the
+same Tauri policy as the desktop app.
+
+```sh
+cargo fmt --manifest-path android/Cargo.toml --check
+cargo test --manifest-path android/Cargo.toml --locked --lib
+cargo-deny --manifest-path android/Cargo.toml --config desktop/deny.toml --locked check
+```
+
+For a debug APK use Linux x86-64, JDK 21, Python 3.11 or later,
+the repository Rust toolchain, Tauri CLI 2.12.4, cargo-about 0.9.2,
+and the Android SDK
+with `ANDROID_HOME` set. Use the SDK Manager to install Android platform
+37.0, Build Tools 36.0.0 and NDK 27.3.13750724. Both workflows run
+`bash android/check-sdk.sh --install` to install only missing packages.
+Local builds check the same requirements without installing anything.
+Start in the repository
+root after installing the client dependencies.
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+(cd client && pnpm build)
+python3 scripts/build-notices.py --android android/target/notices/THIRD-PARTY-NOTICES.txt
+bash android/build-test.sh arm64
+bash android/build-test.sh x86_64
+```
+
+The APK build script checks the launcher against the shared logo and
+copies the handwritten Android sources into the Tauri CLI project in
+`android/gen/android`. Keep changes in `android/native`, not the generated
+project. The script reads Cargo's effective target directory and checks
+each packaged native library’s ELF header against the requested ABI.
+It checks every loadable segment for 16 KB page alignment separately
+from the APK entry alignment checked by `zipalign`.
+Gradle 9.6.1 signs the test build using its debug key. The script requires
+exactly one APK for the requested variant and copies the verified file to
+`android/target/TorrPlay-<arch>-debug.apk` for CI to upload.
+The same ARM64 APK targets phones, tablets and Android TV. The x86_64
+APK is for emulators. Both require Android 11 or later and a current System WebView.
+
+Under **Settings → Playback and cache → Default player**, choose **Built-in player**
+(the default) or **External player**. The choice is saved on the device.
+External playback uses Android's default video app when available. If
+launch fails, try the built-in player once without changing the default.
+External playback requires **Keep foreground service on**. If it is off,
+TorrPlay asks before enabling it. A successful launch hands the player
+a temporary URL for that file. The URL expires after 24 hours, including
+time spent in deep sleep. Expiration also stops reads already in progress.
+TorrPlay does not track playback or save external progress. Returning to
+TorrPlay leaves the switch unchanged.
+Only the built-in player uses the private checkpoint journal.
+
+The test APK disables disk seeding for the whole registration because the
+engine sets upload policy when it opens a torrent. Android 13 and later
+prompt for notification permission on foreground service opt-in. Stop
+remains available in the app if denied.
+Android serves the bundled web client, API and backups on the approved
+LAN listener. Stremio is excluded. Optional DLNA requires an approved
+private IPv4 address. The system resource reports discovery status.
+
+Under **Playback and cache**, **Keep foreground service on** defaults
+to off. Enabling it saves a device preference and keeps the engine
+running with a notification, even if no torrents are downloading. It
+takes effect again when you open TorrPlay and authorize access. Rebooting
+alone never launches TorrPlay. Turning it off in the notification also
+clears the preference and revokes all external playback URLs.
+
+**Allow access from other devices** is a separate, off-by-default switch
+under **Network and DLNA**. It offers to start the foreground service
+if necessary. Confirm the proposed HTTP address and optional allowed host
+names only on a trusted network. Android 17 and later may ask for local
+network permission. A password is optional. HTTP does not encrypt traffic.
+Without a password, any local client can set one, download backups,
+replace the library or enable DLNA. DLNA bypasses sign-in and shares the
+device profile’s viewing history. Block the entire `/dlna` subtree at
+reverse proxies.
+With a password, any reachable client can attempt to sign in.
+Check inbound firewall rules, especially on IPv6. A device without a
+secure screen lock may have no way to recover a forgotten password.
+
+The listener uses one address on the approved default Wi-Fi or Ethernet
+interface. Choose an address when several are available. IPv4 is the
+default. If the kernel refuses interface binding, the listener stays
+closed. The active origin appears in Settings. A temporary system block
+can resume on the same approved network and foreground session. After a
+failed replacement, confirm the desired address again. Turning off access
+keeps the foreground service.
+Stopping the foreground service clears both preferences.
+
+Follow the [ADR 24 device checks](adr/0024-android-lan-server-mode.md#validation-before-release)
+before releasing TV or LAN support. Check both launcher entries, remote
+navigation, permission withdrawal, a competing interface with the same
+destination address, and the first remote stream after a long idle period.
+Linux loopback tests cannot establish device reachability or isolation.
+
+With LAN access off, to test [ADR 23](adr/0023-android-background-engine.md), enable the
+service with an empty library and lock the screen. Check that it stays
+idle without peer traffic. Enable **Download to disk when idle**, save
+and start an incomplete disk torrent. Verify progress with the screen
+locked and check that the notification remains after completion. Verify
+that **Streaming** stays at zero during disk downloads alone. Play a torrent
+and seek. The count should stay at one across overlapping requests and
+return to zero after the last idle playback reader expires.
+External playback suspends unrelated transfers until the last reader
+expires.
+
+Metered approval lasts for the current network connection, including
+when the service exits. Reconnecting or rebooting requires fresh approval.
+The service binds process DNS and new sockets to the approved network
+before starting Rust. The engine also binds its sockets to the selected
+interface and disables the incoming TCP peer listener on Android. If the
+device cannot enforce the binding, startup can fail. Verify interface
+isolation on device before release. A network replacement drains and
+reopens the backend with registrations suspended until the service
+reconciles eligible work. Network loss, unapproved metered access, and
+Android's foreground service timeout end the session. Follow the ADR's
+device test matrix, including denial of notification permission and
+Android 17 local network restrictions.
+
+For local backup and restore, turn off foreground mode and stop playback
+before using the system document picker. Test remote backup and restore
+separately with foreground mode and external access on. Use the browser
+or API on another device. Both paths share the same capacity limits.
+
+Use the [ADR 20 table](adr/0020-android-delivery.md#manual-backup-and-restore)
+for the shared Android backup limits. Rust selects a tier at admission
+using storage and available memory above Android's low-memory threshold.
+Offline inspection charges eight times the encoded metadata size plus
+file, path and validation costs. Recheck memory after staging. A drop
+below the selected tier stops the operation. A rise cannot promote it.
+
+To measure peak RSS on a Linux host, run each synthetic case in a fresh
+process with the isolated engine. Match Android's suspended startup and
+128 MiB registration inspection budget. The shared offline archive budget
+still depends on the selected tier. The attachment case uses seven 256 KiB
+padded torrent files with 800 KiB posters per scale unit. The record case
+fills the torrent count. The file case uses five torrents of 1,000 files
+each per unit. These three cases export the current library and restore
+it. The mixed case exports the attachment library and restores a different
+archive prepared in a child process. The restore-only case uses that
+same replacement workload without exporting in the measured process.
+Per unit the incoming library has five 1,000-file torrents with 1 MiB
+posters, 350 file progress records, 60 title progress records and 50
+dismissals. In the tier-drop case, the attachment library fits the next
+lower tier. Start with exactly the storage reserve for the upper tier.
+Saving the ZIP triggers a second verification for the lower tier.
+Simulate the saved ZIP occupying storage for the restore. The test waits
+for engine recovery and verifies installed counts.
+
+Allow space in `/dev/shm` for temporary databases and ZIPs. Record the
+base commit, a fingerprint including untracked crate sources, toolchain
+and test binary. Run this Bash recipe from the repository root.
+
+```bash
+set -eo pipefail
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
+out=target/backup-memory-expanded
+mkdir -p "$out"
+git ls-files -co --exclude-standard -z -- Cargo.toml Cargo.lock rust-toolchain.toml crates | \
+  LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum > "$out/source.sha256"
+cargo test --locked -p torrplay-engine -p torrplay-store -p torrplay-server \
+  --lib --no-run --message-format=json > "$out/build.jsonl"
+binary=$(jq -r 'select(.target.name == "torrplay_server" and .executable != null) | .executable' "$out/build.jsonl")
+sha256sum "$binary" > "$out/executable.sha256"
+{ git rev-parse HEAD; rustc -Vv; uname -sm; echo 'CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 TMPDIR=/dev/shm'; } > "$out/environment.txt"
+for workload in attachments records files mixed restore-only tier-drop; do
+  for scale in 1 2 4 8; do
+    if [[ $workload == tier-drop && $scale == 1 ]]; then continue; fi
+    for trial in 1 2 3; do
+      TMPDIR=/dev/shm BACKUP_SCALE=$scale BACKUP_WORKLOAD=$workload \
+        "$binary" --ignored --exact backup::benchmark::peak_memory --nocapture \
+        > "$out/$workload-$scale-$trial.log" 2>&1
+    done
+  done
+done
+```
+
+Each `MEMORY` line gives scale, workload, initial torrent count, initial
+live database and incoming ZIP bytes, then four values in KiB. These are
+resident memory before the operation and process high-water marks before
+export, before restore and after recovery. `RESTORED` gives installed
+torrent count, live bytes and related rows. High-water marks include
+setup in the measured process. Free storage and Android memory readings
+are simulated. Linux measurements exclude the Android UI, document
+provider, active playback and system memory pressure.
+
+Verify peak process memory during export and replacement on the
+lowest-memory supported device before release. Test cancellation, low
+storage and provider failures. A committed or uncertain picker restore
+restarts the backend. After a remote restore, the approved listener
+remains available for readiness checks during engine recovery. If the
+reply is lost, check the library before retrying. Readiness alone cannot
+confirm the outcome.
+
+Use a disposable device profile for development. The package ID
+`org.torrplay.android.test` separates test data from a future release.
+Uninstalling removes the database and downloaded files. A different
+debug key cannot update an existing installation. Use an isolated local
+seeder for playback tests. Exercise metered network changes, password
+recovery, rotation, process death, seek and Stop with notifications denied.
+Check the [release criteria](adr/0020-android-delivery.md#validation-before-release)
+before distributing a build. The build script does not publish or use
+release credentials.
 
 ## Desktop application
 
@@ -2177,8 +2475,10 @@ Run librqbit's own checks in the fork checkout:
 
 ```sh
 cargo fmt --all -- --check
+cargo check --locked -p rqbit --bin rqbit --no-default-features --features rust-tls
 cargo clippy -p librqbit --no-default-features --features rust-tls --all-targets -- -D warnings
 cargo test -p librqbit --lib --no-default-features --features rust-tls
+cargo test --locked -p librqbit --lib --no-default-features --features rust-tls,postgres gated_postgres
 ```
 
 While iterating, point this workspace at the checkout with a
@@ -2187,22 +2487,24 @@ path overrides for `librqbit`, `librqbit-core`, and `librqbit-bencode`, using
 the package names from the fork. Keep these overrides local. When publishing
 the patch, push the branch and set each librqbit `rev` in the root
 `Cargo.toml` to the new full commit hash, including the `bencode` alias.
-Refresh both lockfiles. The desktop application uses `torrplay-engine` as a
-path dependency and resolves the fork through its own workspace and lockfile.
+Refresh all three lockfiles. Desktop and Android use `torrplay-engine` as a
+path dependency and resolve the fork in separate workspaces.
 
 ```sh
 cargo update --workspace
 cargo update --workspace --manifest-path desktop/Cargo.toml
+cargo update --workspace --manifest-path android/Cargo.toml
 ```
 
-Before committing, resolve both workspace graphs with `--locked` and inspect
-both lockfile diffs. For a pin-only update, the diffs should consist of
+Before committing, resolve all three workspace graphs with `--locked` and
+inspect the lockfile diffs. For a pin-only update, the diffs should consist of
 librqbit source hashes.
 
 ```sh
 cargo metadata --locked --format-version 1 > /dev/null
 cargo metadata --locked --format-version 1 --manifest-path desktop/Cargo.toml --all-features > /dev/null
-git diff -- Cargo.lock desktop/Cargo.lock
+cargo metadata --locked --format-version 1 --manifest-path android/Cargo.toml > /dev/null
+git diff -- Cargo.lock desktop/Cargo.lock android/Cargo.lock
 ```
 
 Rebasing onto a newer upstream revision rewrites the branch: keep each
@@ -2453,8 +2755,10 @@ have no effect. [Docker host networking](https://docs.docker.com/engine/network/
 On the Docker host, replace the example IP with the private IPv4 address of
 the interface the second device can reach. Use a fresh named volume and
 allow SSDP multicast on UDP 1900 and HTTP on TCP 8642 within the test LAN.
-Keep DLNA routes off public proxies. Enabling DLNA grants local clients
-read-only library access even when TorrPlay has a password.
+Keep DLNA routes off public proxies. Even when TorrPlay has a password,
+local DLNA clients can browse and play media without signing in. They can
+see the device profile’s recently viewed files and resume positions.
+Playback can update that history and those positions.
 
 ```bash
 lan_ipv4=192.168.1.10

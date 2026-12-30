@@ -8,6 +8,7 @@ import { expect, it, vi } from "vitest";
 import { ApiError } from "../lib/api/http";
 import type { AccessToken, Backend, Password } from "../lib/backend";
 import { backendContext } from "../lib/context";
+import { i18n } from "../lib/i18n/index.svelte";
 import { chooseOption, fakeBackend, system } from "../testing";
 import StremioPage from "./StremioPage.svelte";
 
@@ -59,7 +60,7 @@ it("shows the link at once without a password, and asks for no tokens", async ()
   );
 
   expect((await field()).value).toBe(`${LAN}/stremio/manifest.json`);
-  expect(screen.getByText(/You opened TorrPlay at localhost/)).toBeTruthy();
+  expect(screen.getByText(/You opened TorrPlay at a local address/)).toBeTruthy();
   expect(screen.getByText(/No password is set/)).toBeTruthy();
   expect(screen.getByRole("link", { name: "Open in Stremio" }).getAttribute("href")).toBe(
     "stremio://192.168.1.10:8642/stremio/manifest.json",
@@ -91,7 +92,7 @@ it("says when the link works on this computer only", async () => {
 
   expect((await field()).value).toBe(`${window.location.origin}/stremio/manifest.json`);
   expect(screen.getByText(/works on this computer only/)).toBeTruthy();
-  expect(screen.getByText(/--listen 127.0.0.1/)).toBeTruthy();
+  expect(screen.getByText(/Check that TorrPlay accepts connections/)).toBeTruthy();
   expect(screen.getByText(/open Add-ons and paste this link/)).toBeTruthy();
 });
 
@@ -140,7 +141,7 @@ it("explains the address of a link created at localhost", async () => {
   await createLink();
 
   await field();
-  expect(screen.getByText(/You opened TorrPlay at localhost/)).toBeTruthy();
+  expect(screen.getByText(/You opened TorrPlay at a local address/)).toBeTruthy();
 });
 
 it("keeps showing a new link when the page cannot be read after it", async () => {
@@ -240,4 +241,19 @@ it("offers to try again when the page cannot be read", async () => {
   await fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
 
   expect((await field()).value).toContain(LAN);
+});
+
+it("retranslates the load error without retrying the request", async () => {
+  const getPassword = vi.fn(async () => {
+    throw new ApiError(503, undefined);
+  });
+  show(fakeBackend({ getPassword }));
+  await screen.findByText("The request failed with status 503.");
+  try {
+    i18n.locale = "ru";
+    await screen.findByText("Запрос не выполнен, код ответа 503.");
+    expect(getPassword).toHaveBeenCalledOnce();
+  } finally {
+    i18n.locale = "en-US";
+  }
 });

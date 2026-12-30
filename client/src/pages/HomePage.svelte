@@ -7,12 +7,19 @@ SPDX-License-Identifier: MIT
   import { untrack } from "svelte";
 
   import RetryAlert from "../components/RetryAlert.svelte";
+  import { android, defaultAndroidPlayer } from "../lib/android";
   import { ApiError } from "../lib/api/http";
-  import type { Torrent, TorrentPage, UpNextEntry } from "../lib/backend";
+  import {
+    cursorOf,
+    type Torrent,
+    type TorrentPage,
+    type UpNextEntry,
+    type UpNextPage,
+  } from "../lib/backend";
   import { useBackend } from "../lib/context";
   import { pollFailure } from "../lib/engine.svelte";
   import { imageGrant, refreshGrant } from "../lib/grant.svelte";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { deferredFailure, t } from "../lib/i18n/index.svelte";
   import { posterUrl } from "../lib/playback";
   import {
     playerChoice,
@@ -34,34 +41,100 @@ SPDX-License-Identifier: MIT
   let entries = $state.raw<UpNextEntry[]>();
   let recent = $state.raw<Torrent[]>();
   let temporary = $state.raw<TorrentPage>();
-  let error = $state<string>();
-  let upNextTag: string | undefined;
+  let error = $state<() => string>();
+  interface CachedPage {
+    cursor: string | undefined;
+    pageSize: number;
+    data: UpNextPage;
+    etag: string | undefined;
+  }
+  let upNextPages: CachedPage[] = [];
   let recentTag: string | undefined;
   let temporaryTag: string | undefined;
   /** Counts profile changes, so a response for an earlier one is ignored. */
   let generation = 0;
 
+  /** Android can shorten a page to fit the bridge. Each ETag covers only
+   * its own page, so even a 304 can lead to a changed next page. */
+  async function readUpNext(profileId: string, mine: number) {
+    const previous = upNextPages;
+    const pages: CachedPage[] = [];
+    const items: UpNextEntry[] = [];
+    let cursor: string | undefined;
+    let changed = false;
+    do {
+      const pageSize = UP_NEXT_SIZE - items.length;
+      const cached = previous.find((p) => p.cursor === cursor && p.pageSize === pageSize);
+      const result = await backend.listUpNext(profileId, {
+        pageSize,
+        ...(cursor ? { cursor } : {}),
+        ...(cached?.etag ? { etag: cached.etag } : {}),
+      });
+      if (mine !== generation || previous !== upNextPages) return;
+      const page = result.unchanged
+        ? cached
+        : { cursor, pageSize, data: result.data, etag: result.etag };
+      if (!page) return;
+      changed ||= !result.unchanged;
+      pages.push(page);
+      // Progress can move an entry across the cursor between requests.
+      for (const item of page.data.items) {
+        if (!items.some((entry) => entry.id === item.id)) items.push(item);
+      }
+      cursor = cursorOf(page.data.links.next);
+    } while (
+      cursor &&
+      items.length < UP_NEXT_SIZE &&
+      pages.length < UP_NEXT_SIZE &&
+      !pages.some((p) => p.cursor === cursor)
+    );
+    if (changed) return { previous, pages, entries: items };
+  }
+
+  // The listing ETag includes the global listing version. A 304 on the
+  // first request covers the entire row, unlike the per-page Up Next tags.
+  async function readRecent(mine: number) {
+    const first = await backend.listTorrents(
+      {},
+      { pageSize: RECENT_SIZE, ...(recentTag ? { etag: recentTag } : {}) },
+    );
+    if (first.unchanged || mine !== generation) return;
+    const items = [...first.data.items];
+    let etag = first.etag;
+    const seen: string[] = [];
+    let cursor = cursorOf(first.data.links.next);
+    while (
+      cursor &&
+      items.length < RECENT_SIZE &&
+      seen.length < RECENT_SIZE - 1 &&
+      !seen.includes(cursor)
+    ) {
+      seen.push(cursor);
+      const page = await backend.listTorrents({}, { cursor, pageSize: RECENT_SIZE - items.length });
+      if (mine !== generation || page.unchanged) return;
+      // A row assembled across listing versions needs a fresh read even
+      // if the first version becomes current again before the next poll.
+      if (page.data.facets.listing_version !== first.data.facets.listing_version) etag = undefined;
+      for (const item of page.data.items) {
+        if (!items.some((held) => held.id === item.id)) items.push(item);
+      }
+      cursor = cursorOf(page.data.links.next);
+    }
+    return { items, etag };
+  }
+
   /** Reads up next for `profileId` and the newest torrents, each only
    * when it changed since the last read. */
   async function refresh(profileId: string, mine: number): Promise<void> {
     try {
-      const [next, newest] = await Promise.all([
-        backend.listUpNext(profileId, {
-          pageSize: UP_NEXT_SIZE,
-          ...(upNextTag ? { etag: upNextTag } : {}),
-        }),
-        backend.listTorrents(
-          {},
-          { pageSize: RECENT_SIZE, ...(recentTag ? { etag: recentTag } : {}) },
-        ),
-      ]);
+      const [next, newest] = await Promise.all([readUpNext(profileId, mine), readRecent(mine)]);
       if (mine !== generation) return;
-      if (!next.unchanged) {
-        entries = next.data.items;
-        upNextTag = next.etag;
+      if (next && next.previous === upNextPages) {
+        entries = next.entries;
+        upNextPages = next.pages;
       }
-      if (!newest.unchanged) {
-        recent = newest.data.items;
+      if (newest) {
+        recent = newest.items;
         recentTag = newest.etag;
       }
       error = undefined;
@@ -79,14 +152,18 @@ SPDX-License-Identifier: MIT
   async function dismiss(entry: UpNextEntry): Promise<void> {
     const profileId = profiles.current?.id;
     if (!profileId) return;
+    const mine = generation;
+    const current = () => mine === generation && profiles.current?.id === profileId;
     entries = entries?.filter((held) => held.id !== entry.id);
     try {
       await backend.dismissUpNext(profileId, entry.id);
     } catch (failure) {
-      error = failureMessage(failure);
+      if (!current()) return;
+      error = deferredFailure(failure);
     }
-    upNextTag = undefined;
-    await refresh(profileId, generation);
+    if (!current()) return;
+    upNextPages = [];
+    await refresh(profileId, mine);
   }
 
   async function refreshTemporary(): Promise<void> {
@@ -111,7 +188,8 @@ SPDX-License-Identifier: MIT
     const profileId = watching;
     const mine = ++generation;
     entries = undefined;
-    upNextTag = undefined;
+    error = undefined;
+    upNextPages = [];
     if (!profileId) return;
     return poll(() => refresh(profileId, mine), POLL_MS);
   });
@@ -129,14 +207,16 @@ SPDX-License-Identifier: MIT
     {entries}
     {recent}
     {temporary}
-    {error}
-    canResume={playerChoice.options?.player !== "installed"}
+    error={error?.()}
+    canResume={android
+      ? defaultAndroidPlayer() === "built_in"
+      : playerChoice.options?.player !== "installed"}
     selectedPlayer={selectedPlaybackPlayer}
     onselectplayer={selectPlaybackPlayer}
     poster={(torrent) => posterUrl(torrent, imageGrant.current)}
     ondismiss={dismiss}
     onretry={() => {
-      upNextTag = undefined;
+      upNextPages = [];
       recentTag = undefined;
       const profileId = profiles.current?.id;
       if (profileId) void refresh(profileId, generation);

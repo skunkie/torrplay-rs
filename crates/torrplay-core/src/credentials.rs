@@ -499,6 +499,22 @@ impl Credentials {
             .collect()
     }
 
+    /// Check a previously authorized access token without updating last use.
+    pub fn has_access_token(&self, secret: &str, now: SystemTime) -> bool {
+        self.access_token_scope(secret, now).is_some()
+    }
+
+    /// Check the current scope without changing the last-use timestamp.
+    pub fn access_token_scope(&self, secret: &str, now: SystemTime) -> Option<Scope> {
+        let state = self.state();
+        state
+            .by_digest
+            .get(&SecretDigest::of(secret))
+            .and_then(|id| state.tokens.get(id))
+            .filter(|token| !token.is_expired(now))
+            .map(|token| token.scope)
+    }
+
     /// The access token `id`, unless it has expired at `now`.
     pub fn token(&self, id: &str, now: SystemTime) -> Option<AccessToken> {
         self.state()
@@ -853,6 +869,8 @@ mod tests {
             SigningKey::new().unwrap(),
             [api.clone(), playback.clone()],
         );
+        assert!(credentials.has_access_token(&api_secret, at(10)));
+        assert!(!credentials.has_access_token(&playback_secret, at(100)));
         let checked = credentials.check(&api_secret, at(10)).unwrap();
         assert_eq!(
             checked.grant,
@@ -894,6 +912,7 @@ mod tests {
         assert_eq!(credentials.check("tpa_unknown", at(10)), None);
         assert_eq!(credentials.check("Basic abc", at(10)), None);
         assert!(credentials.remove_token(api.id.as_str()));
+        assert!(!credentials.has_access_token(&api_secret, at(10)));
         assert_eq!(credentials.check(&api_secret, at(10)), None, "revoked");
     }
 

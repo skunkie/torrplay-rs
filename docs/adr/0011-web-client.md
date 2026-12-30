@@ -246,8 +246,9 @@ the tokens.
   a title page: a hero with the actions, and the torrent's files as rows. A
   magnet URI starts as a temporary torrent at once, since its files come only
   from peers, and its rows appear when they arrive; Play meanwhile waits for them
-  and opens the first video, and Add to library keeps that torrent. Going back
-  or leaving without either deletes it, unless it was there already. If the
+  and opens the first video, and Add to library keeps that torrent. When the
+  user leaves Add, server retention cleans up unused temporary torrents.
+  Another client may have saved the same torrent in the meantime. If the
   preview finds the torrent in the library, the hero opens its title.
   For duplicate torrent file uploads, the demo reuses the existing torrent
   when you choose Play or Add to library. Add to library chooses the
@@ -304,8 +305,8 @@ the tokens.
   its own error. Copying on the server instead would give it a demuxer and a
   muxer for each viewer, and the Go version opened an external player.
 - **External players.** Under Tauri on Android, a file can open in another
-  player; a viewing then estimates the position, and the client saves it as
-  progress when the player returns.
+  player. [ADR 20](0020-android-delivery.md#external-playback) defines
+  the handoff without progress tracking.
 - **Deleting.** Deleting a title confirms in a dialog that names what goes,
   including disk data when the torrent keeps it.
 - **Download panel.** Beside a title's episodes, above them on a phone, a panel

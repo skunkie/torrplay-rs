@@ -35,8 +35,8 @@ the checks below.
 Offer opt-in profiling builds across TorrPlay's native backend targets.
 Validate Linux x86_64 and ARM64, Windows MSVC x64 and ARM64, and Intel and
 Apple Silicon macOS, including the architectures in the universal build.
-TorrPlay does not ship an Android app. Exercise the standalone Rust
-backend experimentally on Android for future platform support. Install
+Exercise the standalone Rust backend experimentally on Android. The
+[Android test APK](0020-android-delivery.md) excludes the profiler. Install
 the collector in each executable that owns the torrent engine, including
 the standalone service and the embedded desktop server. Compile it only with
 the explicit `heap-profiling` feature. Ordinary debug and release binaries omit it.
@@ -238,7 +238,7 @@ does not satisfy a native check.
 | Linux x86_64 and ARM64 | Both architectures | Both architectures |
 | Windows MSVC x64 and ARM64 | Both through SCM | Both architectures |
 | macOS Intel and Apple Silicon | No service edition | Both slices of the universal binary |
-| Android | Experimental x64 emulator and ARM64 build | No application |
+| Android | Experimental x64 emulator and ARM64 build | Profiler excluded from test APK |
 
 The [validation workflow](../../.github/workflows/profiler-validation.yml)
 keeps this matrix separate from release packaging. Require a successful
@@ -256,8 +256,8 @@ artifacts. Open the exported profile with the standard `pprof` tool and
 verify that it shows the expected change in live bytes on the same Rust
 stack across the two captures.
 
-Run Android backend checks as an experiment. Native Android app acceptance
-belongs to future Android release work.
+Run Android backend checks as an experiment. These checks cover only the
+standalone binary and do not validate the Android app.
 
 Exercise sustained torrent and allocation churn with many distinct stacks
 and live allocations. Drive the collector beyond each configured limit.

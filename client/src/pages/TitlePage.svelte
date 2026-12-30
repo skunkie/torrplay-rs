@@ -6,6 +6,7 @@ SPDX-License-Identifier: MIT
 <script lang="ts">
   import { untrack } from "svelte";
 
+  import { android, defaultAndroidPlayer } from "../lib/android";
   import { ApiError } from "../lib/api/http";
   import {
     type Backend,
@@ -20,7 +21,7 @@ SPDX-License-Identifier: MIT
   import { engine, pollFailure } from "../lib/engine.svelte";
   import { playables } from "../lib/episodes";
   import { imageGrant, refreshGrant } from "../lib/grant.svelte";
-  import { failureMessage, t } from "../lib/i18n/index.svelte";
+  import { deferredFailure, t } from "../lib/i18n/index.svelte";
   import { returnAfterDelete } from "../lib/navigation.svelte";
   import { namePage } from "../lib/page-title.svelte";
   import { posterUrl } from "../lib/playback";
@@ -50,10 +51,10 @@ SPDX-License-Identifier: MIT
   let files = $state.raw<TorrentFile[]>();
   let progress = $state.raw<Progress[]>([]);
   let missing = $state(false);
-  let error = $state<string>();
+  let error = $state<() => string>();
   /** Why the last change failed. Polling clears `error`, but this stays until
    * the next change, so it can be read. */
-  let actionError = $state<string>();
+  let actionError = $state<() => string>();
   let statistics = $state.raw<TorrentStatistics>();
   let busy = $state(false);
   let piecesOpen = $state(false);
@@ -80,7 +81,7 @@ SPDX-License-Identifier: MIT
       etag = undefined;
       await refresh(torrentId, profiles.current?.id, generation);
     } catch (failure) {
-      actionError = failureMessage(failure);
+      actionError = deferredFailure(failure);
     } finally {
       busy = false;
     }
@@ -164,12 +165,14 @@ SPDX-License-Identifier: MIT
     ? playables(files, progress)
     : undefined}
   {missing}
-  {error}
-  canResume={playerChoice.options?.player !== "installed"}
+  error={error?.()}
+  canResume={android
+    ? defaultAndroidPlayer() === "built_in"
+    : playerChoice.options?.player !== "installed"}
   selectedPlayer={selectedPlaybackPlayer}
   onselectplayer={selectPlaybackPlayer}
   poster={torrent && posterUrl(torrent, imageGrant.current)}
-  {actionError}
+  actionError={actionError?.()}
   {statistics}
   busy={busy || engine.status !== "ready"}
   {desiredPaused}
@@ -203,7 +206,7 @@ SPDX-License-Identifier: MIT
       returnAfterDelete(temporary);
     } catch (failure) {
       if (failure instanceof ApiError && failure.type === "not-found") returnAfterDelete(temporary);
-      else actionError = failureMessage(failure);
+      else actionError = deferredFailure(failure);
     } finally {
       busy = false;
     }

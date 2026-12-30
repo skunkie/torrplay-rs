@@ -6,7 +6,7 @@ version = 1
 
 # Cargo generates the lockfile, and its format has no place for a header.
 [[annotations]]
-path = ["Cargo.lock", "bench/profiler/Cargo.lock", "desktop/Cargo.lock", "player/Cargo.lock"]
+path = ["android/Cargo.lock", "android/tauri.conf.json", "Cargo.lock", "bench/profiler/Cargo.lock", "desktop/Cargo.lock", "player/Cargo.lock"]
 SPDX-FileCopyrightText = "2026 TorrPlay"
 SPDX-License-Identifier = "MIT"
 
@@ -143,5 +143,10 @@ SPDX-License-Identifier = "MIT"
 # Finder backgrounds drawn by scripts/render-logo.py.
 [[annotations]]
 path = "packaging/macos/dmg-background*.png"
+SPDX-FileCopyrightText = "2026 TorrPlay"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "android/native/res/drawable-*/torrplay_banner.png"
 SPDX-FileCopyrightText = "2026 TorrPlay"
 SPDX-License-Identifier = "MIT"

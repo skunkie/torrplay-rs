@@ -22,8 +22,8 @@ use torrplay_core::library::{self as core_library, Kind, Library, TextError};
 use torrplay_core::lifecycle::{DesiredState, EntityTag, ObservedState, Retention, StorageMode};
 use torrplay_core::metadata::{Metadata, ReportedMetadata};
 use torrplay_core::pagination::{
-    CURSOR_PARAMETER, Matched, PAGE_SIZE_PARAMETER, PageRequest, SearchSortKey, TorrentFilter,
-    TorrentSortKey, paginate,
+    CURSOR_PARAMETER, Matched, PAGE_SIZE_PARAMETER, PageRequest, SearchSortKey, SortKey,
+    TorrentFilter, TorrentSortKey, paginate,
 };
 use torrplay_core::registry::{
     ConfigurationError, ConfigurationUpdate, NewTorrent, Prepared, TorrentRecord,
@@ -73,6 +73,13 @@ const FILTER_PARAMETERS: [&str; 7] = [
 /// The longest magnet URI accepted, in characters.
 const MAGNET_URI_MAX_CHARS: usize = 8192;
 
+pub(crate) fn check_magnet_length(uri: &str) -> Result<(), &'static str> {
+    if uri.chars().nth(MAGNET_URI_MAX_CHARS).is_some() {
+        return Err("Must be at most 8192 characters.");
+    }
+    Ok(())
+}
+
 /// The media type of merge patches (RFC 7396).
 pub(crate) const MERGE_PATCH: &str = "application/merge-patch+json";
 
@@ -85,6 +92,7 @@ pub(crate) fn not_found() -> Problem {
 
 pub(crate) async fn list<E: Engine>(
     State(app): State<Arc<App<E>>>,
+    mobile: Option<axum::Extension<crate::MobileFileLists>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
@@ -148,6 +156,32 @@ pub(crate) async fn list<E: Engine>(
         return Ok(response);
     }
 
+    let mut parameters: Vec<(&str, &str)> = FILTER_PARAMETERS
+        .iter()
+        .chain(&[SEARCH_PARAMETER, FUZZY_PARAMETER])
+        .flat_map(|&name| query.all(name).map(move |value| (name, value)))
+        .collect();
+    parameters.sort_by_key(|&(name, _)| {
+        FILTER_PARAMETERS
+            .iter()
+            .chain(&[SEARCH_PARAMETER, FUZZY_PARAMETER])
+            .position(|&known| known == name)
+    });
+    let path = torrents_path();
+    let self_link = paging.link(&path, &parameters, paging.cursor);
+    let budget = if mobile.is_some() {
+        // Both links repeat the percent-encoded filters. Reserve the cursor
+        // (at most 1024 ASCII bytes), envelope and total count separately.
+        let overhead = self_link.len() * 2 + 2048;
+        let mut budget =
+            representation::JsonBudget::new((8_usize * 1024 * 1024).saturating_sub(overhead));
+        if !budget.item(&facets, true) {
+            return Err(Problem::internal());
+        }
+        Some(budget)
+    } else {
+        None
+    };
     let listed = base
         .iter()
         .zip(&represented)
@@ -158,15 +192,13 @@ pub(crate) async fn list<E: Engine>(
             let request =
                 PageRequest::<TorrentSortKey>::new(paging.page_size, paging.cursor, fingerprint)
                     .map_err(|error| Problem::malformed(vec![page_error(error)]))?;
-            let listed: Vec<_> = listed.collect();
-            let total = listed.len();
-            let page = paginate(
-                listed,
-                |(view, _)| TorrentSortKey::of(&view.record),
+            torrent_page(
+                listed
+                    .map(|(view, torrent)| (TorrentSortKey::of(&view.record), torrent))
+                    .collect(),
                 &request,
-            );
-            let items = page.items.into_iter().map(|(_, torrent)| torrent).collect();
-            (total, items, page.next_cursor)
+                budget,
+            )?
         }
         Some((_, search)) => {
             let request =
@@ -181,24 +213,9 @@ pub(crate) async fn list<E: Engine>(
                         .map(|rank| (SearchSortKey::of(rank, &view.record), torrent))
                 })
                 .collect();
-            let total = ranked.len();
-            let page = paginate(ranked, |(key, _)| key.clone(), &request);
-            let items = page.items.into_iter().map(|(_, torrent)| torrent).collect();
-            (total, items, page.next_cursor)
+            torrent_page(ranked, &request, budget)?
         }
     };
-    let mut parameters: Vec<(&str, &str)> = FILTER_PARAMETERS
-        .iter()
-        .chain(&[SEARCH_PARAMETER, FUZZY_PARAMETER])
-        .flat_map(|&name| query.all(name).map(move |value| (name, value)))
-        .collect();
-    parameters.sort_by_key(|&(name, _)| {
-        FILTER_PARAMETERS
-            .iter()
-            .chain(&[SEARCH_PARAMETER, FUZZY_PARAMETER])
-            .position(|&known| known == name)
-    });
-    let path = torrents_path();
     let body = api::TorrentPage {
         items: items.into_iter().cloned().collect(),
         total_count: representation::count(total as u64),
@@ -207,7 +224,7 @@ pub(crate) async fn list<E: Engine>(
             next: next_cursor
                 .as_deref()
                 .map(|cursor| paging.link(&path, &parameters, Some(cursor))),
-            self_field: paging.link(&path, &parameters, paging.cursor),
+            self_field: self_link,
         },
     };
     let mut response = with_etag(json(StatusCode::OK, &body)?, &etag)?;
@@ -215,6 +232,25 @@ pub(crate) async fn list<E: Engine>(
         .headers_mut()
         .insert(header::CACHE_CONTROL, NO_CACHE);
     Ok(response)
+}
+
+// Both search and creation order must resume at the last item actually
+// delivered, even if count-based pagination would have ended the listing.
+fn torrent_page<'a, K: SortKey + Clone>(
+    matches: Vec<(K, &'a api::Torrent)>,
+    request: &PageRequest<K>,
+    budget: Option<representation::JsonBudget>,
+) -> Result<(usize, Vec<&'a api::Torrent>, Option<String>), Problem> {
+    let total = matches.len();
+    let mut page = paginate(matches, |(key, _)| key.clone(), request);
+    if let Some(mut budget) = budget {
+        budget.limit_page(&mut page, request)?;
+    }
+    Ok((
+        total,
+        page.items.into_iter().map(|(_, torrent)| torrent).collect(),
+        page.next_cursor,
+    ))
 }
 
 /// Reads the search parameters: the search's text and the parsed query, or
@@ -241,6 +277,62 @@ fn search_query(query: &Query, errors: &mut Vec<InvalidValue>) -> Option<(String
     }
     let parsed = SearchQuery::new(text, typos);
     (!parsed.is_blank()).then(|| (text.to_owned(), parsed))
+}
+
+// Every listing repeats both global menus, even on a one-item search page.
+// Reserve the rest of the bridge envelope for links and a JSON-escaped name.
+pub(crate) fn mobile_labels_fit<'a>(libraries: impl Iterator<Item = &'a Library>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut remaining = 1024_usize * 1024;
+    for library in libraries {
+        for (kind, labels) in [&library.categories, &library.genres]
+            .into_iter()
+            .enumerate()
+        {
+            for label in labels {
+                if !seen.insert((kind, label.as_str())) {
+                    continue;
+                }
+                let Some(bytes) = remaining.checked_sub(64) else {
+                    return false;
+                };
+                let mut budget = representation::JsonBudget::new(bytes);
+                if !budget.item(label, true) {
+                    return false;
+                }
+                remaining = budget.remaining();
+            }
+        }
+    }
+    true
+}
+
+// Serialize only additions to the mobile menus, from validation through
+// registry publication. No general write lock is held across engine work.
+// Removals can only free space. Claimed victims cannot change under us.
+async fn reserve_mobile_labels<'a, E: Engine>(
+    app: &'a App<E>,
+    next: &Library,
+    replaced: impl Fn(&TorrentId) -> bool,
+) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>, Problem> {
+    if app.mobile_services().is_none() || (next.categories.is_empty() && next.genres.is_empty()) {
+        return Ok(None);
+    }
+    let guard = tokio::time::timeout(LIFECYCLE_WAIT_MAX, app.mobile_label_growth.lock())
+        .await
+        .map_err(|_| lifecycle_busy())?;
+    let records = app.registry()?.list();
+    let others = records
+        .iter()
+        .filter(|r| !replaced(&r.id))
+        .map(|r| r.configuration.library());
+    if mobile_labels_fit(others.chain(std::iter::once(next))) {
+        return Ok(Some(guard));
+    }
+    Err(Problem::new(
+        ProblemType::LibraryLabelLimitExceeded,
+        "The library's categories and genres exceed the Android listing limit of 1 MiB.",
+    ))
 }
 
 /// Counts the categories and genres of the facets' torrents, given in
@@ -370,7 +462,7 @@ pub(crate) async fn create<E: Engine>(
     let generation = app.restore_generation();
     negotiate(&headers, JSON)?;
     let media_type = MediaType::of_request(&headers);
-    let creation = match media_type.as_ref().map(|media| media.essence.as_str()) {
+    let (creation, upload) = match media_type.as_ref().map(|media| media.essence.as_str()) {
         Some(JSON) => {
             let bytes = read_limited(
                 &headers,
@@ -380,12 +472,12 @@ pub(crate) async fn create<E: Engine>(
                 app.body_timeout(),
             )
             .await?;
-            creation_from_json(&bytes)?
+            (creation_from_json(&bytes)?, None)
         }
         Some(FORM_DATA) => {
             let boundary = form_boundary(media_type.as_ref())?;
-            let bytes = read_form(&app, &headers, body).await?;
-            creation_from_form(&bytes, &boundary)?
+            let (bytes, upload) = read_form(&app, &headers, body).await?;
+            (creation_from_form(&bytes, &boundary)?, upload)
         }
         _ => {
             return Err(Problem::new(
@@ -416,8 +508,8 @@ pub(crate) async fn create<E: Engine>(
         tokio::time::timeout(LIFECYCLE_WAIT_MAX, app.add_lanes.lane(&hash).lock_owned())
             .await
             .map_err(|_| lifecycle_busy())?;
-    tokio::spawn(async move {
-        let (_gate, _hash) = (gate, hash_lane);
+    crate::request_task::spawn(async move {
+        let (_gate, _hash, _upload) = (gate, hash_lane, upload);
         register_torrent(&app, creation, hash, metadata, piece_length).await
     })
     .await
@@ -458,10 +550,16 @@ async fn register_torrent<E: Engine>(
         let capacity = tokio::time::timeout(LIFECYCLE_WAIT_MAX, app.temporary_adds.lock())
             .await
             .map_err(|_| lifecycle_busy())?;
-        make_room_for_temporary(app).await?;
         Some(capacity)
     } else {
         None
+    };
+    let labels = if duplicate {
+        None
+    } else if new_temporary {
+        make_room_for_temporary(app, &library).await?
+    } else {
+        reserve_mobile_labels(app, &library, |_| false).await?
     };
     let new = NewTorrent {
         info_hash: hash,
@@ -522,6 +620,9 @@ async fn register_torrent<E: Engine>(
                 }
                 return Err(Problem::duplicate(torrent_path(&existing)));
             }
+            Prepared::New(_) if duplicate && app.mobile_services().is_some() => {
+                return Err(lifecycle_busy());
+            }
             Prepared::New(record) if retention == Retention::Temporary => {
                 // A concurrent creation may have taken the room made above.
                 if _capacity.is_none()
@@ -561,6 +662,7 @@ async fn register_torrent<E: Engine>(
             }
         }
     };
+    drop(labels);
     if let Err(error) = app
         .engine()
         .add_in(&record.id, &source, desired_state, storage_mode)
@@ -594,11 +696,14 @@ async fn register_torrent<E: Engine>(
 }
 
 /// Claims enough idle victims before removing any.
-async fn make_room_for_temporary<E: Engine>(app: &Arc<App<E>>) -> Result<(), Problem> {
+async fn make_room_for_temporary<'a, E: Engine>(
+    app: &'a Arc<App<E>>,
+    library: &Library,
+) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>, Problem> {
     let limit = app.effective_settings().temporary_torrent_limit;
     let needed = (app.temporary_count() + 1).saturating_sub(limit);
     if needed == 0 {
-        return Ok(());
+        return reserve_mobile_labels(app, library, |_| false).await;
     }
     let victims: Vec<_> = app
         .temporaries()
@@ -613,13 +718,17 @@ async fn make_room_for_temporary<E: Engine>(app: &Arc<App<E>>) -> Result<(), Pro
     if victims.len() != needed {
         return Err(too_many_temporary(app));
     }
+    let labels = reserve_mobile_labels(app, library, |id| {
+        victims.iter().any(|(victim, _)| victim == id)
+    })
+    .await?;
     for (id, _lane) in victims {
         app.remove_claimed(&id, None).await?;
     }
     if app.temporary_count() >= limit {
         return Err(lifecycle_busy());
     }
-    Ok(())
+    Ok(labels)
 }
 
 fn too_many_temporary<E: Engine>(app: &App<E>) -> Problem {
@@ -651,8 +760,6 @@ fn stored(record: &TorrentRecord, source: &Source) -> StoredTorrent {
     }
 }
 
-/// Maps an engine failure about a source, naming the request member that
-/// carried an invalid one.
 /// The boundary of a multipart form's media type.
 pub(crate) fn form_boundary(media_type: Option<&MediaType>) -> Result<String, Problem> {
     media_type
@@ -661,20 +768,28 @@ pub(crate) fn form_boundary(media_type: Option<&MediaType>) -> Result<String, Pr
         .ok_or_else(|| Problem::new(ProblemType::MalformedRequest, "The form has no boundary."))
 }
 
-/// Reads a multipart form that carries a torrent file, within its limits.
+/// Keep the upload slot with the caller through inspection and registration.
 pub(crate) async fn read_form<E: Engine>(
     app: &App<E>,
     headers: &HeaderMap,
     body: Body,
-) -> Result<Bytes, Problem> {
-    read_limited(
+) -> Result<(Bytes, Option<tokio::sync::OwnedMutexGuard<()>>), Problem> {
+    let upload = match app.admit_torrent_upload() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            crate::body::discard_form(headers, body, app.body_timeout()).await?;
+            return Err(busy);
+        }
+    };
+    let bytes = read_limited(
         headers,
         body,
         FORM_MAX_BYTES,
         METAINFO_MAX_BYTES as u64,
         app.body_timeout(),
     )
-    .await
+    .await?;
+    Ok((bytes, upload))
 }
 
 /// A torrent file part, refused when it exceeds the limit.
@@ -699,6 +814,8 @@ pub(crate) fn identify(reported: &ReportedMetadata, source: &Source) -> Result<M
     })
 }
 
+/// Maps an engine failure about a source, naming the request member that
+/// carried an invalid one.
 pub(crate) fn source_problem(error: EngineError, source: &Source) -> Problem {
     match error {
         EngineError::Rejected(SourceRejection::Invalid { detail }) => {
@@ -801,13 +918,10 @@ fn creation_from_json(bytes: &Bytes) -> Result<Creation, Problem> {
         match member.as_str() {
             member if library::is_member(member) => library.read(member, value, &mut errors),
             "magnet_uri" => match value {
-                Value::String(uri) if uri.chars().count() <= MAGNET_URI_MAX_CHARS => {
-                    magnet_uri = Some(uri.clone());
-                }
-                Value::String(_) => errors.push(InvalidValue::pointer(
-                    "/magnet_uri",
-                    "Must be at most 8192 characters.",
-                )),
+                Value::String(uri) => match check_magnet_length(uri) {
+                    Ok(()) => magnet_uri = Some(uri.clone()),
+                    Err(detail) => errors.push(InvalidValue::pointer("/magnet_uri", detail)),
+                },
                 _ => errors.push(InvalidValue::pointer("/magnet_uri", "Must be a string.")),
             },
             "desired_state" => {
@@ -1080,7 +1194,7 @@ pub(crate) async fn update_configuration<E: Engine>(
     if app.pending_stage_rollback(&record.id).is_some() {
         return Err(lifecycle_busy());
     }
-    tokio::spawn(async move {
+    crate::request_task::spawn(async move {
         let (_gate, _torrent_lane) = (gate, torrent_lane);
         let temporary = record.configuration.retention() == Retention::Temporary;
         if !temporary && patch.retention == Some(Retention::Temporary) {
@@ -1096,6 +1210,12 @@ pub(crate) async fn update_configuration<E: Engine>(
                 "The torrent is temporary; set its retention to persisted to use disk storage.",
             ));
         }
+        let labels = if patch.library.categories.is_some() || patch.library.genres.is_some() {
+            let next = patch.library.apply(record.configuration.library());
+            reserve_mobile_labels(&app, &next, |id| *id == record.id).await?
+        } else {
+            None
+        };
         // Library members need no engine, so they change in any lifecycle
         // state; the desired state and storage mode go through the engine.
         if patch.desired_state.is_some() || patch.storage_mode.is_some() {
@@ -1221,7 +1341,7 @@ pub(crate) async fn update_configuration<E: Engine>(
                 {
                     let _ = app
                         .engine()
-                        .set_desired_state(&record.id, current.configuration.desired_state())
+                        .apply_persisted_state(&record.id, current.configuration.desired_state())
                         .await;
                 }
                 if persist
@@ -1243,6 +1363,7 @@ pub(crate) async fn update_configuration<E: Engine>(
                 });
             }
         };
+        drop(labels);
         drop(staged);
         let restarting = update.changed && !in_grace && resuming;
         let desired_state_failed = app.desired_state_failed(&record.id);
@@ -1255,7 +1376,7 @@ pub(crate) async fn update_configuration<E: Engine>(
         let engine_applied = if apply_deferred_state {
             if let Err(error) = app
                 .engine()
-                .set_desired_state(&record.id, desired_state)
+                .apply_persisted_state(&record.id, desired_state)
                 .await
             {
                 app.record_desired_state_failure(&record.id, new_storage_mode, error)
@@ -1266,7 +1387,7 @@ pub(crate) async fn update_configuration<E: Engine>(
             }
         } else if in_grace && persist {
             let result = match desired_state {
-                DesiredState::Started => app.engine().resume_from_grace(&record.id).await,
+                DesiredState::Started => app.engine().promote_from_grace(&record.id).await,
                 DesiredState::Paused => app.engine().pause_for_grace(&record.id).await,
             };
             if let Err(error) = result {
@@ -1625,6 +1746,323 @@ mod tests {
 
     fn bytes(value: Value) -> Bytes {
         Bytes::from(serde_json::to_vec(&value).unwrap())
+    }
+
+    #[tokio::test]
+    async fn android_listeners_share_one_upload_slot_through_registration() {
+        use axum::{extract::ConnectInfo, http::Request};
+        use torrplay_fixtures::catalog;
+        use tower::ServiceExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (store, contents) = Store::open(directory.path()).unwrap();
+        let app = Arc::new(
+            App::new(Arc::new(FakeEngine::with_catalog()), store).with_platform(
+                crate::Platform::Android(Arc::new(crate::discovery::tests::Blocked)),
+            ),
+        );
+        app.restore(contents.torrents).await.unwrap();
+        let address = "192.168.1.2:8642".parse::<std::net::SocketAddr>().unwrap();
+        let local = crate::private_router(app.clone());
+        let lan = crate::lan_router(
+            app.clone(),
+            crate::LanBinding {
+                address,
+                hosts: Default::default(),
+                owner: Default::default(),
+            },
+        );
+        let post = |path: &str| {
+            Request::post(path)
+                .header(header::HOST, "localhost")
+                .extension(ConnectInfo(address))
+        };
+        let upload = |path: &str, body: Body| {
+            post(path)
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+                .body(body)
+                .unwrap()
+        };
+        let form = || {
+            let mut data =
+                b"--test\r\nContent-Disposition: form-data; name=\"metainfo\"\r\n\r\n".to_vec();
+            data.extend(catalog::single_small().metainfo().bytes);
+            data.extend_from_slice(b"\r\n--test--\r\n");
+            Body::from(data)
+        };
+        let preview = "/api/v1/torrent-previews";
+        let register = "/api/v1/torrents";
+        let pending =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        let mut stalled = Box::pin(local.clone().oneshot(upload(preview, pending)));
+        assert!(futures_util::poll!(&mut stalled).is_pending());
+        let refused = lan
+            .clone()
+            .oneshot(upload(register, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(refused.into_body(), 4096)
+            .await
+            .unwrap();
+        let problem: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            problem["type"]
+                .as_str()
+                .unwrap()
+                .ends_with("torrent-upload-busy")
+        );
+
+        let other = catalog::multi_boundary();
+        let magnet = post(register)
+            .header(header::CONTENT_TYPE, JSON)
+            .body(Body::from(bytes(json!({
+                "magnet_uri": other.magnet_uri(&other.metainfo().info_hash)
+            }))))
+            .unwrap();
+        assert_eq!(
+            lan.clone().oneshot(magnet).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        drop(stalled);
+
+        // The upload has been parsed and inspected. Registration still owns
+        // the metainfo while waiting for the library write lane.
+        let lane = app.write_lane().await;
+        let mut registering = Box::pin(lan.oneshot(upload(register, form())));
+        assert!(futures_util::poll!(&mut registering).is_pending());
+        let refused = local
+            .clone()
+            .oneshot(upload(preview, form()))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(lane);
+        assert_eq!(registering.await.unwrap().status(), StatusCode::CREATED);
+        let accepted = local.oneshot(upload(preview, form())).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        app.close_store().await.unwrap();
+    }
+
+    #[test]
+    fn mobile_label_budget_counts_distinct_escaped_names_across_both_fields() {
+        // 62 bytes of text + JSON quotes + 64 bytes of framing = 128.
+        let mut libraries: Vec<_> = (0..512)
+            .map(|i| Library {
+                categories: (0..16).map(|j| format!("{:062}", i * 16 + j)).collect(),
+                ..Default::default()
+            })
+            .collect();
+        assert!(mobile_labels_fit(libraries.iter()));
+        libraries.push(libraries[0].clone());
+        assert!(mobile_labels_fit(libraries.iter()));
+        let duplicate = libraries[0].categories[0].clone();
+        libraries[512].genres.push(duplicate);
+        assert!(!mobile_labels_fit(libraries.iter()));
+        libraries.pop();
+        libraries[0].categories[0] = "\"".repeat(32);
+        assert!(!mobile_labels_fit(libraries.iter()));
+    }
+
+    #[tokio::test]
+    async fn mobile_label_refusal_precedes_eviction_and_engine_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, mut contents) = Store::open(directory.path()).unwrap();
+        contents.settings.explicit.temporary_torrent_limit = Some(1);
+        let engine = Arc::new(FakeEngine::with_catalog());
+        let app = Arc::new(
+            App::new(engine.clone(), store)
+                .with_settings(contents.settings)
+                .with_platform(crate::Platform::Android(Arc::new(
+                    crate::discovery::tests::Blocked,
+                ))),
+        );
+        app.restore(contents.torrents).await.unwrap();
+        let create_temporary = |spec: torrplay_fixtures::FixtureSpec, categories: Vec<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(JSON));
+            create(
+                State(app.clone()),
+                headers,
+                Body::from(bytes(json!({
+                    "magnet_uri": spec.magnet_uri(&spec.metainfo().info_hash),
+                    "retention":"temporary", "desired_state":"paused", "categories":categories
+                }))),
+            )
+        };
+        let created = create_temporary(torrplay_fixtures::catalog::single_small(), vec![])
+            .await
+            .unwrap();
+        let id = created.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap();
+        let registry = app.registry().unwrap();
+        for i in 0..512_u32 {
+            let mut hash = [0; 20];
+            hash[..4].copy_from_slice(&i.to_le_bytes());
+            registry
+                .register(NewTorrent {
+                    info_hash: InfoHashV1::from_bytes(hash),
+                    metadata: None,
+                    desired_state: DesiredState::Paused,
+                    storage_mode: StorageMode::Memory,
+                    retention: Retention::Persisted,
+                    created_at: SystemTime::UNIX_EPOCH,
+                    library: Library {
+                        categories: (0..16).map(|j| format!("{:062}", i * 16 + j)).collect(),
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+        }
+        let mut other = torrplay_fixtures::catalog::single_small();
+        other.torrent_name = "Elsewhere.mkv".to_owned();
+        engine.add_fixture(&other);
+        let refused = create_temporary(other, vec!["extra"]).await.unwrap_err();
+        assert_eq!(
+            refused.problem_type(),
+            ProblemType::LibraryLabelLimitExceeded
+        );
+        let existing = registry.get(id).unwrap();
+        assert_eq!(app.temporary_count(), 1);
+        engine.fail_next_start();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(MERGE_PATCH));
+        headers.insert(header::IF_MATCH, HeaderValue::from_static("*"));
+        let refused = update_configuration(
+            State(app.clone()),
+            Path(id.to_owned()),
+            headers,
+            Body::from(r#"{"desired_state":"started","genres":["extra"]}"#),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            refused.problem_type(),
+            ProblemType::LibraryLabelLimitExceeded
+        );
+        assert_eq!(
+            registry.get(id).unwrap().configuration,
+            existing.configuration
+        );
+        assert_eq!(
+            engine.desired_state(&existing.id),
+            Some(DesiredState::Paused)
+        );
+        app.close_store().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mobile_torrent_lists_resume_after_the_last_encoded_item() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, contents) = Store::open(directory.path()).unwrap();
+        let engine = Arc::new(FakeEngine::new());
+        let app = Arc::new(App::new(Arc::clone(&engine), store));
+        app.restore(contents.torrents).await.unwrap();
+        for index in 0..9 {
+            let mut spec = torrplay_fixtures::catalog::single_small();
+            spec.torrent_name = format!("sample {index} {}.mkv", "x".repeat(950 * 1024));
+            let hash = engine.add_fixture(&spec);
+            engine.set_metadata_retrievable(hash, true);
+            let magnet =
+                torrplay_fixtures::catalog::single_small().magnet_uri(&spec.metainfo().info_hash);
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(JSON));
+            create(
+                State(app.clone()),
+                headers,
+                Body::from(bytes(json!({
+                    "magnet_uri": magnet, "retention": "temporary"
+                }))),
+            )
+            .await
+            .unwrap();
+        }
+        for query in ["page_size=60", "page_size=24&search=sample"] {
+            let mut next = Some(format!("/api/v1/torrents?retention=any&{query}"));
+            let mut ids = std::collections::HashSet::new();
+            let mut pages = 0;
+            while let Some(link) = next {
+                let response = list(
+                    State(app.clone()),
+                    Some(axum::Extension(crate::MobileFileLists)),
+                    link.parse().unwrap(),
+                    HeaderMap::new(),
+                )
+                .await
+                .unwrap();
+                let data = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                let page: api::TorrentPage = serde_json::from_slice(&data).unwrap();
+                assert_eq!(page.total_count, 9);
+                assert_eq!(page.facets.total_count, 9);
+                assert!(!page.items.is_empty());
+                for torrent in page.items {
+                    assert!(ids.insert(torrent.id));
+                }
+                next = page.links.next;
+                pages += 1;
+            }
+            assert!(pages > 1);
+            assert_eq!(ids.len(), 9);
+        }
+        let viewing = app.viewing().unwrap();
+        let profile = torrplay_core::id::ProfileId::from_random_bytes([1; 16]);
+        viewing.set_profile(torrplay_core::profiles::Profile {
+            id: profile.clone(),
+            name: "Sample".into(),
+            kind: Default::default(),
+            created_at: std::time::SystemTime::now(),
+            avatar: None,
+        });
+        for record in app.registry().unwrap().list() {
+            let file = record.metadata.as_ref().unwrap().files()[0].id();
+            viewing.set_progress(
+                &profile,
+                &record.id,
+                file,
+                torrplay_core::profiles::Progress {
+                    position_ms: 1500,
+                    duration_ms: 5000,
+                    viewed_at: None,
+                    updated_at: std::time::SystemTime::now(),
+                },
+            );
+        }
+        let mut next = Some(format!("/api/v1/profiles/{profile}/up-next?page_size=20"));
+        let mut ids = std::collections::HashSet::new();
+        let mut pages = 0;
+        while let Some(link) = next {
+            let response = crate::up_next::list(
+                State(app.clone()),
+                Path(profile.to_string()),
+                Some(axum::Extension(crate::MobileFileLists)),
+                link.parse().unwrap(),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+            let data = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap();
+            let page: api::UpNextPage = serde_json::from_slice(&data).unwrap();
+            if page.links.next.is_none() {
+                let body: Value = serde_json::from_slice(&data).unwrap();
+                assert!(body["links"].get("next").is_none());
+            }
+            assert!(!page.items.is_empty());
+            for entry in page.items {
+                assert!(ids.insert(entry.id));
+            }
+            next = page.links.next;
+            pages += 1;
+        }
+        assert!(pages > 1);
+        assert_eq!(ids.len(), 9);
     }
 
     #[tokio::test]

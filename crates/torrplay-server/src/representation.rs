@@ -16,11 +16,66 @@ use torrplay_core::image::{ImageInfo, ImageType};
 use torrplay_core::library::{self, Kind, Library};
 use torrplay_core::lifecycle::{self, Configuration, EntityTag, ObservedState, Retention};
 use torrplay_core::metadata::{FileIndex, Metadata, MetadataFile};
+use torrplay_core::pagination::{Page, PageRequest, SortKey};
 use torrplay_core::profiles::{Profile, ProfileKind, Progress};
 
 use crate::app::TorrentView;
 use crate::content;
 use crate::problem::Problem;
+
+/// Count escaped bytes without allocating a second copy of a mobile response.
+pub(crate) struct JsonBudget(usize);
+impl std::io::Write for JsonBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("JSON byte limit exceeded"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl JsonBudget {
+    pub(crate) fn new(bytes: usize) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.0
+    }
+
+    pub(crate) fn limit_page<K: SortKey, T: Serialize>(
+        &mut self,
+        page: &mut Page<(K, T)>,
+        request: &PageRequest<K>,
+    ) -> Result<(), Problem> {
+        for (index, (_, item)) in page.items.iter().enumerate() {
+            if !self.item(item, index == 0) {
+                if index == 0 {
+                    return Err(Problem::internal());
+                }
+                page.next_cursor = Some(request.cursor_after(&page.items[index - 1].0));
+                page.items.truncate(index);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn item(&mut self, item: &impl Serialize, first: bool) -> bool {
+        if !first {
+            self.0 = self.0.saturating_sub(1); // comma
+        }
+        if serde_json::to_writer(&mut *self, item).is_err() {
+            self.0 = 0;
+            return false;
+        }
+        true
+    }
+}
 
 /// The media type of JSON representations.
 pub(crate) const JSON: &str = "application/json";

@@ -52,7 +52,9 @@ const POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; 
 
 /// Interface namespaces reserved from the client, including profiling on its
 /// dedicated listener.
-const RESERVED: [&str; 8] = [
+const RESERVED: [&str; 10] = [
+    "/android-media",
+    "/android-transfers",
     "/api",
     "/dlna",
     "/stremio",
@@ -77,7 +79,17 @@ pub(crate) async fn serve<E: Engine>(State(app): State<Arc<App<E>>>, request: Re
         .filter(|_| reads && !reserved)
         .and_then(|files| find(files, path));
     match found {
-        Some((name, file)) => {
+        Some((name, mut file)) => {
+            if name == "index.html" && request.extensions().get::<crate::LanBinding>().is_some() {
+                use sha2::{Digest, Sha256};
+                let html = String::from_utf8_lossy(&file.bytes).replacen(
+                    "<head>",
+                    r#"<head><meta name="torrplay-server" content="android">"#,
+                    1,
+                );
+                file.sha256 = Sha256::digest(html.as_bytes()).into();
+                file.bytes = Cow::Owned(html.into_bytes());
+            }
             respond(&request, &name, &file).unwrap_or_else(IntoResponse::into_response)
         }
         None => Problem::not_found("No resource has this path.").into_response(),
@@ -182,6 +194,21 @@ fn content_type(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_lists_all_namespaces_excluded_from_the_client() {
+        let guide = include_str!("../../../docs/api-conventions.md");
+        let paths = guide
+            .split_once("The [web client]")
+            .unwrap()
+            .1
+            .split_once("## Security")
+            .unwrap()
+            .0;
+        for path in RESERVED {
+            assert!(paths.contains(&format!("`{path}`")), "{path}");
+        }
+    }
 
     #[test]
     fn paths_find_files_or_the_page_and_never_leave_the_bundle() {

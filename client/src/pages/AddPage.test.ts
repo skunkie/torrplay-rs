@@ -10,6 +10,7 @@ import App from "../App.svelte";
 import { clearAddition } from "../lib/addition.svelte";
 import { ApiError } from "../lib/api/http";
 import type { Backend, TorrentPreview } from "../lib/backend";
+import { i18n } from "../lib/i18n/index.svelte";
 import { location, navigate } from "../lib/navigation.svelte";
 import { resetProfiles } from "../lib/profile.svelte";
 import { titlePath, watchPath } from "../lib/routes";
@@ -88,7 +89,7 @@ function duplicate(id: string): ApiError {
     title: "Duplicate torrent",
     status: 409,
     torrent: `/api/v1/torrents/${id}`,
-  } as never);
+  });
 }
 
 beforeEach(() => {
@@ -217,6 +218,33 @@ it("returns to choosing when a torrent file cannot be read", async () => {
   expect(screen.getByLabelText("Magnet link")).toBeInTheDocument();
 });
 
+it.each([
+  [429, "torrent-upload-busy", 1, "processing another torrent file"],
+  [503, "engine-unavailable", 2, "TorrPlay is busy"],
+] as const)(
+  "keeps a busy preview for manual retry after %s even if ready",
+  async (status, type, attempts, message) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const previewTorrent = vi.fn().mockRejectedValue(
+      new ApiError(status, {
+        type: `tag:skunkie.github.io,2026:torrplay/problems/${type}`,
+        status,
+        title: "Busy",
+      }),
+    );
+    open(backend({ getReadiness: async () => true, previewTorrent }));
+    await chooseFile();
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(previewTorrent).toHaveBeenCalledTimes(attempts);
+    previewTorrent.mockResolvedValue(PREVIEW);
+    await fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("heading", { level: 1, name: PREVIEW.name })).toBeVisible();
+    expect(previewTorrent).toHaveBeenCalledTimes(attempts + 1);
+    expect(previewTorrent).toHaveBeenLastCalledWith(torrentFile);
+  },
+);
+
 it("previews a torrent opened at startup once the engine is ready", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   let ready = false;
@@ -324,6 +352,20 @@ describe("a magnet link", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("failed with status 500");
   });
 
+  it("never deletes a torrent after an unconfirmed promotion", async () => {
+    const fake = peers(() => true);
+    fake.keepTorrent = vi.fn().mockRejectedValue(new Error("Lost response"));
+    open(fake);
+    await pasteMagnet();
+    await screen.findByText("e1.mkv");
+    await fireEvent.click(screen.getByRole("button", { name: "Add to library" }));
+    await screen.findByRole("alert");
+    await fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    await screen.findByLabelText("Magnet link");
+    expect(fake.keepTorrent).toHaveBeenCalledWith(created.id, "memory");
+    expect(fake.deleteTorrent).not.toHaveBeenCalled();
+  });
+
   it("keeps the torrent, and stays put, when it is left while joining the library", async () => {
     let finish: () => void = () => {};
     const fake = peers(() => false);
@@ -409,7 +451,7 @@ describe("a magnet link", () => {
     expect(fake.deleteTorrent).not.toHaveBeenCalled();
   });
 
-  it("deletes the torrent it started when going back", async () => {
+  it("leaves cleanup to retention when going back", async () => {
     const fake = peers(() => false);
     open(fake);
     await pasteMagnet();
@@ -417,12 +459,11 @@ describe("a magnet link", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Back" }));
 
-    await waitFor(() => {
-      expect(fake.deleteTorrent).toHaveBeenCalledWith(created.id);
-    });
+    await tick();
+    expect(fake.deleteTorrent).not.toHaveBeenCalled();
   });
 
-  it("deletes the torrent it started when leaving the page", async () => {
+  it("leaves cleanup to retention when leaving the page", async () => {
     const fake = peers(() => false);
     open(fake);
     await pasteMagnet();
@@ -430,9 +471,8 @@ describe("a magnet link", () => {
 
     navigate("/library");
 
-    await waitFor(() => {
-      expect(fake.deleteTorrent).toHaveBeenCalledWith(created.id);
-    });
+    await tick();
+    expect(fake.deleteTorrent).not.toHaveBeenCalled();
   });
 
   it("leaves a temporary torrent that was already there", async () => {
@@ -506,6 +546,10 @@ describe("a magnet link", () => {
     await pasteMagnet();
 
     expect(await screen.findByRole("alert")).toHaveTextContent("No tracker.");
+    await fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    await waitFor(() => expect(fake.getTorrent).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("alert")).toHaveTextContent("No tracker.");
+    expect(screen.getByRole("button", { name: "Play" })).toBeEnabled();
   });
 });
 
@@ -667,4 +711,23 @@ it("links to the add page from the header, but not on the add page", async () =>
   navigate("/add");
   await screen.findByLabelText("Magnet link");
   expect(screen.queryByRole("link", { name: "Add" })).not.toBeInTheDocument();
+});
+
+it("translates a visible unsupported-torrent error when switching languages", async () => {
+  const refused = new ApiError(422, {
+    type: "tag:skunkie.github.io,2026:torrplay/problems/unsupported-torrent",
+    status: 422,
+    title: "Refused",
+    detail: "Server diagnostic.",
+  });
+  open(backend({ previewTorrent: vi.fn(async () => Promise.reject(refused)) }));
+  await chooseFile();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Server diagnostic.");
+  try {
+    i18n.locale = "ru";
+    expect(await screen.findByText("TorrPlay не поддерживает этот торрент.")).toBeInTheDocument();
+    expect(screen.queryByText("Server diagnostic.")).toBeNull();
+  } finally {
+    i18n.locale = "en-US";
+  }
 });

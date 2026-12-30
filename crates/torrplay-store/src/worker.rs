@@ -22,7 +22,7 @@ use torrplay_core::lifecycle::{Configuration, Retention, StorageMode};
 use crate::WritePause;
 use crate::images::{self, Images};
 use crate::schema::{self, to_ns, version};
-use crate::{Command, StoreError, StoredTorrent};
+use crate::{BackupUsage, Command, StoreError, StoredTorrent};
 use crate::{backup, credentials, profiles, progress_revisions};
 
 pub(crate) struct Worker {
@@ -103,9 +103,11 @@ impl Worker {
                         Ok(())
                     }));
                 }
-                Command::SetSettings(settings, reply) => {
-                    let _ = reply
-                        .send(self.write(|connection| schema::set_settings(connection, &settings)));
+                Command::SetSettings(settings, approved, reply) => {
+                    let _ = reply.send(self.write(|connection| {
+                        schema::set_settings(connection, &settings)?;
+                        approved().then_some(()).ok_or(StoreError::SettingsCanceled)
+                    }));
                 }
                 Command::SetMetainfo(id, bytes, reply) => {
                     let _ = reply.send(self.write(|connection| {
@@ -320,12 +322,29 @@ impl Worker {
                         Ok(())
                     }));
                 }
-                Command::Snapshot(path, reply) => {
-                    let _ = reply.send(self.snapshot(&path));
+                Command::BackupUsage(reply) => {
+                    let _ = reply.send(self.read(BackupUsage::read));
                 }
-                Command::Replace(replacement, reply) => {
-                    let _ = reply
-                        .send(self.write(|connection| backup::replace(connection, *replacement)));
+                Command::Snapshot(path, reply) => {
+                    reply(self.snapshot(&path));
+                }
+                Command::Replace(replacement, check, reply) => {
+                    let _ = reply.send(self.write(|connection| {
+                        if let Some(check) = &check {
+                            check(
+                                crate::ReplacementStage::Current,
+                                backup::BackupUsage::read(connection)?,
+                            )?;
+                        }
+                        backup::replace(connection, *replacement)?;
+                        if let Some(check) = check {
+                            check(
+                                crate::ReplacementStage::Replacement,
+                                backup::BackupUsage::read(connection)?,
+                            )?;
+                        }
+                        Ok(())
+                    }));
                 }
             }
         }

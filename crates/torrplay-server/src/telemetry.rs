@@ -60,6 +60,7 @@ pub struct Run {
     started_at: SystemTime,
     started: Instant,
     log_records: Arc<LogRecordCounts>,
+    pub(crate) telemetry: Arc<Telemetry>,
 }
 
 impl Run {
@@ -71,6 +72,7 @@ impl Run {
             started_at: SystemTime::now(),
             started: Instant::now(),
             log_records,
+            telemetry: Arc::default(),
         }
     }
 
@@ -213,7 +215,7 @@ fn method_label(method: &Method) -> &'static str {
 
 tokio::task_local! {
     /// The ID of the request being served.
-    static CURRENT_REQUEST: String;
+    pub(crate) static CURRENT_REQUEST: String;
 }
 
 /// The ID of the request the caller serves, if any.

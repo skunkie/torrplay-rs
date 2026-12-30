@@ -3,10 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! The web client's bundle, which `pnpm build` writes to `client/dist`. A
-//! release build embeds it, and `build.rs` stops one without it; a debug build
-//! reads the directory as it is, so a rebuilt client shows without
-//! rebuilding the server, and before the first build the client's paths
-//! are `not-found`.
+//! release build embeds it, as do Android debug packages. Ordinary debug
+//! builds read the directory at runtime so the client can be rebuilt
+//! independently. Before the first build the client's paths are `not-found`.
 
 use std::sync::Arc;
 

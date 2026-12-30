@@ -2,7 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
+import { untrack } from "svelte";
+
+import { android, checkStoredAndroidCredential, endAndroidSession } from "./android";
 import { createHttp } from "./api/http";
+import type { Backend } from "./backend";
 import { demo } from "./routes";
 import { readStored, removeStored, writeStored } from "./storage";
 
@@ -34,6 +38,45 @@ function loadCredential(): Credential | undefined {
 }
 
 const initial = loadCredential();
+if (android && initial) {
+  checkStoredAndroidCredential(initial.secret, () => {
+    if (session.token === initial.secret) rejectCredential();
+  });
+}
+
+export async function readPassword(backend: Backend) {
+  const id = untrack(() => session.tokenId);
+  const password = await backend.getPassword();
+  if (android && !password && id && id === session.tokenId) rejectCredential();
+  return password;
+}
+
+export async function recheckPasswordRemoval(backend: Backend) {
+  // A LAN client can remove the password while the WebView stays open.
+  // Ordinary API reads ignore a stale token, but native grants reject it.
+  const id = session.tokenId;
+  if (!id) return;
+  const password = await backend.getPassword();
+  if (id !== session.tokenId) throw new Error("Session changed");
+  if (!password) rejectCredential();
+}
+
+export async function removePassword(backend: Backend) {
+  const id = session.tokenId;
+  try {
+    await backend.deletePassword();
+  } catch (error) {
+    if (!android || !id || id !== session.tokenId) throw error;
+    const removed = await backend.getPassword().then(
+      (password) => !password,
+      () => false,
+    );
+    if (!removed) throw error;
+  }
+  if (id !== session.tokenId) return false;
+  signOut();
+  return true;
+}
 
 export function beginSignIn() {
   session.signingOut = false;
@@ -72,6 +115,7 @@ async function revoke({ secret, id }: Credential): Promise<void> {
   try {
     await http.DELETE("/api/v1/access-tokens/{access_token_id}", {
       params: { path: { access_token_id: id } },
+      ...(android ? { headers: { "x-torrplay-sign-out": "1" } } : {}),
       signal: controller.signal,
     });
   } catch {
@@ -138,6 +182,7 @@ function forgetCredential(): void {
   session.token = undefined;
   session.tokenId = undefined;
   if (demo || !departing) return;
+  if (android) endAndroidSession(departing);
   const stored = loadCredential();
   if (stored?.secret === departing && stored.id === id) removeStored(KEY);
 }

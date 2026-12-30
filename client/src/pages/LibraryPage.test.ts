@@ -9,6 +9,7 @@ import type { Conditional } from "../lib/api/http";
 import type { PageRequest, Torrent, TorrentPage, TorrentQuery } from "../lib/backend";
 import { backendContext } from "../lib/context";
 import { engine } from "../lib/engine.svelte";
+import { i18n } from "../lib/i18n/index.svelte";
 import { location, navigate } from "../lib/navigation.svelte";
 import { fakeBackend, torrent } from "../testing";
 import LibraryPage from "./LibraryPage.svelte";
@@ -302,4 +303,51 @@ it("says nothing new while it reads again by itself", async () => {
   expect(fake.listTorrents).toHaveBeenCalledOnce();
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
   engine.status = "ready";
+});
+
+it("formats every library filter count in the current locale", async () => {
+  const data = page([torrent(1)]);
+  data.facets = {
+    ...data.facets,
+    total_count: 34567,
+    uncategorized_count: 12345,
+    categories: [{ name: "Drama", torrent_count: 22222 }],
+    genres: [{ name: "Comedy", torrent_count: 23456 }],
+  };
+  const { fake } = backend(() => ({ unchanged: false, data, etag: '"1"' }));
+  render(LibraryPage, { context: backendContext(fake) });
+  const category = await screen.findByRole("combobox", { name: "Category" });
+  expect(category).toHaveTextContent("All (34,567)");
+  try {
+    i18n.locale = "ru";
+    await screen.findByText("Все (34 567)");
+    await fireEvent.click(category);
+    await screen.findByText("Drama (22 222)");
+    await screen.findByText("Без категории (12 345)");
+    await fireEvent.click(screen.getByRole("combobox", { name: "Жанр" }));
+    await screen.findByText("Comedy (23 456)");
+  } finally {
+    i18n.locale = "en-US";
+  }
+});
+
+it("translates a failed next page without fetching it again", async () => {
+  const { fake, calls } = backend((_, request) => {
+    if (request.cursor) throw new TypeError("offline");
+    return {
+      unchanged: false,
+      data: page([torrent(1)], "/api/v1/torrents?cursor=c2"),
+      etag: '"1"',
+    };
+  });
+  render(LibraryPage, { context: backendContext(fake) });
+  await fireEvent.click(await screen.findByRole("button", { name: "Show more" }));
+  await screen.findByRole("alert");
+  try {
+    i18n.locale = "ru";
+    await screen.findByText("Не удалось подключиться к TorrPlay.");
+    expect(calls.filter(([, request]) => request.cursor === "c2")).toHaveLength(1);
+  } finally {
+    i18n.locale = "en-US";
+  }
 });

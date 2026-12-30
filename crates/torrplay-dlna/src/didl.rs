@@ -58,7 +58,10 @@ pub fn escape(text: &str) -> String {
 }
 
 /// Renders `objects` as one DIDL-Lite document.
-pub(crate) fn render(objects: &[Object]) -> String {
+pub(crate) fn render(
+    objects: impl Iterator<Item = Object>,
+    max_bytes: Option<usize>,
+) -> Option<String> {
     let mut out = String::from(
         r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/" xmlns:sec="http://www.sec.co.kr/">"#,
     );
@@ -113,9 +116,14 @@ pub(crate) fn render(objects: &[Object]) -> String {
                 ));
             }
         }
+        if max_bytes.is_some_and(|limit| out.len() > limit) {
+            return None;
+        }
     }
     out.push_str("</DIDL-Lite>");
-    out
+    max_bytes
+        .is_none_or(|limit| out.len() <= limit)
+        .then_some(out)
 }
 
 /// A duration as `H:MM:SS`, hours unpadded, in whole seconds.

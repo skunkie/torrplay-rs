@@ -21,7 +21,12 @@ unsupported.
 
 ## Installing it
 
-The addon is installed from its manifest's URL:
+Desktop and standalone servers provide the addon. The Android app
+does not serve Stremio routes or show Stremio settings, even with LAN
+access enabled. A browser on Android can still configure the addon on
+a supported server.
+
+Install the addon from its manifest's URL.
 
 - `http://<host>:<port>/stremio/manifest.json` while authentication is off.
 - `http://<host>:<port>/stremio/<token>/manifest.json` while a password is

@@ -1813,3 +1813,24 @@ async fn expiry_invalidates_a_temporary_revision_during_a_refused_persisted_add(
     assert_ne!(store.progress_revision(key(3)).await.unwrap(), original);
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn export_requires_a_source_even_when_skipping_blobs() {
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open(&dir);
+    store.insert(torrent(1, 1)).await.unwrap();
+    store.insert(torrent(2, 2)).await.unwrap();
+    store.close().await.unwrap();
+    let path = dir.path().join(FILE_NAME);
+    let (_, contents) = Snapshot::for_export(&path).unwrap();
+    assert_eq!(contents.torrents.len(), 2);
+    assert!(contents.torrents.iter().all(|t| t.metainfo.is_none()));
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("DELETE FROM torrent_metainfo", [])
+        .unwrap();
+    assert!(matches!(
+        Snapshot::for_export(&path),
+        Err(StoreError::Corrupt(_))
+    ));
+}

@@ -257,3 +257,99 @@ async fn failed_preload_keeps_its_original_retention_deadline_through_release_an
     shutdown(&app).await;
     seed.stop().await;
 }
+
+#[tokio::test]
+async fn restricted_storage_failure_restores_deferred_owner_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let player = TorrentId::from_random_bytes([1; 16]);
+    let staged = TorrentId::from_random_bytes([2; 16]);
+    let app = library(
+        dir.path(),
+        &[
+            (&player, &catalog::single_small()),
+            (&staged, &catalog::multi_boundary()),
+        ],
+        vec![],
+        Duration::from_secs(30),
+    )
+    .await;
+    let engine = app.engine();
+    assert!(engine.is_deferred(&staged));
+    engine
+        .restrict_transfers(Some(player.as_str()))
+        .await
+        .unwrap();
+    app.store().fail_writes(true);
+    let error = patch_configuration(&app, &staged, r#"{"storage_mode":"disk"}"#)
+        .await
+        .unwrap_err();
+    app.store().fail_writes(false);
+    assert_eq!(
+        error.problem_type(),
+        crate::problem::ProblemType::InternalError
+    );
+    assert!(engine.is_deferred(&staged));
+    assert!(app.pending_stage_rollback(&staged).is_none());
+    engine.restore_transfers().await.unwrap();
+    shutdown(&app).await;
+}
+
+#[tokio::test]
+async fn promoted_grace_torrent_waits_for_another_external_player() {
+    use axum::{
+        body::Body,
+        extract::State,
+        http::{HeaderMap, header},
+    };
+    use torrplay_core::engine::ByteRange;
+
+    let dir = tempfile::tempdir().unwrap();
+    let player = TorrentId::from_random_bytes([1; 16]);
+    let app = library(
+        dir.path(),
+        &[(&player, &catalog::single_small())],
+        vec![],
+        Duration::from_secs(30),
+    )
+    .await;
+    let engine = app.engine();
+    let mut form = b"--part\r\nContent-Disposition: form-data; name=\"retention\"\r\n\r\ntemporary\r\n--part\r\nContent-Disposition: form-data; name=\"metainfo\"; filename=\"test.torrent\"\r\n\r\n".to_vec();
+    form.extend(catalog::multi_boundary().metainfo().bytes);
+    form.extend_from_slice(b"\r\n--part--\r\n");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        "multipart/form-data; boundary=part".parse().unwrap(),
+    );
+    let response = crate::torrents::create(State(app.clone()), headers, Body::from(form))
+        .await
+        .unwrap();
+    let location = response.headers()[header::LOCATION].to_str().unwrap();
+    let id = TorrentId::from_stored(location.rsplit('/').next().unwrap()).unwrap();
+    engine.pause_for_grace(&id).await.unwrap();
+    app.temporaries().set_grace(
+        &id,
+        Some(crate::retention::Grace {
+            started: app.now(),
+            deadline: app.now() + IDLE,
+            statistics: engine.torrent_statistics(&id).await.unwrap(),
+        }),
+    );
+    engine
+        .restrict_transfers(Some(player.as_str()))
+        .await
+        .unwrap();
+    patch_configuration(&app, &id, r#"{"retention":"persisted"}"#)
+        .await
+        .unwrap();
+    assert!(!app.desired_state_failed(&id));
+    assert!(!app.temporaries().contains(&id));
+    let range = ByteRange::new(0, 1).unwrap();
+    assert!(matches!(
+        engine.open_reader(&id, FILE, range).await,
+        Err(EngineError::NotStarted)
+    ));
+    engine.restore_transfers().await.unwrap();
+    drop(engine.open_reader(&id, FILE, range).await.unwrap());
+    shutdown(&app).await;
+}

@@ -339,7 +339,7 @@ it.each(["the deadline passes", "the viewer leaves"])(
   },
 );
 
-it("retains a temporary torrent when a deferred Play action dispatches externally", async () => {
+it("dispatches a deferred Play action externally without opening the built-in player", async () => {
   const status = {
     player: "torrplay" as const,
     torrplay: true,
@@ -365,13 +365,13 @@ it("retains a temporary torrent when a deferred Play action dispatches externall
   playerChoice.supported = true;
   playerChoice.options = status;
   const open = vi.fn();
-  const play = playbackAction(open, () => dispatched.push("retain torrent"));
+  const play = playbackAction(open);
 
   play("/watch/torrent/file");
 
   await vi.waitFor(() => expect(playerChoice.pending).toBe(false));
   expect(open).not.toHaveBeenCalled();
-  expect(dispatched).toEqual(["retain torrent", "launch"]);
+  expect(dispatched).toEqual(["launch"]);
 });
 
 it("honors the first Play click while the saved default is still loading", async () => {

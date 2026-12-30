@@ -16,6 +16,17 @@ SPDX-License-Identifier: MIT
   import Logo from "./components/Logo.svelte";
   import RetryAlert from "./components/RetryAlert.svelte";
   import { addFromTransfer, addition, clearAddition } from "./lib/addition.svelte";
+  import {
+    android,
+    androidPromoted,
+    androidPromotionFailed,
+    onAndroidPasswordRemoved,
+    onAndroidUnauthorized,
+    pickAndroidTorrent,
+    pollInbox,
+    resumeAndroidForeground,
+    setAndroidLanguage,
+  } from "./lib/android";
   import { createHttp } from "./lib/api/http";
   import { startArrowNavigation } from "./lib/arrows";
   import { type Backend, httpBackend, type System } from "./lib/backend";
@@ -28,8 +39,18 @@ SPDX-License-Identifier: MIT
   import { i18n, t } from "./lib/i18n/index.svelte";
   import { formatQuery } from "./lib/library-query";
   import { librarySearch } from "./lib/library-search.svelte";
-  import { here, listPath, location, navigate, startNavigation } from "./lib/navigation.svelte";
+  import {
+    clearPlaybackIntent,
+    here,
+    leaveSignIn,
+    listPath,
+    location,
+    navigate,
+    startNavigation,
+  } from "./lib/navigation.svelte";
   import { pageTitle } from "./lib/page-title.svelte";
+  import { AndroidPlaybackSession } from "./lib/player/android-session";
+  import { BrowserCheckpoints } from "./lib/player/browser-checkpoints";
   import {
     checkLaunchPreparation,
     followPlaybackAction,
@@ -39,8 +60,18 @@ SPDX-License-Identifier: MIT
   } from "./lib/player/choice.svelte";
   import { poll } from "./lib/poll";
   import { loadProfiles, profiles, resetProfiles } from "./lib/profile.svelte";
-  import { addPath, demo, homePath, libraryPath, match, pagePath, signInPath } from "./lib/routes";
-  import { rejectCredential, session } from "./lib/session.svelte";
+  import {
+    addPath,
+    demo,
+    homePath,
+    libraryPath,
+    match,
+    pagePath,
+    settingsPath,
+    signInPath,
+  } from "./lib/routes";
+  import { androidServer } from "./lib/server-platform";
+  import { rejectCredential, session, signOut } from "./lib/session.svelte";
   import { isSettingSection, type SettingSection } from "./lib/settings";
   import { followSystem } from "./lib/theme.svelte";
   import AddPage from "./pages/AddPage.svelte";
@@ -58,6 +89,18 @@ SPDX-License-Identifier: MIT
   import TemporaryTorrentsPage from "./pages/TemporaryTorrentsPage.svelte";
   import TitlePage from "./pages/TitlePage.svelte";
 
+  const browserSession = new BrowserCheckpoints();
+  const mobileSession = new AndroidPlaybackSession();
+  $effect(() => (android ? mobileSession.trackVisibility(clearPlaybackIntent) : undefined));
+  $effect(() => {
+    if (!android) return;
+    const retry = () => {
+      mobileSession.reattached();
+      retryAndroidProfiles();
+    };
+    document.addEventListener("torrplay-android-ready", retry);
+    return () => document.removeEventListener("torrplay-android-ready", retry);
+  });
   const ENGINE_POLL_MS = 5000;
   const ENGINE_DOWN_POLL_MS = 2000;
   /** Grants are renewed an hour before they expire. */
@@ -79,6 +122,10 @@ SPDX-License-Identifier: MIT
     return () => finishConfirmation(false);
   });
 
+  $effect(() => {
+    if (android) return onAndroidUnauthorized(() => session.token, unauthorized);
+  });
+
   /** Signs out and asks for the password, coming back here after. */
   function unauthorized(): void {
     if (match(pagePath(location.path))?.name === "signIn" && !session.token) return;
@@ -92,13 +139,17 @@ SPDX-License-Identifier: MIT
   let {
     backend = httpBackend(
       createHttp({ token: () => session.token, unauthorized }),
-      playerChoice.supported
-        ? async (torrent_id, info_hash) => {
-            await updateChoice({ action: "promoted", torrent_id, info_hash }).catch(() => {
-              playerChoice.unconfirmed = true;
-            });
-          }
-        : undefined,
+      android
+        ? androidPromoted
+        : androidServer
+          ? async (id, hash) => browserSession.promoted(id, hash)
+          : playerChoice.supported
+            ? async (torrent_id, info_hash) => {
+                await updateChoice({ action: "promoted", torrent_id, info_hash }).catch(() => {
+                  playerChoice.unconfirmed = true;
+                });
+              }
+            : undefined,
     ),
   }: Props = $props();
 
@@ -106,6 +157,28 @@ SPDX-License-Identifier: MIT
   // svelte-ignore state_referenced_locally
   provideBackend(backend);
 
+  $effect(() =>
+    android ? pollInbox(() => profiles.people !== undefined && page?.name !== "signIn") : undefined,
+  );
+  $effect(() => {
+    if (android && profiles.people !== undefined) {
+      const token = session.token;
+      return resumeAndroidForeground(
+        token,
+        () => profiles.people !== undefined && !session.signingOut && session.token === token,
+      );
+    }
+  });
+  $effect(() => {
+    if (!android) return;
+    return onAndroidPasswordRemoved(() => {
+      signOut();
+      resetProfiles();
+      const security = settingsPath("security");
+      if (page?.name === "signIn") leaveSignIn(security);
+      else navigate(security);
+    });
+  });
   $effect(() => startNavigation(followPlaybackAction));
   $effect(() => startArrowNavigation());
   $effect(() => followSystem());
@@ -166,10 +239,33 @@ SPDX-License-Identifier: MIT
     };
   });
 
+  // Import delivery and foreground resumption both require an authorized
+  // profile read. A transient failure need not coincide with a readiness change.
+  let profileRetry: Promise<void> | undefined;
+  function retryAndroidProfiles() {
+    if (
+      !android ||
+      document.hidden ||
+      page?.name === "signIn" ||
+      !profiles.failed ||
+      engine.status !== "ready"
+    )
+      return;
+    profileRetry ??= loadProfiles(backend).finally(() => {
+      profileRetry = undefined;
+    });
+  }
+
   $effect(() => {
     // Sooner while something is wrong, so the banner goes as soon as it can.
     const interval = engine.status === "ready" ? ENGINE_POLL_MS : ENGINE_DOWN_POLL_MS;
-    return untrack(() => poll(() => checkEngine(backend), interval));
+    return untrack(() =>
+      poll(async () => {
+        const retry = profiles.failed;
+        await checkEngine(backend);
+        if (retry) retryAndroidProfiles();
+      }, interval),
+    );
   });
 
   /** What the engine was last seen as, to notice it coming back. */
@@ -179,7 +275,13 @@ SPDX-License-Identifier: MIT
     const status = engine.status;
     // The server refuses profiles while it restores torrents, as after
     // restoring a backup, and answers once they are back.
-    if (status === "ready" && engineWas !== "ready" && untrack(() => profiles.failed)) {
+    if (
+      !android &&
+      !unavailableStremio &&
+      status === "ready" &&
+      engineWas !== "ready" &&
+      untrack(() => profiles.failed)
+    ) {
       void loadProfiles(backend);
     }
     engineWas = status;
@@ -187,12 +289,18 @@ SPDX-License-Identifier: MIT
 
   $effect(() => {
     const timer = setInterval(() => {
-      if (profiles.people) void refreshGrant(backend);
+      if (!unavailableStremio && profiles.people) void refreshGrant(backend);
     }, IMAGE_GRANT_POLL_MS);
     return () => clearInterval(timer);
   });
 
-  const page = $derived(match(pagePath(location.path)));
+  const route = $derived(match(pagePath(location.path)));
+  const unavailableStremio = $derived(
+    (android || androidServer) &&
+      route?.name === "settingsSection" &&
+      route.params.section === "stremio",
+  );
+  const page = $derived(unavailableStremio ? undefined : route);
   /** What the document's title names, or `undefined` for the application alone. */
   const documentSubject = $derived.by(() => {
     switch (page?.name) {
@@ -264,10 +372,55 @@ SPDX-License-Identifier: MIT
   }
   /** Whether a file is being dragged over the window. */
   let dropping = $state(false);
+  let pickerFailed = $state(false);
+  let pickerAttempt = 0;
+
+  // Drops, pastes and the Add button share the same native document picker.
+  async function chooseAndroidFile(): Promise<null> {
+    const source = addition.source;
+    const attempt = ++pickerAttempt;
+    const visit = location.visit;
+    const url = here();
+    pickerFailed = false;
+    try {
+      return await pickAndroidTorrent();
+    } catch {
+      if (
+        attempt === pickerAttempt &&
+        visit === location.visit &&
+        url === here() &&
+        addition.source === source
+      )
+        pickerFailed = true;
+      return null;
+    }
+  }
+
+  $effect(() => {
+    // Android can deliver an intent before the first API request returns
+    // 401. Leave it in the inbox until a profile read confirms access.
+    if (page?.name === "signIn" || (android && profiles.people === undefined)) return;
+    return followDesktop((active) => (dropping = active));
+  });
 
   $effect(() => {
     // Torrents can be dropped or pasted on any page once signed in.
     if (page?.name === "signIn") return;
+    // Invalidate pending attempts even on return to the same URL.
+    void location.visit;
+    void location.search;
+    // A magnet pasted into the Add field can replace a picker on the same URL.
+    void addition.source;
+    function transfer(data: DataTransfer): boolean {
+      const action = addFromTransfer(data);
+      if (!action) return false;
+      if (action === "pickFile") void chooseAndroidFile();
+      else {
+        pickerAttempt++;
+        pickerFailed = false;
+      }
+      return true;
+    }
     const holdsFile = (event: DragEvent) => event.dataTransfer?.types.includes("Files") ?? false;
     // Moving between elements enters the next before leaving the last, so
     // the drag has left the window when each enter has its leave.
@@ -291,16 +444,15 @@ SPDX-License-Identifier: MIT
       dropping = false;
       if (event.dataTransfer && holdsFile(event)) {
         event.preventDefault();
-        addFromTransfer(event.dataTransfer);
+        transfer(event.dataTransfer);
       }
     };
     const pasted = (event: ClipboardEvent) => {
       const editing = (event.target as Element | null)?.closest("input, textarea");
-      if (!editing && event.clipboardData && addFromTransfer(event.clipboardData)) {
+      if (!editing && event.clipboardData && transfer(event.clipboardData)) {
         event.preventDefault();
       }
     };
-    const unfollow = followDesktop((active) => (dropping = active));
     window.addEventListener("dragenter", entered);
     window.addEventListener("dragover", over);
     window.addEventListener("dragleave", left);
@@ -308,7 +460,8 @@ SPDX-License-Identifier: MIT
     document.addEventListener("paste", pasted);
     return () => {
       dropping = false;
-      unfollow();
+      pickerAttempt++;
+      pickerFailed = false;
       window.removeEventListener("dragenter", entered);
       window.removeEventListener("dragover", over);
       window.removeEventListener("dragleave", left);
@@ -320,7 +473,8 @@ SPDX-License-Identifier: MIT
   $effect(() => {
     // Screen readers pronounce the page in the language it names.
     document.documentElement.lang = i18n.locale;
-    window.__TORRPLAY_SET_LANGUAGE__?.(i18n.locale);
+    if (android) setAndroidLanguage(i18n.locale);
+    else window.__TORRPLAY_SET_LANGUAGE__?.(i18n.locale);
   });
 
   /** The running build, which the page's last line names. */
@@ -329,7 +483,8 @@ SPDX-License-Identifier: MIT
 
   $effect(() => {
     // Needs a credential too. A line nobody needs is not worth reporting a failure.
-    if (page?.name === "signIn" || readingBuild || untrack(() => build)) return;
+    if (unavailableStremio || page?.name === "signIn" || readingBuild || untrack(() => build))
+      return;
     readingBuild = true;
     backend
       .getSystem()
@@ -341,9 +496,13 @@ SPDX-License-Identifier: MIT
   });
 
   $effect(() => {
-    // The profiles need a credential while a password is set, so they are
-    // read on any page but sign-in, and again after signing in.
-    if (page?.name !== "signIn" && profiles.people === undefined && !profiles.failed) {
+    // Loading profiles also issues an image playback token on protected servers.
+    if (
+      !unavailableStremio &&
+      page?.name !== "signIn" &&
+      profiles.people === undefined &&
+      !profiles.failed
+    ) {
       void loadProfiles(backend);
     }
   });
@@ -461,7 +620,7 @@ SPDX-License-Identifier: MIT
   {:else if page?.name === "temporaryTorrents"}
     <TemporaryTorrentsPage />
   {:else if page?.name === "add"}
-    <AddPage />
+    <AddPage {chooseAndroidFile} />
   {:else if page?.name === "settingsSection" && page.params.section === "profiles"}
     <ProfilesPage />
   {:else if page?.name === "settingsSection" && page.params.section === "security"}
@@ -489,6 +648,8 @@ SPDX-License-Identifier: MIT
       <p role="status" class="p-4 text-text-muted md:p-10">{t().common.loading}</p>
     {:then { default: WatchSession }}
       <WatchSession
+        {mobileSession}
+        {browserSession}
         {playbackNotice}
         torrentId={page.params.torrent_id ?? ""}
         fileId={page.params.file_id ?? ""}
@@ -528,7 +689,7 @@ SPDX-License-Identifier: MIT
   <EngineBanner />
 {/if}
 {#snippet playbackNotice()}
-  {#if !playerChoice.preparing && (playerChoice.previousSaveFailed || (page?.name !== "watch" && (launchPending() || playerChoice.options?.saving_stopped || playerChoice.suspendedWriter !== undefined || playerChoice.unconfirmed || playerChoice.options?.unconfirmed)))}
+  {#if !playerChoice.preparing && ((android && androidPromotionFailed()) || playerChoice.previousSaveFailed || (page?.name !== "watch" && (launchPending() || playerChoice.options?.saving_stopped || playerChoice.suspendedWriter !== undefined || playerChoice.unconfirmed || playerChoice.options?.unconfirmed)))}
     <p
       role="status"
       class="fixed right-4 bottom-24 z-20 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4"
@@ -574,13 +735,25 @@ SPDX-License-Identifier: MIT
   oncancel={() => finishConfirmation(false)}
 />
 
+{#if pickerFailed}
+  <div
+    role="alert"
+    class="fixed inset-x-4 top-[calc(env(safe-area-inset-top,0px)+1rem)] z-50 mx-auto flex max-w-md items-center gap-3 rounded-panel bg-raised px-4 py-2 text-sm shadow-lg"
+  >
+    {t().add.pickerFailed}
+    <button type="button" class="btn" onclick={() => (pickerFailed = false)}
+      >{t().demo.dismiss}</button
+    >
+  </div>
+{/if}
+
 {#if dropping}
   <div role="status" class="pointer-events-none fixed inset-0 z-50 bg-scrim/80 p-6 text-hero-text">
     <div
       class="flex size-full flex-col items-center justify-center gap-3 rounded-3xl border-3 border-dashed border-accent text-center"
     >
-      <p class="text-3xl font-bold">{t().add.dropToAdd}</p>
-      <p class="text-hero-muted">{t().add.dropHint}</p>
+      <p class="text-3xl font-bold">{android ? t().add.dropToPick : t().add.dropToAdd}</p>
+      <p class="text-hero-muted">{android ? t().add.pickHint : t().add.dropHint}</p>
     </div>
   </div>
 {/if}

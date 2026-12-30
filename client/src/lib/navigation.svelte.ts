@@ -6,6 +6,7 @@ import { tick, untrack } from "svelte";
 
 import { finishConfirmation, requestConfirmation } from "./confirmation.svelte";
 import { t } from "./i18n/index.svelte";
+import { mayLeaveWithoutPrompt } from "./navigation-guard";
 import { demo, homePath, isDemoPath, libraryPath, match, pagePath, returnPath } from "./routes";
 
 /** The page's location, which the history API changes without reloading:
@@ -206,9 +207,9 @@ export function navigate(target: string): void {
 }
 
 /** Replace the password form so Back cannot reopen it after sign-in. */
-export function leaveSignIn(): void {
+export function leaveSignIn(destination?: string): void {
   if (pageName() !== "signIn") return;
-  const next = returnPath(location.search);
+  const next = destination ?? returnPath(location.search);
   window.history.replaceState(
     window.history.state,
     "",
@@ -226,6 +227,19 @@ export function navigatePlayback(target: string): void {
   if (location.visit !== previous) playbackVisit = location.visit;
 }
 
+/** Keep one history entry across an Android external player's episodes.
+ * Retain the original caller, but never inherit the previous fallback
+ * or treat a countdown as permission to launch another app. */
+export function replaceAndroidEpisode(target: string, intent: "play" | "countdown"): void {
+  window.history.replaceState({ ...window.history.state, androidHandoff: false }, "", target);
+  follow();
+  if (intent === "play") playbackVisit = location.visit;
+}
+
+export function clearPlaybackIntent() {
+  playbackVisit = undefined;
+}
+
 export function hasPlaybackIntent(visit: number): boolean {
   return playbackVisit === visit;
 }
@@ -241,6 +255,22 @@ function cameFrom(): string | undefined {
 export function goBack(fallback: string): void {
   if (cameFrom() === undefined) navigate(fallback);
   else window.history.back();
+}
+
+/** A completed handoff can return to a list or title. An earlier watch
+ * would offer playback again, and Add has already released its preview. */
+export function finishAndroidHandoff(title: string): void {
+  const from = cameFrom();
+  const previous = from && routeAt(from)?.name;
+  const state = { ...window.history.state, androidHandoff: false };
+  if (!previous || previous === "watch" || previous === "add") {
+    window.history.replaceState(state, "", title);
+    follow();
+    window.scrollTo(0, 0);
+    return;
+  }
+  window.history.replaceState(state, "");
+  window.history.back();
 }
 
 /** Shows `target`, going back through the history if that is where this page was
@@ -277,33 +307,23 @@ export function here(): string {
 }
 
 /** Which destinations keep the current form's unsaved edits. */
-let guard: ((path: string) => boolean) | undefined;
+export { guardNavigation } from "./navigation-guard";
 
 /** Follows an unguarded action immediately to preserve the triggering click. */
 export function leaveFor(path: string, proceed: () => void, cancel?: () => void): void {
-  if (!guard || guard(path)) {
+  if (mayLeaveWithoutPrompt(path)) {
     proceed();
     return;
   }
   const visit = location.visit;
   void confirmLeaving().then((accepted) => {
-    if (location.visit !== visit) return;
-    if (accepted) proceed();
+    if (accepted && location.visit === visit) proceed();
     else cancel?.();
   });
 }
 
 function confirmLeaving(): Promise<boolean> {
   return requestConfirmation(t().common.leave, t().common.leaveWithoutSaving);
-}
-
-/** Protects unsaved edits when following links, moving through client history,
- * or opening a dropped file, until the returned function is called. */
-export function guardNavigation(staysInForm: (path: string) => boolean = () => false): () => void {
-  guard = staysInForm;
-  return () => {
-    if (guard === staysInForm) guard = undefined;
-  };
 }
 
 /** Follows the back and forward buttons, and turns clicks on links within
@@ -333,7 +353,7 @@ export function startNavigation(
     // Keep one question open. Back and Forward can keep moving the browser
     // while the form stays on screen, so use its position when the user answers.
     if (confirmingTraversal) return;
-    if (!guard || guard(window.location.pathname)) {
+    if (mayLeaveWithoutPrompt(window.location.pathname)) {
       followTraversal();
       return;
     }

@@ -9,6 +9,7 @@ import App from "../App.svelte";
 import { ApiError } from "../lib/api/http";
 import type { Backend, CreatedAccessToken } from "../lib/backend";
 import { backendContext } from "../lib/context";
+import { i18n } from "../lib/i18n/index.svelte";
 import { location, navigate } from "../lib/navigation.svelte";
 import { profiles } from "../lib/profile.svelte";
 import { session, signOut } from "../lib/session.svelte";
@@ -149,3 +150,26 @@ it.each([false, true])(
     expect(session.token).toBeUndefined();
   },
 );
+
+it("translates a visible too-many-access-tokens error when switching languages", async () => {
+  const refused = new ApiError(409, {
+    type: "tag:skunkie.github.io,2026:torrplay/problems/too-many-access-tokens",
+    status: 409,
+    title: "Refused",
+    detail: "Server diagnostic.",
+  });
+  render(SignInPage, {
+    context: backendContext(backend(vi.fn(async () => Promise.reject(refused)))),
+  });
+  await submit("password");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Server diagnostic.");
+  try {
+    i18n.locale = "ru";
+    expect(
+      await screen.findByText("Достигнут лимит токенов доступа. Сначала отзовите один из них."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Server diagnostic.")).toBeNull();
+  } finally {
+    i18n.locale = "en-US";
+  }
+});

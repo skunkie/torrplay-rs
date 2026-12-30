@@ -8,12 +8,15 @@ SPDX-License-Identifier: MIT
   import { stateLabel, torrentTitle } from "../lib/describe";
   import { formatBytes } from "../lib/format";
   import { t } from "../lib/i18n/index.svelte";
+  import { posterVisibility } from "../lib/poster-visibility";
   import { titlePath } from "../lib/routes";
   import { toneOf } from "../lib/tone";
   import Dotted from "./Dotted.svelte";
   import Icon from "./Icon.svelte";
   import MediaIcon from "./MediaIcon.svelte";
   import Poster from "./Poster.svelte";
+
+  const { observe, visible } = posterVisibility();
 
   interface Props {
     torrents: Torrent[];
@@ -28,8 +31,8 @@ SPDX-License-Identifier: MIT
   {#each torrents as torrent, index (torrent.id)}
     {@const title = torrentTitle(torrent)}
     {@const tone = toneOf(title)}
-    {@const artwork = poster(torrent)}
-    <li class="flex min-w-0">
+    {@const artwork = visible(torrent.id) ? poster(torrent) : undefined}
+    <li use:observe={torrent.id} class="flex min-w-0">
       <a
         href={titlePath(torrent.id)}
         data-focus-start={(focusFirst && index === 0) || undefined}

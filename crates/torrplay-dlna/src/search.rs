@@ -7,6 +7,7 @@
 //! `doesNotContain` use the shared search matcher, so control points match
 //! titles as the native API does.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use torrplay_core::search::{Query, Rank};
@@ -37,7 +38,7 @@ pub struct InvalidSort;
 
 /// A property a search or sort names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Property {
+pub(crate) enum Property {
     Title,
     Date,
     Class,
@@ -58,16 +59,32 @@ impl Property {
             _ => return None,
         })
     }
+}
 
-    /// The property's values on `object`: none, one, or, for genres, many.
-    fn values(self, object: &Object) -> Vec<&str> {
-        match self {
-            Self::Title => vec![&object.title],
-            Self::Date => object.date.as_deref().into_iter().collect(),
-            Self::Class => vec![object.class],
-            Self::Genre => object.genres.iter().map(String::as_str).collect(),
-            Self::Id => vec![&object.id],
-            Self::ParentId => vec![&object.parent],
+// Evaluate only the requested properties. File IDs, dates and resource
+// URLs need not be formatted to sort a large directory by title.
+pub(crate) trait Properties {
+    fn title(&self) -> &str;
+    fn values(&self, property: Property) -> Vec<Cow<'_, str>>;
+}
+
+impl Properties for Object {
+    fn title(&self) -> &str {
+        &self.title
+    }
+    fn values(&self, property: Property) -> Vec<Cow<'_, str>> {
+        match property {
+            Property::Title => vec![self.title().into()],
+            Property::Date => self
+                .date
+                .as_deref()
+                .map(Cow::Borrowed)
+                .into_iter()
+                .collect(),
+            Property::Class => vec![self.class.into()],
+            Property::Genre => self.genres.iter().map(|s| s.as_str().into()).collect(),
+            Property::Id => vec![self.id.as_str().into()],
+            Property::ParentId => vec![self.parent.as_str().into()],
         }
     }
 }
@@ -169,7 +186,7 @@ impl Criteria {
     /// Whether `object` matches, and if so its title rank: the best rank of
     /// the title `contains` comparisons that match it, or `None` when none
     /// does.
-    pub(crate) fn rank(&self, object: &Object) -> Option<Option<Rank>> {
+    pub(crate) fn rank(&self, object: &impl Properties) -> Option<Option<Rank>> {
         match &self.0 {
             None => Some(None),
             Some(expression) => evaluate(expression, object),
@@ -179,7 +196,7 @@ impl Criteria {
 
 /// Evaluates `expression` on `object`: `None` if it does not match, else
 /// the best title rank among the matching `contains` comparisons.
-fn evaluate(expression: &Expression, object: &Object) -> Option<Option<Rank>> {
+fn evaluate(expression: &Expression, object: &impl Properties) -> Option<Option<Rank>> {
     let best = |a: Option<Rank>, b: Option<Rank>| match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -195,7 +212,7 @@ fn evaluate(expression: &Expression, object: &Object) -> Option<Option<Rank>> {
             (left, right) => left.or(right),
         },
         Expression::Title(query, contains) => {
-            let rank = query.rank([object.title.as_str()]);
+            let rank = query.rank([object.title()]);
             match (rank, contains) {
                 (Some(rank), true) => Some(Some(rank)),
                 (None, false) => Some(None),
@@ -203,8 +220,8 @@ fn evaluate(expression: &Expression, object: &Object) -> Option<Option<Rank>> {
             }
         }
         Expression::Compare(property, operator, operand) => {
-            let values = property.values(object);
-            let holds = |value: &&str| operator.holds(value, operand);
+            let values = object.values(*property);
+            let holds = |value: &Cow<'_, str>| operator.holds(value, operand);
             let matched = if operator.needs_every() {
                 values.iter().all(holds)
             } else {
@@ -213,7 +230,7 @@ fn evaluate(expression: &Expression, object: &Object) -> Option<Option<Rank>> {
             matched.then_some(None)
         }
         Expression::Exists(property, exists) => {
-            (property.values(object).is_empty() != *exists).then_some(None)
+            (object.values(*property).is_empty() != *exists).then_some(None)
         }
     }
 }
@@ -399,7 +416,20 @@ impl SortCriteria {
     }
 
     /// Sorts `objects` stably, so ties keep their order.
-    pub(crate) fn apply(&self, objects: &mut [Object]) {
+    pub(crate) fn apply<T: Properties>(&self, objects: &mut [T]) {
+        self.apply_by(objects, |object, property| {
+            object
+                .values(property)
+                .first()
+                .map(|value| value.to_lowercase())
+        });
+    }
+
+    pub(crate) fn apply_by<T>(
+        &self,
+        objects: &mut [T],
+        key: impl Fn(&T, Property) -> Option<String>,
+    ) {
         if self.is_empty() {
             return;
         }
@@ -407,13 +437,7 @@ impl SortCriteria {
             self.0
                 .iter()
                 .map(|&(property, ascending)| {
-                    let key = |object: &Object| {
-                        property
-                            .values(object)
-                            .first()
-                            .map(|value| value.to_lowercase())
-                    };
-                    let order = key(a).cmp(&key(b));
+                    let order = key(a, property).cmp(&key(b, property));
                     if ascending { order } else { order.reverse() }
                 })
                 .find(|order| *order != Ordering::Equal)
@@ -440,7 +464,7 @@ mod tests {
         }
     }
 
-    fn matches(criteria: &str, object: &Object) -> bool {
+    fn matches(criteria: &str, object: &impl Properties) -> bool {
         Criteria::parse(criteria).unwrap().rank(object).is_some()
     }
 

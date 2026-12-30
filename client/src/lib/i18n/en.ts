@@ -5,10 +5,14 @@
 import { percentText } from "./percent";
 import { plural } from "./plural";
 
+const number = new Intl.NumberFormat("en-US");
+
 /** The client's messages in American English, the source language. Their
  * type is the shape every other language's messages must have. */
 export const en = {
   common: {
+    invalidForm: "Check the values you entered.",
+    invalidField: (label: string) => "Check the value of “" + label + "”.",
     nameRequired: "Enter a name.",
     play: "Play",
     rate: (size: string) => `${size}/s`,
@@ -52,6 +56,8 @@ export const en = {
     bufferPresets: { standard: "Standard", larger: "Larger", largest: "Largest" },
     bufferPreset: (name: string, time: string, size: string) => `${name} (${time} / ${size})`,
     defaultPlayer: "Default player",
+    external: "External player",
+    playBuiltIn: "Play in the built-in player",
     builtIn: "Built-in player",
     torrplay: "TorrPlayer",
     installed: "Installed player",
@@ -67,6 +73,7 @@ export const en = {
     launching: "Opening player…",
     stopInstalled: "Have you stopped playback in the installed player?",
     previousProgressFailed: "Progress for the previous video could not be saved.",
+    progressSuspended: "Progress saving suspended. Reopen the file to try again.",
     progressStopped: "Progress saving stopped. Reopen the file to resume from the saved position.",
     progressUnconfirmed: "Some playback progress could not be confirmed.",
   },
@@ -91,6 +98,67 @@ export const en = {
       dlna: "DLNA",
     },
     units: { mib: "MiB", seconds: "s", minutes: "min", days: "days" },
+    dlnaConfirmation: {
+      title: "Share your library over DLNA?",
+      confirm: "Enable DLNA",
+      body: "Anyone on your local network can browse and play media without signing in, even if you set a password. They can see recently viewed files and resume positions. Their playback also updates the shared device history.",
+    },
+    discovery: {
+      requiresLan: "DLNA requires access from other devices on a private IPv4 address.",
+      disabled: "Discovery is off.",
+      unavailable: "Discovery is unavailable.",
+      starting: "Starting discovery…",
+      running: "Announcing to TVs.",
+      failed: "Discovery failed.",
+      unknown: "Discovery status unknown.",
+      lan_inactive: "Allow access from other devices to start discovery.",
+      permission_required: "Allow local network access in Android settings.",
+      no_eligible_ipv4: "Discovery requires a private IPv4 address.",
+      multicast_unavailable: "Multicast is unavailable on this network.",
+      discovery_failed: "Could not announce to TVs.",
+      automatic: "TorrPlay will try again automatically.",
+    },
+    foregroundService: {
+      copyFailed: "Could not copy the address. Select it and copy it manually.",
+      stop_required: "Access is off. In Playback and cache, turn off the foreground service again.",
+      stopFailed: "Could not save the change. Turn off the foreground service again.",
+      external: "External access",
+      serviceStatusFailed: "Could not check the foreground service.",
+      confirmAgain: "To resume access, turn it on and confirm the address again.",
+      statusFailed: "Could not check external access.",
+      reset: "Reset access",
+      reset_required:
+        "Access is off. TorrPlay could not clear the saved address and hosts. Reset access before trying again.",
+      binding_changed:
+        "The network or address changed. Check the address and turn access on again.",
+      permission_required:
+        "Allow local network access in Android settings, then turn access on again.",
+      listener_failed:
+        "TorrPlay stopped accepting connections. Check the address and port, then turn access on again.",
+      lan: "Allow access from other devices",
+      address: "Listen address",
+      lanHint:
+        "Use a trusted network. Anyone who can reach this address can try to sign in. Requires the foreground service.",
+      unavailable: "Connect to Wi-Fi or Ethernet to set up access.",
+      waiting: "Waiting for the approved network. Access will start automatically when ready.",
+      lanFailed: "Could not change access. Check the permission, interface, port and host names.",
+      port: "Port",
+      hosts: "Allowed hosts (optional, comma-separated)",
+      proposed: "Proposed address",
+      savedAddress: "Saved address",
+      savedHosts: "Allowed hosts",
+      invalidPort: "Enter a port from 1 to 65535.",
+      applyLan: "Confirm address",
+      heading: "Background operation",
+      cache: "Cache",
+      idle: "Download to disk when idle",
+      label: "Keep foreground service on",
+      hint: "Keep TorrPlay running with a notification when you leave the app.",
+      idleHint:
+        "Playback pauses downloads. To keep downloading when you leave the app, turn on the foreground service.",
+      paused: "Enabled but currently stopped. Reopen TorrPlay to try again.",
+      failed: "Could not change the foreground service setting. Try again.",
+    },
     invalidTrackers:
       "Enter up to eight distinct HTTP, HTTPS, or UDP URLs, each up to 1,024 characters. Omit whitespace, usernames, passwords, and fragments. UDP URLs need a nonzero port and must differ by host or port.",
     fields: {
@@ -108,7 +176,7 @@ export const en = {
       },
       idle_reader_timeout_seconds: {
         label: "Keep an idle reader",
-        hint: "Lets a player's next request continue where the last one ended. At 0, a reader is released at once.",
+        hint: "The player can reuse the same reader for another request during this time. At 0, a reader is released at once.",
       },
       torrent_idle_reader_limit: {
         label: "Idle readers per torrent",
@@ -156,7 +224,7 @@ export const en = {
       },
       dlna_enabled: {
         label: "Share with TVs over DLNA",
-        hint: "Anyone on your local network can then play your library without a password, even when one is set.",
+        hint: "Anyone on your local network can play media without signing in.",
       },
       dlna_name: {
         label: "Name on the network",
@@ -167,9 +235,10 @@ export const en = {
     trackersOverride:
       "TorrPlay is using the command-line list for this run. Your saved list takes effect at a later start without the option.",
     dhtOverride: "The --no-dht option keeps it off for this run.",
-    range: (min: number, max: number) => `Enter a whole number from ${min} to ${max}.`,
+    range: (min: number, max: number) =>
+      `Enter a whole number from ${number.format(min)} to ${number.format(max)}.`,
     changes: (count: number) =>
-      `${count}\u00A0${plural("en-US", count, { one: "change", other: "changes" })}`,
+      `${number.format(count)}\u00A0${plural("en-US", count, { one: "change", other: "changes" })}`,
     fixFirst: "Some values need fixing. Their sections are marked.",
     needsFixing: "needs fixing",
     changedElsewhere: "The settings changed somewhere else. Check them and save again.",
@@ -202,7 +271,7 @@ export const en = {
     resume: "Resume",
     previousEpisode: "Previous episode",
     nextEpisode: "Next episode",
-    minutesLeft: (minutes: number) => `${minutes}\u00A0min left`,
+    minutesLeft: (minutes: number) => `${number.format(minutes)}\u00A0min left`,
   },
   episodes: {
     short: (season: number, episode: number) => `S${season}\u00A0E${episode}`,
@@ -220,8 +289,8 @@ export const en = {
     preloading: "Preloading",
     preloadQueued: "Waiting for other preloads",
     stay: "Stay here",
-    nextIn: (seconds: number) =>
-      `Plays in ${seconds}\u00A0${plural("en-US", seconds, { one: "second", other: "seconds" })}`,
+    nextIn: (seconds: number, requiresPlay = false) =>
+      `${requiresPlay ? "Opens in" : "Plays in"} ${seconds}\u00A0${plural("en-US", seconds, { one: "second", other: "seconds" })}`,
   },
   audio: {
     track: "Audio track",
@@ -229,7 +298,7 @@ export const en = {
     mono: "Mono",
     stereo: "Stereo",
     channels: (count: number) =>
-      `${count}\u00A0${plural("en-US", count, { one: "channel", other: "channels" })}`,
+      `${number.format(count)}\u00A0${plural("en-US", count, { one: "channel", other: "channels" })}`,
     failed: "This audio track could not be played.",
   },
   subtitles: {
@@ -258,12 +327,12 @@ export const en = {
     searchPlaceholder: "Search titles",
     kind: "Kind",
     all: "All",
-    allCount: (count: number) => `All (${count})`,
+    allCount: (count: string) => `All (${count})`,
     movies: "Movies",
     series: "Series",
     other: "Other",
     category: "Category",
-    uncategorized: (count: number) => `Uncategorized (${count})`,
+    uncategorized: (count: string) => `Uncategorized (${count})`,
     genre: "Genre",
     nothingMatches: "Nothing matches.",
     empty: "The library is empty.",
@@ -282,6 +351,8 @@ export const en = {
     action: "Add",
     heading: "Add a torrent",
     dropFile: "Drop a torrent file",
+    dropToPick: "Drop to open the file picker",
+    pickHint: "Choose the torrent file in the window that opens.",
     dropToAdd: "Drop to add",
     dropHint: "The add page opens with this torrent.",
     chooseFile: "Choose a file",
@@ -289,16 +360,19 @@ export const en = {
     or: "or",
     magnet: "Magnet link",
     magnetInvalid: "This magnet link could not be read.",
+    pickerFailed: "Could not open the file picker. Try again.",
     fileInvalid: "This torrent file could not be read.",
+    reselectFile: "Select the torrent file again to continue.",
+    previewBusy: "TorrPlay is busy. Try again in a moment.",
     tryAnother: "Try another",
     reading: "Reading the torrent file…",
     notInLibrary: "Not in the library",
     inLibrary: "Already in the library",
     magnetUnknown: ["Magnet link", "size and files not known yet"],
     files: (count: number) =>
-      `${count}\u00A0${plural("en-US", count, { one: "file", other: "files" })}`,
+      `${number.format(count)}\u00A0${plural("en-US", count, { one: "file", other: "files" })}`,
     moreFiles: (count: number) =>
-      `And ${count}\u00A0more ${plural("en-US", count, { one: "file", other: "files" })}`,
+      `And ${number.format(count)}\u00A0more ${plural("en-US", count, { one: "file", other: "files" })}`,
     openTitle: "Open the title",
     notTwice: "Nothing is added twice.",
     storage: "Storage",
@@ -335,7 +409,8 @@ export const en = {
     readerIdle: "Idle",
     readerPiece: (piece: number) => `piece ${piece.toLocaleString("en-US")}`,
     readers: "Readers",
-    readerCounts: (active: number, idle: number) => `${active} active, ${idle} idle`,
+    readerCounts: (active: number, idle: number) =>
+      `${number.format(active)} active, ${number.format(idle)} idle`,
     storage: "Storage",
     memory: "Memory",
     disk: "Disk",
@@ -422,6 +497,15 @@ export const en = {
   },
   security: {
     password: "Password",
+    screenLock:
+      "Set up a secure screen lock in Android settings before setting a TorrPlay password.",
+    localPasswordSet: "You need a password to sign in on this device and on other devices.",
+    localPasswordNone:
+      "Anyone using this device can open TorrPlay without a password. If external access is on, people on other devices on this network can too.",
+    localRemoveBody:
+      "Anyone using this device will be able to open TorrPlay without a password. If external access is on, people on other devices on this network can also use TorrPlay without a password. They can download and restore backups. All access tokens will stop working.",
+    localTokens: "Access tokens for this device and other devices.",
+    localRevoke: "Sign out all sessions",
     passwordSet: "A password is set, so signing in is required from every device.",
     passwordNone: "No password is set, so anyone on this network can use TorrPlay.",
     setPassword: "Set password",
@@ -468,12 +552,15 @@ export const en = {
     memoryHint: "The whole process",
     urls: "Other devices reach TorrPlay at",
     readers: "Readers",
-    activeReaders: (count: number) => `${count} active`,
-    otherReaders: (idle: number, waiting: number) => [`${idle} idle`, `${waiting} waiting`],
+    activeReaders: (count: number) => `${number.format(count)} active`,
+    otherReaders: (idle: number, waiting: number) => [
+      `${number.format(idle)} idle`,
+      `${number.format(waiting)} waiting`,
+    ],
     speed: "Speed",
-    upload: (rate: string, peers: number) => [`Up ${rate}`, `peers: ${peers}`],
+    upload: (rate: string, peers: number) => [`Up ${rate}`, `peers: ${number.format(peers)}`],
     torrents: "Torrents",
-    state: (name: string, count: number) => `${name}: ${count}`,
+    state: (name: string, count: number) => `${name}: ${number.format(count)}`,
     downloading: "Downloading",
     transferred: "Downloaded since start",
     uploaded: (uploaded: string, streamed: string) => [`Up ${uploaded}`, `streamed ${streamed}`],
@@ -527,12 +614,57 @@ export const en = {
     revokeTitle: "Revoke this link?",
     revokeBody: "Stremio stops reaching TorrPlay wherever this link is installed.",
     fromLoopback:
-      "You opened TorrPlay at localhost, which other devices cannot use, so the link uses this computer’s network address instead.",
+      "You opened TorrPlay at a local address. The link uses this computer’s network address so other devices can connect.",
     thisComputer:
       "No address for other devices was found, so this link works on this computer only.",
-    thisComputerHint: "To reach it from a TV or phone, start TorrPlay without --listen 127.0.0.1.",
+    thisComputerHint: "Check that TorrPlay accepts connections at this computer’s network address.",
   },
+  torrentFailure: "The torrent failed.",
+  storageFailure: "Could not change how the torrent is stored.",
   backup: {
+    invalidProfiles: "The backup must contain one Devices profile and 1 to 32 personal profiles.",
+    invalidProfile: "Check the profile data.",
+    invalidTorrent: "Check the torrent records and torrent files.",
+    invalidSettings: "Check the settings in the backup.",
+    saved: "Backup saved.",
+    serverCapacity: "The library exceeds the Android server’s backup capacity.",
+    capacity: "The library exceeds this device’s backup capacity.",
+    maximum: "The limit is {0}.",
+    measured: "At least {0} detected.",
+    limits: {
+      replacementDatabase: "The restored library database would be too large.",
+      replacementRows: "The restored library would have too many database records.",
+      labels: "The category and genre lists in the backup exceed the combined 1 MiB limit.",
+      torrentPath: "A torrent name or file path exceeds the Android limit of 1\u00A0MiB.",
+      database: "The current library database is too large.",
+      rows: "The current library has too many database records.",
+      currentTorrents: "The current library has too many torrents.",
+      torrents: "The backup contains too many torrents.",
+      entries: "The ZIP archive has too many entries.",
+      metainfo: "A .torrent file is too large.",
+      pickerZip: "The ZIP archive exceeds the app’s maximum size. This device may allow less.",
+      zip: "The ZIP archive is too large.",
+      directory:
+        "Android requires a standard ZIP directory within the size limit and without ZIP64.",
+      json: "The backup.json file is too large.",
+      inflated: "The unpacked backup is too large.",
+      filename: "A file path in the ZIP archive exceeds 256 bytes.",
+      record: "A record in backup.json is too large.",
+      complexity: "The structure of backup.json is too complex for Android.",
+      profiles: "The backup exceeds the limit of 33 profiles including the Devices profile.",
+      memory: "Android has too little free memory. Close other apps and try again.",
+      inspection16:
+        "Checking the torrents requires more than 16\u00A0MiB of memory. Close other apps or free up storage and try again.",
+      inspection32:
+        "Checking the torrents requires more than 32\u00A0MiB of memory. Close other apps or free up storage and try again.",
+      inspection64:
+        "Checking the torrents requires more than 64\u00A0MiB of memory. Close other apps or free up storage and try again.",
+      inspection128: "Checking the torrents requires more than 128\u00A0MiB of memory.",
+    },
+    foreground: "Turn off the foreground service before using backups.",
+    busy: "TorrPlay is busy. Try again in a moment.",
+    provider: "The transfer failed. Check access to the file and try again.",
+    partial: "A partial backup may remain. Delete it before trying again.",
     downloadTitle: "Download a backup",
     downloadBody:
       "Torrents, profiles, progress, and settings in one zip file. Downloaded files and the password are not in it.",
@@ -541,22 +673,33 @@ export const en = {
     download: "Download",
     downloading: "Preparing…",
     restoreTitle: "Restore from a backup",
+    backgroundInterrupted: "Transfer interrupted. Try again and keep TorrPlay open.",
+    interrupted: "Transfer interrupted. Check your network connection and try again.",
+    timedOut: "The transfer timed out. Try again.",
+    demoChecked: "File checked. Your data is unchanged.",
+    demoRestore: "This demo checks the ZIP signature without replacing your data.",
+    androidRestore:
+      "Restoring interrupts playback on the server and disables DLNA on Android. The archive contains no downloaded media.",
     restoreBody: "Replaces today’s library, profiles, and settings with the file’s. Asks first.",
     chooseFile: "Choose a file",
     confirmTitle: (name: string) => `Restore ${name}?`,
     confirmBody:
-      "Torrents this backup lacks are deleted, with their downloaded files. The password and access tokens stay as they are.",
+      "TorrPlay will replace the server’s library, profiles, and settings with the backup’s contents. It will remove torrents missing from the backup. It may delete downloaded files for those torrents and for torrents restored in memory. The password and access tokens stay as they are.",
     restore: "Restore",
     restoring: "Restoring…",
     restored: "Restored. TorrPlay is bringing the torrents back.",
     notBackup: "This file is not a backup TorrPlay can restore.",
-    noSpace: "The data folder has too little free space for the backup.",
+    noSpace: "Check that the data folder has enough free space for the backup.",
+    transferNoSpace: "Check that the device has enough free space for the backup.",
+    unconfirmed: "The restore may have completed. Check your library before trying again.",
+    uncertain: "The restore may have completed. Check your library after TorrPlay restarts.",
   },
   signIn: {
     title: "Sign in",
     password: "Password",
     submit: "Sign in",
     busy: "Signing in…",
+    androidTokenName: "TorrPlay for Android",
     tokenName: "Web browser",
   },
   notFound: {
@@ -567,13 +710,21 @@ export const en = {
   /** Messages for the problem types the client shows its own text for, by
    * the type's name; any other type shows the server's detail. */
   problems: {
+    "too-many-access-tokens": "The access token limit has been reached. Revoke a token first.",
+    "unsupported-torrent": "TorrPlay does not support this torrent.",
+    "insufficient-storage": "Not enough free space on disk.",
+    "library-label-limit-exceeded":
+      "The library’s category and genre lists exceed the combined 1 MiB limit. Shorten a name or reuse an existing one.",
+    "validation-failed": "Check the values you entered.",
+    "duplicate-torrent": "This torrent has already been added.",
     "duplicate-profile": "Another profile has this name.",
-    "too-many-profiles": "TorrPlay keeps at most 32 profiles. Delete one first.",
+    "too-many-profiles": "TorrPlay keeps at most 32 personal profiles. Delete one first.",
     "too-many-temporary-torrents":
       "There’s no room for another temporary torrent. Remove a temporary torrent or add this one to the library.",
     "content-too-large": "The request is too large.",
     "unsupported-media-type": "This file is not an image TorrPlay can use.",
     "invalid-credentials": "The password is not correct.",
+    "torrent-upload-busy": "TorrPlay is processing another torrent file.",
     "too-many-attempts": "Too many attempts. Wait a moment and try again.",
     "engine-unavailable": "TorrPlay is temporarily unavailable. Try again in a moment.",
     "internal-error": "Something went wrong in TorrPlay.",

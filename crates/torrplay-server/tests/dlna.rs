@@ -312,6 +312,20 @@ async fn temporary_torrents_stay_off_the_media_server() {
         .await;
     assert_eq!(created.status, StatusCode::CREATED);
     let id = created.json()["id"].as_str().unwrap().to_owned();
+    for method in [Method::GET, Method::HEAD] {
+        let response = server
+            .send_raw(
+                request(method.clone(), &format!("/dlna/media/{id}/file/video.mkv"))
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::NOT_FOUND,
+            "{method} before metadata"
+        );
+    }
     server.engine.set_metadata_retrievable(
         torrplay_core::id::InfoHashV1::from_bytes(spec.metainfo().info_hash),
         true,
@@ -460,6 +474,20 @@ async fn the_content_tree_browses() {
     }
     for hidden in ["subtitles.vtt", "page.html", "program.exe"] {
         assert!(!files.contains(hidden), "{hidden} is not playable");
+        let id = file_id(&media_files, hidden);
+        let path = format!("/dlna/media/{media}/{id}/{hidden}");
+        for method in [Method::GET, Method::HEAD] {
+            let response = server
+                .send_raw(request(method.clone(), &path).body(Vec::new()).unwrap())
+                .await;
+            assert_eq!(response.status, StatusCode::NOT_FOUND, "{hidden}");
+            if method == Method::GET {
+                assert_eq!(
+                    response.json()["detail"],
+                    "The media server has no such file."
+                );
+            }
+        }
     }
     let resource = format!("/dlna/media/{media}/{video}/video.mkv</res>");
     assert!(files.contains(&resource), "{files}");

@@ -9,10 +9,17 @@ import { ApiError } from "../lib/api/http";
 import type { Backend } from "../lib/backend";
 import { confirmation, finishConfirmation } from "../lib/confirmation.svelte";
 import { backendContext } from "../lib/context";
+import { i18n } from "../lib/i18n/index.svelte";
 import { location, navigate, startNavigation } from "../lib/navigation.svelte";
 import type { SettingSection } from "../lib/settings";
-import { fakeBackend, settings } from "../testing";
+import { fakeBackend, settings, system } from "../testing";
 import SettingsPage from "./SettingsPage.svelte";
+
+const platform = vi.hoisted(() => ({ androidServer: false }));
+vi.mock("../lib/server-platform", () => platform);
+afterEach(() => {
+  platform.androidServer = false;
+});
 
 function show(backend: Backend, section: SettingSection | undefined = "playback") {
   render(SettingsPage, { props: { section }, context: backendContext(backend) });
@@ -119,11 +126,12 @@ it("reads the settings again after saving", async () => {
   expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
 });
 
-it("toggles a switch", async () => {
+it("requires confirmation before adding DLNA to the settings patch", async () => {
   const backend = fakeBackend();
   show(backend, "network");
 
   await fireEvent.click(await screen.findByRole("switch", { name: "Share with TVs over DLNA" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Enable DLNA" }));
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
   await waitFor(() => {
@@ -184,10 +192,141 @@ it("names a field's unit inside it, for those who cannot see it too", async () =
   );
 });
 
+it("checks the Android server binding in a browser and omits local controls", async () => {
+  platform.androidServer = true;
+  const backend = fakeBackend();
+  vi.mocked(backend.getSystem)
+    .mockResolvedValueOnce(system({ urls: ["http://[2001:db8::1]:8642"] }))
+    .mockResolvedValueOnce(system({ urls: ["http://172.31.1.4:8642"] }))
+    .mockRejectedValueOnce(new TypeError());
+  show(backend, "network");
+  const toggle = await screen.findByRole("switch", { name: "Share with TVs over DLNA" });
+  expect(toggle).toBeDisabled();
+  expect(toggle).toHaveAccessibleDescription(/private IPv4/);
+  expect(screen.queryByRole("region", { name: "External access" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Stremio" })).toBeNull();
+  await fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(toggle).toBeEnabled());
+  await fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(toggle).toBeDisabled());
+  expect(toggle).toHaveAccessibleDescription(/status unknown/);
+});
+
+it.each([
+  [503, "engine-unavailable", "TorrPlay is temporarily unavailable. Try again in a moment."],
+  [409, "lifecycle-conflict", "DLNA requires access from other devices on a private IPv4 address."],
+] as const)(
+  "clears a %i retry error after another client recovers discovery",
+  async (status, problem, message) => {
+    platform.androidServer = true;
+    const backend = fakeBackend();
+    const read = vi
+      .mocked(backend.getSystem)
+      .mockResolvedValue(system({ dlna: { status: "failed", reason: "discovery_failed" } }));
+    vi.mocked(backend.getSettings).mockResolvedValue({
+      data: settings({ dlna_enabled: true }),
+      etag: '"same"',
+    });
+    vi.mocked(backend.updateSettings).mockRejectedValueOnce(
+      refusal(status, { type: "tag:skunkie.github.io,2026:torrplay/problems/" + problem }),
+    );
+    show(backend, "network");
+    await fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    await screen.findByText(message);
+    read.mockResolvedValue(system({ dlna: { status: "running", reason: null } }));
+    await fireEvent(document, new Event("visibilitychange"));
+    await screen.findByText("Announcing to TVs.");
+    expect(screen.queryByText(message)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(backend.updateSettings).toHaveBeenCalledOnce();
+  },
+);
+
+it("clears a rejected enable when another client enables DLNA without discarding other edits", async () => {
+  platform.androidServer = true;
+  const backend = fakeBackend();
+  const urls = ["http://192.168.1.4:8642"];
+  const read = vi
+    .mocked(backend.getSystem)
+    .mockResolvedValue(system({ urls, dlna: { status: "disabled", reason: null } }));
+  vi.mocked(backend.updateSettings).mockRejectedValueOnce(
+    refusal(409, { type: "tag:skunkie.github.io,2026:torrplay/problems/lifecycle-conflict" }),
+  );
+  show(backend, "network");
+  const toggle = await screen.findByRole("switch", { name: "Share with TVs over DLNA" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  const trackers = await screen.findByLabelText("Additional trackers");
+  const edit = "https://tracker.example/announce";
+  await fireEvent.input(trackers, { target: { value: edit } });
+  await fireEvent.click(toggle);
+  await fireEvent.click(screen.getByRole("button", { name: "Enable DLNA" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  const message = "DLNA requires access from other devices on a private IPv4 address.";
+  await screen.findByText(message);
+  read.mockResolvedValue(system({ urls, dlna: { status: "running", reason: null } }));
+  vi.mocked(backend.getSettings).mockResolvedValue({
+    data: settings({ dlna_enabled: true }),
+    etag: '"fresh"',
+  });
+  await fireEvent(document, new Event("visibilitychange"));
+  await screen.findByText("Announcing to TVs.");
+  expect(screen.queryByText(message)).toBeNull();
+  expect(screen.getByLabelText("Additional trackers")).toHaveValue(edit);
+  expect(backend.updateSettings).toHaveBeenCalledOnce();
+});
+
+it("refreshes both resources after a concurrent disable during Android discovery retry", async () => {
+  platform.androidServer = true;
+  const backend = fakeBackend();
+  vi.mocked(backend.getSystem).mockResolvedValueOnce(
+    system({ dlna: { status: "failed", reason: "discovery_failed" } }),
+  );
+  vi.mocked(backend.getSettings).mockResolvedValueOnce({
+    data: settings({ dlna_enabled: true }),
+    etag: '"initial"',
+  });
+  vi.mocked(backend.updateSettings).mockRejectedValueOnce(new ApiError(412, undefined));
+  show(backend, "network");
+  await fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  expect(backend.updateSettings).toHaveBeenCalledWith({ dlna_enabled: true }, '"initial"');
+  await screen.findByText("Discovery is off.");
+  expect(screen.getByRole("switch", { name: "Share with TVs over DLNA" })).toHaveAttribute(
+    "aria-checked",
+    "false",
+  );
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+});
+
+it("keeps a saved DLNA preference visible during a discovery failure", async () => {
+  const backend = fakeBackend({
+    getSystem: async () => system({ dlna: { status: "failed", reason: "discovery_failed" } }),
+    getSettings: async () => ({ data: { ...settings(), dlna_enabled: true }, etag: '"s"' }),
+  });
+  show(backend, "network");
+  expect(await screen.findByText("Could not announce to TVs.")).toBeInTheDocument();
+  expect(screen.getByText("TorrPlay will try again automatically.")).toBeInTheDocument();
+  expect(screen.getByRole("switch", { name: "Share with TVs over DLNA" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+  expect(backend.updateSettings).not.toHaveBeenCalled();
+});
+
 it("says what turning on DLNA gives everyone on the network", async () => {
   show(fakeBackend(), "network");
 
-  expect(await screen.findByText(/without a password, even when one is set/)).toBeInTheDocument();
+  const toggle = await screen.findByRole("switch", { name: "Share with TVs over DLNA" });
+  expect(toggle).toHaveAccessibleDescription(
+    "Anyone on your local network can play media without signing in.",
+  );
+  await fireEvent.click(toggle);
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent(/even if you set a password/);
+  expect(dialog).toHaveTextContent(/recently viewed files and resume positions/);
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  expect(toggle).toHaveAttribute("aria-checked", "false");
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
 });
 
 it("discards what was typed", async () => {
@@ -640,4 +779,113 @@ describe("with unsaved changes", () => {
     expect(event.defaultPrevented).toBe(false);
     stop();
   });
+});
+
+it("synchronizes a remote DLNA change without losing edits or the new settings ETag", async () => {
+  const backend = fakeBackend();
+  show(backend, "network");
+  await screen.findByText("Discovery is off.");
+  await type("Name on the network", "Study");
+  vi.mocked(backend.getSystem).mockResolvedValue(
+    system({ dlna: { status: "running", reason: null } }),
+  );
+  vi.mocked(backend.getSettings).mockResolvedValue({
+    data: settings({ dlna_enabled: true }),
+    etag: '"remote"',
+  });
+  await fireEvent(document, new Event("visibilitychange"));
+  await screen.findByText("Announcing to TVs.");
+  expect(screen.getByText(/The settings changed somewhere else/)).toBeInTheDocument();
+  expect(screen.getByRole("switch", { name: "Share with TVs over DLNA" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+  expect(screen.getByLabelText("Name on the network")).toHaveValue("Study");
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(backend.updateSettings).toHaveBeenCalledWith({ dlna_name: "Study" }, '"remote"');
+});
+
+it("cancels obsolete discovery reads and ignores late replies", async () => {
+  const backend = fakeBackend();
+  let resolve!: (value: ReturnType<typeof system>) => void;
+  const promise = new Promise<ReturnType<typeof system>>((done) => (resolve = done));
+  const reads = vi.mocked(backend.getSystem).mockReturnValueOnce(promise);
+  show(backend, "network");
+  await screen.findByLabelText("Name on the network");
+  await fireEvent(document, new Event("visibilitychange"));
+  await screen.findByText("Discovery is off.");
+  resolve(system({ dlna: { status: "running", reason: null } }));
+  await promise;
+  expect(screen.getByText("Discovery is off.")).toBeInTheDocument();
+  expect(reads.mock.calls[0]?.[0]?.aborted).toBe(true);
+});
+
+it("translates visible field and general errors without resubmitting", async () => {
+  i18n.locale = "en-US";
+  try {
+    const fake = fakeBackend({
+      updateSettings: vi.fn(async () => {
+        throw refusal(422, {
+          errors: [
+            { pointer: "/cache_capacity_bytes", detail: "Too small." },
+            { detail: "Invalid settings." },
+          ],
+        });
+      }),
+    });
+    show(fake);
+    await type("Memory for pieces", "4");
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText("Too small.");
+    expect(screen.getByText("Invalid settings.")).toBeInTheDocument();
+    i18n.locale = "ru";
+    expect(
+      await screen.findByText("Проверьте значение поля «Память для частей»."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Проверьте введённые данные.")).toBeInTheDocument();
+    await type("Память для частей", "8");
+    i18n.locale = "en-US";
+    await screen.findByText("Invalid settings.");
+    expect(screen.queryByText("Too small.")).toBeNull();
+    expect(screen.getByLabelText("Memory for pieces")).toHaveValue("8");
+    expect(fake.updateSettings).toHaveBeenCalledOnce();
+  } finally {
+    i18n.locale = "en-US";
+  }
+});
+
+it("only reports late validation errors against unchanged values across languages", async () => {
+  let reject!: (error: ApiError) => void;
+  const pending = new Promise<never>((_, fail) => {
+    reject = fail;
+  });
+  const updateSettings = vi.fn(() => pending);
+  show(fakeBackend({ updateSettings }));
+  await type("Memory for pieces", "4");
+  await type("Wait for a missing piece", "90");
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await type("Memory for pieces", "256");
+  reject(
+    refusal(422, {
+      errors: [
+        { pointer: "/cache_capacity_bytes", detail: "Cache too small." },
+        { pointer: "/piece_wait_timeout_seconds", detail: "Wait too long." },
+        { detail: "Invalid combination." },
+      ],
+    }),
+  );
+  try {
+    await screen.findByText("Wait too long.");
+    expect(screen.queryByText("Cache too small.")).toBeNull();
+    expect(screen.getByText("Invalid combination.")).toBeVisible();
+    i18n.locale = "ru";
+    await screen.findByText("Проверьте значение поля «Ждать недостающую часть».");
+    expect(screen.getByLabelText("Память для частей")).toHaveValue("256");
+    expect(screen.getByLabelText("Память для частей")).not.toHaveAttribute("aria-invalid", "true");
+    expect(screen.queryByText(/Проверьте значение поля «Память/)).toBeNull();
+    expect(screen.getByText("Проверьте введённые данные.")).toBeVisible();
+    expect(updateSettings).toHaveBeenCalledOnce();
+  } finally {
+    i18n.locale = "en-US";
+  }
 });

@@ -107,6 +107,13 @@ commits. Disk storage and temporary torrent grace follow their own rules.
   answers what creating it would give, without creating it: a client can
   show its files, pick one, or learn from `links.torrent` that the library
   already has it. Input creation would reject is rejected the same way.
+- On Android, preview and registration share one torrent file upload slot
+  across both listeners. The server reserves it before reading the form
+  and holds it until the preview or registration finishes. A concurrent
+  upload returns `429 torrent-upload-busy`. The server discards the
+  incoming frames within the same size and time limits so a client that
+  finishes writing before it reads the response can retry the selected
+  file. Magnet requests do not use this slot.
 
 ## Metadata retrieval
 
@@ -586,6 +593,14 @@ resource shows the new values with a new state ETag.
   sent. Order is kept. Matching, in filters and in the adapters, compares
   normalized text exactly, case included; a slash is an ordinary character
   and makes no hierarchy.
+- Android repeats global counts on every page. Both listeners share a
+  1 MiB budget for distinct category and genre names across persisted
+  and temporary torrents. Count each name once per field, using its
+  UTF-8 JSON string size plus 64 bytes. This leaves room for at least
+  one torrent in an 8 MiB listing. A change that exceeds the budget
+  returns `422 library-label-limit-exceeded` before evicting a temporary
+  torrent or changing playback. An oversized replacement library returns
+  `500 backup-capacity-exceeded` before restore commits.
 - `year` is an integer from 1800 to 2200, or `null`.
 - `imdb_id` is an IMDb title ID, `tt` and 7 to 10 digits, such as
   `tt0133093`, or `null`. It links the torrent to that title where catalogs
@@ -739,6 +754,14 @@ reports it in seconds, with the file's duration and a viewed mark.
   Keep the checkpoint for temporary re-addition.
   See [ADR 21](adr/0021-playback-checkpoints.md) for
   recovery across restarts, temporary re-addition and promotion.
+- When the Android app saves a temporary torrent to the library, the
+  WebView keeps up to 64 pending updates to native checkpoint identities.
+  It retries at most eight at once, in order for each info hash. Saving
+  the torrent succeeds independently. If the queue fills or the WebView
+  cannot store it, the native journal blocks conflicting registrations
+  from taking over temporary checkpoints. Playback remains available
+  without saving. A recovery check can restore trust in an empty queue
+  once the journal is empty and no temporary writer remains.
 - A file is in progress while its position is at least 1% of its
   duration. Reaching 90% marks it viewed and resets its position to 0, and
   so does marking a file viewed that was not. A viewed file keeps the
@@ -844,9 +867,10 @@ those served with a `video/` media type:
 
 ## Viewings
 
-An application that launches a player which reports no progress, such as
-an external video player, creates an application viewing of the file and
-gives the player the viewing's content link, the content URL with
+[Android external playback](adr/0020-android-delivery.md#external-playback)
+does not create a viewing or save progress. An application that needs
+estimated progress from a player can create a viewing of the file and
+give the player the viewing's content link, the content URL with
 `viewing_id`. The player needs no knowledge of viewings:
 
 1. `POST .../files/{file_id}/viewings` answers `201` with the viewing, its
@@ -1009,7 +1033,82 @@ application. That holds whether or not authentication is on.
 
 ### Listening
 
-The application listens on every interface by default, so phones,
+Android keeps native administration on a private loopback listener.
+The [optional LAN listener](adr/0024-android-lan-server-mode.md) serves
+the web client, API, backup and restore, and optional DLNA. Opening the
+store preserves the DLNA preference. Detaching the activity cancels
+local picker transfers and built-in grants while LAN clients and valid
+external player grants continue.
+Restoring a backup still disables DLNA. Each new foreground session
+requires fresh local approval for LAN access, even in the same process.
+Permission withdrawal, loss of the approved binding or HTTP listener
+failure revokes that approval immediately. A temporary system block alone
+allows resumption after revalidation within the same approved session.
+A suspended approval belongs to one foreground session. A delayed save
+can persist the choice, but only the matching staged listener can open
+for requests. Register its address for discovery before accepting the
+first HTTP request. Multicast startup can finish independently.
+
+Before reopening transfers, wait for the previous listener's readers,
+preloads and discovery tasks to finish. Cancel pending and active seek
+index reads when their last requester retires. A local viewing or another
+active listener can keep a shared read alive.
+The credential and local network rules below apply to the Android LAN
+API. The private and LAN listeners have separate write limits. Only
+authorized requests to a matching method compete for write capacity.
+A pending preload stays tied to its connection. Other admitted writes
+can finish after disconnect. Nested request tasks inherit the original
+listener owner and request ID. Route registration determines whether a
+write survives disconnection.
+
+Both Android listeners share one archive transfer slot. A second transfer
+that cannot obtain it within the body timeout receives `503`. Android
+selects a ZIP limit of 12, 24, 48 or 96 MiB from memory and free storage.
+Both listeners report the ceiling in `TorrPlay-Backup-Limit-Bytes` on
+`413`, including for chunked uploads. The private listener also reports
+the capacity reason. Size and count errors can include the maximum and
+the amount observed so far. A partial count is a lower bound. Inspection,
+path, profile and structural complexity errors carry a reason code only.
+
+The selected ZIP ceiling applies even when the current library fails its
+capacity check. If no tier fits, refuse uploads up to 96 MiB with the
+memory or storage error. Larger requests receive `413` with the absolute
+96 MiB ceiling. To let the picker finish sending and read the error,
+Android can drain a rejected upload up to that absolute ceiling within
+the staging timeout. It stops writing as soon as the selected limit is
+exceeded. These rules apply with and without `Content-Length`.
+
+The Android LAN web client keeps unconfirmed playback checkpoints in
+memory across page navigation within the app. Reopening the same file
+retries the original checkpoint before saving newer samples. A queued
+completion precedes a later seek or replay. A seek to zero during replay
+replaces the earlier position. A media reset after the end of the file
+does not start a replay. If the outcome remains
+uncertain, the player warns that saving has stopped. A full reload or
+closing the tab ends this recovery window.
+
+Read [DLNA discovery status](adr/0024-android-lan-server-mode.md#cross-platform-dlna-status)
+in `GET /api/v1/system` on every platform. On Android, failure to prepare
+discovery before commit rejects the entire settings patch with `503`.
+Device and service description requests arriving during the initial
+SSDP sends wait for activation. A failed activation leaves those
+routes unavailable. Once committed, the patch returns `200` and retains its values and ETag
+even if the first announcement fails. Discovery then reports `failed`
+while eligible. Android closes DLNA routes, cancels subscriptions,
+callbacks and streams, and releases DLNA readers before retry. The HTTP
+API stays available. Queued DLNA edits wait for the previous worker
+without occupying the library write lane. An unrelated edit can proceed
+and invalidate a queued edit's ETag. Restore excludes new discovery
+attempts until the replacement settings are visible.
+Runtime status changes alone leave the settings ETag unchanged.
+
+On desktop and standalone servers, including Docker deployments, the
+status remains `running` during a temporary address lookup
+failure while the active announcer is retained. If sharing is enabled
+but there is neither an active announcer nor an eligible address, the
+status is `unavailable` with reason `no_eligible_ipv4`.
+
+The standalone application listens on every interface by default, so phones,
 televisions, and other computers on the local network reach it:
 
 - The default is `[::]:8642`, dual-stack, accepting IPv4 clients as
@@ -1121,6 +1220,13 @@ peers can supply again.
   encrypted entry is invalid. Directory entries for `metainfo/`,
   `posters/`, and `avatars/` may be present. The application deflates
   `backup.json` and stores the other files as they are.
+  Android checks the directory before allocating its index. Even a small
+  archive with a ZIP64 end locator fails this check. Android also rejects
+  multiple end signatures in the search window so the reader cannot fall
+  back to an unchecked directory. The central directory
+  must start at its recorded offset from the beginning of the file and end
+  immediately before the ordinary end record. A prefix added without
+  adjusting the offset therefore also causes a directory capacity error.
 - It leaves out the password, access tokens, and the key that signs playback
   tokens, so a backup grants no access, and a restore keeps the
   application's own. It leaves out the DLNA media server's device UUID as
@@ -1133,38 +1239,73 @@ peers can supply again.
 - The download is written from one short read transaction to a temporary
   file in the data directory, so it is consistent even while the records
   change, and the file is then sent with its length and deleted. One
-  backup is written at a time, and another download waits for it. A backup
-  whose files would exceed the bounds a restore enforces is not written,
-  so every backup the application writes can be restored; the download is
-  then `500 internal-error` naming the bound. A `HEAD` request answers the
-  headers without writing the archive, and so without a length. The
-  download needs no engine and is served in every state, shutdown and
-  restoring included. Too little free space for the file is
+  backup is written at a time, and another download waits for it. On
+  Android, both listeners share this slot for imports and exports. The
+  wait ends with `503` at the request body timeout. If a client disconnects
+  while a snapshot is queued, the store retains the slot and temporary
+  file until the snapshot finishes. If the archive would exceed a restore
+  limit, Android refuses the download with `500 backup-capacity-exceeded`.
+  Other platforms return `500 internal-error` for an over-limit export.
+  Only the private Android bridge receives the device capacity reason.
+  Picker exports also subtract the ZIP length from initial free space.
+  If this would lower the next restore tier, repeat validation against
+  that tier. Check remaining storage after releasing the snapshot with
+  the staged ZIP still on disk. A missing or insufficient reserve yields
+  `507`. LAN exports do not reserve space for a local destination.
+  Android stops an unfinished download after five minutes and releases
+  the shared slot even if the client stops reading. Discard partial ZIPs.
+  A `HEAD` request returns headers without generating the archive or
+  reporting its length. Downloads need no engine and are served in every
+  state, including shutdown and restore. Too little free space for the file is
   `507 insufficient-storage`.
-- A restore writes the body, at most 16 GiB, to a temporary file in the
-  data directory as it arrives; too little free space for it is
-  `507 insufficient-storage`. It then checks the archive before anything
-  changes. Each entry's size is checked before it is inflated, so a small
-  archive cannot expand without bound: a torrent file may have 33 MiB, as
-  an upload may, an image 1 MiB, and `backup.json` 512 MiB, and together
-  they may not exceed 16 GiB. `backup.json` must be a `Backup` of a format
-  version the application reads; each ID must be one the application could
+- A restore writes the body to a temporary file in the data directory as
+  it arrives. Too little free space returns `507 insufficient-storage`.
+  The server checks each entry's size before inflation. The standard
+  limits are 16 GiB each for the ZIP and its expanded contents, 33 MiB
+  per torrent file, 1 MiB per image and 512 MiB for `backup.json`.
+  [Android's shared limits](adr/0020-android-delivery.md#manual-backup-and-restore)
+  scale together. The largest tier permits a 96 MiB ZIP, 64 MiB expanded,
+  4 MiB per torrent file and 2 MiB for `backup.json`. The image limit
+  remains 1 MiB. Live pages in the current and restored databases must
+  each fit the expanded size limit. Missing memory information prevents
+  admission. Missing free space information returns `507`.
+  An oversized upload returns `413`. Exceeding Android's expanded size,
+  metadata or inspection memory limits returns `500 backup-capacity-exceeded`.
+  Android limits upload staging to five minutes even if data continues
+  arriving. Exceeding that deadline returns `408 request-timeout` before
+  validation. The deadline cannot interrupt a commit.
+  For both restore and export verification, Android selects an inspection
+  budget when it admits the transfer. It checks available memory again
+  after staging the ZIP. If the original budget no longer fits, the
+  operation fails before inspection. More free memory does not increase
+  the budget for a transfer already in progress.
+  The replacement transaction rechecks current usage before deletion
+  and installed usage before commit. An over-limit write during staging
+  therefore survives a refused restore.
+- The server validates the archive contents before replacing any records.
+  `backup.json` must be a `Backup` of a supported format version.
+  Each ID must be one the application could
   have issued, of its kind; its torrents' IDs and info hashes, and its
   profiles' IDs and names, must each be unique; it must hold one device
   profile, at least one person profile, and no more profiles or title
-  progress than the limits allow; each torrent needs its torrent file or a
-  magnet URI, which must name its info hash, as a creation's would; progress
-  and dismissals must name its torrents, and progress its torrents' files
-  where their metadata is known; each image must have its size and the
+  progress than the limits allow; each torrent needs a torrent file or a
+  magnet URI. Both sources, when present, must identify the recorded info
+  hash and meet the same limits as on creation. Progress and dismissals
+  must name its torrents, and progress must name their files where the
+  metadata is known. Each image must have its size and the
   signature of its media type; text and settings must be valid as they are
-  for a write; and the archive may hold no other entry. A failure is
-  `422 validation-failed`, and nothing changes. Its `pointer` names the
+  for a write; and the archive may hold no other entry. Invalid contents
+  return `422 validation-failed` and leave the library unchanged. Its `pointer` names the
   member of `backup.json` at fault, or the torrent or profile whose file is
   missing or invalid; a body that is not a zip archive, or lacks
   `backup.json`, has a `detail` alone.
 - After validation, the restore claims the admission gate and waits for
-  conflicting work within a bound. Lookups use published metadata and
-  state while the gate is held. Deleting a viewing returns
+  conflicting work within a bound. A LAN restore checks that its listener
+  is still active before waiting for the gate, before canceling seek-index
+  reads under the gate and before submitting the replacement. Once
+  submitted, the write and recovery remain tracked through completion.
+  Lookups use published metadata and state while the gate is held.
+  Deleting a viewing returns
   `503 engine-unavailable` during preparation.
 - The records are then replaced in one write transaction, matching torrents
   by ID. The records of torrents the backup lacks are removed, even when
@@ -1182,21 +1323,27 @@ peers can supply again.
   the restored settings before responding. Engine settings and DHT
   changes apply during the background restore. Command-line overrides
   stay in effect.
-- The response, `204`, follows the write. The application then ends every
-  stream, reader, preload, and viewing, forgets its temporary torrents, and
-  restores the torrents as [Restarts](#restarts) describes: until it is
-  done, `/readyz` returns `503` and the operations that wait for a restore,
+- After the write, Android cancels existing streams, retires reader and
+  preload demand, revokes media grants, and waits for DLNA shutdown and
+  checkpoint cleanup before returning `204`. On all platforms, the application
+  clears temporary registrations and viewings before responding.
+- In the background, the engine removes old handles and restores torrents as
+  [Restarts](#restarts) describes. Android can register torrents suspended
+  if transfer policy changes during recovery. Until recovery finishes,
+  `/readyz` returns `503` and the operations that wait for a restore,
   as [Engine availability](#engine-availability) lists them, return
   `engine-unavailable`. A torrent in disk storage whose data is missing, as
   on another computer, checks its files and downloads again; one the engine
-  does not accept is restored as `failed`. If teardown cannot be confirmed,
-  the response to the restore remains `204`, and `/readyz` reports that
-  the backup committed and a restart is required.
+  does not accept is restored as `failed`. If the engine cannot finish
+  teardown or registration, the response to the restore remains `204`, and
+  `/readyz` reports that the backup committed and a restart is required.
 - A restore needs the engine, so it is `engine-unavailable` while the engine
   is unavailable, while torrents are restored, and during shutdown. A crash
   during its write leaves either the records before it or the backup's.
 - Temporary files are named `backup-*.tmp` in the data directory, and those
-  a crash leaves are deleted at the next startup.
+  a crash leaves are deleted at the next startup. Cleanup also removes
+  SQLite journal, WAL and shared memory files (`-journal`, `-wal`, `-shm`)
+  for UUIDv4 backup snapshots, even when the snapshot itself is gone.
 - A restore reads every earlier format version and refuses later ones, so a
   newer release restores an older release's backup.
 - A stopped application backs up and restores on the command line, through
@@ -1257,9 +1404,13 @@ stored tracker list for the run. Overrides follow one rule:
   torrent. This includes pending registrations, idle torrents and layouts
   reserved for rollback during a storage change. The response is
   `422 validation-failed` naming
-  `cache_capacity_bytes`. Any other change is stored first, as
-  [Persistence](#persistence) describes, and
-  then applied, since applying it cannot be refused. A failed write is an
+  `cache_capacity_bytes`. Starting DHT, including an explicit Android
+  retry, also runs before persistence. Rollback restores both the requested
+  state and whether a socket was bound. Disabling DHT closes the socket
+  only after persistence succeeds. Android prepares DLNA discovery
+  before committing an enable and announces the server only after commit.
+  Changes that cannot be refused are applied after
+  [persistence](#persistence). A failed write is an
   `internal-error` that leaves the settings as they were: a change already
   applied is undone, although the pieces it evicted and the idle readers it
   released stay gone.
@@ -1304,7 +1455,10 @@ stored tracker list for the run. Overrides follow one rule:
   `--no-dht` is given, the stored value changes but the DHT stays off.
   TorrPlay starts the DHT before saving the setting because binding its
   socket can fail. A failure returns `internal-error` and leaves the saved
-  settings as they were.
+  settings as they were. On Android a failed DHT bind during startup
+  leaves the requested setting intact and permits tracker-based discovery.
+  Explicitly setting `dht_enabled` to `true` retries the bind unless
+  overridden. A retry alone preserves the settings ETag.
 - Additional trackers apply when the setting is saved. Running public
   torrents announce to new URLs and stop announcing to removed URLs.
   Trackers from the torrent source and connected peers stay active.

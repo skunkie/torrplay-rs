@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../lib/api/http";
 import type { Backend, LogQuery, LogRecord, LogRecordPage } from "../lib/backend";
 import { backendContext } from "../lib/context";
+import { i18n } from "../lib/i18n/index.svelte";
 import {
   cacheStatistics,
   chooseOption,
@@ -270,13 +271,10 @@ it("saves the log level at once, against the settings as they are then", async (
 });
 
 it("shows the stored level again when saving fails", async () => {
-  show(
-    fakeBackend({
-      updateSettings: vi.fn(async () => {
-        throw new ApiError(500, undefined);
-      }),
-    }),
-  );
+  const updateSettings = vi.fn(async () => {
+    throw new ApiError(500, undefined);
+  });
+  show(fakeBackend({ updateSettings }));
   const select = await screen.findByRole<HTMLButtonElement>("combobox", { name: "Log level" });
   await waitFor(() => {
     expect(select.disabled).toBe(false);
@@ -286,6 +284,13 @@ it("shows the stored level again when saving fails", async () => {
 
   await screen.findByRole("alert");
   await waitFor(() => expect(select).toHaveTextContent(/^info$/));
+  try {
+    i18n.locale = "ru";
+    await screen.findByText("Запрос не выполнен, код ответа 500.");
+    expect(updateSettings).toHaveBeenCalledOnce();
+  } finally {
+    i18n.locale = "en-US";
+  }
 });
 
 it.each([
@@ -569,4 +574,42 @@ it("leaves out the addresses when there are none", async () => {
 
   await screen.findByText("TorrPlay 0.1.0");
   expect(screen.queryByText("Other devices reach TorrPlay at")).toBeNull();
+});
+
+it("formats torrent, reader and peer counts after switching languages", async () => {
+  show(
+    fakeBackend({
+      getStatistics: vi.fn(async () =>
+        overallStatistics({
+          torrent_count: 12345,
+          active_reader_count: 22345,
+          idle_reader_count: 32345,
+          waiting_reader_count: 42345,
+          peer_count: 52345,
+          torrent_counts_by_observed_state: {
+            ...overallStatistics().torrent_counts_by_observed_state,
+            downloading: 12344,
+          },
+        }),
+      ),
+    }),
+  );
+  await screen.findByText("12,345");
+  expect(screen.getByText("Downloading: 12,344")).toBeVisible();
+  try {
+    i18n.locale = "ru";
+    await screen.findByText("12 345");
+    for (const grouped of [
+      "12\u00A0345",
+      "12\u00A0344",
+      "22\u00A0345",
+      "32\u00A0345",
+      "42\u00A0345",
+      "52\u00A0345",
+    ]) {
+      expect(document.body.textContent).toContain(grouped);
+    }
+  } finally {
+    i18n.locale = "en-US";
+  }
 });

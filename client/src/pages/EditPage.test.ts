@@ -9,6 +9,8 @@ import App from "../App.svelte";
 import { ApiError } from "../lib/api/http";
 import type { Backend, TorrentConfiguration } from "../lib/backend";
 import { en } from "../lib/i18n/en";
+import { i18n } from "../lib/i18n/index.svelte";
+import { hasUnsavedEdits } from "../lib/navigation-guard";
 import { location, navigate } from "../lib/navigation.svelte";
 import { resetProfiles } from "../lib/profile.svelte";
 import { editPath, titlePath } from "../lib/routes";
@@ -134,7 +136,6 @@ it("keeps a value still being typed when saving", async () => {
   const genres = screen.getByLabelText("Add to Genres");
 
   await fireEvent.input(genres, { target: { value: "Mystery" } });
-  await fireEvent.blur(genres);
   await save();
 
   await saved();
@@ -157,6 +158,12 @@ it.each([
   await save();
 
   expect(await screen.findByText(message)).toBeInTheDocument();
+  try {
+    i18n.locale = "ru";
+    await screen.findByText(label === "Year" ? /Укажите год/ : /ID в IMDb выглядит/);
+  } finally {
+    i18n.locale = "en-US";
+  }
   expect(fake.updateConfiguration).not.toHaveBeenCalled();
   expect(location.path).toBe(editPath(shown.id));
 });
@@ -170,7 +177,7 @@ it("shows the server's objections beside their fields", async () => {
         status: 422,
         detail: "The body is invalid.",
         errors: [{ pointer: "/title", detail: "Must have at most 1024 characters." }],
-      } as never);
+      });
     }),
   });
   await open(fake);
@@ -245,19 +252,32 @@ it("refuses a poster over the limit before uploading it", async () => {
   await fireEvent.change(screen.getByLabelText("Poster"), { target: { files: [image] } });
 
   expect(screen.getByText(/A poster can be at most/)).toBeInTheDocument();
+  try {
+    i18n.locale = "ru";
+    await screen.findByText(/Размер постера не должен превышать/);
+  } finally {
+    i18n.locale = "en-US";
+    await screen.findByText(/A poster can be at most/);
+  }
   await save();
   await saved();
   expect(fake.setPoster).not.toHaveBeenCalled();
 });
 
-it("previews the media icon immediately and removes the poster when saved", async () => {
-  const withPoster = torrent(1, { poster: { media_type: "image/png" } } as never);
+it("clears a rejected replacement warning and previews the media icon when removing the poster", async () => {
+  const withPoster = torrent(1, {
+    poster: { media_type: "image/png", size_bytes: 1, updated_at: "2026-01-01T00:00:00Z" },
+  });
   const fake = backend(configuration(), {
     getTorrent: vi.fn(async () => ({ unchanged: false as const, data: withPoster, etag: '"t"' })),
   });
   await open(fake);
 
+  const image = new File([new Uint8Array(1048577)], "replacement.png", { type: "image/png" });
+  await fireEvent.change(screen.getByLabelText("Poster"), { target: { files: [image] } });
+  expect(screen.getByText(/A poster can be at most/)).toBeInTheDocument();
   await fireEvent.click(screen.getByRole("button", { name: "Remove the poster" }));
+  expect(screen.queryByText(/A poster can be at most/)).toBeNull();
   expect(screen.queryByRole("button", { name: "Remove the poster" })).not.toBeInTheDocument();
   expect(document.querySelector("[data-poster-tile] [data-icon]")).toHaveAttribute(
     "data-icon",
@@ -307,7 +327,7 @@ it("shows a refusal of one item of a list beside the list", async () => {
         title: "Invalid",
         status: 400,
         errors: [{ pointer: "/categories/1", detail: "Holds a control character." }],
-      } as never);
+      });
     }),
   });
   await open(fake);
@@ -327,7 +347,7 @@ it("shows a refusal of what no field shows", async () => {
         title: "Invalid",
         status: 400,
         errors: [{ pointer: "/retention", detail: "Cannot change here." }],
-      } as never);
+      });
     }),
   });
   await open(fake);
@@ -336,31 +356,6 @@ it("shows a refusal of what no field shows", async () => {
   await save();
 
   expect(await screen.findByRole("alert")).toHaveTextContent("Cannot change here.");
-});
-
-it("saves only the poster again after it failed once the rest was saved", async () => {
-  const setPoster = vi
-    .fn()
-    .mockRejectedValueOnce(new ApiError(500, undefined))
-    .mockResolvedValue(undefined);
-  const updateConfiguration = vi.fn(async () => {});
-  const getConfiguration = vi
-    .fn()
-    .mockResolvedValueOnce({ data: configuration(), etag: '"1"' })
-    .mockResolvedValue({ data: configuration({ title: "New name" }), etag: '"2"' });
-  await open(backend(configuration(), { setPoster, updateConfiguration, getConfiguration }));
-  await fireEvent.input(screen.getByLabelText(/^Title/), { target: { value: "New name" } });
-  const image = new File(["x"], "poster.png", { type: "image/png" });
-  await fireEvent.change(screen.getByLabelText("Poster"), { target: { files: [image] } });
-
-  await save();
-  await screen.findByRole("alert");
-  await waitFor(() => expect(getConfiguration).toHaveBeenCalledTimes(2));
-  await save();
-  await saved();
-
-  expect(updateConfiguration).toHaveBeenCalledOnce();
-  expect(setPoster).toHaveBeenCalledTimes(2);
 });
 
 it("asks before leaving with unsaved changes, and only then", async () => {
@@ -381,11 +376,11 @@ it("asks before leaving with unsaved changes, and only then", async () => {
 
 it("says what a failed poster left saved, and asks only about the poster", async () => {
   const setPoster = vi.fn().mockRejectedValue(new ApiError(500, undefined));
-  const getConfiguration = vi
-    .fn()
-    .mockResolvedValueOnce({ data: configuration(), etag: '"1"' })
-    .mockResolvedValue({ data: configuration({ title: "New name" }), etag: '"2"' });
-  await open(backend(configuration(), { setPoster, getConfiguration }));
+  const updateConfiguration = vi.fn(async () => ({
+    data: configuration({ title: "New name" }),
+    etag: '"2"',
+  }));
+  await open(backend(configuration(), { setPoster, updateConfiguration }));
   await fireEvent.input(screen.getByLabelText(/^Title/), { target: { value: "New name" } });
   const image = new File(["x"], "poster.png", { type: "image/png" });
   await fireEvent.change(screen.getByLabelText("Poster"), { target: { files: [image] } });
@@ -393,7 +388,223 @@ it("says what a failed poster left saved, and asks only about the poster", async
   await save();
 
   expect(await screen.findByText(en.edit.savedExceptPoster)).toBeInTheDocument();
-  await waitFor(() => expect(getConfiguration).toHaveBeenCalledTimes(2));
   await fireEvent.click(screen.getByRole("link", { name: "Cancel" }));
   expect(await screen.findByRole("dialog", { name: en.common.leave })).toBeInTheDocument();
+});
+
+it("protects the editor through a delayed save rejected by a replaced backend", async () => {
+  let fail!: (reason: Error) => void;
+  await open(
+    backend(configuration(), {
+      updateConfiguration: () =>
+        new Promise((_, reject) => {
+          fail = reject;
+        }),
+    }),
+  );
+  const year = screen.getByLabelText("Year");
+  await fireEvent.input(year, { target: { value: "2025" } });
+  await save();
+  const button = screen.getByRole("button", { name: "Save" });
+  expect(button).toBeDisabled();
+  expect(hasUnsavedEdits()).toBe(true);
+  fail(new ApiError(410, undefined));
+  await waitFor(() => expect(button).toBeEnabled());
+  expect(year).toHaveValue("2025");
+  expect(hasUnsavedEdits()).toBe(true);
+});
+
+it("translates visible field and general errors without resubmitting", async () => {
+  i18n.locale = "en-US";
+  try {
+    const fake = backend(configuration(), {
+      updateConfiguration: vi.fn(async () => {
+        throw new ApiError(422, {
+          type: "tag:skunkie.github.io,2026:torrplay/problems/validation-failed",
+          title: "Validation failed",
+          status: 422,
+          errors: [
+            { pointer: "/title", detail: "Invalid title." },
+            { pointer: "/retention", detail: "Cannot change here." },
+          ],
+        });
+      }),
+    });
+    navigate(editPath(shown.id));
+    render(App, { backend: fake });
+    await fireEvent.input(await screen.findByLabelText(/^Title/), { target: { value: "Long" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText("Invalid title.");
+    expect(screen.getByText("Cannot change here.")).toBeInTheDocument();
+    i18n.locale = "ru";
+    expect(await screen.findByText("Проверьте значение поля «Название».")).toBeInTheDocument();
+    expect(screen.getByText("Проверьте введённые данные.")).toBeInTheDocument();
+    expect(screen.queryByText("Cannot change here.")).toBeNull();
+    expect(fake.updateConfiguration).toHaveBeenCalledOnce();
+  } finally {
+    i18n.locale = "en-US";
+  }
+});
+
+it("locks metadata, tags and artwork through both stages of a save", async () => {
+  let finishPatch!: () => void;
+  let finishPoster!: () => void;
+  const patch = new Promise<void>((resolve) => {
+    finishPatch = resolve;
+  });
+  const poster = new Promise<void>((resolve) => {
+    finishPoster = resolve;
+  });
+  const fake = backend(configuration(), {
+    updateConfiguration: vi.fn(async () => {
+      await patch;
+      return { data: configuration({ title: "Harbor at Night" }), etag: '"2"' };
+    }),
+    setPoster: vi.fn(() => poster),
+  });
+  await open(fake);
+  const title = screen.getByLabelText(/^Title/);
+  await fireEvent.input(title, { target: { value: "Harbor at Night" } });
+  const image = new File(["x"], "poster.png", { type: "image/png" });
+  await fireEvent.change(screen.getByLabelText("Poster"), { target: { files: [image] } });
+  const form = title.closest("form");
+  if (!form) throw new Error("Expected the metadata form");
+  const controls = form.querySelectorAll("input,textarea,button");
+  await save();
+  for (const control of controls) expect(control).toBeDisabled();
+  await fireEvent.submit(form);
+  expect(fake.updateConfiguration).toHaveBeenCalledOnce();
+  finishPatch();
+  await waitFor(() => expect(fake.setPoster).toHaveBeenCalledWith(shown.id, image));
+  for (const control of controls) expect(control).toBeDisabled();
+  expect(location.path).toBe(editPath(shown.id));
+  finishPoster();
+  await saved();
+  expect(fake.setPoster).toHaveBeenCalledOnce();
+});
+
+it("unlocks the editor after rejection and clears only corrected field errors", async () => {
+  let reject!: (error: ApiError) => void;
+  const pending = new Promise<never>((_, fail) => {
+    reject = fail;
+  });
+  await open(backend(configuration(), { updateConfiguration: vi.fn(() => pending) }));
+  const title = screen.getByLabelText(/^Title/);
+  const genres = screen.getByLabelText("Add to Genres");
+  await fireEvent.input(title, { target: { value: "New title" } });
+  await fireEvent.input(genres, { target: { value: "Mystery" } });
+  await fireEvent.keyDown(genres, { key: "Enter" });
+  await save();
+  expect(title).toBeDisabled();
+  expect(genres).toBeDisabled();
+  reject(
+    new ApiError(422, {
+      type: "tag:skunkie.github.io,2026:torrplay/problems/validation-failed",
+      title: "Validation failed",
+      status: 422,
+      errors: [
+        { pointer: "/title", detail: "Invalid title." },
+        { pointer: "/genres/1", detail: "Invalid genre." },
+      ],
+    }),
+  );
+  await screen.findByText("Invalid title.");
+  expect(title).toBeEnabled();
+  expect(title).toHaveValue("New title");
+  expect(genres).toBeEnabled();
+  await fireEvent.input(title, { target: { value: "Corrected" } });
+  expect(screen.queryByText("Invalid title.")).toBeNull();
+  expect(screen.getByText("Invalid genre.")).toBeInTheDocument();
+  await fireEvent.click(screen.getByRole("button", { name: "Remove Mystery" }));
+  expect(screen.queryByText("Invalid genre.")).toBeNull();
+});
+
+it("keeps the next editor open when a previous save finishes", async () => {
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const fake = backend(configuration(), {
+    updateConfiguration: vi.fn(async () => {
+      await pending;
+      return { data: configuration({ year: 2025 }), etag: '"2"' };
+    }),
+  });
+  await open(fake);
+  await fireEvent.input(screen.getByLabelText("Year"), { target: { value: "2025" } });
+  await save();
+  expect(fake.updateConfiguration).toHaveBeenCalledOnce();
+
+  const next = editPath(torrent(2).id);
+  navigate(next);
+  await waitFor(() => expect(fake.getConfiguration).toHaveBeenCalledTimes(2));
+  const year = await screen.findByLabelText("Year");
+  await fireEvent.input(year, { target: { value: "2026" } });
+  finish();
+  await pending;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(location.path).toBe(next);
+  expect(screen.getByLabelText("Year")).toHaveValue("2026");
+});
+
+it.each(["Categories", "Genres"])("protects focused, uncommitted %s text", async (label) => {
+  await open(backend());
+  const input = screen.getByLabelText("Add to " + label);
+  input.focus();
+  await fireEvent.input(input, { target: { value: "Mystery" } });
+  expect(input).toHaveFocus();
+  expect(hasUnsavedEdits()).toBe(true);
+  await fireEvent.input(input, { target: { value: "" } });
+  expect(hasUnsavedEdits()).toBe(false);
+  await fireEvent.input(input, { target: { value: "Mystery" } });
+  await fireEvent.click(screen.getByRole("link", { name: "Cancel" }));
+  expect(await screen.findByRole("dialog", { name: en.common.leave })).toBeInTheDocument();
+});
+
+it("does not overwrite another client's description when retrying a poster", async () => {
+  const savedData = configuration({ title: "New name" });
+  const getConfiguration = vi
+    .fn()
+    .mockResolvedValueOnce({ data: configuration(), etag: '"1"' })
+    .mockResolvedValue({ data: { ...savedData, description: "Elsewhere" }, etag: '"3"' });
+  const updateConfiguration = vi.fn(async () => ({ data: savedData, etag: '"2"' }));
+  const setPoster = vi
+    .fn()
+    .mockRejectedValueOnce(new ApiError(500, undefined))
+    .mockResolvedValue(undefined);
+  await open(backend(configuration(), { getConfiguration, updateConfiguration, setPoster }));
+  await fireEvent.input(screen.getByLabelText(/^Title/), { target: { value: "New name" } });
+  const image = new File(["x"], "poster.png", { type: "image/png" });
+  await fireEvent.change(screen.getByLabelText("Poster"), { target: { files: [image] } });
+  await save();
+  await screen.findByText(en.edit.savedExceptPoster);
+  await save();
+  await saved();
+  expect(setPoster).toHaveBeenCalledTimes(2);
+  expect(updateConfiguration).toHaveBeenCalledOnce();
+});
+
+it("conditions later metadata edits on the version saved before the poster failed", async () => {
+  const updateConfiguration = vi
+    .fn()
+    .mockResolvedValueOnce({ data: configuration({ year: 2025 }), etag: '"saved"' })
+    .mockRejectedValueOnce(new ApiError(412, undefined));
+  const setPoster = vi.fn().mockRejectedValue(new ApiError(500, undefined));
+  await open(backend(configuration(), { updateConfiguration, setPoster }));
+  await fireEvent.input(screen.getByLabelText("Year"), { target: { value: "2025" } });
+  const image = new File(["x"], "poster.png", { type: "image/png" });
+  await fireEvent.change(screen.getByLabelText("Poster"), { target: { files: [image] } });
+  await save();
+  await screen.findByText(en.edit.savedExceptPoster);
+  await fireEvent.input(screen.getByLabelText("Description"), {
+    target: { value: "Another edit" },
+  });
+  await save();
+  expect(await screen.findByText(en.edit.changedElsewhere)).toBeInTheDocument();
+  expect(updateConfiguration).toHaveBeenLastCalledWith(
+    shown.id,
+    { description: "Another edit" },
+    '"saved"',
+  );
+  expect(setPoster).toHaveBeenCalledOnce();
 });
