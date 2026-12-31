@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import type { Conditional } from "../lib/api/http";
@@ -151,16 +151,56 @@ it("ignores a late refresh for the previous filters", async () => {
   expect(calls.at(-1)?.[0].kind).toBe("series");
 });
 
+it("labels every known poster state and omits unknown states", async () => {
+  const states = [
+    ["idle", "Idle", "moon"],
+    ["downloading", "Downloading", "download"],
+    ["retrieving_metadata", "Finding files", "search"],
+    ["paused", "Paused", "pause"],
+    ["in_grace", "In grace", "clock"],
+    ["failed", "Failed", "warning"],
+  ] as const;
+  const { fake } = backend(() => ({
+    unchanged: false,
+    data: page([
+      torrent(1, { observed_state: "future" as Torrent["observed_state"] }),
+      ...states.map(([state], index) => torrent(index + 2, { observed_state: state })),
+    ]),
+    etag: '"test"',
+  }));
+  render(LibraryPage, { context: backendContext(fake) });
+  await screen.findByText("Title 1");
+  const card = (index: number) =>
+    within(screen.getByRole("link", { name: new RegExp(`Title ${index}\\b`) }));
+  expect(card(1).queryByRole("img")).not.toBeInTheDocument();
+  for (const [index, [, label, name]] of states.entries()) {
+    const poster = card(index + 2);
+    expect(poster.queryByText(label)).not.toBeInTheDocument();
+    const glyph = poster.getByRole("img", { name: label }).querySelector("svg");
+    expect(glyph).toHaveAttribute("data-icon", name);
+  }
+});
+
 it("labels disk posters independently of playback state", async () => {
   const disk = torrent(2, { storage_mode: "disk", observed_state: "paused" });
   const { fake } = backend(() => ({
     unchanged: false,
-    data: page([disk, torrent(3)]),
+    data: page([
+      disk,
+      torrent(3, { storage_mode: "disk", observed_state: "future" as Torrent["observed_state"] }),
+    ]),
     etag: '"test"',
   }));
   render(LibraryPage, { context: backendContext(fake) });
-  expect(await screen.findByRole("img", { name: "On disk" })).toBeInTheDocument();
-  expect(screen.getByText("Paused")).toBeInTheDocument();
+  const paused = within(await screen.findByRole("link", { name: /Title 2/ }));
+  expect(paused.getByRole("img", { name: "On disk" })).toBeInTheDocument();
+  expect(paused.getByRole("img", { name: "Paused" })).toBeInTheDocument();
+  const standalone = within(screen.getByRole("link", { name: /Title 3/ }));
+  expect(standalone.getAllByRole("img")).toHaveLength(1);
+  const drive = standalone.getByRole("img", { name: "On disk" });
+  expect(drive.querySelector('svg[data-icon="drive"]')).toBeInTheDocument();
+  await fireEvent.pointerEnter(drive, { pointerType: "mouse" });
+  expect(standalone.getByText("On disk")).toBeInTheDocument();
 });
 
 it("narrows what it holds at once, then shows what the server finds", async () => {

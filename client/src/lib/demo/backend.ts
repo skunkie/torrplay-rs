@@ -302,7 +302,7 @@ export function demoBackend(now: () => number = Date.now): Backend {
     if (torrent.storage_mode === "disk") {
       // A failed disk torrent still has its verified pieces when restarted.
       for (let piece = 0; piece < frontier; piece++) item.verifiedPieces.set(piece, at);
-    } else if (torrent.observed_state !== "failed") {
+    } else if (torrent.observed_state !== "failed" && torrent.observed_state !== "idle") {
       // Start with representative warm ranges, within the shared cache.
       // Insert the head last so eviction leaves the first read available longest.
       const firstFile = files[0];

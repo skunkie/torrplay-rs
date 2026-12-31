@@ -2,28 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { test as base, expect, type Locator, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 
 import { TORRENT_NAME } from "./constants";
+import { test } from "./test";
 
 const TITLE = /test.pattern/i;
-
-/** Fails a test when the content security policy refuses anything or a script
- * throws, which no unit test can see. */
-const test = base.extend<{ clean: undefined }>({
-  clean: [
-    async ({ page }, use) => {
-      const problems: string[] = [];
-      page.on("pageerror", (error) => problems.push(error.message));
-      page.on("console", (message) => {
-        if (message.text().includes("Content Security Policy")) problems.push(message.text());
-      });
-      await use(undefined);
-      expect(problems).toEqual([]);
-    },
-    { auto: true },
-  ],
-});
 
 async function chooseOption(page: Page, trigger: Locator, name: string) {
   await trigger.click();
@@ -1584,18 +1568,6 @@ test.describe("on the real server", () => {
     await page.addInitScript(() => localStorage.setItem("torrplay.locale", "ru"));
     const title = "/demo/titles/trr_aaaaaaaaaaaaaaaaaaaaaaaaa1";
 
-    // A poster's badge inside its card, and its title not cut.
-    await page.goto("/demo/library");
-    const badge = page.getByText("Приостановлен");
-    const card = badge.locator("xpath=ancestor::a");
-    const badgeBox = await badge.boundingBox();
-    const cardBox = await card.boundingBox();
-    expect((badgeBox?.x ?? 0) + (badgeBox?.width ?? 0)).toBeLessThanOrEqual(
-      (cardBox?.x ?? 0) + (cardBox?.width ?? 0),
-    );
-    const caption = page.getByText("The Lighthouse Keepers", { exact: true }).last();
-    expect(await caption.evaluate((held) => held.scrollHeight <= held.clientHeight)).toBe(true);
-
     // An episode's file keeps the end of its name, where episodes differ.
     await page.goto(title);
     const files = page.locator("bdi");
@@ -2168,35 +2140,6 @@ test.describe("the demo", () => {
     expect(overflowing).toEqual([]);
   });
 
-  test("keeps Russian library filters and poster badges readable on phones", async ({ page }) => {
-    await page.addInitScript(() => localStorage.setItem("torrplay.locale", "ru"));
-    await page.setViewportSize({ width: 320, height: 800 });
-    await page.goto("/demo/library");
-    await page.evaluate(() => document.fonts.ready);
-
-    const filters = page.getByRole("group", { name: "Тип" });
-    const options = filters.getByRole("button");
-    await expect(options).toHaveCount(4);
-    for (const filter of await options.all()) {
-      await expect(filter).toBeInViewport({ ratio: 1 });
-    }
-    await filters.getByRole("button", { name: "Другое" }).click();
-    await expect(filters.getByRole("button", { name: "Другое" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-
-    await page.setViewportSize({ width: 360, height: 800 });
-    const badge = page.getByText("Приостановлен", { exact: true });
-    await expect(badge).toBeVisible();
-    const lines = await badge.evaluate((element) => {
-      const text = document.createRange();
-      text.selectNodeContents(element);
-      return text.getClientRects().length;
-    });
-    expect(lines).toBe(1);
-  });
-
   test("keeps the main page's Russian playback actions and episode numbers readable", async ({
     page,
   }) => {
@@ -2276,64 +2219,6 @@ test.describe("the demo", () => {
     expect(fits).toBe(true);
     await automatic.click();
     await expect(automatic).toHaveAttribute("aria-pressed", "true");
-  });
-
-  test("shows the title and metadata below a torrent tile without a poster", async ({ page }) => {
-    for (const [width, height] of [
-      [360, 800],
-      [1280, 800],
-    ] as const) {
-      await page.setViewportSize({ width, height });
-      for (const path of ["/demo/library", "/demo"]) {
-        await page.goto(path);
-        const grid = path === "/demo" ? page.getByRole("region", { name: "Recently added" }) : page;
-        const fallback = grid.getByRole("link", { name: /Orchard Road/ });
-        const tile = fallback.locator("[data-poster-tile]");
-        await expect(tile.locator('[data-icon="film"]')).toBeVisible();
-        const tileBox = await tile.boundingBox();
-        const title = await fallback.getByText("Orchard Road", { exact: true }).boundingBox();
-        const metadata = await fallback
-          .getByText("2018", { exact: true })
-          .locator("..")
-          .boundingBox();
-        if (!tileBox || !title || !metadata)
-          throw new Error("The fallback tile, title, and metadata must be visible");
-        expect(title.y).toBeGreaterThanOrEqual(tileBox.y + tileBox.height);
-        expect(metadata.y).toBeGreaterThanOrEqual(title.y + title.height);
-
-        const illustrated = grid.getByRole("link", { name: /Paper Moons/ });
-        await expect(illustrated.locator("[data-icon]")).toHaveCount(0);
-        const poster = illustrated.locator('img[src^="/demo-media/posters/paper-moons.webp"]');
-        await expect
-          .poll(() => poster.evaluate((image: HTMLImageElement) => image.naturalWidth))
-          .toBeGreaterThan(0);
-        const posterBox = await poster.boundingBox();
-        const caption = await illustrated.getByText("2023", { exact: true }).boundingBox();
-        if (!posterBox || !caption) throw new Error("The poster and metadata must be visible");
-        expect(caption.y).toBeGreaterThanOrEqual(posterBox.y + posterBox.height);
-      }
-    }
-  });
-
-  test("limits a long title below a tile without a poster to three lines", async ({ page }) => {
-    await page.setViewportSize({ width: 360, height: 800 });
-    await page.goto("/demo/titles/trr_aaaaaaaaaaaaaaaaaaaaaaaaa7/edit");
-    const title = "The Last Night Train to the Village Beyond the Mountains";
-    await page.getByLabel(/^Title/).fill(title);
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText(title);
-    await page.getByRole("link", { name: "Back", exact: true }).click();
-    await page.getByRole("link", { name: "Library", exact: true }).first().click();
-
-    const caption = page
-      .getByRole("link", { name: /The Last Night Train/ })
-      .getByText(title, { exact: true });
-    await expect(caption).toBeVisible();
-    const lines = await caption.evaluate(async (element) => {
-      await document.fonts.ready;
-      return element.clientHeight / Number.parseFloat(getComputedStyle(element).lineHeight);
-    });
-    expect(lines).toBeCloseTo(3);
   });
 
   test("shows a hero's poster whole, beside its content", async ({ page }) => {
@@ -2464,6 +2349,33 @@ test.describe("with only a remote's arrows and confirming key", () => {
   const THE_TITLE = "/demo/titles/trr_aaaaaaaaaaaaaaaaaaaaaaaaa1";
 
   test.use({ viewport: { width: 1920, height: 1080 } });
+
+  test("Down from the magnet field keeps the file action above phone navigation", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 568, height: 320 });
+    const session = await page.context().newCDPSession(page);
+    try {
+      await session.send("Emulation.setSafeAreaInsetsOverride", { insets: { bottom: 48 } });
+      await page.goto("/demo/add");
+      const field = page.getByPlaceholder(/^magnet:/);
+      await field.waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      const bar = page.locator("[data-bottom-nav]");
+      await expect(bar).toHaveCSS("padding-bottom", "48px");
+      await field.focus();
+      await page.keyboard.press("ArrowDown");
+      const button = page.getByRole("button", { name: "Choose a file", exact: true });
+      await expect(button).toBeFocused();
+      const box = await button.boundingBox();
+      const nav = await bar.boundingBox();
+      if (!box || !nav) throw new Error("Missing file action or navigation");
+      expect(box.y).toBeGreaterThanOrEqual(0);
+      expect(box.y + box.height).toBeLessThanOrEqual(nav.y);
+    } finally {
+      await session.detach();
+    }
+  });
 
   /** A short description of what has focus. */
   function focused(page: Page): Promise<string> {

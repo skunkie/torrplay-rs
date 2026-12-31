@@ -181,12 +181,18 @@ with what to watch.
   rates, and short states. Both ship in the bundle, so the client needs no
   other origin. Sizes are 52 pixels for a hero's title, 28 on a phone; 18 for
   a section; 15 for body text; 13 for secondary text; 12 for mono.
+  Poster metadata and badge labels use 12-pixel Onest. Metadata drops to
+  11 pixels on narrow cards.
 - **Shape.** Corners of 24 pixels for heroes, 20 for panels, 16 for rows, 14
   for large buttons, 12 for controls, and 10 inside a segmented control.
-  Surfaces differ by color rather than by borders or shadows.
+  Color distinguishes surfaces. Poster labels also use a thin border and
+  shadow to stand out over artwork.
 - **Targets.** Controls are at least 44 pixels high, 48 for a hero's primary
-  action. Focus is a 3-pixel ring with a 2-pixel offset, for keyboards and
-  remotes.
+  action. Within a poster link, mouse targets for badges are at least 24
+  pixels wide and tall. On touch-capable devices, badge targets are 48
+  pixels square where space permits. The status target
+  narrows to fit beside the media type, down to 24 pixels wide. Focus is a
+  3-pixel ring with a 2-pixel offset, for keyboards and remotes.
 - **Two kinds of progress.** A bar is what the profile watched. Tiles are what
   the torrent downloaded, in the logo's colors. A page shows them only where
   it has the data, so the listing's posters have no tiles until the contract
@@ -279,9 +285,36 @@ the tokens.
   matches magnets by decoded info hash and uploaded files by a fingerprint
   of the entire file.
 - **Browsing the library.** The Library lists saved torrents. Search,
-  kind, category, and genre filters apply to those torrents. A hard-drive
-  icon on the poster marks disk storage, with room for a state badge
-  alongside it.
+  kind, category, and genre filters apply to those torrents. The Library
+  and **Recently added** on Home share the same poster grid. Each poster
+  has a single-line title with an ellipsis on overflow. A hard-drive icon
+  in the upper-right corner marks disk storage. An icon beside the year
+  and media type shows the torrent's state. A crescent moon marks idle
+  torrents.
+- **Poster links.** One title link gives the keyboard and remote a single
+  focus stop. Its accessible name includes the full title and the icon
+  labels. Focus shows each label by its icon. The visible labels are part
+  of the link. Each card handles clicks and taps on its own icons. A
+  separate guard lasts across page changes so that releasing a press
+  interrupted by a refresh or navigation cannot activate another target.
+- **Pointer labels.** Hovering over an icon shows its label. The pointer
+  can move onto the label. Clicking or tapping the icon pins the label,
+  repeating the action closes it, and activating the other icon switches
+  the pin. Moving focus away, pressing outside, scrolling the icon away,
+  changing the poster's position in the list or changing the pinned
+  status clears the pin. A layout change that leaves the icon in place
+  keeps the pin. If keyboard focus moves on while a hovered icon is
+  offscreen, its label can close.
+- **Visibility.** The grid preserves focus by torrent ID across list
+  updates. The focused link stays in view through resize, rotation and
+  zoom even after its labels are dismissed, unless the viewer scrolled
+  away. Labels normally sit below the disk icon and above the title.
+  With cropped artwork they can move beside the icon or above or below
+  the row of badges. If zoom leaves too little room for the full label,
+  keeping the icon and neighboring badges tappable takes priority.
+  A pointer interaction never needs to scroll the poster into view. The
+  [interaction matrix](../acceptance.md#poster-interaction-matrix)
+  describes the shared behavior.
 - **Preloading.** Before a file plays, the built-in player creates a preload
   for where playback starts and shows its progress in tiles over the title's
   art, with **Play now** to go ahead without waiting. Playback starts when the
@@ -362,10 +395,18 @@ set, so sign-in has none, and a failed read leaves it out.
 
 ### Moving around and leaving
 
-- Arrow keys move focus within an open dialog or menu while there is one. Up and
-  down go to the nearest item straight ahead, and otherwise to the nearest row.
-  Left and right stay in the row; with nothing there, focus stays. Sideways never
-  leads between the header and the page's content, so the header is reached by up.
+- Arrow keys move focus within an open dialog or menu while there is one.
+  Up and Down go to the nearest item straight ahead, and otherwise to the
+  nearest row. Within the page, Down prefers content straight ahead in
+  the same column over the fixed phone navigation bar, even when the bar
+  is closer. This keeps the first row of posters reachable from the
+  Library filters and lets viewers follow a column of posters to its end.
+  The page scrolls to keep a focused control above the bar when the
+  control fits in the available height. For taller posters, the caption,
+  status icon, and labels take priority over the artwork.
+  Left and Right stay in the row. With nothing there, focus stays.
+  Sideways movement never leads between the header and the page's content,
+  so the header is reached with Up.
 - A page marks what stands beside its content as a column: Settings' list of
   sections, a title's download panel, and the Edit page's poster. Up and down stay
   in a column while it has something that way, and left and right cross between
@@ -373,8 +414,10 @@ set, so sign-in has none, and a failed read leaves it out.
   stacks a column with the content makes it simply more of the page.
 - The first arrow or confirming key on a page starts at its main action: the
   hero's play link, the Library's first card, or else the first item in its
-  content, among what is on screen. Where nothing lies that way, the arrow
-  scrolls the page.
+  content, among what is on screen. Where nothing lies that way, the
+  browser can scroll the page. After pinch zoom, Left and Right at the
+  ends of a poster row keep the viewport still when the focused poster
+  is already in view across its full width.
 - Up and down leave a text field, and left and right leave it from the ends of
   its text. A text area keeps up and down until the first or last line, a long
   line that wraps counting as one. A dropdown does not change as focus passes
@@ -382,8 +425,11 @@ set, so sign-in has none, and a failed read leaves it out.
   arrows they use themselves. A key held down stops at a text field, so leaving one
   takes a fresh press.
 - For someone moving around by keys, the back and forward buttons and a title's
-  back arrow return focus to the link last followed within the page's content.
-  Coming back to a page by another link, or to the player, starts it afresh.
+  back arrow return focus to the last link followed in the page's content
+  if the link is present when the page reloads. The Library reloads only
+  its first page, so a poster reached through **Show more** can be absent
+  on return. Coming back to a page by another link, or to the player,
+  starts it afresh.
 - In the player with the bars closed, left and right move 10 seconds, as they
   do on the seek bar, the confirming key plays or pauses, and up or down opens the bars on the play
   button. Volume has no arrow key, since a remote has its own: `m` mutes, and Tab
@@ -392,10 +438,15 @@ set, so sign-in has none, and a failed read leaves it out.
   controls, and the bars stay until 5 seconds without a key while playing. Escape
   or a remote's back key, including LG's and Samsung's key codes, goes back through
   the history, or to the title for a video opened directly, once any menu is closed
-  and, for Escape, fullscreen has ended; on other pages that key is left to the
-  browser.
-- The back and forward buttons return a page to where it was scrolled, once its
-  content is tall enough; a link opens a new page at its top.
+  and, for Escape, fullscreen has ended. On Home and in the Library,
+  open menus and dialogs take precedence. Otherwise, Escape or a remote
+  Back key delivered to the page dismisses visible poster labels without
+  moving focus. Browser history buttons and Android system Back keep
+  their usual navigation behavior.
+- The back and forward buttons restore the previous scroll position once
+  the page is tall enough. When keyboard focus returns to a poster,
+  keeping that poster visible takes precedence over the saved position.
+  A link opens a new page at its top.
 - A title's back arrow returns to the list it was reached from. That can be
   Home, Temporary torrents, or the Library with its filters. The title keeps
   that origin through Edit and reload. A title opened directly returns to Home.

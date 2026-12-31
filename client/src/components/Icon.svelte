@@ -12,17 +12,21 @@ SPDX-License-Identifier: MIT
       | "back"
       | "check"
       | "chevron-down"
+      | "clock"
+      | "download"
       | "drive"
       | "file"
       | "film"
       | "moon"
       | "next-episode"
+      | "pause"
       | "play"
       | "previous-episode"
       | "search"
       | "sun"
       | "system"
-      | "tv";
+      | "tv"
+      | "warning";
     /** The icon's size, and anything else about it. */
     class?: string;
   }
@@ -62,15 +66,42 @@ SPDX-License-Identifier: MIT
         : "M18 5h2v14h-2zM16 12L4 5v14z"}
     />
   </svg>
+{:else if name === "pause"}
+  <svg data-icon={name} class={classes} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <rect x="5.5" y="4" width="4.5" height="16" rx="1" />
+    <rect x="14" y="4" width="4.5" height="16" rx="1" />
+  </svg>
 {:else if name === "search"}
   <svg
     class={classes}
+    data-icon={name}
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
     stroke-width="2"
     aria-hidden="true"><path d={sharedIconPaths.search} /></svg
   >
+{:else if name === "download" || name === "clock" || name === "warning"}
+  <svg
+    class={classes}
+    data-icon={name}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    {#if name === "download"}
+      <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" />
+    {:else if name === "clock"}
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3 2" />
+    {:else}
+      <path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v5m0 3h.01" />
+    {/if}
+  </svg>
 {:else}
   <svg
     class={classes}

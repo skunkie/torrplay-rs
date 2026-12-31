@@ -4,18 +4,13 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
-  import Dotted from "../components/Dotted.svelte";
-  import Poster from "../components/Poster.svelte";
+  import PosterGrid from "../components/PosterGrid.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
   import SelectField from "../components/SelectField.svelte";
   import type { Schemas } from "../lib/api/http";
   import type { Torrent, TorrentKind, TorrentQuery } from "../lib/backend";
-  import { stateLabel, torrentDetails, torrentTitle } from "../lib/describe";
   import { i18n, t } from "../lib/i18n/index.svelte";
-  import { posterVisibility } from "../lib/poster-visibility";
-  import { titlePath } from "../lib/routes";
 
-  const { observe, visible } = posterVisibility();
   interface Props {
     torrents: Torrent[];
     facets: Schemas["TorrentFacets"] | undefined;
@@ -86,7 +81,7 @@ SPDX-License-Identifier: MIT
   <div class="flex flex-wrap items-center gap-3">
     <h1 class="mr-auto text-2xl font-bold">{t().library.title}</h1>
     <!-- From 1024 pixels, the header's search box is this one. -->
-    <label class="flex items-center gap-2 lg:hidden">
+    <label class="flex max-w-full items-center gap-2 lg:hidden">
       <span class="sr-only">{t().library.search}</span>
       <input
         type="search"
@@ -179,27 +174,7 @@ SPDX-License-Identifier: MIT
     </p>
   {/if}
 
-  <ul class="poster-grid">
-    {#each torrents as torrent, index (torrent.id)}
-      {@const url = visible(torrent.id) ? poster(torrent) : undefined}
-      <li use:observe={torrent.id}>
-        <a
-          href={titlePath(torrent.id)}
-          data-focus-start={index === 0 || undefined}
-          class="flex flex-col gap-2 rounded-button"
-        >
-          <Poster
-            {url}
-            title={torrentTitle(torrent)}
-            kind={torrent.kind}
-            badge={stateLabel(torrent)}
-            diskLabel={torrent.storage_mode === "disk" ? t().add.disk : undefined}
-          />
-          <Dotted parts={torrentDetails(torrent)} class="text-xs text-text-muted" />
-        </a>
-      </li>
-    {/each}
-  </ul>
+  <PosterGrid {torrents} {poster} focusFirst />
 
   {#if loading}
     <p class="text-text-muted" role="status">{t().common.loading}</p>

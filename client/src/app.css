@@ -56,6 +56,7 @@
   --text-display-small--line-height: 1.05;
   --text-body: 0.9375rem;
   --text-meta: 0.8125rem;
+  --text-caption: 0.6875rem;
 
   --radius-inner: 0.625rem;
   --radius-button: 0.875rem;
@@ -189,13 +190,12 @@
   @apply bg-tile flex min-h-13 items-center gap-3 rounded-button px-4 py-2.5 text-sm;
 }
 
-/* Numbers and short states. */
 /* Posters and rows gain columns with the window rather than stretching, and
  * grow a little on the way, so a large screen shows more titles at a size
  * still readable from further away. */
 @utility poster-grid {
   @apply grid gap-3 md:gap-4;
-  grid-template-columns: repeat(auto-fill, minmax(clamp(6rem, 4rem + 6vw, 13rem), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(clamp(6.25rem, 4rem + 6vw, 13rem), 1fr));
 }
 
 @utility row-grid {

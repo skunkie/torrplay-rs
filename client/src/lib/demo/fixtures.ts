@@ -234,9 +234,8 @@ function withPoster(fixture: Fixture, name: keyof typeof POSTER_BYTES): Fixture 
   };
 }
 
-/** The torrents the demo starts with, newest last: invented titles in every
- * state a torrent can be seen in. Orchard Road has no poster, to show what a
- * torrent without one looks like. */
+/** The demo starts with downloading, idle, paused and failed titles, newest
+ * last. Orchard Road shows the fallback tile for a torrent without a poster. */
 export function fixtures(): Fixture[] {
   return [
     withPoster(lighthouse, "the-lighthouse-keepers"),
@@ -264,6 +263,7 @@ export function fixtures(): Fixture[] {
       movie(5, "Dolgaya.Zima.2020.1080p", 0.15, {
         title: "Долгая зима",
         year: 2020,
+        observed_state: "idle",
         description: "Смотритель метеостанции остаётся один на всю полярную ночь.",
         genres: ["Drama"],
       }),

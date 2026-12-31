@@ -123,6 +123,23 @@ describe("startArrowNavigation", () => {
     expect(document.activeElement).toBe(document.body);
   });
 
+  it("enters and follows a poster column before reaching fixed phone navigation", () => {
+    document.body.innerHTML = `<main><button id="genre">Genre</button><ul>
+      <li><a id="first" href="/a">A</a></li>
+      <li><a id="next" href="/b">B</a></li>
+    </ul></main><nav data-bottom-nav><a id="home" href="/">Home</a></nav>`;
+    place({ genre: box(0, 168), first: box(0, 236), next: box(0, 300), home: box(0, 232) });
+    document.getElementById("genre")?.focus();
+    press("ArrowDown");
+    expect(document.activeElement?.id).toBe("first");
+    place({ first: box(0, 168), next: box(0, 232.5) });
+    press("ArrowDown");
+    expect(document.activeElement?.id).toBe("next");
+    place({ first: box(0, 104), next: box(0, 168) });
+    press("ArrowDown");
+    expect(document.activeElement?.id).toBe("home");
+  });
+
   it("moves between elements, and leaves the key to the browser at the end", () => {
     document.body.innerHTML = `<a id="a" href="/a">A</a><a id="b" href="/b">B</a>`;
     place({ a: box(0, 0), b: box(0, 100) });
