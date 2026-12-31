@@ -12,6 +12,7 @@ SPDX-License-Identifier: MIT
   import PosterGrid from "../components/PosterGrid.svelte";
   import RetryAlert from "../components/RetryAlert.svelte";
   import TemporaryTorrentRows from "../components/TemporaryTorrentRows.svelte";
+  import Tooltip from "../components/Tooltip.svelte";
   import WatchedBar from "../components/WatchedBar.svelte";
   import type { Torrent, TorrentPage, UpNextEntry } from "../lib/backend";
   import {
@@ -58,14 +59,34 @@ SPDX-License-Identifier: MIT
 
   const lead = $derived(entries?.[0]);
   const rest = $derived(entries?.slice(1) ?? []);
+
+  // Only the nearest Remove button in each direction can block this
+  // column. Stop there even when Up next spans many rows.
+  function removeConstraints(node: HTMLElement, anchor: DOMRect) {
+    const cell = node.closest("li");
+    if (!cell) return;
+    const adjacent: DOMRect[] = [];
+    for (const direction of ["previousElementSibling", "nextElementSibling"] as const) {
+      for (let other = cell[direction]; other; other = other[direction]) {
+        const rect = other.querySelector("[data-tooltip]")?.getBoundingClientRect();
+        if (rect && rect.left < anchor.right && rect.right > anchor.left) {
+          adjacent.push(rect);
+          break;
+        }
+      }
+    }
+    return { adjacent };
+  }
 </script>
+
+<Tooltip constraints={removeConstraints} />
 
 {#snippet dismiss(entry: UpNextEntry, classes: string)}
   <button
     type="button"
     class="btn size-11 px-0 {classes}"
     aria-label={t().home.remove(torrentTitle(entry.torrent))}
-    title={t().home.removeHint}
+    data-tooltip={t().home.removeHint}
     onclick={() => ondismiss(entry)}
   >
     <svg

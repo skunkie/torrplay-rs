@@ -9,6 +9,7 @@ SPDX-License-Identifier: MIT
 
   import Icon from "../components/Icon.svelte";
   import PreloadScreen from "../components/PreloadScreen.svelte";
+  import Tooltip from "../components/Tooltip.svelte";
   import TrackMenu from "../components/TrackMenu.svelte";
   import { android } from "../lib/android";
   import { isBackKey } from "../lib/arrows";
@@ -17,6 +18,12 @@ SPDX-License-Identifier: MIT
   import { lastInputWasKey } from "../lib/navigation.svelte";
   import { isPaused, sampleOf, seekBy, seekWhenReady } from "../lib/player/media";
   import type { Sample } from "../lib/player/progress";
+  import {
+    playerConstraints,
+    reserveTooltipSpace,
+    watchControlsHidden,
+  } from "../lib/player/tooltips";
+  import { tooltipInset } from "../lib/tooltip-geometry";
 
   interface Props {
     /** The file's content URL, or `undefined` until it is known. The page
@@ -143,6 +150,8 @@ SPDX-License-Identifier: MIT
   let controls = $state<HTMLElement>();
   let controlsOverflow = $state(false);
   let playButton = $state<HTMLElement>();
+  let readingHint = $state(false);
+  let hintMeasure = $state<HTMLElement>();
   /** Whether keys are moving focus among the bars, which then have the arrows. With
    * the bars closed, left and right seek, and up and down open them. */
   let amongBars = $state(false);
@@ -166,7 +175,11 @@ SPDX-License-Identifier: MIT
       controlsOverflow = false;
       return;
     }
-    const measure = () => (controlsOverflow = element.scrollHeight > element.clientHeight);
+    const hints = hintMeasure;
+    const measure = () => {
+      reserveTooltipSpace(element, hints);
+      controlsOverflow = element.scrollHeight > element.clientHeight;
+    };
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     for (const row of element.children) observer.observe(row);
@@ -247,7 +260,7 @@ SPDX-License-Identifier: MIT
     const leave = (event: KeyboardEvent) => {
       // A menu or dialog closes first, by its own handling of the key. In fullscreen,
       // Escape returns to the window, which a browser may not keep from the page.
-      if (!isBackKey(event) || ownsKeys(event)) return;
+      if (event.defaultPrevented || !isBackKey(event) || ownsKeys(event)) return;
       if (event.key === "Escape" && document.fullscreenElement) return;
       event.preventDefault();
       // A held key would otherwise go back once for every repeat.
@@ -390,7 +403,7 @@ SPDX-License-Identifier: MIT
     type="button"
     class="player-seek"
     aria-label={label}
-    title={label}
+    data-tooltip={label}
     disabled={!href}
     onclick={() => href && onwatchepisode(href)}
   >
@@ -476,15 +489,36 @@ SPDX-License-Identifier: MIT
     {#if !ended}
       <media-controls
         bind:this={controls}
+        visibility={readingHint ? "always" : "auto"}
         data-held={amongBars || undefined}
         data-overflow={controlsOverflow || undefined}
         class="player-controls"
       >
-        <div class="self-start bg-linear-to-b from-scrim/85 to-transparent pb-10 short:pb-0">
+        <div
+          data-player-top
+          class="self-start bg-linear-to-b from-scrim/85 to-transparent pb-10 short:pb-0"
+        >
           {@render topBar()}
         </div>
 
-        <div class="flex items-center justify-center player-transport">
+        {#if episodeNavigation}
+          <!-- Reserve for both labels independently of input mode. Changing
+               focus during a press must not move the controls before release. -->
+          <div
+            bind:this={hintMeasure}
+            aria-hidden="true"
+            style:padding-inline={`${tooltipInset}px`}
+            style:column-gap={`${tooltipInset * 2}px`}
+            class="invisible absolute inset-x-0 top-0 grid grid-cols-2"
+          >
+            <span class="tooltip-label">{t().progress.previousEpisode}</span>
+            <span class="tooltip-label">{t().progress.nextEpisode}</span>
+          </div>
+        {/if}
+        <div
+          class="flex items-center justify-center player-transport"
+          style:margin-bottom="var(--hint-space, 0px)"
+        >
           {#if episodeNavigation}
             {@render episodeButton(true, episodeNavigation.previous)}
           {/if}
@@ -524,7 +558,9 @@ SPDX-License-Identifier: MIT
         </div>
 
         <div
-          class="flex flex-col gap-1 self-end bg-linear-to-t from-scrim/90 to-transparent player-gutter pt-12 pb-2 md:pb-5 short:pt-0 short:pb-2"
+          class="flex flex-col gap-1 self-end bg-linear-to-t from-scrim/90 to-transparent player-gutter pt-12 pb-2 md:pb-5 short:pt-0 {episodeNavigation
+            ? 'short:pb-1'
+            : 'short:pb-2'}"
         >
           <div
             data-arrows-seek-row
@@ -622,6 +658,16 @@ SPDX-License-Identifier: MIT
             </media-fullscreen-button>
           </div>
         </div>
+        <Tooltip
+          constraints={() => controls && playerConstraints(controls)}
+          watchRelease={(dismiss) => controls && watchControlsHidden(controls, dismiss)}
+          onactive={(active) => {
+            // Restart the idle delay after a long hold, even if it outlasted the timer.
+            if (!active && readingHint)
+              controls?.closest<VideoPlayerElement>("video-player")?.store.toggleControls(true);
+            readingHint = active;
+          }}
+        />
       </media-controls>
     {/if}
 

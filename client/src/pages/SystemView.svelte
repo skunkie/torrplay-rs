@@ -287,8 +287,8 @@ SPDX-License-Identifier: MIT
               >
               <span class="w-11 shrink-0 mono {levelColor(record.level)}">{record.level}</span>
               <span
-                class="min-w-0 mono text-text-muted max-md:w-full md:w-40 md:shrink-0 md:truncate"
-                title={record.target}>{record.target}</span
+                class="min-w-0 mono wrap-anywhere text-text-muted max-md:w-full md:w-40 md:shrink-0"
+                >{record.target}</span
               >
               <span class="flex min-w-0 grow flex-col gap-0.5 max-md:w-full">
                 <span class="wrap-anywhere">{record.message}</span>

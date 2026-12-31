@@ -466,6 +466,31 @@ hybridTest("poster badges keep roomy touch targets alongside a primary mouse", a
   }
 });
 
+test("one Back dismisses a focused poster and a hovered Home hint together", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1500 });
+  await page.addInitScript(() => localStorage.setItem("torrplay.demo.intro-seen", "1"));
+  await page.goto("/demo");
+  const card = page
+    .getByRole("region", { name: "Recently added" })
+    .getByRole("link", { name: /Orchard Road/ });
+  const remove = page.getByRole("button", { name: /^Remove .* from up next/ }).first();
+  const labels = card.locator("[data-poster-tooltip]");
+  const hint = page.locator("[data-tooltip-label]");
+  for (const key of ["Escape", "BrowserBack"]) {
+    await page.mouse.move(0, 0);
+    await page.keyboard.press("Tab");
+    await card.focus();
+    await remove.hover();
+    await expect(labels).toHaveText(["On disk", "Failed"]);
+    await expect(hint).toHaveText("Remove from up next");
+    expect(await sendBack(card, { key })).toBe(false);
+    await expect(hint).toHaveCount(0);
+    await expect(labels).toHaveCount(0);
+    await expect(card).toBeFocused();
+    expect(await sendBack(card, { key })).toBe(true);
+  }
+});
+
 test("one Back dismisses poster labels across focused and hovered cards", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto("/demo/library");

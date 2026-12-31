@@ -354,6 +354,26 @@ caps and joins. The monitor, sun, moon, and search paths live in
 [`shared-icon-paths.json`](../client/src/components/shared-icon-paths.json),
 which both the Svelte component and the offline help generator read.
 
+Use the shared [Tooltip](../client/src/components/Tooltip.svelte) for
+button hints. Mount one `<Tooltip />` in the active view, inside the controls
+if they auto-hide. Set `data-tooltip` on each button and keep its localized
+accessible name. A tap activates the button. A long press shows the hint
+without activating the button.
+
+Keep the path from button to hint hoverable, including the gap. A keyboard
+or D-pad focus hint stays visible when the pointer visits another button.
+Keep log targets readable without hover by wrapping them on every platform.
+Do not add a tab stop just to expose the full text.
+
+Do not use the HTML `title` attribute for tooltips. The
+[piece map](../client/src/components/PieceMap.svelte) is the exception
+because its native hint tracks individual pieces within one canvas.
+Keep poster badge labels on a single focus stop with the poster. They share
+the `tooltip-label` style, [viewport helpers](../client/src/lib/viewport.ts),
+and [Back handling](../client/src/lib/label-dismissal.ts) with control hints.
+One Escape or remote Back dismisses all visible labels together after any
+open menu or dialog has closed.
+
 The client's messages live in `client/src/lib/i18n`: `en.ts` in American
 English is the source, and its type requires `ru.ts` to have every message
 with the same parameters. Write Russian messages with the [Russian
