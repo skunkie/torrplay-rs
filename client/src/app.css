@@ -146,6 +146,10 @@
   }
 }
 
+@utility tooltip-label {
+  @apply rounded-inner bg-raised px-2 py-1 text-xs font-medium wrap-anywhere text-text shadow-lg ring-1 ring-text/15;
+}
+
 @utility btn {
   @apply inline-flex h-11 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold hover:opacity-85 disabled:cursor-default disabled:opacity-50;
 }

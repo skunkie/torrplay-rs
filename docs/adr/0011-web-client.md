@@ -239,6 +239,20 @@ with what to watch.
   buttons. At the end of an episode, the next one plays after 10 seconds unless
   the viewer stays, and the countdown holds while the page is hidden.
 
+The Home removal and episode buttons share a tooltip component. Buttons keep
+their accessible names. Keyboard or remote focus and mouse hover can show
+two hints at once. Moving onto a hint keeps it visible, even across the gap.
+In the player, hovering over an episode button or its hint keeps the bars
+open. A tap activates the button. A long press shows the hint without
+activating the button. After release, hovering over another button replaces
+the touch hint. Hiding the player controls also dismisses it. The player
+reserves space for both episode hints independently of input mode so a
+change of focus during a press cannot move the target before release.
+
+Log targets wrap at every screen size without adding tab stops. The piece
+map keeps its native canvas hint because the text follows the individual
+piece under the pointer.
+
 The mockups are at
 <https://claude.ai/artifact/QbM6NmQ5j8Tm3KGpDqU2xa>; `client/src/app.css` holds
 the tokens.
@@ -437,12 +451,13 @@ set, so sign-in has none, and a failed read leaves it out.
   right from the controls beyond it. With focus in the bars, arrows move among the
   controls, and the bars stay until 5 seconds without a key while playing. Escape
   or a remote's back key, including LG's and Samsung's key codes, goes back through
-  the history, or to the title for a video opened directly, once any menu is closed
-  and, for Escape, fullscreen has ended. On Home and in the Library,
+  the history, or to the title for a video opened directly, once menus and episode hints
+  are closed and, for Escape, fullscreen has ended. On Home and in the Library,
   open menus and dialogs take precedence. Otherwise, Escape or a remote
-  Back key delivered to the page dismisses visible poster labels without
-  moving focus. Browser history buttons and Android system Back keep
-  their usual navigation behavior.
+  Back key delivered to the page dismisses all visible poster labels and
+  tooltips together without moving focus. This includes hovering over Remove
+  while a Recently added poster has focus. Browser history buttons and
+  Android system Back keep their usual navigation behavior.
 - The back and forward buttons restore the previous scroll position once
   the page is tall enough. When keyboard focus returns to a poster,
   keeping that poster visible takes precedence over the saved position.

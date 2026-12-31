@@ -5,7 +5,7 @@
 import { tick } from "svelte";
 import { on } from "svelte/events";
 
-import { isBackKey } from "./arrows";
+import { onLabelBack } from "./label-dismissal";
 import { labelVisible } from "./poster-labels";
 import { revealPosterStatus, stopRowPan, visiblePosterRect } from "./poster-viewport";
 
@@ -81,20 +81,19 @@ export function createPosterBadges() {
       { capture: true },
     );
 
-    // Focus and hover can belong to different posters. One Back dismisses
-    // every visible label without consuming Back for hidden or offscreen ones.
-    const offKey = on(window, "keydown", (event) => {
-      if (event.defaultPrevented || !isBackKey(event) || !overlays.size) return;
-      if (document.querySelector("dialog[open], :popover-open")) return;
+    const offKey = onLabelBack(() => {
+      if (!overlays.size) return false;
+      let dismissed = false;
       // Pointer hit testing skips the engine banner even when it covers a label.
       const notices = Array.from(document.querySelectorAll("[data-fixed-notice]"), (node) =>
         node.getBoundingClientRect(),
       );
       for (const [overlay, { dismiss }] of overlays) {
         if (!labelVisible(overlay, notices)) continue;
-        event.preventDefault();
+        dismissed = true;
         dismiss();
       }
+      return dismissed;
     });
     return () => {
       offEdge();

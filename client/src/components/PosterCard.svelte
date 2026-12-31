@@ -198,7 +198,7 @@ SPDX-License-Identifier: MIT
     onpointerleave={() => leave(badge)}
   >
     <span
-      class="block rounded-inner bg-raised px-2 py-1 text-xs font-medium wrap-anywhere shadow-lg ring-1 ring-text/15 @max-[8rem]:px-1 @max-[8rem]:tracking-tight @max-[6.5rem]:px-0.5 short:py-px short:leading-3.5"
+      class="block tooltip-label @max-[8rem]:px-1 @max-[8rem]:tracking-tight @max-[6.5rem]:px-0.5 short:py-px short:leading-3.5"
       >{text}</span
     >
   </span>

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { intersects, visibleArea, watchViewport } from "./poster-viewport";
+import { intersects, visibleArea, watchViewport } from "./viewport";
 
 export function labelVisible(overlay: HTMLElement, notices: readonly DOMRect[] = []) {
   const area = visibleArea();
