@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
   import type { VideoPlayerElement } from "@videojs/html/video";
-  import type { Snippet } from "svelte";
+  import { type Snippet, tick } from "svelte";
 
   import Icon from "../components/Icon.svelte";
   import PreloadScreen from "../components/PreloadScreen.svelte";
@@ -45,7 +45,9 @@ SPDX-License-Identifier: MIT
     episodeNavigation:
       | { previous: string | undefined; next: { href: string; label: string } | undefined }
       | undefined;
+    playbackNotice: Snippet;
     playerControls?: Snippet;
+    pausedFrame?: HTMLCanvasElement | undefined;
     progressNotice?: string | undefined;
     waitingForPlayer?: boolean;
     launchFailed?: boolean;
@@ -101,7 +103,9 @@ SPDX-License-Identifier: MIT
     preloading,
     onskippreload,
     episodeNavigation,
+    playbackNotice,
     playerControls,
+    pausedFrame,
     progressNotice,
     waitingForPlayer = false,
     launchFailed = false,
@@ -133,7 +137,7 @@ SPDX-License-Identifier: MIT
   const NEXT_SECONDS = 10;
   /** How far the seek buttons and arrow keys move. */
   const SEEK_SECONDS = 10;
-  /** How long the bars stay without a key pressed while a remote moves among them. */
+  /** How long inactive controls retain focus during playback. */
   const BARS_HELD_MS = 5000;
 
   let video = $state<HTMLVideoElement>();
@@ -149,18 +153,153 @@ SPDX-License-Identifier: MIT
   let staying = $state(false);
   let controls = $state<HTMLElement>();
   let controlsOverflow = $state(false);
+  let alertHeight = $state(0);
+  let alertSpace = $state(Infinity);
+  let alertCount = $state(0);
+  let warningsOpen = $state(false);
+  let warningFocused = $state(false);
+  const warningInteraction = $derived(warningsOpen || warningFocused);
+  let warningTrigger = $state<HTMLButtonElement>();
+  let warningPanel = $state<HTMLElement>();
+  let warningDialog: HTMLDialogElement;
+  let warningClose: HTMLButtonElement;
+  const compact = $derived(
+    alertCount > 0 &&
+      (warningsOpen || !!pausedFrame || ended || (!!controls && alertHeight > alertSpace)),
+  );
+
+  let resumeControls = $state<HTMLDivElement>();
   let playButton = $state<HTMLElement>();
+  let endAction = $state<HTMLAnchorElement>();
   let readingHint = $state(false);
   let hintMeasure = $state<HTMLElement>();
   /** Whether keys are moving focus among the bars, which then have the arrows. With
    * the bars closed, left and right seek, and up and down open them. */
   let amongBars = $state(false);
+  let holdControls: (() => void) | undefined;
   /** Whether the player, not the page's arrow navigation, answers the arrows. */
-  const arrowsTaken = $derived(url !== undefined && !error && !ended && !amongBars);
+  const arrowsTaken = $derived(
+    url !== undefined && !error && !ended && !amongBars && !warningInteraction,
+  );
   const next = $derived(episodeNavigation?.next);
   const chooserThatOwnsFocus = "[data-player-chooser-open] [popover]";
 
+  // The session notice is a snippet. Count rendered warnings so an empty
+  // snippet or a dismissed warning never leaves a stale badge.
+  function countWarnings(element: HTMLElement) {
+    const update = () => {
+      alertCount = element.childElementCount;
+      if (!alertCount && warningsOpen) closeWarnings();
+    };
+    const observer = new MutationObserver(update);
+    observer.observe(element, { childList: true });
+    update();
+    return () => observer.disconnect();
+  }
+
+  // Down should reach Dismiss, or the scrollable list when no action remains.
+  function warningFocus(list: HTMLElement) {
+    const update = () => {
+      list.tabIndex = list.querySelector("button") ? -1 : 0;
+      if (document.activeElement === document.body) list.focus();
+    };
+    // Geometric navigation would target the offscreen Dismiss button.
+    // Keep focus on the list while scrolling, then return through its first row.
+    const navigate = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey
+      )
+        return;
+      const down = event.key === "ArrowDown";
+      if (!down && event.key !== "ArrowUp") return;
+      event.preventDefault();
+      const dismiss = list.querySelector("button");
+      if (event.target === warningClose) {
+        if (down) (list.scrollTop === 0 && dismiss ? dismiss : list).focus({ preventScroll: true });
+        return;
+      }
+      if (!down && list.scrollTop <= 0) {
+        warningClose.focus();
+        return;
+      }
+      list.scrollTop += (down ? 1 : -1) * Math.ceil(list.clientHeight / 2);
+      const target = list.scrollTop > 0 ? list : (dismiss ?? list);
+      target.focus({ preventScroll: true });
+    };
+    const observer = new MutationObserver(update);
+    observer.observe(list, { childList: true, subtree: true });
+    const dialog = warningDialog;
+    dialog.addEventListener("keydown", navigate);
+    update();
+    return () => {
+      observer.disconnect();
+      dialog.removeEventListener("keydown", navigate);
+    };
+  }
+
+  function openWarnings() {
+    warningsOpen = true;
+    warningDialog.showModal();
+  }
+
+  function measureWarnings() {
+    const transport = controls?.querySelector<HTMLElement>(".player-transport");
+    if (transport && warningPanel && controls?.clientHeight) {
+      alertSpace = transport.offsetTop - warningPanel.offsetTop;
+      alertHeight = warningPanel.clientHeight;
+    }
+  }
+
+  // The summary is inside the controls, but inline Dismiss is their sibling.
+  // Both own navigation while focused, even after a touch or a layout change.
+  function isWarningAction(target: Element | null) {
+    return target === warningTrigger || !!warningPanel?.contains(target);
+  }
+
+  function syncWarningFocus() {
+    warningFocused = isWarningAction(document.activeElement);
+  }
+
+  $effect.pre(() => {
+    // Capture ownership before the focused action disappears or becomes hidden.
+    if (warningsOpen || !warningFocused) return;
+    const active = document.activeElement;
+    // Up Next renders its own header, even when the summary stays compact.
+    const replacingSummary =
+      active === warningTrigger && (!compact || (ended && controls?.contains(active)));
+    if (replacingSummary || (compact && warningPanel?.contains(active))) {
+      void restoreWarningFocus();
+    }
+  });
+
+  function closeWarnings() {
+    // Close can run before ResizeObserver delivers the new dimensions.
+    measureWarnings();
+    warningDialog.close();
+    warningsOpen = false;
+    void restoreWarningFocus();
+  }
+
+  async function restoreWarningFocus() {
+    await tick();
+    if (warningsOpen) return;
+    const target =
+      warningTrigger ??
+      warningPanel?.querySelector("button") ??
+      endAction ??
+      playButton ??
+      resumeControls?.querySelector<HTMLButtonElement>("button:enabled");
+    target?.focus();
+    // Restored focus belongs to navigation regardless of the last input device.
+    if (target && document.activeElement === target) holdControls?.();
+  }
+
   function ownsKeys(event: KeyboardEvent): boolean {
+    if (warningsOpen) return true;
     return (
       event.target instanceof Element &&
       event.target.closest(
@@ -179,10 +318,12 @@ SPDX-License-Identifier: MIT
     const measure = () => {
       reserveTooltipSpace(element, hints);
       controlsOverflow = element.scrollHeight > element.clientHeight;
+      measureWarnings();
     };
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     for (const row of element.children) observer.observe(row);
+    if (warningPanel) observer.observe(warningPanel);
     measure();
     return () => observer.disconnect();
   });
@@ -206,6 +347,11 @@ SPDX-License-Identifier: MIT
         else if (active instanceof HTMLElement) active.blur();
       }, BARS_HELD_MS);
     };
+    const beginNavigation = () => {
+      amongBars = true;
+      hold();
+    };
+    holdControls = beginNavigation;
     const pressed = (event: KeyboardEvent) => {
       if (amongBars) hold();
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -224,33 +370,41 @@ SPDX-License-Identifier: MIT
       if (opening && arrowsTaken) {
         event.preventDefault();
         event.stopPropagation();
-        playButton?.focus();
+        if (document.activeElement === playButton) beginNavigation();
+        else playButton?.focus();
       }
     };
     const pointed = () => (amongBars = false);
+    const focusAreas = warningPanel ? [element, warningPanel] : [element];
     const entered = (event: FocusEvent) => {
-      if (!lastInputWasKey() && !(event.target as Element).closest(chooserThatOwnsFocus)) return;
-      amongBars = true;
-      hold();
+      const target = event.target as Element;
+      if (!lastInputWasKey() && !isWarningAction(target) && !target.closest(chooserThatOwnsFocus))
+        return;
+      beginNavigation();
     };
     const left = (event: FocusEvent) => {
-      if (element.contains(event.relatedTarget as Node | null)) return;
+      if (focusAreas.some((area) => area.contains(event.relatedTarget as Node | null))) return;
       clearTimeout(timer);
       // Later: this also runs while the bars are being removed, when state cannot change.
       queueMicrotask(() => (amongBars = false));
     };
     document.addEventListener("keydown", pressed, { capture: true });
     document.addEventListener("pointerdown", pointed, { capture: true });
-    element.addEventListener("focusin", entered);
-    element.addEventListener("focusout", left);
+    for (const area of focusAreas) {
+      area.addEventListener("focusin", entered);
+      area.addEventListener("focusout", left);
+    }
     element.addEventListener("wheel", showWhileScrolling, { passive: true });
     element.addEventListener("scroll", showWhileScrolling, { passive: true });
     return () => {
+      holdControls = undefined;
       clearTimeout(timer);
       document.removeEventListener("keydown", pressed, { capture: true });
       document.removeEventListener("pointerdown", pointed, { capture: true });
-      element.removeEventListener("focusin", entered);
-      element.removeEventListener("focusout", left);
+      for (const area of focusAreas) {
+        area.removeEventListener("focusin", entered);
+        area.removeEventListener("focusout", left);
+      }
       element.removeEventListener("wheel", showWhileScrolling);
       element.removeEventListener("scroll", showWhileScrolling);
     };
@@ -260,6 +414,11 @@ SPDX-License-Identifier: MIT
     const leave = (event: KeyboardEvent) => {
       // A menu or dialog closes first, by its own handling of the key. In fullscreen,
       // Escape returns to the window, which a browser may not keep from the page.
+      if (warningsOpen && isBackKey(event)) {
+        event.preventDefault();
+        closeWarnings();
+        return;
+      }
       if (event.defaultPrevented || !isBackKey(event) || ownsKeys(event)) return;
       if (event.key === "Escape" && document.fullscreenElement) return;
       event.preventDefault();
@@ -279,8 +438,8 @@ SPDX-License-Identifier: MIT
     const { href } = next;
     secondsLeft = NEXT_SECONDS;
     const timer = setInterval(() => {
-      // An episode does not start in a page nobody is looking at.
-      if (document.visibilityState !== "visible") return;
+      // Preserve the remaining time while the countdown is obscured.
+      if (warningsOpen || document.visibilityState !== "visible") return;
       secondsLeft -= 1;
       if (secondsLeft <= 0) {
         clearInterval(timer);
@@ -332,6 +491,18 @@ SPDX-License-Identifier: MIT
         <p class="truncate text-meta text-hero-muted">{subtitle}</p>
       {/if}
     </div>
+    {#if compact}
+      <button
+        bind:this={warningTrigger}
+        type="button"
+        class="btn h-11 gap-1 btn-glass px-2 text-warning"
+        aria-label={t().player.warnings + " (" + alertCount + ")"}
+        aria-haspopup="dialog"
+        onclick={openWarnings}
+      >
+        <Icon name="warning" />{alertCount}
+      </button>
+    {/if}
     {#if !android}{@render playerControls?.()}{/if}
     {#if library === "added"}
       <p role="status" class="ml-auto flex shrink-0 items-center gap-2 text-sm font-semibold">
@@ -413,6 +584,8 @@ SPDX-License-Identifier: MIT
 
 <div
   data-hero
+  onfocusin={syncWarningFocus}
+  onfocusout={() => queueMicrotask(syncWarningFocus)}
   data-arrows-taken={arrowsTaken || undefined}
   class="relative flex size-full flex-col bg-player text-hero-text"
 >
@@ -458,8 +631,10 @@ SPDX-License-Identifier: MIT
     <media-gesture type="tap" action="togglePaused" pointer="mouse" region="center"></media-gesture>
     <media-gesture type="doubletap" action="toggleFullscreen" region="center"></media-gesture>
     <!-- On the whole page, since opening a video puts focus outside the player. -->
-    <media-hotkey target="document" keys="Space" action="togglePaused"></media-hotkey>
-    <media-hotkey target="document" keys="k" action="togglePaused"></media-hotkey>
+    <media-hotkey target="document" keys="Space" disabled={warningsOpen} action="togglePaused"
+    ></media-hotkey>
+    <media-hotkey target="document" keys="k" disabled={warningsOpen} action="togglePaused"
+    ></media-hotkey>
     <!-- A remote's confirming key; on a control, the control takes it. -->
     <media-hotkey target="document" keys="Enter" action="togglePaused" disabled={!arrowsTaken}
     ></media-hotkey>
@@ -477,9 +652,12 @@ SPDX-License-Identifier: MIT
       value={SEEK_SECONDS}
       disabled={!arrowsTaken}
     ></media-hotkey>
-    <media-hotkey target="document" keys="m" action="toggleMuted"></media-hotkey>
-    <media-hotkey target="document" keys="f" action="toggleFullscreen"></media-hotkey>
-    <media-hotkey target="document" keys="c" action="toggleSubtitles"></media-hotkey>
+    <media-hotkey target="document" keys="m" disabled={warningsOpen} action="toggleMuted"
+    ></media-hotkey>
+    <media-hotkey target="document" keys="f" disabled={warningsOpen} action="toggleFullscreen"
+    ></media-hotkey>
+    <media-hotkey target="document" keys="c" disabled={warningsOpen} action="toggleSubtitles"
+    ></media-hotkey>
 
     <!-- Buffering shows along the video's bottom edge, and on the seek
                bar in its place while the bars show. -->
@@ -489,7 +667,7 @@ SPDX-License-Identifier: MIT
     {#if !ended}
       <media-controls
         bind:this={controls}
-        visibility={readingHint ? "always" : "auto"}
+        visibility={readingHint || warningInteraction ? "always" : "auto"}
         data-held={amongBars || undefined}
         data-overflow={controlsOverflow || undefined}
         class="player-controls"
@@ -525,10 +703,7 @@ SPDX-License-Identifier: MIT
           <media-seek-button seconds={-SEEK_SECONDS} class="player-seek">
             {@render seekIcon(false)}
           </media-seek-button>
-          <media-play-button
-            bind:this={playButton}
-            class="group flex size-(--player-play-size) cursor-pointer items-center justify-center rounded-panel bg-accent text-on-accent hover:opacity-85"
-          >
+          <media-play-button bind:this={playButton} class="group player-play">
             <svg
               class="hidden size-(--player-icon-size) group-data-paused:block"
               viewBox="0 0 24 24"
@@ -676,11 +851,16 @@ SPDX-License-Identifier: MIT
         {@render topBar()}
         <section
           aria-labelledby="after-episode"
-          class="mx-4 mt-auto mb-4 flex flex-col gap-3 rounded-panel bg-surface p-5 sm:ml-auto sm:w-100 md:mr-12 md:mb-12 md:p-6"
+          class="mx-4 mt-auto mb-4 flex flex-col gap-3 rounded-panel bg-surface p-5 max-sm:mx-2 max-sm:px-3 sm:ml-auto sm:w-100 md:mr-12 md:mb-12 md:p-6 short:mb-2 short:gap-1 short:p-2"
         >
           {#if next}
             <p class="mono text-accent-text uppercase">{t().progress.nextEpisode}</p>
-            <h2 id="after-episode" class="text-display-small font-bold">{next.label}</h2>
+            <h2
+              id="after-episode"
+              class="text-display-small font-bold short:truncate short:text-lg"
+            >
+              {next.label}
+            </h2>
             {#if !staying}
               <p role="status" class="text-text-muted">
                 {t().player.nextIn(secondsLeft, nextRequiresPlay)}
@@ -695,9 +875,10 @@ SPDX-License-Identifier: MIT
             <div class="mt-1 flex gap-2.5">
               <!-- svelte-ignore a11y_autofocus -->
               <a
+                bind:this={endAction}
                 href={next.href}
                 autofocus
-                class="btn btn-hero grow"
+                class="btn btn-hero grow max-sm:px-2 max-sm:text-sm"
                 onclick={(event) => {
                   if (
                     !event.defaultPrevented &&
@@ -716,7 +897,7 @@ SPDX-License-Identifier: MIT
               {#if !staying}
                 <button
                   type="button"
-                  class="btn h-12 rounded-button btn-secondary px-5"
+                  class="btn h-12 rounded-button btn-secondary px-5 max-sm:px-2"
                   onclick={() => (staying = true)}
                 >
                   {t().player.stay}
@@ -727,27 +908,11 @@ SPDX-License-Identifier: MIT
             <h2 id="after-episode" class="text-display-small font-bold">
               {t().player.finished}
             </h2>
-            <a href={backHref} data-returns class="btn btn-hero">{t().common.back}</a>
+            <a bind:this={endAction} href={backHref} data-returns class="btn btn-hero"
+              >{t().common.back}</a
+            >
           {/if}
         </section>
-      </div>
-    {/if}
-
-    <!-- After the end of an episode's screen, which offers the library too. -->
-    {#if progressNotice || subtitlesFailed || trackFailed || libraryError}
-      <div class="absolute inset-x-0 top-20 flex flex-col items-center gap-2 px-4 md:top-24">
-        {#if progressNotice}
-          <p role="status" class="alert bg-surface">{progressNotice}</p>
-        {/if}
-        {#if subtitlesFailed}
-          <p role="status" class="alert bg-surface">{t().subtitles.failed}</p>
-        {/if}
-        {#if trackFailed}
-          <p role="status" class="alert bg-surface">{t().audio.failed}</p>
-        {/if}
-        {#if libraryError}
-          <p role="alert" class="alert bg-surface">{libraryError}</p>
-        {/if}
       </div>
     {/if}
 
@@ -775,16 +940,79 @@ SPDX-License-Identifier: MIT
       onskip={onskippreload}
     />
   {:else}
-    {@render topBar()}
-    {#if libraryError}
-      <p role="alert" class="mx-auto alert bg-surface">{libraryError}</p>
+    {#if pausedFrame}
+      <div
+        aria-hidden="true"
+        data-player-still
+        class="pointer-events-none absolute inset-0 [&>canvas]:size-full [&>canvas]:object-contain"
+        {@attach (host) => {
+          if (pausedFrame) host.replaceChildren(pausedFrame);
+        }}
+      ></div>
+      <div class="relative bg-linear-to-b from-scrim/85 to-transparent pb-10">
+        {@render topBar()}
+      </div>
+    {:else}
+      {@render topBar()}
     {/if}
     {#if android && waitingForPlayer}
-      <div class="m-auto flex flex-col items-center gap-4 p-4">
+      <div
+        bind:this={resumeControls}
+        class={pausedFrame
+          ? "absolute top-1/2 left-1/2 -translate-1/2 player-transport"
+          : "m-auto flex flex-col items-center gap-4 p-4"}
+      >
         {@render playerControls?.()}
       </div>
     {:else if !waitingForPlayer}
       <p class="m-auto text-hero-muted" role="status">{t().common.loading}</p>
     {/if}
   {/if}
+
+  {#snippet warningRows()}
+    {@render playbackNotice()}
+    {#if url && !error}
+      {#if progressNotice}
+        <p role="status">{progressNotice}</p>
+      {/if}
+      {#if subtitlesFailed}
+        <p role="status">{t().subtitles.failed}</p>
+      {/if}
+      {#if trackFailed}
+        <p role="status">{t().audio.failed}</p>
+      {/if}
+    {/if}
+    {#if libraryError && !error && (url || !preloading)}
+      <p role="alert">{libraryError}</p>
+    {/if}
+  {/snippet}
+
+  <dialog
+    bind:this={warningDialog}
+    data-arrows-taken={warningsOpen || undefined}
+    class="player-warning-dialog"
+    aria-label={t().player.warnings}
+    oncancel={(event) => {
+      event.preventDefault();
+      closeWarnings();
+    }}
+  >
+    <div class="flex items-center justify-between gap-2 px-2">
+      <strong>{t().player.warnings}</strong>
+      <button bind:this={warningClose} type="button" class="btn" onclick={closeWarnings}
+        >{t().player.closeWarnings}</button
+      >
+    </div>
+    {#if warningsOpen}
+      <div class="player-alerts" {@attach warningFocus}>
+        {@render warningRows()}
+      </div>
+    {/if}
+  </dialog>
+  <!-- Keep measuring the inline layout while the dialog is open or collapsed. -->
+  <div bind:this={warningPanel} class="player-warning-panel" class:invisible={compact}>
+    <div class="player-alerts" {@attach countWarnings}>
+      {@render warningRows()}
+    </div>
+  </div>
 </div>

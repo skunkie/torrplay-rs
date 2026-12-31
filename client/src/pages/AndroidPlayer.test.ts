@@ -28,6 +28,7 @@ import { ApiError } from "../lib/api/http";
 import { finishConfirmation } from "../lib/confirmation.svelte";
 import { i18n } from "../lib/i18n/index.svelte";
 import { guardNavigation, location, navigate, navigatePlayback } from "../lib/navigation.svelte";
+import { playerChoice } from "../lib/player/choice.svelte";
 import { loadProfiles, resetProfiles } from "../lib/profile.svelte";
 import { settingsPath, titlePath, watchPath } from "../lib/routes";
 import { beginSignIn, session, signIn, signOut } from "../lib/session.svelte";
@@ -1230,6 +1231,102 @@ it("marks a final seek to zero after replaying a completed video", async () => {
   await fireEvent.seeked(video);
   navigate("/");
   await waitFor(() => expect(save).toHaveBeenLastCalledWith(0, 100, true, false, true));
+});
+
+function pausedPlayback() {
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const drawImage = vi.fn();
+  const context = vi
+    .spyOn(HTMLCanvasElement.prototype, "getContext")
+    .mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+  async function switchApps() {
+    hidden.mockReturnValue(true);
+    await fireEvent(document, new Event("visibilitychange"));
+    hidden.mockReturnValue(false);
+    await fireEvent(document, new Event("visibilitychange"));
+  }
+  function decoded(video: HTMLVideoElement) {
+    Object.defineProperties(video, {
+      videoWidth: { value: 640 },
+      videoHeight: { value: 360 },
+      readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
+    });
+  }
+  return {
+    drawImage,
+    switchApps,
+    decoded,
+    async start() {
+      navigatePlayback(path);
+      render(App, { backend: backend() });
+      const first = await playingVideo();
+      decoded(first);
+      const grantUrl = first.src;
+      await switchApps();
+      return { first, grantUrl };
+    },
+    restore() {
+      context.mockRestore();
+      hidden.mockRestore();
+    },
+  };
+}
+
+it("returns focus to Resume when the last warning clears over the paused frame", async () => {
+  const playback = pausedPlayback();
+  try {
+    await playback.start();
+    playerChoice.previousSaveFailed = true;
+    const trigger = await screen.findByRole("button", { name: "Playback warnings (1)" });
+    trigger.focus();
+    await fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Playback warnings" });
+    within(dialog).getByRole("button", { name: "Close" }).focus();
+    playerChoice.previousSaveFailed = false;
+    await waitFor(() => expect(screen.getByRole("button", { name: "Resume" })).toHaveFocus());
+    expect(dialog).not.toHaveAttribute("open");
+    expect(trigger).not.toBeInTheDocument();
+    expect(androidMedia).toHaveBeenCalledOnce();
+  } finally {
+    playerChoice.previousSaveFailed = false;
+    playback.restore();
+  }
+});
+
+it("keeps a still across app switches and reopens the stream only on explicit resume", async () => {
+  const { start, drawImage, switchApps, decoded, restore } = pausedPlayback();
+  try {
+    const { first, grantUrl } = await start();
+    expect(drawImage).toHaveBeenCalledWith(first, 0, 0, 640, 360);
+    expect(releaseMedia).toHaveBeenCalledWith(grantUrl);
+    expect(document.querySelector("video")).toBeNull();
+    const still = document.querySelector("[data-hero] canvas");
+    expect(still).toBeVisible();
+    await switchApps();
+    expect(document.querySelector("[data-hero] canvas")).toBe(still);
+    expect(androidMedia).toHaveBeenCalledOnce();
+    expect(androidWatch).toHaveBeenCalledOnce();
+    const resume = screen.getByRole("button", { name: "Resume" });
+    expect(resume.querySelector("svg")).toBeInTheDocument();
+    await fireEvent.click(resume);
+    const second = await playingVideo();
+    expect(still).not.toBeInTheDocument();
+    expect(androidMedia).toHaveBeenCalledTimes(2);
+    expect(androidWatch).toHaveBeenCalledTimes(2);
+
+    decoded(second);
+    drawImage.mockImplementationOnce(() => {
+      throw new Error("Decoder unavailable");
+    });
+    await switchApps();
+    expect(drawImage).toHaveBeenCalledTimes(2);
+    expect(document.querySelector("[data-hero] canvas")).toBeNull();
+    expect(document.querySelector("video")).toBeNull();
+    expect(releaseMedia).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: /Play|Resume/ })).toBeEnabled();
+  } finally {
+    restore();
+  }
 });
 
 it("uses the competing snapshot after Home instead of resubmitting stale progress", async () => {

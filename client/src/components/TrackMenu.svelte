@@ -20,7 +20,7 @@ SPDX-License-Identifier: MIT
 </script>
 
 <!-- Video.js links the button by `commandfor`, positions the menu inside the
-     fullscreen element, and keeps the controls visible while it is open. -->
+     controls’ safe area, and keeps the controls visible while it is open. -->
 <button
   type="button"
   commandfor={id}
@@ -45,7 +45,7 @@ SPDX-License-Identifier: MIT
   </svg>
   <span class="hidden md:inline">{label}</span>
 </button>
-<media-menu {id} side="top" align="end" boundary="viewport" class="player-menu">
+<media-menu {id} side="top" align="end" boundary="media-controls" class="player-menu">
   <media-menu-content class="flex flex-col gap-0.5">
     <media-menu-radio-group
       aria-label={label}

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
@@ -11,6 +11,7 @@ import { ApiError } from "../lib/api/http";
 import type { Backend, Profile, Progress, Torrent, TorrentFile } from "../lib/backend";
 import { demoBackend } from "../lib/demo/backend";
 import { torrentId } from "../lib/demo/fixtures";
+import { i18n, t } from "../lib/i18n/index.svelte";
 import { location, navigate, navigatePlayback } from "../lib/navigation.svelte";
 import type * as Audio from "../lib/player/audio";
 import type { AudioTrack } from "../lib/player/audio";
@@ -469,6 +470,60 @@ it("stays on the episode when asked, keeping a way to play the next", async () =
   );
 });
 
+it.each([
+  [e1.id, "Play now"],
+  [e2.id, "Back"],
+] as const)(
+  "restores end-screen focus after dismissing the last warning on %s",
+  async (episode, action) => {
+    navigate(watchPath(show.id, episode));
+    render(App, { backend: backend(show, [e1, e2]) });
+    const media = await video();
+    try {
+      playerChoice.previousSaveFailed = true;
+      await fireEvent.ended(media);
+      const summary = await screen.findByRole("button", { name: /Playback warnings/ });
+      await fireEvent.click(summary);
+      const dialog = screen.getByRole("dialog", { name: t().player.warnings });
+      const dismiss = within(dialog).getByRole("button", { name: t().demo.dismiss });
+      dismiss.focus();
+      await fireEvent.click(dismiss);
+      await waitFor(() => expect(dialog).not.toHaveAttribute("open"));
+      expect(summary).not.toBeInTheDocument();
+      const endScreen = screen.getByRole("region");
+      expect(within(endScreen).getByRole("link", { name: action })).toHaveFocus();
+    } finally {
+      playerChoice.previousSaveFailed = false;
+    }
+  },
+);
+
+it("pauses Up Next while warnings are open and resumes with the remaining time", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  navigate(watchPath(show.id, e1.id));
+  render(App, { backend: backend(show, [e1, e2]) });
+  const media = await video();
+  try {
+    playerChoice.previousSaveFailed = true;
+    await fireEvent.ended(media);
+    await screen.findByText(t().playerChoice.previousProgressFailed);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(screen.getByText(/^Plays in 7/)).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: /Playback warnings/ }));
+    expect(screen.getByRole("dialog", { name: t().player.warnings })).toHaveTextContent(
+      t().playerChoice.previousProgressFailed,
+    );
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(location.path).toBe(watchPath(show.id, e1.id));
+    expect(screen.getByText(/^Plays in 7/)).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: t().player.closeWarnings }));
+    await vi.advanceTimersByTimeAsync(7000);
+    expect(location.path).toBe(watchPath(show.id, e2.id));
+  } finally {
+    playerChoice.previousSaveFailed = false;
+  }
+});
+
 it("holds the countdown while the page is hidden", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
@@ -658,6 +713,34 @@ it("says when a chosen audio track cannot be played", async () => {
   expect(await screen.findByText("This audio track could not be played.")).toBeInTheDocument();
   expect(menu.value).toBe("0");
 });
+
+it.each(["en-US", "ru"] as const)(
+  "stacks session and audio failures and dismisses only the session warning in %s",
+  async (locale) => {
+    const previous = i18n.locale;
+    try {
+      i18n.locale = locale;
+      probed.tracks = [audioTrack("eng"), audioTrack("rus")];
+      decoding.works = false;
+      navigate(watchPath(show.id, e1.id));
+      render(App, { backend: backend(show, [e1, e2]) });
+      await video();
+      playerChoice.previousSaveFailed = true;
+      await choose(await trackMenu(t().audio.short), "1");
+      const audio = await screen.findByText(t().audio.failed);
+      const warning = screen.getByText(t().playerChoice.previousProgressFailed);
+      const stack = audio.closest(".player-alerts");
+      expect(stack).toBeInTheDocument();
+      expect(warning.parentElement).toBe(stack);
+      await fireEvent.click(screen.getByRole("button", { name: t().demo.dismiss }));
+      expect(warning).not.toBeInTheDocument();
+      expect(audio).toBeInTheDocument();
+    } finally {
+      playerChoice.previousSaveFailed = false;
+      i18n.locale = previous;
+    }
+  },
+);
 
 it("offers no menu for a file with one audio track", async () => {
   probed.tracks = [audioTrack("eng")];

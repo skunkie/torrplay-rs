@@ -693,11 +693,7 @@ SPDX-License-Identifier: MIT
 {/if}
 {#snippet playbackNotice()}
   {#if !playerChoice.preparing && ((android && androidPromotionFailed()) || playerChoice.previousSaveFailed || (page?.name !== "watch" && (launchPending() || playerChoice.options?.saving_stopped || playerChoice.suspendedWriter !== undefined || playerChoice.unconfirmed || playerChoice.options?.unconfirmed)))}
-    <p
-      role="status"
-      data-fixed-notice
-      class="fixed right-4 bottom-24 z-20 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4"
-    >
+    <p role="status" data-fixed-notice class="playback-notice">
       {#if launchPending()}
         {t().playerChoice.launching}
       {:else if playerChoice.options?.saving_stopped}

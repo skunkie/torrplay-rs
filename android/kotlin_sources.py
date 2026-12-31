@@ -53,6 +53,23 @@ def prepare_wry(source: Path, generated: Path) -> None:
         lines.insert(index, indent + '@Suppress("DEPRECATION")\n')
         files[name] = "".join(lines).encode()
 
+    # Wry 0.57.1 immediately dismisses WebView fullscreen requests. Route
+    # just these callbacks to the host, retaining the rest of the client.
+    name = "RustWebChromeClient.kt"
+    chrome = files.get(name, b"").decode()
+    for original, replacement in (
+        ("override fun onShowCustomView(view: View, callback: CustomViewCallback) {\n"
+         "    callback.onCustomViewHidden()\n    super.onShowCustomView(view, callback)\n  }",
+         "override fun onShowCustomView(view: View, callback: CustomViewCallback) {\n"
+         "    (activity as MainActivity).fullscreen.show(view, callback::onCustomViewHidden)\n  }"),
+        ("override fun onHideCustomView() {\n    super.onHideCustomView()\n  }",
+         "override fun onHideCustomView() {\n    (activity as MainActivity).fullscreen.hide()\n  }"),
+    ):
+        if not chrome.startswith("/* THIS FILE IS AUTO-GENERATED. DO NOT MODIFY!! */\n") or chrome.count(original) != 1:
+            raise ValueError(f"Review the generated Wry fullscreen callbacks in {source / name}")
+        chrome = chrome.replace(original, replacement)
+    files[name] = chrome.encode()
+
     generated.mkdir(parents=True, exist_ok=True)
     for name, content in files.items():
         target = generated / name

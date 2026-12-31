@@ -290,8 +290,12 @@
   gap: clamp(6px, min(2.4cqw, 4.3cqh), 24px);
 }
 
+@utility player-play {
+  @apply flex size-(--player-play-size) cursor-pointer items-center justify-center rounded-panel bg-accent text-on-accent hover:opacity-85;
+}
+
 @utility player-seek {
-  @apply bg-scrim/60 text-hero-text flex size-(--player-side-size) cursor-pointer items-center justify-center rounded-2xl hover:opacity-85 disabled:cursor-default disabled:opacity-40;
+  @apply bg-raised/75 text-hero-text flex size-(--player-side-size) cursor-pointer items-center justify-center rounded-2xl hover:opacity-85 disabled:cursor-default disabled:opacity-40;
 }
 
 @utility player-slider {
@@ -358,7 +362,13 @@
 }
 
 @utility player-menu {
-  @apply rounded-panel bg-surface text-text w-75 max-w-[calc(100vw-2rem)] p-2;
+  @apply rounded-panel bg-surface text-text w-75 p-2;
+  max-width: min(100vw - 2rem, var(--media-menu-available-width, 100vw));
+
+  &:where(media-menu) {
+    max-height: var(--media-menu-available-height);
+    overflow-y: auto;
+  }
 }
 
 @utility player-menu-item {
@@ -377,6 +387,47 @@
   }
 }
 
+@utility playback-notice {
+  @apply fixed right-4 bottom-24 z-20 rounded-panel bg-raised px-4 py-2 text-sm shadow-md md:bottom-4;
+}
+
+@utility player-warning-panel {
+  @apply pointer-events-none absolute inset-x-4 top-20 bottom-auto z-20 m-0 block w-auto border-0 bg-transparent p-0 text-text short:top-14;
+}
+
+@utility player-warning-dialog {
+  @apply fixed m-auto h-fit w-auto max-w-md rounded-panel border-0 bg-surface p-2 text-text shadow-lg backdrop:bg-scrim/60;
+
+  &[open] {
+    @apply flex flex-col gap-2;
+    inset: calc(var(--player-top, 0px) + 0.5rem) calc(var(--player-right, 0px) + 0.5rem)
+      calc(var(--player-bottom, 0px) + 0.5rem) calc(var(--player-left, 0px) + 0.5rem);
+    max-height: calc(100dvh - var(--player-top, 0px) - var(--player-bottom, 0px) - 1rem);
+
+    & .player-alerts {
+      @apply overflow-y-auto overscroll-contain;
+    }
+  }
+}
+
+@utility player-alerts {
+  @apply flex flex-col items-end gap-2 short:gap-1;
+
+  & > p {
+    @apply static flex max-w-full shrink-0 items-center justify-between gap-2 rounded-panel bg-raised px-4 py-2 text-sm wrap-anywhere shadow-md;
+    @media (max-height: 30rem) {
+      @apply px-2 py-1;
+      &:has(button) {
+        @apply py-0;
+      }
+    }
+  }
+
+  & button {
+    @apply pointer-events-auto shrink-0;
+  }
+}
+
 @utility player-error {
   @apply absolute inset-0 flex items-center justify-center p-4;
 
@@ -391,14 +442,45 @@
     ) {
     cursor: none;
   }
+}
 
+@layer utilities {
+  /* Android fullscreen. Fit the controls, menus and episode screens inside
+     the safe area, but center the uncropped video on the entire display. */
+  media-container:fullscreen[data-cutout] {
+    padding: var(--player-top) var(--player-right) var(--player-bottom) var(--player-left);
+    background: var(--color-player);
+
+    & > [data-hero] > :is(video, [data-player-still]) {
+      position: absolute;
+      left: calc(-1 * var(--player-left));
+      top: calc(-1 * var(--player-top));
+      width: calc(100% + var(--player-left) + var(--player-right));
+      max-width: none;
+      height: calc(100% + var(--player-top) + var(--player-bottom));
+    }
+
+    /* Chromium sizes WebVTT cues against the video, independently of controls. */
+    & video::-webkit-media-text-track-display {
+      margin-left: var(--player-left);
+      max-width: calc(100% - var(--player-left) - var(--player-right));
+    }
+
+    & video::-webkit-media-text-track-container {
+      --cutout-lift: var(--player-bottom);
+    }
+  }
+}
+
+@layer components {
   /* Subtitles rise above the bars while those show. */
   video::-webkit-media-text-track-container {
+    translate: 0 calc(-1 * var(--cutout-lift, 0px) - var(--controls-lift, 0px));
     transition: translate 200ms ease-out;
   }
 
   media-container:has(media-controls:is([data-visible], [data-held]))
     video::-webkit-media-text-track-container {
-    translate: 0 -6rem;
+    --controls-lift: 6rem;
   }
 }

@@ -281,6 +281,8 @@ export const en = {
     long: (season: number, episode: number) => `Season ${season}, Episode ${episode}`,
   },
   player: {
+    warnings: "Playback warnings",
+    closeWarnings: "Close",
     loadFailed: "The player could not be loaded.",
     fileNotFound: "This file is not in the torrent.",
     finished: "Finished",

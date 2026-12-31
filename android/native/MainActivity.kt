@@ -89,6 +89,8 @@ class MainActivity :
             proceed?.invoke()
         }
     private var web: WebView? = null
+    private val player = PlayerFullscreen(this) { stopBar != null }
+    internal val fullscreen = player.session
     private val libraryView = LibraryRefresh.process.View()
     private var service: BackendService? = null
     private var bound = false
@@ -209,12 +211,17 @@ class MainActivity :
         // frame so CSS viewport units and fixed controls see the usable area.
         val frame = requireViewById<View>(android.R.id.content)
         frame.setOnApplyWindowInsetsListener { view, insets ->
-            val safe =
-                insets.getInsets(
-                    WindowInsets.Type.systemBars() or
-                        WindowInsets.Type.displayCutout() or WindowInsets.Type.ime(),
+            // Desktop window controls stay visible even in immersive mode.
+            val types =
+                fullscreen.insetTypes(
+                    systemBars = WindowInsets.Type.systemBars(),
+                    captionBar = WindowInsets.Type.captionBar(),
+                    cutout = WindowInsets.Type.displayCutout(),
+                    ime = WindowInsets.Type.ime(),
                 )
+            val safe = insets.getInsets(types)
             view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            web?.let { player.applyCutout(it, insets.getInsets(WindowInsets.Type.displayCutout()), safe) }
             WindowInsets.CONSUMED
         }
         frame.requestApplyInsets()
@@ -227,14 +234,7 @@ class MainActivity :
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         enableEdgeToEdge()
-        updateSystemBars()
-    }
-
-    private fun updateSystemBars() {
-        val frame = requireViewById<View>(android.R.id.content)
-        frame.setBackgroundColor(getColor(R.color.torrplay_surface))
-        window.insetsController?.show(WindowInsets.Type.systemBars())
-        frame.requestApplyInsets()
+        fullscreen.refresh()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -328,7 +328,7 @@ class MainActivity :
 
     override fun onStart() {
         super.onStart()
-        updateSystemBars()
+        fullscreen.refresh()
         visible = true
         ServiceMessages(applicationContext).start()
         networks.registerDefaultNetworkCallback(changes)
@@ -502,6 +502,7 @@ class MainActivity :
                         if (stopBar === row) reserveStopSpace(bottom - top)
                     }
                     stopBar = row
+                    fullscreen.refresh()
                     requireViewById<FrameLayout>(android.R.id.content).addView(
                         row,
                         FrameLayout
@@ -528,15 +529,12 @@ class MainActivity :
     }
 
     private fun reserveStopSpace(height: Int) {
-        val frame = requireViewById<FrameLayout>(android.R.id.content)
-        for (i in 0 until frame.childCount) {
-            val child = frame.getChildAt(i)
-            if (child === stopBar) continue
-            val params = child.layoutParams as FrameLayout.LayoutParams
-            if (params.topMargin != height) {
-                params.topMargin = height
-                child.layoutParams = params
-            }
+        // The fallback bar reserves space only in the normal WebView layout.
+        val child = web ?: return
+        val params = child.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (params.topMargin != height) {
+            params.topMargin = height
+            child.layoutParams = params
         }
     }
 
@@ -611,6 +609,7 @@ class MainActivity :
     }
 
     override fun onDestroy() {
+        fullscreen.exit()
         prompt?.cancel()
         if (bound) detach(false)
         reading.clear()
@@ -1207,6 +1206,7 @@ class MainActivity :
     }
 
     override fun onWebViewCreate(webView: WebView) {
+        fullscreen.exit()
         super.onWebViewCreate(webView)
         web = webView
         if (attached && visible) libraryView.attach(webView::reload)

@@ -71,9 +71,9 @@ idle** remains an independent library setting in every mode.
 
 Use one manifest with mobile and [TV launcher entries][tv], a TV banner,
 and optional touchscreen and Leanback features. Make setup, status,
-recovery and Stop usable with a directional pad and Back. TV playback
-changes, discovery beyond DLNA, Stremio, MCP, Internet publishing and
-unattended boot are outside this decision.
+recovery and **Turn off foreground mode** usable with a directional pad
+and Back. TV playback changes, discovery beyond DLNA, Stremio, MCP,
+Internet publishing and unattended boot are outside this decision.
 
 ### One service and two HTTP listeners
 
@@ -715,25 +715,26 @@ prepared library revision before accepting requests or starting discovery
 on a resumed hidden listener.
 
 Keep saved preferences distinct from current availability. Reuse ADR 23's
-single notification and native Stop action. Allow Stop before sign-in and
-when notification permission is denied. Show active HTTP addresses in
-local settings only while serving. Explain interruptions and how to retry.
-Never display credentials in the notification.
+single notification and native **Turn off foreground mode** action. Keep
+this action available before sign-in and when notification permission
+is denied. Show active HTTP addresses in local settings only while serving.
+Explain interruptions and how to retry. Never display credentials in the
+notification.
 
 | Event | Required behavior |
 | --- | --- |
 | Enable LAN access | Check consent, permissions and authorization. Reuse or promote the service, prepare the engine and bind. Save the new preferences only after success. On failure undo only changes made for this start. |
 | Home, Back, activity recreation or last client disconnect | Keep serving under the same session while Android permits it. |
 | Turn off LAN access | Clear the LAN preference, close admission and connections, and cancel remote streams. Keep the foreground preference and valid local grants. Reapply ADR 23's private transfer policy. |
-| Turn off the foreground service or select Stop | Clear the foreground and LAN preferences, stop HTTP sharing and DLNA, and revoke local external player grants. Preserve library data and normal API credentials. |
+| Turn off the foreground service in Settings or select **Turn off foreground mode** | Clear the foreground and LAN preferences, stop HTTP sharing and DLNA, and revoke local external player grants. Preserve library data and normal API credentials. |
 | Confirmed listener replacement fails | Leave LAN access off with no fallback to the previous approval. Keep the foreground session and require fresh local confirmation. |
 | Running HTTP listener fails or LAN permission is lost | Revoke LAN approval, close access and restore the private policy. Report the interruption. Keep the binding only as a draft and require fresh local confirmation. Preserve the foreground session if otherwise valid. |
 | Timeout or system stop | End the session and revoke LAN approval. Retain saved preferences for review. Require fresh local approval before serving again, even in the same process. Report the interruption on return. |
 | Reboot or process death | Keep LAN access off until the owner confirms the binding again. Recheck permissions, authorization and network identity. Never replay a client request. |
 
-Serialize transitions. Ignore stale callbacks and Stop actions from
-previous sessions. Close admission synchronously before asynchronous
-cleanup. Bound connections, queued requests, stalled readers
+Serialize transitions. Ignore callbacks and requests to turn off foreground
+mode from previous sessions. Close admission synchronously before
+asynchronous cleanup. Bound connections, queued requests, stalled readers
 and shutdown. Do not impose a whole-request timeout on healthy streams.
 Finish or recover admitted mutations under the existing lifecycle rules.
 Keep local setup available after a listener failure. Stop the engine

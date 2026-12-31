@@ -4,7 +4,14 @@
 
 import { expect, it, vi } from "vitest";
 
-import { exitPlayerFullscreen, feedOf, sampleOf, seekWhenReady, trackPlayback } from "./media";
+import {
+  capturePausedFrame,
+  exitPlayerFullscreen,
+  feedOf,
+  sampleOf,
+  seekWhenReady,
+  trackPlayback,
+} from "./media";
 
 it("exits fullscreen on the media element when it owns fullscreen", async () => {
   const owner = document.implementation.createHTMLDocument();
@@ -226,4 +233,51 @@ it.each([0, 45])("keeps a newer seek to %i when replacement metadata arrives", (
   Object.defineProperty(video, "readyState", { value: HTMLMediaElement.HAVE_METADATA });
   video.dispatchEvent(new Event("loadedmetadata"));
   expect(video.currentTime).toBe(target);
+});
+
+it.each([
+  [3840, 2160, 1280, 720],
+  [1080, 1920, 720, 1280],
+  [600, 600, 600, 600],
+  [1920, 800, 1280, 533],
+])("captures a bounded still from %i × %i without stretching", (width, height, w, h) => {
+  const video = document.createElement("video");
+  Object.defineProperties(video, {
+    videoWidth: { value: width },
+    videoHeight: { value: height },
+    readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
+  });
+  const drawImage = vi.fn();
+  const context = vi
+    .spyOn(HTMLCanvasElement.prototype, "getContext")
+    .mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+  try {
+    const frame = capturePausedFrame(video);
+    expect(frame?.width).toBe(w);
+    expect(frame?.height).toBe(h);
+    expect(drawImage).toHaveBeenCalledWith(video, 0, 0, w, h);
+  } finally {
+    context.mockRestore();
+  }
+});
+
+it("skips unavailable and completed frames", () => {
+  const video = document.createElement("video");
+  Object.defineProperties(video, {
+    videoWidth: { value: 640 },
+    videoHeight: { value: 360 },
+    readyState: { value: HTMLMediaElement.HAVE_METADATA, configurable: true },
+  });
+  const context = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+  try {
+    expect(capturePausedFrame(video)).toBeUndefined();
+    Object.defineProperties(video, {
+      readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
+      ended: { value: true },
+    });
+    expect(capturePausedFrame(video)).toBeUndefined();
+    expect(context).not.toHaveBeenCalled();
+  } finally {
+    context.mockRestore();
+  }
 });

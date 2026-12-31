@@ -1224,17 +1224,23 @@ test.describe("on the real server", () => {
     return video;
   }
 
-  test("keeps the toolbar reachable when a desktop progress warning wraps", async ({ page }) => {
+  test("keeps the toolbar reachable when progress warnings collapse", async ({ page }) => {
     const video = await openDesktopPlayback(page);
-    await page.setViewportSize({ width: 360, height: 200 });
+    await page.setViewportSize({ width: 360, height: 640 });
     await video.evaluate((element: HTMLMediaElement) => element.pause());
     await page.evaluate(() => sessionStorage.setItem("progress-warning", "on"));
     const controls = page.locator("media-controls");
-    const notice = page.getByText("Some playback progress could not be confirmed.");
-    await expect(notice).toBeVisible();
-    await expect(controls.getByText("Some playback progress could not be confirmed.")).toHaveCount(
-      0,
-    );
+    const message = "Some playback progress could not be confirmed.";
+    await expect(page.getByText(message)).toBeVisible();
+    await expect(controls.getByText(message)).toHaveCount(0);
+
+    await page.setViewportSize({ width: 360, height: 200 });
+    const summary = controls.getByRole("button", { name: "Playback warnings (1)" });
+    await summary.click();
+    const dialog = page.getByRole("dialog", { name: "Playback warnings" });
+    await expect(dialog.getByText(message)).toBeVisible();
+    await dialog.getByRole("button", { name: "Close" }).click();
+    await expect(summary).toBeFocused();
     await page.mouse.move(180, 100);
     await expect(controls).toHaveAttribute("data-visible", "");
     await page.mouse.wheel(0, 120);

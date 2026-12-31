@@ -154,16 +154,18 @@ while any reader is active or idle.
 Do not wake unrelated memory torrents. Revoke built-in grants on detach.
 
 Use one ongoing notification with aggregate transfer rates, the number of
-distinct torrents being streamed and one Stop action. Count active and
-idle playback readers once per torrent, excluding preloads and background
-downloads. Use the selected app language for the title, action and rates.
+distinct torrents being streamed and a **Turn off foreground mode** action.
+Count active and idle playback readers once per torrent, excluding preloads
+and background downloads. Use the selected app language for the title,
+action and rates.
 Refresh the text on language changes even when transfer counts and rates
 are unchanged. Android controls the icon tint and background.
 Omit private identifiers. Tapping it opens
 TorrPlay. Request notification permission when appropriate. If
-[notifications are denied][permission], keep Stop available in Settings
-and provide a native Stop button when Settings is unavailable. Reattach
-silently. A stale action cannot stop a newer session.
+[notifications are denied][permission], let users turn off foreground mode
+in Settings. When Settings is unavailable, provide a native **Turn off
+foreground mode** button. Reattach silently. A stale action cannot stop
+a newer session.
 
 Remember metered consent for the current Android network across activity,
 service and process restarts. Store only the approved network handle and
@@ -171,13 +173,13 @@ boot count in private device storage. Discard approval on network loss,
 replacement or reboot. If the boot count is unavailable, keep consent
 only in memory. Approval alone never starts a foreground session.
 
-A new activity first binds to any live service for native status and Stop
-controls. This path must work before network prompts, WebView startup,
-or sign-in. Expose only active sessions and their Stop actions through
-this path. It cannot start the engine, authorize traffic, or reveal
-library data.
-Reuse valid consent. Declining a fresh prompt must leave Stop accessible
-for any session still active. Remove controls for ended sessions.
+A new activity first binds to any live service for native status and the
+**Turn off foreground mode** action. This path must work before network
+prompts, WebView startup, or sign-in. Expose only active sessions and
+their controls. This path cannot start the engine, authorize traffic, or
+reveal library data.
+Reuse valid consent. Declining a fresh prompt must leave the action
+accessible for any session still active. Remove controls for ended sessions.
 Reattaching for control alone must never resume suspended transfers.
 
 Foreground Stop immediately revokes external player grants and closes
@@ -384,8 +386,8 @@ isolation results.
   Reconnect or reboot and verify that metered access requires approval.
 - Deny notifications, approve a metered network, then recreate the activity
   during downloads and external playback on that same network. Verify
-  no session dialog appears and Stop works before sign-in. Repeat with
-  sign-out while temporarily blocked.
+  no session dialog appears and **Turn off foreground mode** works before
+  sign-in. Repeat with sign-out while temporarily blocked.
 - Saturate checkpoint saves during launch and cancellation. Detach during
   preload, block and unblock during handoff, and complete the last download
   between policy application and the next status poll. Verify that no stale
@@ -395,7 +397,7 @@ isolation results.
 - While streaming, switch to an unapproved metered network.
   Verify that the service stops, the player grant stops working, and no
   final position is written. Decline the fresh prompt on return. Verify
-  no stale Stop actions remain and no peer traffic resumes. Reconnect to
+  no stale notification actions remain and no peer traffic resumes. Reconnect to
   the original network while hidden and verify the service stays off.
 - Fail the second of several pauses and drop the acknowledgment after a
   successful restriction. Exercise Stop and playback handoff, including
