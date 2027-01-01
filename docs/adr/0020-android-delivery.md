@@ -72,8 +72,9 @@ its window is destroyed. On reopening, check for a surviving window.
 If none exists, create a new Tauri window and WebView on the existing
 runtime. Install the trusted bridge before loading the bundled client. Bind to
 the service and read the current session and available controls, including
-Stop. Never replay the launch intent to reconstruct playback. Verify this
-path with the pinned runtime before shipping the single-process design.
+**Turn off foreground mode**. Never replay the launch intent to reconstruct
+playback. Verify this path with the pinned runtime before shipping the
+single-process design.
 
 ### Loopback access
 
@@ -450,7 +451,11 @@ saved player choice.
 
 Use the shared player in the WebView while the activity is visible.
 Preserve audio track selection, subtitle handling, and seeking. Pause
-built-in playback when the app goes into the background. Let the service
+built-in playback when the app goes into the background. Release the
+stream and keep a bounded still of the last available video frame in
+memory for the current watch page. On return, show a centered Play button
+over the still, falling back to the regular prompt if the frame is
+unavailable. Require explicit playback in either case. Let the service
 shut down after a bounded reattachment interval unless an ADR 23 foreground
 session still needs it.
 

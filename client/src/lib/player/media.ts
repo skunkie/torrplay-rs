@@ -15,6 +15,32 @@ export function sampleOf(media: HTMLMediaElement): Sample {
   return { position: media.currentTime, duration: media.duration };
 }
 
+/** Keep only a display-sized still while Android releases the stream. */
+export function capturePausedFrame(media: HTMLMediaElement): HTMLCanvasElement | undefined {
+  if (
+    !(media instanceof HTMLVideoElement) ||
+    media.ended ||
+    media.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
+  )
+    return;
+  const { videoWidth: width, videoHeight: height } = media;
+  if (!width || !height) return;
+
+  try {
+    const scale = Math.min(1, 1280 / Math.max(width, height), 720 / Math.min(width, height));
+    const frame = document.createElement("canvas");
+    frame.width = Math.max(1, Math.round(width * scale));
+    frame.height = Math.max(1, Math.round(height * scale));
+    const context = frame.getContext("2d");
+    if (!context) return;
+    context.drawImage(media, 0, 0, frame.width, frame.height);
+    return frame;
+  } catch {
+    // Losing the decoder or canvas must never prevent pause and release.
+    return;
+  }
+}
+
 /** Pause before the Android activity stops presenting the built-in player. */
 export function pausePlayback(media: HTMLMediaElement): void {
   media.pause();

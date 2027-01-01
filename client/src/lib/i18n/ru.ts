@@ -285,6 +285,8 @@ export const ru: Messages = {
     long: (season: number, episode: number) => `${season}\u00A0сезон, ${episode}\u00A0серия`,
   },
   player: {
+    warnings: "Предупреждения",
+    closeWarnings: "Закрыть",
     loadFailed: "Не удалось загрузить плеер.",
     fileNotFound: "В торренте нет такого файла.",
     finished: "Просмотр завершён",

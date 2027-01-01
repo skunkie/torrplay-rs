@@ -8,6 +8,35 @@ import unittest
 from kotlin_sources import prepare_binding_directory, prepare_wry, sync_kotlin
 
 
+HEADER = "/* THIS FILE IS AUTO-GENERATED. DO NOT MODIFY!! */\n\n"
+DEPRECATIONS = {
+    "RustWebView.kt": "settings.databaseEnabled = true",
+    "WryActivity.kt": "this@WryActivity.onBackPressed()",
+}
+SHOW = """  override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+    callback.onCustomViewHidden()
+    super.onShowCustomView(view, callback)
+  }
+"""
+HIDE = """  override fun onHideCustomView() {
+    super.onHideCustomView()
+  }
+"""
+
+
+def write_bindings(source):
+    source.mkdir()
+    (source / "TauriActivity.kt").write_text("class TauriActivity")
+    (source / "proguard-wry.pro").write_text("-keep class Wry")
+    for name, statement in DEPRECATIONS.items():
+        (source / name).write_text(HEADER + f"    {statement}\n    otherCall()\n")
+    (source / "RustWebChromeClient.kt").write_text(HEADER + SHOW + HIDE + "  otherCall()")
+
+
+def snapshot(folder):
+    return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in folder.iterdir()}
+
+
 class KotlinSourcesTest(unittest.TestCase):
     def test_switching_from_the_legacy_output_invalidates_the_watched_tauri_file_once(self):
         with TemporaryDirectory() as directory:
@@ -29,23 +58,10 @@ class KotlinSourcesTest(unittest.TestCase):
             generated = Path(directory) / "generated"
             generated.mkdir()
             source = Path(directory) / "cargo"
-            source.mkdir()
-            (source / "TauriActivity.kt").write_text("class TauriActivity")
-            (source / "proguard-wry.pro").write_text("-keep class Wry")
+            write_bindings(source)
             (generated / "Obsolete.kt").touch()
-            header = "/* THIS FILE IS AUTO-GENERATED. DO NOT MODIFY!! */\n\n"
             handwritten = generated.parent / "RustWebView.kt"
             handwritten.write_text("settings.databaseEnabled = true")
-            cases = {
-                "RustWebView.kt": "settings.databaseEnabled = true",
-                "WryActivity.kt": "this@WryActivity.onBackPressed()",
-            }
-            for name, statement in cases.items():
-                (source / name).write_text(header + f"    {statement}\n    otherCall()\n")
-
-            def snapshot(folder):
-                return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in folder.iterdir()}
-
             raw = snapshot(source)
             prepare_wry(source, generated)
             first = snapshot(generated)
@@ -57,15 +73,34 @@ class KotlinSourcesTest(unittest.TestCase):
                 self.assertEqual(first[other][0], raw[other][0])
             with self.assertRaises(ValueError):
                 prepare_wry(source, source)
-            for name, statement in cases.items():
+            for name, statement in DEPRECATIONS.items():
                 self.assertEqual(
                     (generated / name).read_text(),
-                    header + '    @Suppress("DEPRECATION")\n' + f"    {statement}\n    otherCall()\n",
+                    HEADER + '    @Suppress("DEPRECATION")\n' + f"    {statement}\n    otherCall()\n",
                 )
             self.assertEqual(handwritten.read_text(), "settings.databaseEnabled = true")
-            for unexpected in (handwritten.read_text(), header, header + (handwritten.read_text() + "\n") * 2):
+            for unexpected in (handwritten.read_text(), HEADER, HEADER + (handwritten.read_text() + "\n") * 2):
                 (source / handwritten.name).write_text(unexpected)
                 with self.assertRaises(ValueError):
+                    prepare_wry(source, generated)
+                self.assertEqual(snapshot(generated), first)
+
+    def test_fullscreen_routes_only_known_wry_callbacks_to_the_activity(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "cargo"
+            generated = Path(directory) / "generated"
+            write_bindings(source)
+            chrome = source / "RustWebChromeClient.kt"
+            prepare_wry(source, generated)
+            first = snapshot(generated)
+            prepared = (generated / chrome.name).read_text()
+            self.assertIn(".fullscreen.show(view, callback::onCustomViewHidden)", prepared)
+            self.assertIn(".fullscreen.hide()", prepared)
+            self.assertNotIn("callback.onCustomViewHidden()", prepared)
+            self.assertTrue(prepared.endswith("  otherCall()"))
+            for unexpected in (HEADER + SHOW, HEADER + HIDE, HEADER + SHOW * 2 + HIDE, SHOW + HIDE):
+                chrome.write_text(unexpected)
+                with self.assertRaisesRegex(ValueError, "fullscreen"):
                     prepare_wry(source, generated)
                 self.assertEqual(snapshot(generated), first)
 

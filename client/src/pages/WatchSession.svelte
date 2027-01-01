@@ -27,6 +27,24 @@ SPDX-License-Identifier: MIT
   let { browserSession, mobileSession, torrentId, fileId, playbackNotice }: Props = $props();
   let container = $state<HTMLElement>();
 
+  // Android consumes window insets before they reach WebView. Keep the
+  // remaining cutout on the session so episode changes preserve the layout.
+  function playerCutout(element: HTMLElement) {
+    const update = (event: Event) => {
+      const edges = (event as CustomEvent<number[]>).detail;
+      const active = edges.some(Boolean);
+      element.toggleAttribute("data-cutout", active);
+      edges.forEach((pixels, index) => {
+        const side = ["left", "top", "right", "bottom"][index];
+        const key = "--player-" + side;
+        if (active) element.style.setProperty(key, Math.ceil(pixels / devicePixelRatio) + "px");
+        else element.style.removeProperty(key);
+      });
+    };
+    document.addEventListener("torrplay-player-cutout", update);
+    return () => document.removeEventListener("torrplay-player-cutout", update);
+  }
+
   async function exitPlaybackFullscreen(media: HTMLMediaElement | undefined): Promise<void> {
     if (container) await exitPlayerFullscreen(container, media);
   }
@@ -37,12 +55,19 @@ SPDX-License-Identifier: MIT
   <video-player class="block size-full">
     <media-container
       bind:this={container}
+      {@attach playerCutout}
       class="@container-size relative block size-full overflow-hidden"
     >
       {#key `${torrentId}/${fileId}`}
-        <WatchPage {browserSession} {mobileSession} {torrentId} {fileId} {exitPlaybackFullscreen} />
+        <WatchPage
+          {playbackNotice}
+          {browserSession}
+          {mobileSession}
+          {torrentId}
+          {fileId}
+          {exitPlaybackFullscreen}
+        />
       {/key}
-      {@render playbackNotice()}
     </media-container>
   </video-player>
 </media-i18n>

@@ -4,8 +4,9 @@ SPDX-FileCopyrightText: 2026 TorrPlay
 SPDX-License-Identifier: MIT
 -->
 <script lang="ts">
-  import { onDestroy, tick, untrack } from "svelte";
+  import { onDestroy, type Snippet, tick, untrack } from "svelte";
 
+  import Icon from "../components/Icon.svelte";
   import PlayerChooser from "../components/PlayerChooser.svelte";
   import {
     android,
@@ -55,6 +56,7 @@ SPDX-License-Identifier: MIT
     updateChoice,
   } from "../lib/player/choice.svelte";
   import {
+    capturePausedFrame,
     feedOf,
     pausePlayback,
     sampleOf,
@@ -73,6 +75,7 @@ SPDX-License-Identifier: MIT
   import WatchView from "./WatchView.svelte";
 
   interface Props {
+    playbackNotice: Snippet;
     mobileSession: AndroidPlaybackSession;
     browserSession: BrowserCheckpoints;
     torrentId: string;
@@ -80,8 +83,14 @@ SPDX-License-Identifier: MIT
     exitPlaybackFullscreen: (media: HTMLMediaElement | undefined) => Promise<void>;
   }
 
-  let { torrentId, fileId, exitPlaybackFullscreen, mobileSession, browserSession }: Props =
-    $props();
+  let {
+    torrentId,
+    fileId,
+    exitPlaybackFullscreen,
+    mobileSession,
+    browserSession,
+    playbackNotice,
+  }: Props = $props();
 
   const backend = useBackend();
   const useBrowserCheckpoints = androidServer && !demo;
@@ -156,6 +165,16 @@ SPDX-License-Identifier: MIT
   let externalAttempted = $state(
     preferExternal && !explicit && window.history.state?.androidHandoff === true,
   );
+  let preview = $state.raw<{
+    frame: HTMLCanvasElement;
+    profile: string | undefined;
+    tokenId: typeof session.tokenId;
+  }>();
+  const pausedFrame = $derived(
+    preview && preview.profile === profileId && preview.tokenId === session.tokenId && !error
+      ? preview.frame
+      : undefined,
+  );
   let startingMobile = $state(false);
   let usingFallback = $state(false);
   let playbackRequested = $state(explicit);
@@ -216,6 +235,8 @@ SPDX-License-Identifier: MIT
             sample.position < sample.duration
           )
             resumePosition = sample.position;
+          const frame = capturePausedFrame(media);
+          preview = frame ? { frame, profile: profileId, tokenId: session.tokenId } : undefined;
           pausePlayback(media);
         }
         held = true;
@@ -334,6 +355,7 @@ SPDX-License-Identifier: MIT
           return;
         }
         if (!loaded) return;
+        preview = undefined;
         usingFallback = externalAttempted;
         held = false;
       } finally {
@@ -796,6 +818,16 @@ SPDX-License-Identifier: MIT
   {#if android && file}
     {#if openingPlayer}
       <p role="status" class="text-meta text-hero-muted">{t().playerChoice.launching}</p>
+    {:else if pausedFrame}
+      <button
+        type="button"
+        class="player-play disabled:opacity-50"
+        disabled={startingMobile}
+        aria-label={t().progress.resume}
+        onclick={playBuiltIn}
+      >
+        <Icon name="play" class="size-(--player-icon-size)" />
+      </button>
     {:else if waiting && !error}
       {#if handoffProgressFailed}
         <p role="alert" class="alert text-hero-muted">{t().playerChoice.progressUnconfirmed}</p>
@@ -861,6 +893,8 @@ SPDX-License-Identifier: MIT
   addHref={missingTorrent ? addPath : undefined}
   {episodeNavigation}
   {playerControls}
+  {pausedFrame}
+  {playbackNotice}
   {progressNotice}
   waitingForPlayer={waiting}
   launchFailed={(externalFailed && !handoffProgressFailed) ||

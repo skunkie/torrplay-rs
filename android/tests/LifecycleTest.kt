@@ -1922,6 +1922,7 @@ private fun importReadTimeouts() {
 }
 
 fun main() {
+    fullscreenLifecycle()
     importReadTimeouts()
     check(dialogLocale("ru")?.language == "ru")
     check(dialogLocale("en-US")?.toLanguageTag() == "en-US")

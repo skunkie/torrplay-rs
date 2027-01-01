@@ -472,7 +472,9 @@ Android CI also runs Android Lint for each generated debug variant and
 treats Kotlin compiler warnings as errors. After Cargo generates the bindings,
 `android/kotlin_sources.py` exempts only Wry’s deprecated `databaseEnabled`
 assignment and `onBackPressed()` call. Review these exceptions when updating
-Wry. Handwritten Kotlin retains the full warning policy.
+Wry. Handwritten Kotlin retains the full warning policy. The same preparation
+step routes Wry’s two fullscreen callbacks to the activity in the Gradle
+copy. If those callbacks change upstream, preparation stops for review.
 
 Gradle runs on JDK 21. The app targets JVM 17 for both Java and Kotlin.
 The pinned [Tauri Android template](https://github.com/tauri-apps/tauri/pull/15828)
@@ -570,6 +572,38 @@ APK is for emulators. Both require Android 11 or later and a current System WebV
 
 Under **Settings → Playback and cache → Default player**, choose **Built-in player**
 (the default) or **External player**. The choice is saved on the device.
+For the built-in player, enter fullscreen and rotate the device. Check
+that the system bars stay hidden. With a camera cutout on either side,
+check that the video stays centered on the full display without cropping.
+The controls and subtitles should stay clear of the cutout. Check subtitles
+with the controls both visible and hidden. On short screens, open the
+warning count, scroll through the messages and close the list. Check that
+warnings leave playback controls and the Up Next title visible. With the
+warning dialog open, use a remote to scroll to the last warning and
+back to the first, both before and after selecting Dismiss. Press Up at
+the top to reach Close. Rotate to portrait with the dialog still open,
+then close it. If warnings now fit inline, focus should move to Dismiss
+or, when unavailable, the play/pause button. During playback, tap Close
+and let the controls hide. On the remote, press Up and then Left. Focus
+should move from Play to the backward seek button without seeking.
+Repeat the rotation with the warning count focused and the dialog closed. Check that Left and
+Right navigate without seeking while Dismiss has focus. When the episode
+ends, check that the focused warning remains accessible on Up Next.
+Verify that playback shortcuts are inactive and the Up Next countdown
+pauses until the dialog closes.
+Press Back once to restore the bars and return to the same playing video.
+Repeat using the player's exit button and check that the controls remain
+clear of the restored bars. In a desktop window, check that the caption
+bar leaves the player controls accessible. If the native **Turn off
+foreground mode** button appears, playback should leave fullscreen.
+Check that fullscreen is available again once the button disappears.
+
+During built-in playback, switch to another app and back. Check that
+the paused frame fits the screen with a centered Play button. Rotate and
+switch apps again. Playback should stay paused until you press Play.
+If no frame was decoded or Android recreated the page, check that the
+regular playback prompt still requires a tap.
+
 External playback uses Android's default video app when available. If
 launch fails, try the built-in player once without changing the default.
 External playback requires **Keep foreground service on**. If it is off,
@@ -582,8 +616,8 @@ Only the built-in player uses the private checkpoint journal.
 
 The test APK disables disk seeding for the whole registration because the
 engine sets upload policy when it opens a torrent. Android 13 and later
-prompt for notification permission on foreground service opt-in. Stop
-remains available in the app if denied.
+prompt for notification permission on foreground service opt-in. If you
+deny permission, you can still turn off foreground mode in the app.
 Android serves the bundled web client, API and backups on the approved
 LAN listener. Stremio is excluded. Optional DLNA requires an approved
 private IPv4 address. The system resource reports discovery status.
@@ -727,7 +761,8 @@ Use a disposable device profile for development. The package ID
 Uninstalling removes the database and downloaded files. A different
 debug key cannot update an existing installation. Use an isolated local
 seeder for playback tests. Exercise metered network changes, password
-recovery, rotation, process death, seek and Stop with notifications denied.
+recovery, rotation, process death and seeking. With notifications denied,
+verify that **Turn off foreground mode** works when Settings is unavailable.
 Check the [release criteria](adr/0020-android-delivery.md#validation-before-release)
 before distributing a build. The build script does not publish or use
 release credentials.
